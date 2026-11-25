@@ -31,6 +31,7 @@ use veld::{
 // ═══════════════════════════════════════════════════════════════════════
 
 const TEST_KEY: &str = "handler-smoke-test-key";
+const TEST_ADMIN_KEY: &str = "handler-smoke-admin-key";
 static ENV_INIT: Once = Once::new();
 
 fn init_env() {
@@ -38,9 +39,11 @@ fn init_env() {
         // SAFETY: called once before any parallel tests start.
         unsafe {
             std::env::set_var("VELD_API_KEYS", TEST_KEY);
+            std::env::set_var("VELD_ADMIN_API_KEY", TEST_ADMIN_KEY);
             // The detached cross-encoder pre-warm races this binary's exit (its own
             // cfg!(test) guard does not apply to an integration test's dependency).
             std::env::set_var("VELD_LAZY_CROSS_ENCODER", "1");
+            std::env::set_var("VELD_EMBEDDER_SWAP_TARGET_WAIT_SECS", "0");
         }
     });
 }
@@ -3650,4 +3653,53 @@ async fn a_declared_file_path_is_recalled_by_its_file_name() {
             );
         }
     }
+}
+
+fn admin_request(method: Method, uri: &str, body: Option<serde_json::Value>) -> Request<Body> {
+    Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("content-type", "application/json")
+        .header("x-api-key", TEST_KEY)
+        .header("x-admin-api-key", TEST_ADMIN_KEY)
+        .body(body.map_or_else(Body::empty, |b| Body::from(serde_json::to_vec(&b).unwrap())))
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_swap_is_accepted_before_its_target_is_probed_and_fails_on_its_own_thread() {
+    let h = Harness::new();
+    let target = "http://127.0.0.1:9#unreachable-swap-target";
+    let (status, body) = json_of(
+        h.app(),
+        admin_request(
+            Method::POST,
+            "/api/admin/embedder/swap",
+            Some(json!({"id": target})),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(body["target"], json!(target));
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let swap = loop {
+        let (status, body) = json_of(
+            h.app(),
+            admin_request(Method::GET, "/api/admin/embedder/swap", None),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        if body["swap"]["state"] != json!("running") {
+            break body["swap"].clone();
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the probe never ended: {body}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    };
+    assert_eq!(swap["state"], json!("failed"), "{swap}");
+    let reason = swap["last_error"].as_str().expect("last_error");
+    assert!(reason.contains("unavailable"), "{reason}");
 }

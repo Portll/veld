@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tracing::{info, warn};
 
@@ -85,7 +86,8 @@ pub struct RetrievalEngine {
     /// continued — the memory is stored and semantically unreachable.
     vector_index_failures: std::sync::atomic::AtomicU64,
     storage: Arc<dyn crate::storage::PrimaryMemoryStore>,
-    embedder: Arc<CompetitiveEmbedder>,
+    /// Swapped whole by `cut_over_primary`, so one load sees one primary and its bridges.
+    embedder: arc_swap::ArcSwap<CompetitiveEmbedder>,
     /// Lock order: 1 - Acquire first
     vector_index: Arc<RwLock<VamanaIndex>>,
     /// Lock order: 2 - Primary memory ID ↔ vector ID mapping
@@ -95,8 +97,9 @@ pub struct RetrievalEngine {
     space_indexes: RwLock<std::collections::BTreeMap<SpaceId, Arc<SpaceIndex>>>,
     /// How every space index but the primary holds its vectors.
     space_codec: SpaceCodec,
-    /// The space every vector in `vector_index` is in.
-    index_space: SpaceId,
+    /// The space every vector in `vector_index` is in. Written only under `vector_index`'s write
+    /// lock, at a cut-over.
+    index_space: RwLock<SpaceId>,
     /// The space the secondary embedder writes, a key of `space_indexes` when configured. The
     /// memory's secondary slot is read as a vector in this space.
     secondary_index_space: Option<SpaceId>,
@@ -133,6 +136,85 @@ fn replace_primary(memory: &mut Memory, vector: Vec<f32>, space: SpaceId) {
     if let Some((old, old_space)) = displaced {
         memory.experience.keep_vector(old_space, old);
     }
+}
+
+/// The error a cancelled primary swap stops with.
+pub const SWAP_CANCELLED: &str = "primary swap cancelled";
+const STAGED_CHUNK_BATCH: usize = 32;
+
+/// Where [`RetrievalEngine::build_staged_primary`] is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StagedStep {
+    Walk,
+    Chunks,
+    Graph,
+}
+
+/// A primary index built in another space beside the serving one, for
+/// [`RetrievalEngine::cut_over_primary`].
+pub struct StagedPrimary {
+    space: SpaceId,
+    index: VamanaIndex,
+    mapping: IdMapping,
+    unbuilt: usize,
+}
+
+impl StagedPrimary {
+    pub fn space(&self) -> &SpaceId {
+        &self.space
+    }
+
+    pub fn built(&self) -> usize {
+        self.mapping.len()
+    }
+
+    pub fn unbuilt(&self) -> usize {
+        self.unbuilt
+    }
+}
+
+/// What a cutover did.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct CutoverReport {
+    pub from: SpaceId,
+    pub to: SpaceId,
+    pub built: usize,
+    /// Memories the migration after the cutover embeds.
+    pub unbuilt: usize,
+    /// Memories deleted while the index was being built.
+    pub dropped: usize,
+}
+
+/// A batch encode, retried twice: one refused batch would otherwise throw away a tenant's
+/// staged work.
+pub(crate) fn encode_with_retry(embedder: &dyn Embedder, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
+    let mut attempt = 0u32;
+    loop {
+        match embedder.encode_batch(texts) {
+            Ok(vectors) => return Ok(vectors),
+            Err(e) if attempt < 2 => {
+                attempt += 1;
+                warn!("Embedding a batch failed ({e:#}); retrying");
+                std::thread::sleep(std::time::Duration::from_secs(2 << attempt));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// Whether a query vector can search `index`. A query embedded just before a primary swap
+/// reaches the swapped-in index at the old width; it finds nothing rather than failing.
+fn index_accepts(index: &VamanaIndex, query: &[f32]) -> bool {
+    let accepts = index.dimension() == query.len();
+    if !accepts {
+        tracing::debug!(
+            query = query.len(),
+            index = index.dimension(),
+            "query width differs from the primary index"
+        );
+    }
+    accepts
 }
 
 /// What a corpus needs, decided from the two markers alone.
@@ -273,7 +355,7 @@ impl RetrievalEngine {
         let engine = Self {
             vector_index_failures: std::sync::atomic::AtomicU64::new(0),
             storage,
-            embedder,
+            embedder: arc_swap::ArcSwap::new(embedder),
             vector_index: Arc::new(RwLock::new(vector_index)),
             id_mapping: Arc::new(RwLock::new(id_mapping)),
             space_indexes: RwLock::new(space_indexes),
@@ -292,7 +374,7 @@ impl RetrievalEngine {
                     })
                     .unwrap_or_default(),
             ),
-            index_space,
+            index_space: RwLock::new(index_space),
             secondary_index_space,
             backlog,
             storage_path,
@@ -305,7 +387,7 @@ impl RetrievalEngine {
         for (from, to, path, alignment) in corpus_bridges {
             let confidence = crate::embeddings::alignment_spaces::confidence_of(alignment.as_ref());
             match engine
-                .embedder
+                .embedder()
                 .install_bridge(from.clone(), to.clone(), alignment, confidence)
             {
                 Ok(()) => info!("Installed the {from} → {to} map from {}", path.display()),
@@ -318,17 +400,18 @@ impl RetrievalEngine {
         // primary-only installs. Errors are downgraded to a warning so an
         // unreadable alignment file doesn't take down the engine.
         if let (Some(secondary), _) = (
-            engine.embedder.secondary_embedder(),
-            engine.embedder.has_alignment(),
+            engine.embedder().secondary_embedder(),
+            engine.embedder().has_alignment(),
         ) {
             // Keyed by the spaces the map joins, not the models' names: two widths of one
             // model are two spaces, and a map fitted for one is wrong for the other.
-            let pair_id = match engine.embedder.secondary_space() {
-                Some(from) => {
-                    crate::embeddings::alignment_spaces::pair_id_between(&from, &engine.index_space)
-                }
+            let pair_id = match engine.embedder().secondary_space() {
+                Some(from) => crate::embeddings::alignment_spaces::pair_id_between(
+                    &from,
+                    &engine.index_space(),
+                ),
                 None => crate::embeddings::AlignmentPairId::new(
-                    engine.embedder.primary_embedder().model_id(),
+                    engine.embedder().primary_embedder().model_id(),
                     secondary.model_id(),
                 ),
             };
@@ -342,7 +425,7 @@ impl RetrievalEngine {
                 live_secondary,
             ) {
                 Ok(Some(alignment)) => {
-                    if let Err(e) = engine.embedder.install_alignment(alignment) {
+                    if let Err(e) = engine.embedder().install_alignment(alignment) {
                         tracing::warn!("could not install alignment {:?}: {}", pair_id, e);
                     }
                 }
@@ -370,9 +453,9 @@ impl RetrievalEngine {
     /// Never names a model it was not told: a width the markers do not explain is recorded as
     /// `unrecorded@<width>`.
     fn reconcile_corpus_spaces(&self) -> Result<()> {
-        let target = self.embedder.primary_dimension();
-        let target_id = self.embedder.primary_id().to_string();
-        let target_space = self.index_space.clone();
+        let target = self.embedder().primary_dimension();
+        let target_id = self.embedder().primary_id().to_string();
+        let target_space = self.index_space();
         let marker = self.storage_path.join(space::DIMENSION_MARKER);
         let id_marker = self.storage_path.join(space::EMBEDDER_MARKER);
         let stamp_marker = self.storage_path.join(space::STAMP_MARKER);
@@ -546,12 +629,13 @@ impl RetrievalEngine {
         if m.is_finished() {
             return Ok(None);
         }
-        if m.kind == MigrationKind::Reembed && m.to != self.index_space {
+        if m.kind == MigrationKind::Reembed && m.to != self.index_space() {
             info!(
                 "The embedder changed again ({} → {}) before the migration finished; re-walking",
-                m.to, self.index_space
+                m.to,
+                self.index_space()
             );
-            m.to = self.index_space.clone();
+            m.to = self.index_space();
             m.cursor = None;
         }
         let mut ids = self.storage.get_all_ids()?;
@@ -615,8 +699,8 @@ impl RetrievalEngine {
             loaded.push((memory, stamped));
         }
 
-        // Which memories need a vector in `to`: a secondary already in it is promoted, the rest
-        // are embedded in one call.
+        // Which memories need a vector in `to`: a secondary or kept vector already in it is
+        // promoted, the rest are embedded in one call.
         let mut to_embed: Vec<usize> = Vec::new();
         if reembed {
             for (i, (memory, dirty)) in loaded.iter_mut().enumerate() {
@@ -627,9 +711,18 @@ impl RetrievalEngine {
                     .experience
                     .embeddings_secondary
                     .clone()
-                    .filter(|_| memory.experience.secondary_space(None).as_ref() == Some(&to));
+                    .filter(|_| memory.experience.secondary_space(None).as_ref() == Some(&to))
+                    .or_else(|| {
+                        memory
+                            .experience
+                            .other_vectors
+                            .iter()
+                            .find(|kept| kept.space == to)
+                            .map(|kept| kept.vector.clone())
+                    });
                 match promoted {
                     Some(vector) => {
+                        memory.experience.forget_kept_vector(&to);
                         replace_primary(memory, vector, to.clone());
                         *dirty = true;
                         step.changed += 1;
@@ -640,18 +733,19 @@ impl RetrievalEngine {
         }
         let mut reindex: Vec<usize> = Vec::new();
         if !to_embed.is_empty() {
-            let texts: Vec<&str> = to_embed
+            let owned: Vec<String> = to_embed
                 .iter()
-                .map(|&i| loaded[i].0.experience.content.as_str())
+                .map(|&i| Self::extract_searchable_text(&loaded[i].0))
                 .collect();
-            match self.embedder.encode_batch(&texts) {
+            let texts: Vec<&str> = owned.iter().map(String::as_str).collect();
+            match self.embedder().encode_batch(&texts) {
                 Ok(vectors) => {
                     for (&i, vector) in to_embed.iter().zip(vectors) {
                         if vector.len() != to.dimension() {
                             step.failed += 1;
                             continue;
                         }
-                        let space = self.embedder.primary_space_for(&vector);
+                        let space = self.embedder().primary_space_for(&vector);
                         replace_primary(&mut loaded[i].0, vector, space);
                         loaded[i].1 = true;
                         step.changed += 1;
@@ -715,7 +809,7 @@ impl RetrievalEngine {
             return;
         }
         m.bridge_tried = true;
-        if self.embedder.alignment_between(&m.to, &from).is_none() {
+        if self.embedder().alignment_between(&m.to, &from).is_none() {
             match self.fit_bridge(&m.to, &from) {
                 Ok(report) => info!(
                     held_out_cosine = report.held_out_cosine,
@@ -841,7 +935,7 @@ impl RetrievalEngine {
     pub fn stored_vector<'m>(&self, memory: &'m Memory, space: &SpaceId) -> Option<&'m Vec<f32>> {
         memory.experience.vector_in(
             space,
-            Some(&self.index_space),
+            Some(&self.index_space()),
             self.secondary_index_space.as_ref(),
         )
     }
@@ -874,7 +968,7 @@ impl RetrievalEngine {
         // (e.g. a pre-Nomic-promotion 384d file) must never be adopted against
         // the current embedder. Migration deletes such files, but this is the
         // defensive backstop if one survives.
-        let expected_dim = self.embedder.primary_dimension();
+        let expected_dim = self.embedder().primary_dimension();
         if loaded_index.config.dimension != expected_dim {
             warn!(
                 "Persisted Vamana dimension {} != active embedder dimension {}, will rebuild",
@@ -1020,8 +1114,8 @@ impl RetrievalEngine {
 
         let start = std::time::Instant::now();
         self.invalidate_saved_index();
-        let dimension = self.embedder.primary_dimension();
-        let chunk_config = ChunkConfig::for_space(&self.index_space);
+        let dimension = self.embedder().primary_dimension();
+        let chunk_config = ChunkConfig::for_space(&self.index_space());
         let mapped: HashSet<MemoryId> = self
             .storage
             .get_all_vector_mappings()?
@@ -1123,6 +1217,231 @@ impl RetrievalEngine {
             "Compacted primary vector index"
         );
         Ok(())
+    }
+
+    /// Build a primary index in `embedder`'s space beside the serving one, which keeps serving.
+    /// A memory joins with the vector it keeps in that space, a chunked one with its chunks
+    /// encoded by `embedder`; a memory with neither is counted unbuilt, for the migration that
+    /// follows the cutover. Nothing stored changes.
+    pub fn build_staged_primary(
+        &self,
+        embedder: &dyn Embedder,
+        cancel: &AtomicBool,
+        on_progress: &mut dyn FnMut(StagedStep, usize, usize),
+    ) -> Result<StagedPrimary> {
+        use crate::embeddings::chunking::{chunk_text, ChunkConfig};
+
+        let space = SpaceId::of(embedder);
+        let dimension = embedder.dimension();
+        let chunk_config = ChunkConfig::for_space(&space);
+        let (config, storage_path) = {
+            let current = self.vector_index.read();
+            let config = VamanaConfig {
+                dimension,
+                use_mmap: false,
+                ..current.config.clone()
+            };
+            (config, current.storage_path.clone())
+        };
+
+        let mut ids = self.storage.get_all_ids()?;
+        ids.sort();
+        let total = ids.len();
+        let mut vectors: Vec<Vec<f32>> = Vec::new();
+        let mut mapping = IdMapping::new();
+        let mut chunked: Vec<(MemoryId, Vec<String>)> = Vec::new();
+        let mut unbuilt = 0usize;
+        for (walked, id) in ids.into_iter().enumerate() {
+            if cancel.load(Ordering::Relaxed) {
+                anyhow::bail!(SWAP_CANCELLED);
+            }
+            if walked % 256 == 0 {
+                on_progress(StagedStep::Walk, walked, total);
+            }
+            let Ok(memory) = self.storage.get(&id) else {
+                continue;
+            };
+            if memory.is_forgotten() {
+                continue;
+            }
+            let chunks = chunk_text(&Self::extract_searchable_text(&memory), &chunk_config);
+            if chunks.was_chunked {
+                chunked.push((id, chunks.chunks));
+                continue;
+            }
+            match memory
+                .experience
+                .vector_in(&space, None, None)
+                .filter(|v| v.len() == dimension)
+            {
+                Some(vector) => {
+                    mapping.insert(id, vectors.len() as u32);
+                    vectors.push(vector.clone());
+                }
+                None => unbuilt += 1,
+            }
+        }
+        on_progress(StagedStep::Walk, total, total);
+
+        let pieces: Vec<(usize, &str)> = chunked
+            .iter()
+            .enumerate()
+            .flat_map(|(m, (_, chunks))| chunks.iter().map(move |c| (m, c.as_str())))
+            .collect();
+        let mut chunk_ids: Vec<Vec<u32>> = vec![Vec::new(); chunked.len()];
+        for (done, batch) in pieces.chunks(STAGED_CHUNK_BATCH).enumerate() {
+            if cancel.load(Ordering::Relaxed) {
+                anyhow::bail!(SWAP_CANCELLED);
+            }
+            on_progress(StagedStep::Chunks, done * STAGED_CHUNK_BATCH, pieces.len());
+            let texts: Vec<&str> = batch.iter().map(|(_, text)| *text).collect();
+            let encoded = encode_with_retry(embedder, &texts)
+                .context("encoding chunks for the staged primary index")?;
+            for (&(m, _), vector) in batch.iter().zip(encoded) {
+                anyhow::ensure!(
+                    vector.len() == dimension,
+                    "{space} answered a chunk at width {}, not {dimension}",
+                    vector.len()
+                );
+                chunk_ids[m].push(vectors.len() as u32);
+                vectors.push(vector);
+            }
+        }
+        on_progress(StagedStep::Chunks, pieces.len(), pieces.len());
+        for ((id, _), vector_ids) in chunked.into_iter().zip(chunk_ids) {
+            mapping.insert_chunks(id, vector_ids);
+        }
+
+        on_progress(StagedStep::Graph, 0, vectors.len());
+        let mut index = VamanaIndex::with_storage_path(config, storage_path)?;
+        index.build(vectors)?;
+        Ok(StagedPrimary {
+            space,
+            index,
+            mapping,
+            unbuilt,
+        })
+    }
+
+    /// Make `staged` the primary index and `embedder` the primary in one step that searches and
+    /// writes see whole. Stored mappings are rewritten under the same locks, so an insert into
+    /// the new index cannot be overwritten by them. A re-embed migration from the old space
+    /// is recorded before the markers name the new primary: a crash between the two reopens
+    /// the tenant on the old primary, whose index is rebuilt from storage.
+    pub fn cut_over_primary(
+        &self,
+        staged: StagedPrimary,
+        embedder: Arc<dyn Embedder>,
+    ) -> Result<CutoverReport> {
+        let StagedPrimary {
+            space,
+            index: staged_index,
+            mut mapping,
+            unbuilt,
+        } = staged;
+        anyhow::ensure!(
+            SpaceId::of(embedder.as_ref()) == space,
+            "the staged index is in {space}, the embedder in {}",
+            SpaceId::of(embedder.as_ref())
+        );
+        let live: HashSet<MemoryId> = self.storage.get_all_ids()?.into_iter().collect();
+        let gone: Vec<MemoryId> = mapping
+            .memory_to_vectors
+            .keys()
+            .filter(|id| !live.contains(*id))
+            .cloned()
+            .collect();
+        for id in &gone {
+            for vector_id in mapping.remove_all(id) {
+                staged_index.mark_deleted(vector_id);
+            }
+        }
+
+        let from = self.index_space();
+        let built = mapping.len();
+        self.invalidate_saved_index();
+        let mut mapping_failures = 0usize;
+        {
+            // LOCK ORDERING: vector_index (1) before id_mapping (2)
+            let mut index = self.vector_index.write();
+            let mut id_mapping = self.id_mapping.write();
+            *index = staged_index;
+            *id_mapping = mapping;
+            *self.index_space.write() = space.clone();
+            let current = self.embedder();
+            self.embedder
+                .store(Arc::new(current.with_primary(embedder.clone())));
+
+            let stored = self.storage.get_all_vector_mappings().unwrap_or_else(|e| {
+                warn!("Cutover cannot list stored vector mappings: {e}");
+                Vec::new()
+            });
+            for (memory_id, vector_ids) in &id_mapping.memory_to_vectors {
+                if let Err(e) = self
+                    .storage
+                    .update_vector_mapping(memory_id, vector_ids.clone())
+                {
+                    warn!("Cutover cannot store the mapping of {}: {e}", memory_id.0);
+                    mapping_failures += 1;
+                }
+            }
+            for (memory_id, _) in &stored {
+                if !id_mapping.contains(memory_id) {
+                    if let Err(e) = self.storage.delete_vector_mapping(memory_id) {
+                        warn!("Cutover cannot clear the mapping of {}: {e}", memory_id.0);
+                        mapping_failures += 1;
+                    }
+                }
+            }
+        }
+
+        let mut migration = SpaceMigration::new(
+            MigrationKind::Reembed,
+            Some(from.clone()),
+            space.clone(),
+            live.len(),
+        );
+        // Every memory holding a vector in the new space is in its index already; the few the
+        // migration embeds do not need the old space reached through a map.
+        migration.bridge_tried = true;
+        SpaceMigrationStore::with_kv(self.storage.key_value_store()).save(&migration)?;
+        fs::write(
+            self.storage_path.join(space::DIMENSION_MARKER),
+            embedder.dimension().to_string(),
+        )?;
+        fs::write(
+            self.storage_path.join(space::EMBEDDER_MARKER),
+            embedder.id(),
+        )?;
+
+        let vamana_path = self
+            .storage_path
+            .join("vector_index")
+            .join(VAMANA_INDEX_FILE);
+        if let Err(e) = fs::remove_file(&vamana_path) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                warn!("Failed to remove {}: {e}", vamana_path.display());
+            }
+        }
+        if mapping_failures == 0 {
+            self.save()?;
+        }
+        info!(
+            from = %from,
+            to = %space,
+            built,
+            unbuilt,
+            dropped = gone.len(),
+            mapping_failures,
+            "Cut the primary index over"
+        );
+        Ok(CutoverReport {
+            from,
+            to: space,
+            built,
+            unbuilt,
+            dropped: gone.len(),
+        })
     }
 
     /// Set the consolidation event buffer (for late binding after construction)
@@ -1279,9 +1598,14 @@ impl RetrievalEngine {
         outcome
     }
 
+    /// The embedder in force. A cut-over replaces it, so one operation holds one snapshot.
+    pub fn embedder(&self) -> Arc<CompetitiveEmbedder> {
+        self.embedder.load_full()
+    }
+
     /// The space of the primary index.
-    pub fn index_space(&self) -> &SpaceId {
-        &self.index_space
+    pub fn index_space(&self) -> SpaceId {
+        self.index_space.read().clone()
     }
 
     /// The space of the secondary index, when there is one.
@@ -1294,9 +1618,9 @@ impl RetrievalEngine {
     fn holds_own_vector(&self, memory: &Memory) -> bool {
         memory
             .experience
-            .primary_space(Some(&self.index_space))
+            .primary_space(Some(&self.index_space()))
             .as_ref()
-            == Some(&self.index_space)
+            == Some(&self.index_space())
     }
 
     fn record_refusal(&self, key: &BacklogKey, mismatch: &SpaceMismatch) {
@@ -1341,7 +1665,7 @@ impl RetrievalEngine {
         use crate::embeddings::chunking::{chunk_text, ChunkConfig};
 
         let text = Self::extract_searchable_text(memory);
-        let chunk_config = ChunkConfig::for_space(&self.index_space);
+        let chunk_config = ChunkConfig::for_space(&self.index_space());
         let chunk_result = chunk_text(&text, &chunk_config);
 
         let vector_ids = if chunk_result.was_chunked {
@@ -1349,7 +1673,7 @@ impl RetrievalEngine {
             // Pre-compute all embeddings OUTSIDE the write lock to avoid blocking searches
             let chunks: Vec<&str> = chunk_result.chunks.iter().map(String::as_str).collect();
             let embeddings: Vec<Vec<f32>> = self
-                .embedder
+                .embedder()
                 .encode_batch(&chunks)
                 .context("Failed to generate chunk embedding")?;
 
@@ -1387,14 +1711,14 @@ impl RetrievalEngine {
                         stored: space::resolve(
                             memory.experience.embedding_space.as_ref(),
                             emb.len(),
-                            Some(&self.index_space),
+                            Some(&self.index_space()),
                         ),
-                        index: self.index_space.clone(),
+                        index: self.index_space(),
                     }
                     .into())
                 }
                 None => self
-                    .embedder
+                    .embedder()
                     .encode(&text)
                     .context("Failed to generate embedding")?,
             };
@@ -1485,7 +1809,7 @@ impl RetrievalEngine {
 
     /// Whether `space`'s index holds the memory. The primary space reads the primary index.
     pub fn is_indexed_in(&self, space: &SpaceId, memory_id: &MemoryId) -> bool {
-        if *space == self.index_space {
+        if *space == self.index_space() {
             return self.is_indexed(memory_id);
         }
         self.space_index(space)
@@ -1494,14 +1818,14 @@ impl RetrievalEngine {
 
     /// The spaces this engine can search: the primary index's, then every other index's.
     pub fn spaces(&self) -> Vec<SpaceId> {
-        std::iter::once(self.index_space.clone())
+        std::iter::once(self.index_space())
             .chain(self.space_indexes.read().keys().cloned())
             .collect()
     }
 
     /// Memories each index holds, by the index's space.
     pub fn indexed_by_space(&self) -> Vec<(SpaceId, usize)> {
-        std::iter::once((self.index_space.clone(), self.len()))
+        std::iter::once((self.index_space(), self.len()))
             .chain(
                 self.space_index_list()
                     .iter()
@@ -1528,7 +1852,7 @@ impl RetrievalEngine {
                 .iter()
                 .map(|v| v.space.clone())
                 .collect();
-            spaces.extend(memory.experience.primary_space(Some(&self.index_space)));
+            spaces.extend(memory.experience.primary_space(Some(&self.index_space())));
             spaces.extend(
                 memory
                     .experience
@@ -1545,7 +1869,7 @@ impl RetrievalEngine {
 
     /// Every installed map between spaces, with where the corpus keeps it.
     pub fn bridges(&self) -> Vec<crate::embeddings::space::RegisteredAlignment> {
-        self.embedder
+        self.embedder()
             .bridges()
             .into_iter()
             .map(|(from, to, bridge)| {
@@ -1604,14 +1928,14 @@ impl RetrievalEngine {
             fs::create_dir_all(dir)?;
         }
         crate::embeddings::save_alignment(&path, &fit.alignment)?;
-        self.embedder.install_bridge(
+        self.embedder().install_bridge(
             from.clone(),
             to.clone(),
             Arc::new(fit.alignment),
             fit.report.held_out_cosine,
         )?;
         let writes_from =
-            *from == self.index_space || self.secondary_index_space.as_ref() == Some(from);
+            *from == self.index_space() || self.secondary_index_space.as_ref() == Some(from);
         let reaches_new_space = writes_from && !self.spaces().contains(to);
         if reaches_new_space {
             let index = Arc::new(SpaceIndex::open(
@@ -1638,7 +1962,7 @@ impl RetrievalEngine {
     /// is leaving, and while any memory's only vector is in it: retiring would leave that
     /// memory with no vector at all.
     pub fn retire_space(&self, space: &SpaceId) -> Result<RetireReport> {
-        if *space == self.index_space || self.secondary_index_space.as_ref() == Some(space) {
+        if *space == self.index_space() || self.secondary_index_space.as_ref() == Some(space) {
             anyhow::bail!("{space} is a space this server writes; change the embedder first");
         }
         if let Some(m) = self.space_migration().filter(|m| !m.is_finished()) {
@@ -1660,7 +1984,7 @@ impl RetrievalEngine {
             }
             let elsewhere = memory
                 .experience
-                .primary_space(Some(&self.index_space))
+                .primary_space(Some(&self.index_space()))
                 .into_iter()
                 .chain(
                     memory
@@ -1689,7 +2013,7 @@ impl RetrievalEngine {
         let mut dropped = 0usize;
         for mut memory in holders {
             let experience = &mut memory.experience;
-            if experience.primary_space(Some(&self.index_space)).as_ref() == Some(space) {
+            if experience.primary_space(Some(&self.index_space())).as_ref() == Some(space) {
                 experience.clear_primary_vector();
             }
             if experience
@@ -1706,9 +2030,9 @@ impl RetrievalEngine {
             }
         }
         let mut maps_removed = 0usize;
-        for (from, to, _) in self.embedder.bridges() {
+        for (from, to, _) in self.embedder().bridges() {
             if from == *space || to == *space {
-                self.embedder.remove_bridge(&from, &to);
+                self.embedder().remove_bridge(&from, &to);
                 let _ =
                     fs::remove_file(crate::embeddings::alignment_spaces::corpus_alignment_path(
                         &self.storage_path,
@@ -1933,7 +2257,7 @@ impl RetrievalEngine {
         let query_embedding = if let Some(embedding) = &query.query_embedding {
             embedding.clone()
         } else if let Some(query_text) = &query.query_text {
-            self.embedder
+            self.embedder()
                 .encode_for_query(query_text)
                 .context("Failed to generate query embedding")?
         } else {
@@ -1969,6 +2293,9 @@ impl RetrievalEngine {
 
         // Search vector index - fetch more candidates for chunk deduplication
         let index = self.vector_index.read();
+        if !index_accepts(&index, &query_embedding) {
+            return Ok(Vec::new());
+        }
         let results = index
             .search(
                 &query_embedding,
@@ -2029,7 +2356,7 @@ impl RetrievalEngine {
         // Tie-break by MemoryId for deterministic rank order across runs (RH-10).
         memory_ids.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         memory_ids.truncate(limit);
-        self.observe_scores(&self.index_space, &memory_ids);
+        self.observe_scores(&self.index_space(), &memory_ids);
 
         Ok(memory_ids)
     }
@@ -2065,11 +2392,11 @@ impl RetrievalEngine {
     /// space can be compared with the primary's. Unchanged until both spaces have seen enough
     /// searches to say what their scales are.
     pub fn calibrated_similarity(&self, space: &SpaceId, similarity: f32) -> f32 {
-        if *space == self.index_space {
+        if *space == self.index_space() {
             return similarity;
         }
         let stats = self.score_stats.read();
-        match (stats.get(space), stats.get(&self.index_space)) {
+        match (stats.get(space), stats.get(&self.index_space())) {
             (Some(from), Some(to)) if from.ready() && to.ready() => from.onto(to, similarity),
             _ => similarity,
         }
@@ -2084,7 +2411,7 @@ impl RetrievalEngine {
         query: &[f32],
         limit: usize,
     ) -> Result<Vec<(MemoryId, f32)>> {
-        let results = if *space == self.index_space {
+        let results = if *space == self.index_space() {
             self.search_by_embedding(query, limit, None)?
         } else {
             match self.space_index(space) {
@@ -2123,11 +2450,11 @@ impl RetrievalEngine {
         };
         let mut legs = Vec::new();
 
-        let aligned = self.embedder.alignment_snapshot().and_then(|map| {
-            let from = self.embedder.secondary_space()?;
+        let aligned = self.embedder().alignment_snapshot().and_then(|map| {
+            let from = self.embedder().secondary_space()?;
             let (_, query) = space_queries.iter().find(|(s, _)| *s == from)?;
             Some(Leg {
-                space: self.index_space.clone(),
+                space: self.index_space(),
                 kind: LegKind::Aligned,
                 index: LegIndex::Primary {
                     index: Arc::clone(&self.vector_index),
@@ -2135,7 +2462,7 @@ impl RetrievalEngine {
                 },
                 map: Some(map),
                 query: query.clone(),
-                limit: limit_for(&self.index_space),
+                limit: limit_for(&self.index_space()),
                 fallback: false,
             })
         });
@@ -2143,7 +2470,7 @@ impl RetrievalEngine {
         legs.extend(aligned);
 
         for (space, query) in space_queries {
-            if *space == self.index_space {
+            if *space == self.index_space() {
                 continue;
             }
             if let Some(index) = self.space_index(space) {
@@ -2162,11 +2489,11 @@ impl RetrievalEngine {
             }
         }
 
-        for (from, to, bridge) in self.embedder.bridges() {
-            if to == self.index_space || space_queries.iter().any(|(s, _)| *s == to) {
+        for (from, to, bridge) in self.embedder().bridges() {
+            if to == self.index_space() || space_queries.iter().any(|(s, _)| *s == to) {
                 continue;
             }
-            let query = if from == self.index_space {
+            let query = if from == self.index_space() {
                 Some(primary_query)
             } else {
                 space_queries
@@ -2200,7 +2527,7 @@ impl RetrievalEngine {
     /// from: what a quantized index reranks its candidates against.
     fn exact_vectors(&self, space: SpaceId) -> ExactVectors {
         let storage = Arc::clone(&self.storage);
-        let primary = self.index_space.clone();
+        let primary = self.index_space();
         let secondary = self.secondary_index_space.clone();
         Arc::new(move |memory_id: &MemoryId| {
             let memory = storage.get(memory_id).ok()?;
@@ -2217,7 +2544,7 @@ impl RetrievalEngine {
     /// How each indexed space holds its vectors: the primary's in its graph, every other by the
     /// configured codec.
     pub fn index_codecs(&self) -> Vec<(SpaceId, &'static str)> {
-        std::iter::once((self.index_space.clone(), space::CODEC_F32))
+        std::iter::once((self.index_space(), space::CODEC_F32))
             .chain(
                 self.space_index_list()
                     .iter()
@@ -2319,6 +2646,9 @@ impl RetrievalEngine {
     ) -> Result<Vec<(MemoryId, f32)>> {
         // Search vector index - fetch more candidates to account for chunk deduplication
         let index = self.vector_index.read();
+        if !index_accepts(&index, embedding) {
+            return Ok(Vec::new());
+        }
         let results = index
             .search(embedding, limit * VECTOR_SEARCH_CANDIDATE_MULTIPLIER * 2)
             .context("Vector search by embedding failed")?;
@@ -2391,7 +2721,7 @@ impl RetrievalEngine {
         let query_embedding = if let Some(embedding) = &query.query_embedding {
             embedding.clone()
         } else if let Some(query_text) = &query.query_text {
-            self.embedder
+            self.embedder()
                 .encode_for_query(query_text)
                 .context("Failed to generate query embedding")?
         } else {
@@ -2403,6 +2733,9 @@ impl RetrievalEngine {
 
         // Search Vamana index with candidate multiplier for filtering headroom
         let index = self.vector_index.read();
+        if !index_accepts(&index, &query_embedding) {
+            return Ok(Vec::new());
+        }
         let results = index
             .search(&query_embedding, limit * VECTOR_SEARCH_CANDIDATE_MULTIPLIER)
             .context("Vector search failed")?;
@@ -4123,7 +4456,7 @@ mod space_tests {
         migrate(&engine, 1);
 
         let model_a = SpaceId::new("model-a", DIM);
-        assert_eq!(engine.index_space(), &model_a);
+        assert_eq!(engine.index_space(), model_a);
         assert_eq!(
             store.get(&legacy.id).unwrap().experience.embedding_space,
             Some(model_a.clone())
@@ -4170,7 +4503,7 @@ mod space_tests {
             Some(SpaceId::new("model-a", DIM)),
             "the vector still says where it came from"
         );
-        assert_eq!(b.index_space(), &SpaceId::new("model-b", DIM));
+        assert_eq!(b.index_space(), SpaceId::new("model-b", DIM));
 
         let err = b
             .index_memory(&read)
@@ -4489,7 +4822,7 @@ mod space_tests {
         let b = engine(&store, tmp.path(), Stub::new("model-b", DIM), None);
         migrate(&b, 64);
         let back = b
-            .embedder
+            .embedder()
             .alignment_between(&SpaceId::new("model-b", DIM), &SpaceId::new("model-a", DIM));
         assert!(back.is_some(), "the map back was fitted");
         assert!(b.space_migration().unwrap().bridge_tried);
@@ -4521,5 +4854,207 @@ mod space_tests {
             .unwrap()
             .expect("a space row for the secondary");
         assert_eq!(row.stored_space, Some(SpaceId::new("model-t", 6)));
+    }
+
+    const WIDE: usize = 12;
+
+    fn held_in_both(a: &Stub, b: &Stub, content: &str) -> Memory {
+        let mut m = memory(content, None);
+        m.experience
+            .set_primary_vector(a.encode(content).unwrap(), SpaceId::new("model-a", DIM));
+        m.experience
+            .keep_vector(SpaceId::new("model-b", WIDE), b.encode(content).unwrap());
+        m
+    }
+
+    fn held_in_a(a: &Stub, content: &str) -> Memory {
+        let mut m = memory(content, None);
+        m.experience
+            .set_primary_vector(a.encode(content).unwrap(), SpaceId::new("model-a", DIM));
+        m
+    }
+
+    fn stored_and_indexed(
+        store: &Arc<dyn PrimaryMemoryStore>,
+        engine: &RetrievalEngine,
+        m: Memory,
+    ) -> MemoryId {
+        store.store(&m).unwrap();
+        engine.index_memory(&m).unwrap();
+        m.id
+    }
+
+    fn build(engine: &RetrievalEngine, embedder: &Stub, cancel: bool) -> Result<StagedPrimary> {
+        engine.build_staged_primary(embedder, &AtomicBool::new(cancel), &mut |_, _, _| {})
+    }
+
+    fn marker(dir: &Path, name: &str) -> String {
+        std::fs::read_to_string(dir.join(name)).unwrap()
+    }
+
+    #[test]
+    fn a_swap_onto_kept_vectors_cuts_over_and_promotes_without_encoding() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = store(tmp.path());
+        let a = Stub::new("model-a", DIM);
+        let b = Stub::new("model-b", WIDE);
+        let (model_a, model_b) = (SpaceId::new("model-a", DIM), SpaceId::new("model-b", WIDE));
+        markers(tmp.path(), &a.id, DIM);
+        let engine = engine(&store, tmp.path(), a.clone(), None);
+        let ids: Vec<MemoryId> = (0..6)
+            .map(|n| {
+                stored_and_indexed(
+                    &store,
+                    &engine,
+                    held_in_both(&a, &b, &format!("memory {n}")),
+                )
+            })
+            .collect();
+
+        let down = Stub::failing("model-b", WIDE);
+        let mut steps = Vec::new();
+        let staged = engine
+            .build_staged_primary(down.as_ref(), &AtomicBool::new(false), &mut |step, _, _| {
+                steps.push(step)
+            })
+            .unwrap();
+        assert_eq!((staged.built(), staged.unbuilt()), (6, 0));
+        assert_eq!(steps.first(), Some(&StagedStep::Walk));
+        assert_eq!(steps.last(), Some(&StagedStep::Graph));
+        assert_eq!(
+            engine.index_space(),
+            model_a,
+            "the old space serves until the cutover"
+        );
+        assert!(engine.is_indexed(&ids[0]));
+
+        let report = engine.cut_over_primary(staged, down.clone()).unwrap();
+        assert_eq!(
+            report,
+            CutoverReport {
+                from: model_a.clone(),
+                to: model_b.clone(),
+                built: 6,
+                unbuilt: 0,
+                dropped: 0,
+            }
+        );
+        assert_eq!(engine.index_space(), model_b);
+        assert_eq!(engine.embedder().primary_id(), "http://stub#model-b");
+        assert_eq!(
+            marker(tmp.path(), space::EMBEDDER_MARKER),
+            "http://stub#model-b"
+        );
+        assert_eq!(
+            marker(tmp.path(), space::DIMENSION_MARKER),
+            WIDE.to_string()
+        );
+
+        migrate(&engine, 4);
+        assert!(engine.space_migration().is_none_or(|m| m.is_finished()));
+        for id in &ids {
+            assert!(engine.is_indexed(id));
+            let read = store.get(id).unwrap();
+            assert_eq!(read.experience.embedding_space, Some(model_b.clone()));
+            assert_eq!(
+                read.experience.embeddings.as_ref().map(Vec::len),
+                Some(WIDE)
+            );
+            assert!(
+                read.experience.vector_in(&model_a, None, None).is_some(),
+                "the old space's vector is kept for a swap back"
+            );
+        }
+    }
+
+    #[test]
+    fn memories_without_a_kept_vector_are_embedded_by_the_migration_after_the_cutover() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = store(tmp.path());
+        let a = Stub::new("model-a", DIM);
+        let b = Stub::new("model-b", WIDE);
+        let model_b = SpaceId::new("model-b", WIDE);
+        markers(tmp.path(), &a.id, DIM);
+        let engine = engine(&store, tmp.path(), a.clone(), None);
+        let kept = stored_and_indexed(&store, &engine, held_in_both(&a, &b, "kept in both"));
+        let bare: Vec<MemoryId> = (0..3)
+            .map(|n| stored_and_indexed(&store, &engine, held_in_a(&a, &format!("only in a {n}"))))
+            .collect();
+
+        let staged = build(&engine, &b, false).unwrap();
+        assert_eq!((staged.built(), staged.unbuilt()), (1, 3));
+        let report = engine.cut_over_primary(staged, b.clone()).unwrap();
+        assert_eq!(report.unbuilt, 3);
+        assert!(engine.is_indexed(&kept));
+        assert!(
+            !engine.is_indexed(&bare[0]),
+            "unsearchable until the migration embeds it"
+        );
+
+        migrate(&engine, 2);
+        assert!(engine.space_migration().is_none_or(|m| m.is_finished()));
+        for id in bare.iter().chain([&kept]) {
+            assert!(engine.is_indexed(id));
+            assert_eq!(
+                store.get(id).unwrap().experience.embedding_space,
+                Some(model_b.clone())
+            );
+        }
+    }
+
+    #[test]
+    fn a_memory_deleted_during_the_build_is_dropped_at_the_cutover() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = store(tmp.path());
+        let a = Stub::new("model-a", DIM);
+        let b = Stub::new("model-b", WIDE);
+        markers(tmp.path(), &a.id, DIM);
+        let engine = engine(&store, tmp.path(), a.clone(), None);
+        let stays = stored_and_indexed(&store, &engine, held_in_both(&a, &b, "stays"));
+        let goes = stored_and_indexed(&store, &engine, held_in_both(&a, &b, "goes"));
+
+        let staged = build(&engine, &b, false).unwrap();
+        assert_eq!(staged.built(), 2);
+        store.delete(&goes).unwrap();
+        let report = engine.cut_over_primary(staged, b.clone()).unwrap();
+        assert_eq!((report.built, report.dropped), (1, 1));
+        assert!(engine.is_indexed(&stays));
+        assert!(!engine.is_indexed(&goes));
+    }
+
+    #[test]
+    fn a_cancelled_build_leaves_the_serving_space_alone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = store(tmp.path());
+        let a = Stub::new("model-a", DIM);
+        let b = Stub::new("model-b", WIDE);
+        markers(tmp.path(), &a.id, DIM);
+        let engine = engine(&store, tmp.path(), a.clone(), None);
+        let id = stored_and_indexed(&store, &engine, held_in_both(&a, &b, "serving"));
+
+        let Err(err) = build(&engine, &b, true) else {
+            panic!("a cancelled build returns no index");
+        };
+        assert_eq!(err.to_string(), SWAP_CANCELLED);
+        assert_eq!(engine.index_space(), SpaceId::new("model-a", DIM));
+        assert!(engine.is_indexed(&id));
+        assert_eq!(marker(tmp.path(), space::EMBEDDER_MARKER), a.id);
+    }
+
+    #[test]
+    fn a_cutover_refuses_an_embedder_in_another_space_than_the_staged_index() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = store(tmp.path());
+        let a = Stub::new("model-a", DIM);
+        let b = Stub::new("model-b", WIDE);
+        markers(tmp.path(), &a.id, DIM);
+        let engine = engine(&store, tmp.path(), a.clone(), None);
+        stored_and_indexed(&store, &engine, held_in_both(&a, &b, "either"));
+
+        let staged = build(&engine, &b, false).unwrap();
+        assert!(engine
+            .cut_over_primary(staged, Stub::new("model-c", WIDE))
+            .is_err());
+        assert_eq!(engine.index_space(), SpaceId::new("model-a", DIM));
     }
 }

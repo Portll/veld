@@ -404,6 +404,9 @@ pub struct MultiUserMemoryManager {
     /// every tenant store shares the flag, so recall makes no usage writes and
     /// maintenance changes no record.
     pub replication: Arc<crate::replication::Replication>,
+
+    /// The primary-embedder swap in force, if any, and its progress.
+    pub embedder_swap: Arc<super::embedder_swap::EmbedderSwap>,
 }
 
 /// How many tenants [`MultiUserMemoryManager::close_all_tenants`] closes at once.
@@ -858,6 +861,7 @@ impl MultiUserMemoryManager {
                 &base_path_for_floors,
             )),
             replication: Arc::default(),
+            embedder_swap: Arc::default(),
         };
 
         info!("Running initial audit log rotation...");
@@ -2922,7 +2926,7 @@ impl MultiUserMemoryManager {
             if mem.experience.content == new_content {
                 return Ok(false); // no real change
             }
-            mem.experience.content = new_content;
+            mem.experience.replace_content(new_content);
             mem.experience.clear_primary_vector(); // force re-embed / re-index
             guard.update_memory_journaled(&mem)?;
             bincode::serde::encode_to_vec(&mem, bincode::config::standard())
@@ -6466,6 +6470,9 @@ impl MultiUserMemoryManager {
             return out;
         }
         for user_id in self.list_cached_users() {
+            if self.embedder_swap.is_moving(&user_id) {
+                continue;
+            }
             let Some(memory) = self.user_memories.get(&user_id) else {
                 continue;
             };

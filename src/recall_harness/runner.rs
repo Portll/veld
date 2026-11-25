@@ -16,6 +16,7 @@ use anyhow::{Context, Result};
 use uuid::Uuid;
 
 use crate::config::ServerConfig;
+use crate::embeddings::Embedder;
 use crate::handlers::remember::{assemble_tags, AssembledTags, TagInputs};
 use crate::handlers::MultiUserMemoryManager;
 use crate::memory::retrieval::RetrievalOutcome;
