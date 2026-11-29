@@ -159,10 +159,15 @@ mimalloc = "0.1"
 
 # Core
 anyhow = "1.0"
+async-trait = "0.1"  # Object-safe async trait sugar (W4 RelationalStore, W6 query planner, W7 DatasetStore, GDrive OauthProvider)
 libc = "0.2"
-async-trait = "0.1"  # Object-safe async trait sugar (W4 RelationalStore, W6 query planner, W7 DatasetStore)
 thiserror = "2.0"
 dotenvy = "0.15"  # Load .env files
+
+# OAuth2 (GDrive connector, Phase-1 provider). v5 typestate.
+oauth2 = { version = "5", default-features = false, features = ["reqwest-blocking", "rustls-tls"] }
+secrecy = "0.10"  # SecretBox<String> wrapper for in-memory tokens; type-system enforces no log leak
+open = "5"        # Cross-platform browser opener for `veld oauth login`
 toml = { version = "0.8", default-features = false, features = ["parse"] }  # Parse veld init's config.toml
 veld-status-core = { path = "status-core" }  # `veld restart`: the monitor's restart path, shared
 
@@ -342,6 +347,7 @@ zenoh = { version = "1.1", default-features = false, features = ["transport_tcp"
 [dev-dependencies]
 criterion = { version = "0.8", features = ["html_reports"] }
 http-body-util = "0.1"
+httpmock = "0.7"  # In-process HTTP mocks for OAuth token-endpoint tests
 proptest = "1"
 # Certificates for the TLS listener tests; ring named so no default can bring in aws-lc-rs.
 rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
