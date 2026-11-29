@@ -7,7 +7,7 @@
 //! - model_quantized.onnx - Quantized MiniLM-L6-v2 model
 //! - tokenizer.json - HuggingFace tokenizer
 //!
-//! ONNX Runtime (~50MB):
+//! ONNX Runtime (one library, extracted from the 123MB NuGet package):
 //! - onnxruntime.dll (Windows)
 //! - libonnxruntime.so (Linux)
 //! - libonnxruntime.dylib (macOS)
@@ -135,13 +135,39 @@ impl ModelChecksums {
         Some("91f1def9b9391fdabe028cd3f3fcc4efd34e5d1f08c3bf2de513ebb5911a1854");
 }
 
-/// ONNX Runtime download URLs by platform (v1.23.2 required by ort 2.0.0-rc.11)
+/// ONNX Runtime 1.23.2 (required by ort 2.0.0-rc.11), taken from Microsoft's NuGet package.
+///
+/// Microsoft removed the `microsoft/onnxruntime` GitHub repository, release assets included, in
+/// November 2026, and the old tarball URLs return 404. The NuGet package carries the same native
+/// builds for every platform in one zip; the osx-arm64 dylib is byte-for-byte the size of the one
+/// the old tarball shipped.
+const ONNX_RUNTIME_PACKAGE_URL: &str = "https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime/1.23.2/microsoft.ml.onnxruntime.1.23.2.nupkg";
+const ONNX_RUNTIME_PACKAGE_SHA256: &str =
+    "25fe172f7fcdf34f2b5b02c8b997f6b88abc282956849d4af4335af23d0c4e4a";
+
 #[cfg(target_os = "windows")]
-const ONNX_RUNTIME_URL: &str = "https://github.com/microsoft/onnxruntime/releases/download/v1.23.2/onnxruntime-win-x64-1.23.2.zip";
+const ONNX_RUNTIME_LIB_NAME: &str = "onnxruntime.dll";
+#[cfg(target_os = "windows")]
+const ONNX_RUNTIME_PACKAGE_ENTRY: &str = "runtimes/win-x64/native/onnxruntime.dll";
+#[cfg(target_os = "windows")]
+const ONNX_RUNTIME_LIB_SHA256: &str =
+    "dec964ab1ee36cc9b0ae247d13b376627992fc57dec0454354017ab8fd84f1ea";
+
 #[cfg(target_os = "linux")]
-const ONNX_RUNTIME_URL: &str = "https://github.com/microsoft/onnxruntime/releases/download/v1.23.2/onnxruntime-linux-x64-1.23.2.tgz";
+const ONNX_RUNTIME_LIB_NAME: &str = "libonnxruntime.so";
+#[cfg(target_os = "linux")]
+const ONNX_RUNTIME_PACKAGE_ENTRY: &str = "runtimes/linux-x64/native/libonnxruntime.so";
+#[cfg(target_os = "linux")]
+const ONNX_RUNTIME_LIB_SHA256: &str =
+    "13ab8084954fa4a47c777880180b90810d6020f021441395712b48a75b74c68b";
+
 #[cfg(target_os = "macos")]
-const ONNX_RUNTIME_URL: &str = "https://github.com/microsoft/onnxruntime/releases/download/v1.23.2/onnxruntime-osx-arm64-1.23.2.tgz";
+const ONNX_RUNTIME_LIB_NAME: &str = "libonnxruntime.dylib";
+#[cfg(target_os = "macos")]
+const ONNX_RUNTIME_PACKAGE_ENTRY: &str = "runtimes/osx-arm64/native/libonnxruntime.dylib";
+#[cfg(target_os = "macos")]
+const ONNX_RUNTIME_LIB_SHA256: &str =
+    "d306d2bc768540766c7ed8a1e0ff05d2870c77a934ebeee4a7bafa1b732ef299";
 
 /// Get the cache directory for veld
 pub fn get_cache_dir() -> PathBuf {
@@ -337,35 +363,13 @@ pub fn are_arctic_xs_models_downloaded_for(use_quantized: bool) -> bool {
 
 /// Check if ONNX Runtime is downloaded
 pub fn is_onnx_runtime_downloaded() -> bool {
-    let onnx_dir = get_onnx_runtime_dir();
-
-    #[cfg(target_os = "windows")]
-    let lib_name = "onnxruntime.dll";
-    #[cfg(target_os = "linux")]
-    let lib_name = "libonnxruntime.so";
-    #[cfg(target_os = "macos")]
-    let lib_name = "libonnxruntime.dylib";
-
-    onnx_dir.join(lib_name).exists()
+    get_onnx_runtime_dir().join(ONNX_RUNTIME_LIB_NAME).exists()
 }
 
 /// Get the path to the ONNX Runtime library
 pub fn get_onnx_runtime_path() -> Option<PathBuf> {
-    let onnx_dir = get_onnx_runtime_dir();
-
-    #[cfg(target_os = "windows")]
-    let lib_name = "onnxruntime.dll";
-    #[cfg(target_os = "linux")]
-    let lib_name = "libonnxruntime.so";
-    #[cfg(target_os = "macos")]
-    let lib_name = "libonnxruntime.dylib";
-
-    let path = onnx_dir.join(lib_name);
-    if path.exists() {
-        Some(path)
-    } else {
-        None
-    }
+    let path = get_onnx_runtime_dir().join(ONNX_RUNTIME_LIB_NAME);
+    path.exists().then_some(path)
 }
 
 /// Download progress callback type (Arc for clonability)
@@ -419,15 +423,6 @@ fn compute_checksum(path: &Path) -> Result<String> {
     }
 
     Ok(hex::encode(hasher.finalize()))
-}
-
-/// Download a file from URL to path with progress and optional checksum verification
-fn download_file(
-    url: &str,
-    path: &PathBuf,
-    progress: Option<&(dyn Fn(u64, u64) + Send + Sync)>,
-) -> Result<()> {
-    download_file_with_checksum(url, path, progress, None)
 }
 
 /// Download a file with SHA-256 checksum verification. The bytes go to `<path>.part` and
@@ -774,290 +769,206 @@ pub fn download_onnx_runtime(progress: Option<ProgressCallback>) -> Result<PathB
     tracing::info!("Downloading ONNX Runtime to {:?}", onnx_dir);
     fs::create_dir_all(&onnx_dir)?;
 
-    // Download the archive
-    let archive_name = if cfg!(target_os = "windows") {
-        "onnxruntime.zip"
-    } else {
-        "onnxruntime.tgz"
-    };
-    let archive_path = onnx_dir.join(archive_name);
-
-    download_file(
-        ONNX_RUNTIME_URL,
-        &archive_path,
+    let package_path = onnx_dir.join("onnxruntime.nupkg");
+    download_file_with_checksum(
+        ONNX_RUNTIME_PACKAGE_URL,
+        &package_path,
         progress.as_ref().map(|p| p.as_ref()),
+        Some(ONNX_RUNTIME_PACKAGE_SHA256),
     )?;
 
-    // Extract the archive
-    extract_onnx_runtime(&archive_path, &onnx_dir)?;
+    let extracted = extract_onnx_runtime(&package_path, &onnx_dir);
 
-    // Clean up archive - log if cleanup fails (non-fatal)
-    if let Err(e) = fs::remove_file(&archive_path) {
-        tracing::warn!("Failed to clean up archive {:?}: {}", archive_path, e);
+    if let Err(e) = fs::remove_file(&package_path) {
+        tracing::warn!("Failed to clean up package {:?}: {}", package_path, e);
     }
 
-    get_onnx_runtime_path().ok_or_else(|| anyhow::anyhow!("Failed to extract ONNX Runtime"))
+    extracted
 }
 
-/// Extract ONNX Runtime from archive
-fn extract_onnx_runtime(archive_path: &Path, dest_dir: &Path) -> Result<()> {
-    tracing::info!("Extracting ONNX Runtime from {:?}", archive_path);
+/// Extract this platform's ONNX Runtime library from the NuGet package into `dest_dir`.
+fn extract_onnx_runtime(package_path: &Path, dest_dir: &Path) -> Result<PathBuf> {
+    tracing::info!("Extracting ONNX Runtime from {:?}", package_path);
 
-    #[cfg(target_os = "windows")]
+    let file = fs::File::open(package_path)?;
+    let mut package =
+        zip::ZipArchive::new(file).context("the ONNX Runtime package is not a zip archive")?;
+    let dest_path = dest_dir.join(ONNX_RUNTIME_LIB_NAME);
+    let size = extract_verified_entry(
+        &mut package,
+        ONNX_RUNTIME_PACKAGE_ENTRY,
+        &dest_path,
+        ONNX_RUNTIME_LIB_SHA256,
+    )?;
+    tracing::info!(
+        "Extracted {} from {} ({} bytes)",
+        ONNX_RUNTIME_LIB_NAME,
+        ONNX_RUNTIME_PACKAGE_ENTRY,
+        size
+    );
+
+    // macOS Gatekeeper blocks unsigned dylibs downloaded from the internet: drop the quarantine
+    // xattr and ad-hoc sign so dlopen succeeds.
+    #[cfg(target_os = "macos")]
     {
-        // Use zip crate for Windows
-        let file = fs::File::open(archive_path)?;
-        let mut archive = zip::ZipArchive::new(file)?;
+        let _ = std::process::Command::new("xattr")
+            .args(["-d", "com.apple.quarantine"])
+            .arg(&dest_path)
+            .output();
 
-        for i in 0..archive.len() {
-            let mut file = archive.by_index(i)?;
-            let name = file.name();
-
-            // Look for the DLL file
-            if name.ends_with("onnxruntime.dll") {
-                let dest_path = dest_dir.join("onnxruntime.dll");
-                let mut outfile = fs::File::create(&dest_path)?;
-                std::io::copy(&mut file, &mut outfile)?;
-                tracing::info!("Extracted onnxruntime.dll");
-                return Ok(());
+        match std::process::Command::new("codesign")
+            .args(["--force", "--deep", "-s", "-"])
+            .arg(&dest_path)
+            .output()
+        {
+            Ok(output) if output.status.success() => {
+                tracing::info!(
+                    "Ad-hoc signed {} for macOS Gatekeeper",
+                    ONNX_RUNTIME_LIB_NAME
+                );
+            }
+            Ok(output) => {
+                tracing::warn!(
+                    "codesign returned non-zero for {}: {}",
+                    ONNX_RUNTIME_LIB_NAME,
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+            Err(e) => {
+                tracing::warn!("codesign not available ({}), dlopen may fail on macOS", e);
             }
         }
-
-        anyhow::bail!("onnxruntime.dll not found in archive");
     }
 
-    #[cfg(not(target_os = "windows"))]
-    {
-        // Use tar + gzip for Unix
-        let file = fs::File::open(archive_path)?;
-        let gz = flate2::read::GzDecoder::new(file);
-        let mut archive = tar::Archive::new(gz);
-
-        #[cfg(target_os = "linux")]
-        let lib_name = "libonnxruntime.so";
-        #[cfg(target_os = "macos")]
-        let lib_name = "libonnxruntime.dylib";
-
-        // Match the REAL library, not the unversioned symlink that points at it.
-        //
-        // The macOS and Linux release tarballs ship both: `libonnxruntime.dylib` is a symlink to
-        // `libonnxruntime.1.23.2.dylib` (and `libonnxruntime.so` to `libonnxruntime.so.1.23.2`).
-        // The previous predicate — `ends_with(lib_name) || contains(lib_name)` — matched ONLY the
-        // symlink, because the versioned filename contains neither string. `entry.unpack()` then
-        // faithfully recreated a symlink whose relative target had not been extracted, and returned
-        // early, so the real library was never reached.
-        //
-        // The result was a broken link at exactly the path `get_onnx_runtime_path()` probes, so
-        // `is_onnx_runtime_downloaded()` reported false, `download_onnx_runtime` bailed with
-        // "Failed to extract ONNX Runtime", and the archive was deleted on the way out — making
-        // every retry re-download and re-fail identically. On this machine that had left the
-        // runtime, and therefore every model, permanently uninstalled, with the server silently
-        // serving hash-bigram vectors instead of embeddings.
-        //
-        // So: skip link entries outright, and select by a predicate that cannot pick up a stub.
-        //
-        // The shape of this fix is taken from shodh-memory, which hit the same defect first and
-        // fixed it in its issues #223 and #250. Checking there rather than only here caught a
-        // second bug in the first version of this code: matching `starts_with("libonnxruntime")`
-        // also matches `libonnxruntime_providers_shared.so`, a ~14KB stub that is a REGULAR FILE
-        // and would therefore have been extracted and installed as the runtime if it happened to
-        // come first in the archive. macOS survives that by luck — the osx-arm64 tarball ships no
-        // provider stub, only the real dylib, the symlink, and a 330-byte `libonnxruntime.pc` —
-        // but Linux ships the stubs and would have swapped a 14KB file in for a 35MB library.
-        //
-        // The discriminator is the DOT after `libonnxruntime`: the real library is
-        // `libonnxruntime.dylib` / `libonnxruntime.1.23.2.dylib` / `libonnxruntime.so.1.23.2`,
-        // and every stub is `libonnxruntime_something`. Then take the LARGEST match rather than
-        // the first, so the result does not depend on archive ordering at all.
-        let mut candidates: Vec<(String, u64)> = Vec::new();
-        for entry in archive.entries()? {
-            let mut entry = entry?;
-            let entry_type = entry.header().entry_type();
-            let path = entry.path()?;
-            let file_name = path
-                .file_name()
-                .map(|s| s.to_string_lossy().into_owned())
-                .unwrap_or_default();
-
-            // A link entry points at a versioned file that may not be extracted yet. Unpacking one
-            // produces a dangling symlink at the very path `get_onnx_runtime_path()` probes, which
-            // is exactly how this went unnoticed: it fails `exists()`, so the runtime reported
-            // itself absent forever rather than broken.
-            if matches!(entry_type, tar::EntryType::Symlink | tar::EntryType::Link) {
-                continue;
-            }
-            if !entry_type.is_file() || !is_runtime_library(&file_name, lib_name) {
-                continue;
-            }
-
-            let size = entry.header().size().unwrap_or(0);
-            let staged = dest_dir.join(&file_name);
-            entry.unpack(&staged)?;
-            candidates.push((file_name, size));
-        }
-
-        // Largest wins; ordering in the archive is not load-bearing.
-        candidates.sort_by_key(|(_, size)| *size);
-        let found = !candidates.is_empty();
-        if let Some((file_name, size)) = candidates.last().cloned() {
-            let dest_path = dest_dir.join(lib_name);
-            let staged = dest_dir.join(&file_name);
-            if staged != dest_path {
-                fs::rename(&staged, &dest_path)?;
-            }
-            // Anything else extracted alongside is a stub or an older copy; leave no ambiguity
-            // about which file is the runtime.
-            for (other, _) in &candidates {
-                let path = dest_dir.join(other);
-                if path != dest_path {
-                    let _ = fs::remove_file(&path);
-                }
-            }
-            tracing::info!("Extracted {} from {} ({} bytes)", lib_name, file_name, size);
-
-            // macOS Gatekeeper blocks unsigned dylibs downloaded from the internet.
-            // Remove the quarantine xattr and ad-hoc sign so dlopen succeeds.
-            #[cfg(target_os = "macos")]
-            {
-                // Remove com.apple.quarantine attribute (silent fail if not present)
-                let _ = std::process::Command::new("xattr")
-                    .args(["-d", "com.apple.quarantine"])
-                    .arg(&dest_path)
-                    .output();
-
-                // Ad-hoc code sign (no identity needed, just removes the unsigned flag)
-                match std::process::Command::new("codesign")
-                    .args(["--force", "--deep", "-s", "-"])
-                    .arg(&dest_path)
-                    .output()
-                {
-                    Ok(output) if output.status.success() => {
-                        tracing::info!("Ad-hoc signed {} for macOS Gatekeeper", lib_name);
-                    }
-                    Ok(output) => {
-                        tracing::warn!(
-                            "codesign returned non-zero for {}: {}",
-                            lib_name,
-                            String::from_utf8_lossy(&output.stderr)
-                        );
-                    }
-                    Err(e) => {
-                        tracing::warn!("codesign not available ({}), dlopen may fail on macOS", e);
-                    }
-                }
-            }
-
-            return Ok(());
-        }
-
-        // `found` is false here by construction, but the message is the point: distinguish "the
-        // archive held nothing that looked like the library" from the old failure, where the only
-        // matching entry WAS a symlink and unpacking it reported success while installing nothing.
-        debug_assert!(!found);
-        anyhow::bail!(
-            "no regular file matching {lib_name} in the archive (link entries are skipped by \
-             design, and stubs like libonnxruntime_providers_shared are excluded). If the tarball \
-             layout changed, this is where to look — the predicate this replaced would have \
-             silently installed a dangling symlink instead of reporting anything."
-        );
-    }
+    Ok(dest_path)
 }
 
-/// Is this archive entry the ONNX Runtime shared library itself?
+/// Copy the archive entry named exactly `entry` to `dest`, by way of `<dest>.part`, and move it
+/// into place only once its SHA-256 matches. `get_onnx_runtime_path()` treats any file at `dest`
+/// as an installed runtime, so a truncated or wrong file must never reach that path.
 ///
-/// Split out so the predicate is testable without a 10MB download, because it is where two
-/// separate bugs lived and neither was visible from the call site.
-///
-/// The rule is the DOT immediately after `libonnxruntime`. Everything the runtime ships alongside
-/// the real library is `libonnxruntime_<something>` — `libonnxruntime_providers_shared.so` is a
-/// ~14KB stub, and it is a regular file, so a size- or type-based filter alone does not exclude it.
-/// The real library is `libonnxruntime.dylib`, `libonnxruntime.1.23.2.dylib` or
-/// `libonnxruntime.so.1.23.2`.
-///
-/// `libonnxruntime.pc` (330 bytes, pkgconfig) also carries the dot, so the extension check is not
-/// redundant with it.
-fn is_runtime_library(file_name: &str, lib_name: &str) -> bool {
-    let Some(rest) = file_name.strip_prefix("libonnxruntime.") else {
-        return false;
-    };
-    // `rest` is e.g. "dylib", "1.23.2.dylib", "so", "so.1.23.2", "pc"
-    let _ = lib_name;
-    rest.ends_with(".dylib") || rest == "dylib" || rest == "so" || rest.starts_with("so.")
+/// The entry is matched by its full path because the package ships stubs beside each library
+/// (`libonnxruntime_providers_shared.so` is a 14 KB regular file) that a name pattern can catch.
+fn extract_verified_entry<R: Read + std::io::Seek>(
+    archive: &mut zip::ZipArchive<R>,
+    entry: &str,
+    dest: &Path,
+    expected_sha256: &str,
+) -> Result<u64> {
+    let mut source = archive
+        .by_name(entry)
+        .with_context(|| format!("{entry} is not in the ONNX Runtime package"))?;
+
+    let mut part = dest.as_os_str().to_owned();
+    part.push(".part");
+    let part = PathBuf::from(part);
+
+    let copied = (|| -> Result<u64> {
+        let mut out =
+            fs::File::create(&part).with_context(|| format!("Failed to create {part:?}"))?;
+        let size = std::io::copy(&mut source, &mut out)
+            .with_context(|| format!("Failed to extract {entry}"))?;
+        out.sync_all()?;
+        let actual = compute_checksum(&part)?;
+        if actual != expected_sha256 {
+            anyhow::bail!(
+                "Checksum verification failed for {entry}. Expected: {expected_sha256}, Got: {actual}"
+            );
+        }
+        fs::rename(&part, dest).with_context(|| format!("Failed to move {part:?} to {dest:?}"))?;
+        Ok(size)
+    })();
+
+    if copied.is_err() {
+        let _ = fs::remove_file(&part);
+    }
+    copied
 }
 
 #[cfg(test)]
-mod runtime_library_predicate_tests {
-    use super::is_runtime_library;
+mod onnx_runtime_package_tests {
+    use super::*;
+    use std::io::Cursor;
 
-    /// Exact entry names from `onnxruntime-osx-arm64-1.23.2.tgz` and the Linux equivalent,
-    /// including the two that broke this: the symlink's name (identical to the real library's, so
-    /// the NAME cannot distinguish them — only the tar entry type can) and the provider stub.
-    #[test]
-    fn the_predicate_takes_the_library_and_leaves_the_stubs() {
-        for (name, want, why) in [
-            (
-                "libonnxruntime.1.23.2.dylib",
-                true,
-                "the real macOS library",
-            ),
-            (
-                "libonnxruntime.dylib",
-                true,
-                "unversioned name — real file on some layouts",
-            ),
-            ("libonnxruntime.so.1.23.2", true, "the real Linux library"),
-            ("libonnxruntime.so", true, "unversioned Linux name"),
-            // The one that made the first fix wrong: a REGULAR FILE, ~14KB, which
-            // starts_with("libonnxruntime") and contains(".so").
-            (
-                "libonnxruntime_providers_shared.so",
-                false,
-                "provider stub, would clobber a 35MB lib",
-            ),
-            ("libonnxruntime_providers_cuda.so", false, "provider stub"),
-            (
-                "libonnxruntime.pc",
-                false,
-                "330-byte pkgconfig, carries the dot but is not a library",
-            ),
-            (
-                "libonnxruntime_test.dylib",
-                false,
-                "underscore, not the library",
-            ),
-            ("onnxruntime.dylib", false, "missing the lib prefix"),
-            ("README.md", false, "unrelated"),
-        ] {
-            assert_eq!(
-                is_runtime_library(name, "libonnxruntime.dylib"),
-                want,
-                "{name}: {why}"
-            );
+    const STUB_ENTRY: &str = "runtimes/linux-x64/native/libonnxruntime_providers_shared.so";
+    const LIB_ENTRY: &str = "runtimes/linux-x64/native/libonnxruntime.so";
+
+    fn package(entries: &[(&str, &[u8])]) -> zip::ZipArchive<Cursor<Vec<u8>>> {
+        let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        for (name, bytes) in entries {
+            writer.start_file(*name, options).unwrap();
+            writer.write_all(bytes).unwrap();
         }
+        let bytes = writer.finish().unwrap().into_inner();
+        zip::ZipArchive::new(Cursor::new(bytes)).unwrap()
     }
 
-    /// Selection is by size, so ordering in the archive must not matter. Asserted in BOTH orders
-    /// because the original defect was precisely an order-dependent first-match-wins.
-    #[test]
-    fn the_largest_match_wins_regardless_of_order() {
-        let stub = ("libonnxruntime_providers_shared.so".to_string(), 14_000u64);
-        let real = ("libonnxruntime.so.1.23.2".to_string(), 35_138_784u64);
+    fn sha256(bytes: &[u8]) -> String {
+        hex::encode(Sha256::digest(bytes))
+    }
 
-        for candidates in [
-            vec![stub.clone(), real.clone()],
-            vec![real.clone(), stub.clone()],
-        ] {
-            let mut kept: Vec<_> = candidates
-                .into_iter()
-                .filter(|(n, _)| is_runtime_library(n, "libonnxruntime.so"))
-                .collect();
-            kept.sort_by_key(|(_, size)| *size);
-            assert_eq!(
-                kept.last().map(|(n, _)| n.as_str()),
-                Some("libonnxruntime.so.1.23.2"),
-                "the real library must win in either archive order"
-            );
-            assert_eq!(kept.len(), 1, "the stub should not even be a candidate");
+    fn part_of(dest: &Path) -> PathBuf {
+        let mut part = dest.as_os_str().to_owned();
+        part.push(".part");
+        PathBuf::from(part)
+    }
+
+    #[test]
+    fn the_named_entry_is_installed_and_the_stub_beside_it_is_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("libonnxruntime.so");
+        let library = b"the runtime library".repeat(64);
+        let mut archive = package(&[(STUB_ENTRY, b"stub"), (LIB_ENTRY, &library)]);
+
+        let size =
+            extract_verified_entry(&mut archive, LIB_ENTRY, &dest, &sha256(&library)).unwrap();
+
+        assert_eq!(size, library.len() as u64);
+        assert_eq!(fs::read(&dest).unwrap(), library);
+        assert!(!part_of(&dest).exists());
+    }
+
+    #[test]
+    fn a_checksum_mismatch_leaves_nothing_at_the_probed_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("libonnxruntime.so");
+        let mut archive = package(&[(LIB_ENTRY, b"not the pinned build")]);
+
+        let err =
+            extract_verified_entry(&mut archive, LIB_ENTRY, &dest, &sha256(b"pinned")).unwrap_err();
+
+        assert!(
+            err.to_string().contains("Checksum verification failed"),
+            "{err:#}"
+        );
+        assert!(!dest.exists());
+        assert!(!part_of(&dest).exists());
+    }
+
+    #[test]
+    fn a_missing_entry_is_named_in_the_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("libonnxruntime.so");
+        let mut archive = package(&[(STUB_ENTRY, b"stub")]);
+
+        let err =
+            extract_verified_entry(&mut archive, LIB_ENTRY, &dest, &sha256(b"x")).unwrap_err();
+
+        assert!(err.to_string().contains(LIB_ENTRY), "{err:#}");
+        assert!(!dest.exists());
+    }
+
+    #[test]
+    fn this_platforms_entry_installs_under_the_name_the_loader_probes() {
+        assert!(ONNX_RUNTIME_PACKAGE_ENTRY.starts_with("runtimes/"));
+        assert!(ONNX_RUNTIME_PACKAGE_ENTRY.ends_with(&format!("/native/{ONNX_RUNTIME_LIB_NAME}")));
+        for pin in [ONNX_RUNTIME_PACKAGE_SHA256, ONNX_RUNTIME_LIB_SHA256] {
+            assert_eq!(pin.len(), 64);
+            assert!(pin
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
         }
     }
 }

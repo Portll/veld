@@ -322,7 +322,6 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "blo
 ureq = { version = "3.0", features = ["json"] }
 zip = { version = "9.1", default-features = false, features = ["deflate"] }
 flate2 = "1.1"
-tar = "0.4"
 
 # Python bindings (optional)
 # NOTE: pyo3 >= 0.29 required for RUSTSEC-2026-0176 (OOB read in PyList/PyTuple
