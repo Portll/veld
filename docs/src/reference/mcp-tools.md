@@ -6,7 +6,7 @@
 
 # MCP Tools
 
-The TypeScript MCP server (`@veld/memory-mcp`) exposes **48** tools over the HTTP API. The Rust binary (`veld serve`) exposes the same tools via stdio MCP using `rmcp`.
+The TypeScript MCP server (`@veld/memory-mcp`) exposes **55** tools over the HTTP API. The Rust binary (`veld serve`) exposes the same tools via stdio MCP using `rmcp`.
 
 Tools are listed alphabetically. For full parameter schemas, see [mcp-server/index.ts](https://github.com/Portll/veld/blob/main/mcp-server/index.ts).
 
@@ -25,6 +25,10 @@ Tools are listed alphabetically. For full parameter schemas, see [mcp-server/ind
 | `consolidation_report` | Get a report of what the memory system has been learning. Shows memory strengthening/decay events, edge formation, fact extraction, and maintenance cycles. Use this to understand how your memories are evolving. |
 | `context_summary` | Get a condensed summary of recent learnings, decisions, and context. Use this at the start of a session to quickly understand what you've learned before. |
 | `count` | Number of memories (default: 10) |
+| `dataset_create` | Create a relational dataset (table) for tabular data. Requires a configured relational backend. |
+| `dataset_link` | Link a dataset row to a knowledge-graph entity or a memory. |
+| `dataset_list` | List the datasets you own, with row counts. |
+| `dataset_query` | Run a parametrised SELECT over a dataset. Optional where_clause is a SQL fragment (no WHERE keyword) with ? placeholders bound by params in order. |
 | `delete_project` | Permanently delete a project. Use delete_todos=true to also delete all todos in the project. |
 | `delete_todo` | Delete a todo permanently. |
 | `delete_todo_comment` | Delete a comment from a todo. |
@@ -32,6 +36,7 @@ Tools are listed alphabetically. For full parameter schemas, see [mcp-server/ind
 | `fact_narratives` | Get synthesized narratives from accumulated semantic facts, clustered by shared entities with confidence levels and heuristic causal chains. Shows what the system has learned, organized into coherent themes. Read-only; never modifies stored facts. Purged and time-invalidated facts are automatically excluded. |
 | `facts_preview_purge` | Preview the blast radius of a fact-purge pattern WITHOUT deleting anything. Returns a bucketed match count (none / few / some / many) — not an exact count — so the preview cannot become an oracle for fact existence. Use this BEFORE any destructive purge: agents should always preview-check a pattern, surface the bucket to the user, and only escalate to the destructive `/api/facts/purge` route after explicit confirmation. Pattern is substring match (not regex), case-insensitive, minimum 3 characters. |
 | `forget` | Delete a specific memory by ID |
+| `get_dials` | Read the current cognitive dials for this user: reconsolidation plasticity (labile-window close + graph/entity/embedding re-encode) and retrieval fast/accurate overrides. |
 | `list_memories` | List all stored memories |
 | `list_projects` | List all projects with todo counts and status breakdown. |
 | `list_reminders` | List all pending reminders. Use to check what reminders are scheduled. |
@@ -41,17 +46,19 @@ Tools are listed alphabetically. For full parameter schemas, see [mcp-server/ind
 | `memory_health` | Check memory system status and statistics |
 | `memory_stats` | Get statistics about stored memories |
 | `pending_work` | Show todos and incomplete tasks |
-| `proactive_context` | REQUIRED: Call this tool with EVERY user message to surface relevant memories and build conversation history. Pass the user's message as context. This enables: (1) retrieving memories relevant to what the user is asking, (2) building persistent memory of the conversation for future sessions. The system analyzes entities, semantic similarity, and recency to find contextually appropriate memories. Auto-ingest stores the context automatically. USAGE: Always call this FIRST when you receive a user message, passing their message as the context parameter. |
+| `proactive_context` | Surface memories relevant to the current task or question, ranked by entities, semantic similarity and recency. Call it when the task turns to something past sessions may have covered (a decision, a prior bug, a preference); it takes one to several seconds, so do not call it on every message. Pass the task or question as context. Set auto_ingest to true only when the context itself is worth remembering; hooks already record conversation turns. |
 | `query` | What to search for in memories |
 | `quick_recall` | Search your memories for relevant context |
 | `read_memory` | Read the FULL content of a specific memory by ID. Use this when you need to see the complete text of a memory that was truncated in search results. |
 | `recall` | Search memories AND todos using semantic similarity. Returns both relevant memories and matching todos. Use this to find past experiences, decisions, context, or pending work. Modes: 'semantic' (vector similarity), 'associative' (graph traversal), 'hybrid' (combined). |
+| `recall_by_tags` | Find memories by tags, newest first. Returns memories whose writer gave them ANY of the provided tags, e.g. 'decision', 'learning', 'error', 'project:veld'. |
 | `recent_memories` | Show recently created memories |
 | `reorder_todo` | Move a todo up or down within its status group. Use to prioritize tasks manually. |
 | `repair_index` | Repair vector index by re-indexing orphaned memories. Use this when verify_index shows unhealthy status. Returns count of repaired memories. |
 | `reset_token_session` | Reset the token counter for a new session. Call this when starting a new conversation or after context has been compressed/summarized. |
 | `seed_project` | Scan a project directory and create foundational memories from config files, README, and source code. Enables rapid bootstrapping of memory for a new project. Idempotent: re-running deletes old seed memories first. |
 | `session_summary` | Get a summary of recent learnings, decisions, and context |
+| `set_dials` | Tune the cognitive dials for this user. Only the fields you set change; unset fields keep their current value. Reconsolidation re-encode runs in background maintenance (off the recall hot path); retrieval overrides apply per query. All reconsolidation toggles default OFF. |
 | `set_reminder` | Set a reminder for the future. Triggers on time (at specific time or after duration) or context match (when keywords appear in conversation). Reminders will surface automatically when conditions are met. |
 | `todo_stats` | Get statistics about your todos - counts by status, overdue items, etc. |
 | `token_status` | Get current token usage status for this session. Returns tokens used, budget remaining, and percentage consumed. Use this to check context window health. |

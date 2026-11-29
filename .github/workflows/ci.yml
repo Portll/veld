@@ -3,8 +3,18 @@ name: CI
 on:
   push:
     branches: [main]
+    # Release tags get the release build on all three platforms (see the build job).
+    tags: ['v*']
   pull_request:
     branches: [main]
+  # Run the full macOS + Windows + Linux build on demand.
+  workflow_dispatch:
+
+# A newer push to the same ref cancels the run it supersedes: only the latest commit's result matters,
+# and on a private repository every superseded minute is billed.
+concurrency:
+  group: ci-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
@@ -14,7 +24,7 @@ jobs:
     name: Version Consistency
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Check version consistency across packages
         run: |
           # Extract versions from all package files
@@ -22,14 +32,7 @@ jobs:
           NPM_VERSION=$(grep '"version"' mcp-server/package.json | head -1 | sed 's/.*"version": "\(.*\)".*/\1/')
           PYPI_VERSION=$(grep '^version = ' pyproject.toml | head -1 | sed 's/version = "\(.*\)"/\1/')
           normalize_core() {
-            python3 - "$1" <<'PY'
-import re
-import sys
-
-version = sys.argv[1].strip()
-match = re.match(r"^(\d+\.\d+\.\d+)", version)
-print(match.group(1) if match else version)
-PY
+            python3 -c 'import re, sys; v = sys.argv[1].strip(); m = re.match(r"^(\d+\.\d+\.\d+)", v); print(m.group(1) if m else v)' "$1"
           }
           CARGO_CORE=$(normalize_core "$CARGO_VERSION")
           NPM_CORE=$(normalize_core "$NPM_VERSION")
@@ -62,11 +65,29 @@ PY
           echo "| npm | $NPM_VERSION |" >> $GITHUB_STEP_SUMMARY
           echo "| PyPI | $PYPI_VERSION |" >> $GITHUB_STEP_SUMMARY
 
+  upstream-ledger:
+    name: Upstream Ledger
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # The check resolves every veld commit the ledger names.
+          fetch-depth: 0
+      - name: Check docs/upstream/LEDGER.tsv
+        run: python3 scripts/upstream/ledger.py check
+      - name: The upstream watcher succeeded within 48 hours
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/upstream/ledger.py heartbeat
+
   format:
     name: Format Check
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt
@@ -77,7 +98,7 @@ PY
     name: Clippy Analysis
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
@@ -88,7 +109,22 @@ PY
           sudo apt-get install -y llvm-dev libclang-dev clang
       - name: Run Clippy
         run: |
-          cargo clippy --all-targets -- -W clippy::all 2>&1 | tee clippy-output.txt
+          set -o pipefail
+          # clippy::all stays at -W while its style and complexity lints are cleared. The correctness
+          # group is denied: -W clippy::all would downgrade those deny-by-default lints, which flag
+          # code that is almost certainly wrong, such as an assert that can never fail. The -D comes
+          # after the -W so it wins for that group.
+          cargo clippy --all-targets -- -W clippy::all -D clippy::correctness 2>&1 | tee clippy-output.txt
+          cargo clippy --all-targets --no-default-features --features storage-redb -- -W clippy::all -D clippy::correctness 2>&1 | tee -a clippy-output.txt
+          # The Zenoh transport is compiled only under its feature, which no other job enables. It
+          # stopped compiling unnoticed (twelve errors, found 2026-10-21) while the handlers it
+          # mirrors moved on; this keeps it type-checked against them. Check only, no test run.
+          cargo clippy --all-targets --features zenoh -- -W clippy::all -D clippy::correctness 2>&1 | tee -a clippy-output.txt
+          # embedded-docs, which release builds use, is likewise compiled by no other job: a cargo fix
+          # run without it dropped an import it needs (2026-05-30) and the release build stopped
+          # compiling unseen. rust-embed only needs the folder to exist; the release job builds the book.
+          mkdir -p docs/book && touch docs/book/index.html
+          cargo clippy --all-targets --features embedded-docs -- -W clippy::all -D clippy::correctness 2>&1 | tee -a clippy-output.txt
           WARNINGS=$(grep -c "warning:" clippy-output.txt || true)
           echo "### Clippy Results" >> $GITHUB_STEP_SUMMARY
           echo "" >> $GITHUB_STEP_SUMMARY
@@ -100,12 +136,20 @@ PY
   build:
     name: Build (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    # The release build runs on release tags (v*) and manual dispatch only, on all three platforms.
+    # Measured 2026-09-18 over 35 days: the macOS runs billed ~1,870 minutes (x10 rate) and the
+    # Windows runs ~734 (x2), 2,604 of the ~4,100 that exhausted the account's Actions budget; those
+    # moved to tags and dispatch on 2026-09-17. Measured 2026-09-27 over 30 days: the Linux release
+    # build that stayed on every push averaged 14.6 min a run, 366 minutes, beside a 15.3 min debug
+    # compile in `test` that already proves the tree builds on Linux. Release-profile breakage is
+    # caught at release or on demand (Actions > CI > Run workflow).
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
 
@@ -160,7 +204,7 @@ PY
 
       - name: Upload binary (Linux)
         if: matrix.os == 'ubuntu-latest'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: veld-linux
           path: |
@@ -170,7 +214,7 @@ PY
 
       - name: Upload binary (macOS)
         if: matrix.os == 'macos-latest'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: veld-macos
           path: |
@@ -180,7 +224,7 @@ PY
 
       - name: Upload binary (Windows)
         if: matrix.os == 'windows-latest'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: veld-windows
           path: |
@@ -189,28 +233,110 @@ PY
           if-no-files-found: ignore
 
   test:
-    name: Tests
+    name: Tests (${{ matrix.engines }})
     runs-on: ubuntu-latest
+    # The three-engine job took 72-83 min with the bench rebuild; past this it is hung, not slow.
+    timeout-minutes: 90
+    # One job per engine set, so a red RocksDB-and-redb run cannot hide whether either engine alone
+    # still builds and passes: the second set used to run only if the first came back green. The
+    # default build carries both engines; the redb-only and rocksdb-only builds keep each engine
+    # from leaning on the other (a redb reference in a RocksDB-only test path once broke the
+    # rocksdb-only build without any job noticing). Each runs
+    # the library tests (including the engine differential harness in src/storage/), every
+    # integration test in tests/ (backup_restore_parity, migrate_round_trip, recall_engine_parity,
+    # engine_refusal_ratchet), and compiles every bench so a bench cannot rot unbuilt.
+    # The encrypted-tenant tests set and clear VELD_MASTER_PASSPHRASE themselves, in their own
+    # binaries; a job-level value would leak into tests that assert it is absent.
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - engines: rocksdb-and-redb
+            cargo_features: ''
+          - engines: redb-only
+            cargo_features: '--no-default-features --features storage-redb'
+          - engines: rocksdb-only
+            cargo_features: '--no-default-features --features rocksdb'
+    # Runs on every push, pull request, tag and dispatch. From 2026-09-27 to 2026-10-11 it ran on
+    # tags and dispatch only, because the account's Actions budget ran out twice in September and
+    # the suite needs ~20 runner minutes; the repository went public on 2026-10-11 and standard
+    # Linux runners are free there, so the reason is gone. Two tests left red on main in that
+    # window (#49). Local method, which reproduced this job's results exactly: an empty HOME (so
+    # the model cache is empty, as on a runner), CARGO_PROFILE_*_DEBUG=0 and a private
+    # CARGO_TARGET_DIR; run A without the model matched this job's 216 failures one for one, run B
+    # after model-fetch passed 2,345 of 2,345.
+    # No debug info in test builds. On 2026-09-27 the runner ran out of disk linking
+    # hebbian_learning_tests (ld SIGBUS, "No space left on device"): every integration test is its
+    # own binary carrying full DWARF for the crate, RocksDB and ONNX Runtime. Panic messages keep
+    # their file:line without it; the cc-built C++ objects drop -g as well.
+    env:
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+        with:
+          key: tests-${{ matrix.engines }}
 
       - name: Install LLVM
         run: |
           sudo apt-get update
           sudo apt-get install -y llvm-dev libclang-dev clang
 
+      # The ONNX runtime and MiniLM. Without them every test that builds a memory system fails
+      # (216 of them on 2026-09-27: ort is load-dynamic and the runner has neither). Fetched by
+      # veld's own downloader, pinned and SHA-256 verified, into the cache the tests search, and
+      # cached by the file that pins them.
+      # Keyed on the pinned digests alone: keyed on the two source files, every edit to download
+      # logic evicted the cache and cost each job a 6-9 min refetch (2026-10-21).
+      - name: Model pins
+        id: pins
+        run: echo "hash=$(grep -hoE '[0-9a-f]{64}' src/embeddings/downloader.rs src/embeddings/cross_encoder.rs | sort | sha256sum | cut -c1-16)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@v6
+        id: models
+        with:
+          path: ~/.cache/veld
+          key: veld-models-${{ runner.os }}-${{ steps.pins.outputs.hash }}
+      - name: Fetch the ONNX runtime, MiniLM and the reranker
+        if: steps.models.outputs.cache-hit != 'true'
+        run: cargo run --quiet --bin model-fetch -- --onnxruntime --minilm --cross-encoder
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+
       - name: Run all tests
+        # pipefail: without it the step's status is tee's, and neither a failing test nor a compile
+        # error could fail this job. nextest does not run doctests, so `cargo test --doc` follows,
+        # and runs even when nextest fails so one red set cannot hide the other.
         run: |
-          cargo test --no-fail-fast 2>&1 | tee test-output.txt
+          set -o pipefail
+          status=0
+          cargo nextest run --profile ci ${{ matrix.cargo_features }} 2>&1 | tee test-output.txt || status=$?
+          cargo test --doc ${{ matrix.cargo_features }} 2>&1 | tee -a test-output.txt || status=$?
+          exit $status
+
+      # Compile-only: benches are timing harnesses, but a bench that no longer builds goes unnoticed
+      # until someone wants a number. Covers storage_engine_benchmarks and cold_start_benchmarks
+      # along with the rest of the [[bench]] targets in Cargo.toml. Built under the test profile so
+      # they reuse the artifacts `cargo test` just made; `cargo bench --no-run` compiled the whole
+      # graph a second time at opt-level 3 with LTO, 39 min of every job (2026-10-21).
+      - name: Build the benches (no run)
+        run: cargo test --benches --no-run ${{ matrix.cargo_features }}
 
       - name: Generate test summary
         if: always()
         run: |
-          PASSED=$(grep -oP '\d+(?= passed)' test-output.txt | tail -1 || echo "0")
-          FAILED=$(grep -oP '\d+(?= failed)' test-output.txt | tail -1 || echo "0")
-          IGNORED=$(grep -oP '\d+(?= ignored)' test-output.txt | tail -1 || echo "0")
+          # CARGO_TERM_COLOR=always puts escape codes between nextest's numbers and words.
+          sed 's/\x1b\[[0-9;]*m//g' test-output.txt > test-output.plain
+          # nextest's final Summary line, plus the doctests' libtest result lines.
+          SUMMARY=$(grep -E '^ *Summary \[' test-output.plain | tail -1)
+          from_nextest() { echo "$SUMMARY" | grep -oE "[0-9]+ $1" | grep -oE '^[0-9]+' || echo 0; }
+          from_doctests() { grep -oE "[0-9]+ $1;" test-output.plain | awk '{s+=$1} END {print s+0}'; }
+          PASSED=$(( $(from_nextest passed) + $(from_doctests passed) ))
+          FAILED=$(( $(from_nextest failed) + $(from_nextest 'timed out') + $(from_doctests failed) ))
+          IGNORED=$(( $(from_nextest skipped) + $(from_doctests ignored) ))
 
           echo "## Test Results" >> $GITHUB_STEP_SUMMARY
           echo "" >> $GITHUB_STEP_SUMMARY
@@ -224,7 +350,8 @@ PY
           if [ "$FAILED" != "0" ]; then
             echo "### Failed Tests" >> $GITHUB_STEP_SUMMARY
             echo '```' >> $GITHUB_STEP_SUMMARY
-            grep -A 5 "FAILED" test-output.txt >> $GITHUB_STEP_SUMMARY || true
+            grep -E '^ *(FAIL|TIMEOUT|SIGSEGV|SIGABRT|SIGKILL) ' test-output.plain >> $GITHUB_STEP_SUMMARY || true
+            grep -A 5 "FAILED" test-output.plain >> $GITHUB_STEP_SUMMARY || true
             echo '```' >> $GITHUB_STEP_SUMMARY
           fi
 
@@ -244,21 +371,29 @@ PY
           version_icon="${{ needs.version-check.result == 'success' && '✅' || '❌' }}"
           format_icon="${{ needs.format.result == 'success' && '✅' || '❌' }}"
           clippy_icon="${{ needs.clippy.result == 'success' && '✅' || '❌' }}"
-          build_icon="${{ needs.build.result == 'success' && '✅' || '❌' }}"
-          test_icon="${{ needs.test.result == 'success' && '✅' || '❌' }}"
+          # A skipped build passes only where the policy skips it: a push or PR that is not a release
+          # tag. On a tag or a dispatch the build must run, and a skip there is a failure.
+          build_expected="${{ github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v') }}"
+          build_result="${{ needs.build.result }}"
+          if [[ "$build_result" == "success" || ( "$build_result" == "skipped" && "$build_expected" == "false" ) ]]; then build_ok=true; else build_ok=false; fi
+          if [[ "$build_result" == "skipped" && "$build_ok" == "true" ]]; then build_icon="⏭"; elif [[ "$build_ok" == "true" ]]; then build_icon="✅"; else build_icon="❌"; fi
+          # Tests run on every event, so only success passes; a skip is a failure.
+          test_result="${{ needs.test.result }}"
+          if [[ "$test_result" == "success" ]]; then test_ok=true; else test_ok=false; fi
+          if [[ "$test_ok" == "true" ]]; then test_icon="✅"; else test_icon="❌"; fi
 
           echo "| Version | $version_icon ${{ needs.version-check.result }} |" >> $GITHUB_STEP_SUMMARY
           echo "| Format | $format_icon ${{ needs.format.result }} |" >> $GITHUB_STEP_SUMMARY
           echo "| Clippy | $clippy_icon ${{ needs.clippy.result }} |" >> $GITHUB_STEP_SUMMARY
-          echo "| Build | $build_icon ${{ needs.build.result }} |" >> $GITHUB_STEP_SUMMARY
-          echo "| Tests | $test_icon ${{ needs.test.result }} |" >> $GITHUB_STEP_SUMMARY
+          echo "| Build | $build_icon $build_result$([[ "$build_icon" == "⏭" ]] && echo ' (release tags and dispatch only)') |" >> $GITHUB_STEP_SUMMARY
+          echo "| Tests | $test_icon $test_result |" >> $GITHUB_STEP_SUMMARY
           echo "" >> $GITHUB_STEP_SUMMARY
 
           if [[ "${{ needs.version-check.result }}" == "success" && \
                 "${{ needs.format.result }}" == "success" && \
                 "${{ needs.clippy.result }}" == "success" && \
-                "${{ needs.build.result }}" == "success" && \
-                "${{ needs.test.result }}" == "success" ]]; then
+                "$build_ok" == "true" && \
+                "$test_ok" == "true" ]]; then
             echo "### All critical checks passed" >> $GITHUB_STEP_SUMMARY
             exit 0
           else

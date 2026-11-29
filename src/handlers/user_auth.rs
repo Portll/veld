@@ -30,10 +30,9 @@ use serde_json::json;
 use uuid::Uuid;
 
 use super::state::MultiUserMemoryManager;
-use crate::auth::is_production_mode;
 use crate::user_auth::{
-    password, recovery_codes, session as session_mod, store::UserAuthStore, totp,
-    AuthError, UserRecord, UserRole,
+    password, recovery_codes, session as session_mod, store::UserAuthStore, totp, AuthError,
+    UserRecord, UserRole,
 };
 use crate::validation::validate_user_id;
 
@@ -101,45 +100,35 @@ fn runtime(state: &AppState) -> Result<&crate::user_auth::runtime::UserAuthRunti
 
 fn encrypt_totp_secret(
     runtime: &crate::user_auth::runtime::UserAuthRuntime,
+    user_id: &[u8],
     secret: &[u8],
 ) -> Result<Vec<u8>, AuthError> {
-    match &runtime.field_encryptor {
-        Some(enc) => {
-            // FieldEncryptor::encrypt_content expects str. The secret is
-            // arbitrary bytes — encode as hex so we round-trip cleanly.
-            let hex_secret = hex::encode(secret);
-            enc.encrypt_content(&hex_secret)
-                .map_err(|e| AuthError::internal(format!("TOTP encrypt failed: {e}")))
-        }
-        None => {
-            if is_production_mode() {
-                Err(AuthError::TotpEncryptionRequired)
-            } else {
-                tracing::warn!(
-                    "VELD_ENCRYPTION_KEY not set; storing TOTP secret as raw bytes (development mode only)"
-                );
-                Ok(secret.to_vec())
-            }
-        }
+    match &runtime.totp_encryptor {
+        // Bind the ciphertext to this user's id (AAD): a TOTP blob copied onto a
+        // different user's record fails to decrypt, blocking cross-user seed swaps.
+        Some(enc) => enc
+            .encrypt_bytes(secret, user_id)
+            .map_err(|e| AuthError::internal(format!("TOTP encrypt failed: {e}"))),
+        // Fail closed in every mode: never persist a 2FA seed as plaintext. 2FA
+        // enrollment requires a configured keystore (VELD_KEYSTORE_PATH +
+        // VELD_MASTER_PASSPHRASE) — dev included.
+        None => Err(AuthError::TotpEncryptionRequired),
     }
 }
 
-fn decrypt_totp_secret(
+pub(crate) fn decrypt_totp_secret(
     runtime: &crate::user_auth::runtime::UserAuthRuntime,
+    user_id: &[u8],
     stored: &[u8],
 ) -> Result<Vec<u8>, AuthError> {
-    if crate::encryption::FieldEncryptor::is_encrypted(stored) {
-        let enc = runtime.field_encryptor.as_ref().ok_or_else(|| {
+    if crate::keystore::SecretCryptor::is_encrypted(stored) {
+        let enc = runtime.totp_encryptor.as_ref().ok_or_else(|| {
             AuthError::internal(
                 "stored TOTP secret is encrypted but the runtime has no encryptor configured",
             )
         })?;
-        let hex_secret = enc
-            .decrypt_content(stored)
-            .map_err(|e| AuthError::internal(format!("TOTP decrypt failed: {e}")))?;
-        hex::decode(hex_secret.trim()).map_err(|e| {
-            AuthError::internal(format!("TOTP secret hex decode failed: {e}"))
-        })
+        enc.decrypt_bytes(stored, user_id)
+            .map_err(|e| AuthError::internal(format!("TOTP decrypt failed: {e}")))
     } else {
         // Backward-compatible: a record written in dev mode with no key.
         Ok(stored.to_vec())
@@ -176,7 +165,9 @@ async fn register_inner(
     validate_user_id(&req.username)
         .map_err(|e| AuthError::weak_password(format!("invalid username: {e}")))?;
     if req.password.len() < 8 {
-        return Err(AuthError::weak_password("password must be at least 8 characters"));
+        return Err(AuthError::weak_password(
+            "password must be at least 8 characters",
+        ));
     }
 
     // Decide whether this call is the first-user bootstrap or an
@@ -203,6 +194,7 @@ async fn register_inner(
         role,
         created_at: Utc::now(),
         last_login_at: None,
+        disabled_at: None,
     };
     runtime.store.create_user(&record)?;
 
@@ -224,20 +216,14 @@ async fn register_inner(
 // ─────────────────────────────────────────────────────────────────────────
 
 /// `POST /api/user_auth/login`
-pub async fn login(
-    State(state): State<AppState>,
-    Json(req): Json<LoginRequest>,
-) -> Response {
+pub async fn login(State(state): State<AppState>, Json(req): Json<LoginRequest>) -> Response {
     match login_inner(&state, req).await {
         Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
         Err(e) => e.into_response(),
     }
 }
 
-async fn login_inner(
-    state: &AppState,
-    req: LoginRequest,
-) -> Result<LoginResponse, AuthError> {
+async fn login_inner(state: &AppState, req: LoginRequest) -> Result<LoginResponse, AuthError> {
     let runtime = runtime(state)?;
     let now = Utc::now();
 
@@ -293,6 +279,7 @@ async fn login_inner(
         };
         let secret = decrypt_totp_secret(
             runtime,
+            record.id.as_bytes(),
             record.totp_secret_encrypted.as_ref().ok_or_else(|| {
                 AuthError::internal("has_active_totp returned true but secret is None")
             })?,
@@ -301,6 +288,11 @@ async fn login_inner(
             record_failed_login(runtime, &req.username, now)?;
             return Err(AuthError::InvalidCredentials);
         }
+    }
+
+    // After the credentials, so a disabled account tells nothing to a guesser.
+    if record.disabled_at.is_some() {
+        return Err(AuthError::AccountDisabled);
     }
 
     // Mint a session and stamp last-login.
@@ -374,7 +366,7 @@ async fn enroll_2fa_inner(
     let secret = totp::generate_secret();
     let provisioning_uri = totp::provisioning_uri(&secret, &user.username)?;
     let (recovery_plaintext, recovery_hashes) = recovery_codes::generate_batch_async().await?;
-    let encrypted = encrypt_totp_secret(runtime, &secret)?;
+    let encrypted = encrypt_totp_secret(runtime, user.id.as_bytes(), &secret)?;
 
     let mut record = user.clone();
     record.totp_secret_encrypted = Some(encrypted);
@@ -414,7 +406,7 @@ async fn confirm_2fa_inner(
         .totp_secret_encrypted
         .as_ref()
         .ok_or(AuthError::TotpNoPendingEnrollment)?;
-    let secret = decrypt_totp_secret(runtime, secret_blob)?;
+    let secret = decrypt_totp_secret(runtime, user.id.as_bytes(), secret_blob)?;
     if !totp::verify_code(&secret, &req.totp, totp::current_unix_time())? {
         return Err(AuthError::InvalidCredentials);
     }
@@ -429,27 +421,23 @@ async fn confirm_2fa_inner(
 // ─────────────────────────────────────────────────────────────────────────
 
 /// `POST /api/user_auth/recover` — public, consumes one recovery code.
-pub async fn recover(
-    State(state): State<AppState>,
-    Json(req): Json<RecoverRequest>,
-) -> Response {
+pub async fn recover(State(state): State<AppState>, Json(req): Json<RecoverRequest>) -> Response {
     match recover_inner(&state, req).await {
         Ok(()) => (StatusCode::OK, Json(json!({"success": true}))).into_response(),
         Err(e) => e.into_response(),
     }
 }
 
-async fn recover_inner(
-    state: &AppState,
-    req: RecoverRequest,
-) -> Result<(), AuthError> {
+async fn recover_inner(state: &AppState, req: RecoverRequest) -> Result<(), AuthError> {
     let runtime = runtime(state)?;
     // Throttle by username, same bucket as login.
     if runtime.login_limiter.check(&req.username).is_err() {
         return Err(AuthError::TooManyAttempts);
     }
     if req.new_password.len() < 8 {
-        return Err(AuthError::weak_password("password must be at least 8 characters"));
+        return Err(AuthError::weak_password(
+            "password must be at least 8 characters",
+        ));
     }
 
     let mut record = runtime
@@ -474,9 +462,7 @@ async fn recover_inner(
 
     // Drop every existing session for this user — anyone who had one is
     // no longer trusted.
-    let killed = runtime
-        .store
-        .delete_all_sessions_for_user(&record.id)?;
+    let killed = runtime.store.delete_all_sessions_for_user(&record.id)?;
     tracing::info!(
         user_id = %record.id,
         sessions_killed = killed,
@@ -501,6 +487,7 @@ pub async fn logout(
         Ok(h) => h,
         Err(e) => return e.into_response(),
     };
+    runtime.elevations.drop_session(&hash);
     if let Err(e) = runtime.store.delete_session_by_hash(&hash) {
         return e.into_response();
     }
@@ -710,8 +697,8 @@ pub async fn revoke_all_sessions(
     Extension(caller): Extension<crate::user_auth::SessionUser>,
     Json(req): Json<UsernameRequest>,
 ) -> Response {
-    let result =
-        runtime(&state).and_then(|rt| revoke_all_sessions_with_runtime(rt, &caller.0, &req.username));
+    let result = runtime(&state)
+        .and_then(|rt| revoke_all_sessions_with_runtime(rt, &caller.0, &req.username));
     match result {
         Ok(removed) => (
             StatusCode::OK,
@@ -790,7 +777,7 @@ fn revoke_my_other_sessions_with_runtime(
 // Tests — handler-level end-to-end flow.
 // ─────────────────────────────────────────────────────────────────────────
 
-#[cfg(test)]
+#[cfg(all(test, feature = "rocksdb"))]
 mod tests {
     use super::*;
     use crate::user_auth::runtime::{LoginLimiter, UserAuthRuntime};
@@ -802,12 +789,9 @@ mod tests {
         let mut opts = RocksOptions::default();
         opts.create_if_missing(true);
         opts.create_missing_column_families(true);
-        let db = DB::open_cf_descriptors(
-            &opts,
-            dir,
-            vec![crate::user_auth::store::cf_descriptor()],
-        )
-        .unwrap();
+        let db =
+            DB::open_cf_descriptors(&opts, dir, vec![crate::user_auth::store::cf_descriptor()])
+                .unwrap();
         let store = UserAuthStore::new(Arc::new(db)).unwrap();
         // Loose throttle (100 attempts / 1s) so tests don't trip it.
         UserAuthRuntime::with_limiter(store, LoginLimiter::new(100, Duration::from_secs(1)), None)
@@ -832,6 +816,7 @@ mod tests {
             role: UserRole::Admin,
             created_at: Utc::now(),
             last_login_at: None,
+            disabled_at: None,
         };
         runtime.store.create_user(&record).unwrap();
 
@@ -873,8 +858,8 @@ mod tests {
 
         // ── Step 6: recover using one of the printed codes.
         let new_password = "another-strong-passphrase";
-        let outcome = recovery_codes::redeem(&record.recovery_code_hashes, &recovery_plain[0])
-            .unwrap();
+        let outcome =
+            recovery_codes::redeem(&record.recovery_code_hashes, &recovery_plain[0]).unwrap();
         let recovery_codes::RedeemOutcome::Consumed { remaining } = outcome else {
             panic!("recovery redemption must succeed");
         };
@@ -894,7 +879,10 @@ mod tests {
 
         // ── Step 7: post-recovery state.
         let final_record = runtime.store.get_user(&record.id).unwrap().unwrap();
-        assert!(!final_record.has_active_totp(), "2FA must be cleared by recovery");
+        assert!(
+            !final_record.has_active_totp(),
+            "2FA must be cleared by recovery"
+        );
         assert_eq!(
             final_record.recovery_code_hashes.len(),
             recoverycodes_count() - 1
@@ -940,8 +928,7 @@ mod tests {
         use axum::Router;
         use tower::ServiceExt;
 
-        let app: Router =
-            Router::new().route("/api/user_auth/{*path}", any(disabled_fallback));
+        let app: Router = Router::new().route("/api/user_auth/{*path}", any(disabled_fallback));
 
         let req = Request::builder()
             .method(Method::POST)
@@ -959,10 +946,7 @@ mod tests {
         let bytes = to_bytes(resp.into_body(), 4096).await.unwrap();
         let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(body["error"], "user_auth_disabled");
-        assert_eq!(
-            body["detail"],
-            "Set VELD_USER_AUTH_ENABLED=true to enable"
-        );
+        assert_eq!(body["detail"], "Set VELD_USER_AUTH_ENABLED=true to enable");
 
         let req = Request::builder()
             .method(Method::GET)
@@ -986,6 +970,7 @@ mod tests {
             role,
             created_at: Utc::now(),
             last_login_at: None,
+            disabled_at: None,
         }
     }
 
@@ -1017,8 +1002,8 @@ mod tests {
         runtime.store.create_user(&alice).unwrap();
         runtime.store.create_user(&bob).unwrap();
 
-        let err = admin_set_role_with_runtime(&runtime, &alice, "bob", UserRole::Admin)
-            .unwrap_err();
+        let err =
+            admin_set_role_with_runtime(&runtime, &alice, "bob", UserRole::Admin).unwrap_err();
         assert!(matches!(err, AuthError::Forbidden), "{err:?}");
         // bob's role unchanged.
         let bob_after = runtime.store.find_user_by_username("bob").unwrap().unwrap();
@@ -1032,8 +1017,8 @@ mod tests {
         let admin = fixture_user("root", UserRole::Admin);
         runtime.store.create_user(&admin).unwrap();
 
-        let err = admin_set_role_with_runtime(&runtime, &admin, "nobody", UserRole::Admin)
-            .unwrap_err();
+        let err =
+            admin_set_role_with_runtime(&runtime, &admin, "nobody", UserRole::Admin).unwrap_err();
         assert!(matches!(err, AuthError::UserNotFound), "{err:?}");
     }
 
@@ -1049,14 +1034,18 @@ mod tests {
 
         // An admin self-demoting themselves while they're the only admin
         // must be refused.
-        let err = admin_set_role_with_runtime(&runtime, &admin, "root", UserRole::User)
-            .unwrap_err();
+        let err =
+            admin_set_role_with_runtime(&runtime, &admin, "root", UserRole::User).unwrap_err();
         assert!(matches!(err, AuthError::LastAdmin), "{err:?}");
         assert_eq!(err.status_code(), StatusCode::CONFLICT);
         assert_eq!(err.code(), "LAST_ADMIN");
 
         // root still has Admin role.
-        let still = runtime.store.find_user_by_username("root").unwrap().unwrap();
+        let still = runtime
+            .store
+            .find_user_by_username("root")
+            .unwrap()
+            .unwrap();
         assert_eq!(still.role, UserRole::Admin);
     }
 
@@ -1080,8 +1069,8 @@ mod tests {
         assert_eq!(after.role, UserRole::User);
 
         // Now there's exactly one admin again — demoting root must fail.
-        let err = admin_set_role_with_runtime(&runtime, &admin, "root", UserRole::User)
-            .unwrap_err();
+        let err =
+            admin_set_role_with_runtime(&runtime, &admin, "root", UserRole::User).unwrap_err();
         assert!(matches!(err, AuthError::LastAdmin), "{err:?}");
     }
 
@@ -1106,6 +1095,7 @@ mod tests {
                 role: UserRole::User,
                 created_at: Utc::now(),
                 last_login_at: None,
+                disabled_at: None,
             };
             runtime.store.create_user(&bob).unwrap();
 
@@ -1146,14 +1136,8 @@ mod tests {
         let removed = runtime.store.delete_all_sessions_for_user(&bob.id).unwrap();
         assert_eq!(removed, 2);
         // Both tokens are now dead.
-        assert!(runtime
-            .store
-            .validate_and_refresh(&token_a, now)
-            .is_err());
-        assert!(runtime
-            .store
-            .validate_and_refresh(&token_b, now)
-            .is_err());
+        assert!(runtime.store.validate_and_refresh(&token_a, now).is_err());
+        assert!(runtime.store.validate_and_refresh(&token_b, now).is_err());
     }
 
     #[test]
@@ -1182,9 +1166,6 @@ mod tests {
         let still = runtime.store.validate_and_refresh(&token_a, now).unwrap();
         assert_eq!(still.id, bob.id);
         // token_b is gone.
-        assert!(runtime
-            .store
-            .validate_and_refresh(&token_b, now)
-            .is_err());
+        assert!(runtime.store.validate_and_refresh(&token_b, now).is_err());
     }
 }

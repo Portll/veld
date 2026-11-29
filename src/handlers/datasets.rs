@@ -34,6 +34,7 @@ use axum::{
 use serde::{Deserialize, Serialize};
 
 use super::state::MultiUserMemoryManager;
+use super::types::MemoryEvent;
 use super::utils::resolve_request_user_id;
 use crate::auth::AuthenticatedUser;
 use crate::datasets::link::{LinkKind, RowPk};
@@ -209,7 +210,10 @@ async fn locate_dataset(
     user_id: &str,
     name: &str,
 ) -> Result<DatasetRef, AppError> {
-    let listed = store.list_datasets(user_id).await.map_err(map_dataset_error)?;
+    let listed = store
+        .list_datasets(user_id)
+        .await
+        .map_err(map_dataset_error)?;
     let found = listed.iter().any(|m| m.name == name);
     if !found {
         return Err(AppError::InvalidInput {
@@ -246,6 +250,13 @@ pub async fn create_dataset(
         .create_dataset(&user_id, &req.schema)
         .await
         .map_err(map_dataset_error)?;
+    state.emit_event(dataset_event(
+        "DATASET_CREATED",
+        &user_id,
+        &dref.name,
+        format!("created dataset '{}'", dref.name),
+        None,
+    ));
     Ok(Json(CreateDatasetResponse { dataset: dref }))
 }
 
@@ -290,18 +301,23 @@ pub async fn get_dataset_metadata(
         .list_datasets(&user_id)
         .await
         .map_err(map_dataset_error)?;
-    let meta = listed.into_iter().find(|m| m.name == name).ok_or_else(|| {
-        AppError::InvalidInput {
-            field: "name".to_string(),
-            reason: format!("dataset '{name}' not found"),
-        }
-    })?;
+    let meta =
+        listed
+            .into_iter()
+            .find(|m| m.name == name)
+            .ok_or_else(|| AppError::InvalidInput {
+                field: "name".to_string(),
+                reason: format!("dataset '{name}' not found"),
+            })?;
     let dref = DatasetRef {
         user_id: user_id.clone(),
         name: name.clone(),
         table: crate::datasets::sanitise_table_name(&user_id, &name),
     };
-    Ok(Json(DatasetMetadataResponse { dataset: dref, meta }))
+    Ok(Json(DatasetMetadataResponse {
+        dataset: dref,
+        meta,
+    }))
 }
 
 /// DELETE /api/datasets/{name} — drop a dataset.
@@ -321,6 +337,13 @@ pub async fn drop_dataset(
     let store = require_dataset_store(&state)?;
     let dref = locate_dataset(&store, &user_id, &name).await?;
     store.drop_dataset(&dref).await.map_err(map_dataset_error)?;
+    state.emit_event(dataset_event(
+        "DATASET_DROPPED",
+        &user_id,
+        &name,
+        format!("dropped dataset '{name}'"),
+        None,
+    ));
     Ok(Json(DropDatasetResponse { dropped: true }))
 }
 
@@ -344,6 +367,13 @@ pub async fn insert_rows(
         .insert_rows(&dref, &req.rows)
         .await
         .map_err(map_dataset_error)?;
+    state.emit_event(dataset_event(
+        "DATASET_ROWS_INSERTED",
+        &user_id,
+        &name,
+        format!("inserted {inserted} row(s) into '{name}'"),
+        Some(inserted as usize),
+    ));
     Ok(Json(InsertRowsResponse { inserted }))
 }
 
@@ -367,25 +397,34 @@ pub async fn query_dataset(
     // The DatasetStore trait does not expose raw SELECT — that path goes
     // through the relational executor handle the manager keeps alongside
     // the trait object. Both point at the same database.
-    let executor = state
-        .dataset_executor
-        .clone()
-        .ok_or_else(|| {
-            AppError::ServiceUnavailable(
-                "query endpoint requires a relational executor".to_string(),
-            )
-        })?;
+    let executor = state.dataset_executor.clone().ok_or_else(|| {
+        AppError::ServiceUnavailable("query endpoint requires a relational executor".to_string())
+    })?;
 
     // Build the SQL. Every value is bound via `Param` — the only
     // user-supplied string interpolated into the SQL is the WHERE clause
     // fragment (callers are authenticated and signing their own queries).
     let limit = req.limit.unwrap_or(MAX_QUERY_LIMIT).min(MAX_QUERY_LIMIT);
-    let mut sql = format!("SELECT * FROM \"{}\"", dref.table);
+    // The row-count cap is dialect-specific. SQLite and Postgres take a
+    // trailing `LIMIT n`; SQL Server has no `LIMIT` and instead takes
+    // `TOP (n)` immediately after `SELECT` (and unlike `OFFSET/FETCH` it
+    // needs no `ORDER BY`).
+    let is_mssql = matches!(
+        executor.backend(),
+        crate::storage::relational::RelationalBackend::Mssql
+    );
+    let mut sql = if is_mssql {
+        format!("SELECT TOP ({limit}) * FROM \"{}\"", dref.table)
+    } else {
+        format!("SELECT * FROM \"{}\"", dref.table)
+    };
     if let Some(w) = req.where_clause.as_ref().filter(|s| !s.trim().is_empty()) {
         sql.push_str(" WHERE ");
         sql.push_str(w);
     }
-    sql.push_str(&format!(" LIMIT {limit}"));
+    if !is_mssql {
+        sql.push_str(&format!(" LIMIT {limit}"));
+    }
 
     // Convert each JSON param to a borrowed `Param`. JSON-array/object
     // params bind as `Param::Json`; everything else maps onto the closest
@@ -463,6 +502,13 @@ pub async fn link_row(
             .await
             .map_err(map_dataset_error)?,
     }
+    state.emit_event(dataset_event(
+        "DATASET_ROW_LINKED",
+        &user_id,
+        &name,
+        format!("linked a row in '{name}' to {}", req.target_id),
+        None,
+    ));
     Ok(Json(LinkResponse { linked: true }))
 }
 
@@ -488,13 +534,37 @@ fn json_to_param(value: &serde_json::Value) -> Result<Param<'_>, String> {
     }
 }
 
+/// Build a dataset change-data-capture event. Reuses the existing
+/// [`MemoryEvent`] envelope so dataset mutations flow over the same SSE /
+/// projection event bus as memory writes; downstream consumers switch on
+/// the `DATASET_*` `event_type`. The dataset name is carried in `entities`
+/// as `dataset:<name>` and the human-readable change in `content_preview`.
+fn dataset_event(
+    event_type: &str,
+    user_id: &str,
+    dataset: &str,
+    preview: String,
+    count: Option<usize>,
+) -> MemoryEvent {
+    MemoryEvent {
+        event_type: event_type.to_string(),
+        timestamp: chrono::Utc::now(),
+        user_id: user_id.to_string(),
+        memory_id: None,
+        content_preview: Some(preview),
+        memory_type: None,
+        importance: None,
+        count,
+        entities: Some(vec![format!("dataset:{dataset}")]),
+        results: None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::datasets::schema::{ColumnDef, ColumnType};
-    use crate::datasets::{
-        DatasetStore, LinkStore, RelationalDatasetStore, RelationalLinkStore,
-    };
+    use crate::datasets::{DatasetStore, LinkStore, RelationalDatasetStore, RelationalLinkStore};
     use crate::handlers::test_helpers::{post_json, send_typed, TestHarness};
     use crate::storage::relational::{BoxError, RelationalStore, Row, SqliteRelationalStore};
     use async_trait::async_trait;
@@ -508,11 +578,7 @@ mod tests {
         async fn execute(&self, sql: &str, params: &[Param<'_>]) -> Result<u64, BoxError> {
             self.0.execute(sql, params).await.map_err(BoxError::new)
         }
-        async fn query(
-            &self,
-            sql: &str,
-            params: &[Param<'_>],
-        ) -> Result<Vec<Row>, BoxError> {
+        async fn query(&self, sql: &str, params: &[Param<'_>]) -> Result<Vec<Row>, BoxError> {
             self.0.query(sql, params).await.map_err(BoxError::new)
         }
         fn backend(&self) -> crate::storage::relational::RelationalBackend {
@@ -524,8 +590,7 @@ mod tests {
         let sqlite = SqliteRelationalStore::in_memory()
             .await
             .expect("sqlite open");
-        let backing: Arc<dyn RelationalStore<Error = BoxError>> =
-            Arc::new(BoxErrorSqlite(sqlite));
+        let backing: Arc<dyn RelationalStore<Error = BoxError>> = Arc::new(BoxErrorSqlite(sqlite));
         let ds: Arc<dyn DatasetStore> = Arc::new(
             RelationalDatasetStore::new(backing.clone())
                 .await
@@ -596,25 +661,20 @@ mod tests {
                 "rows": rows,
             }),
         );
-        let (status, body): (StatusCode, InsertRowsResponse) =
-            send_typed(app.clone(), req).await;
+        let (status, body): (StatusCode, InsertRowsResponse) = send_typed(app.clone(), req).await;
         assert_eq!(status, StatusCode::OK, "insert");
         assert_eq!(body.inserted, 5);
 
         // List — single dataset with row_count = 5.
         let req = crate::handlers::test_helpers::get("/api/datasets?user_id=alice");
-        let (status, body): (StatusCode, ListDatasetsResponse) =
-            send_typed(app.clone(), req).await;
+        let (status, body): (StatusCode, ListDatasetsResponse) = send_typed(app.clone(), req).await;
         assert_eq!(status, StatusCode::OK, "list");
         assert_eq!(body.total, 1);
         assert_eq!(body.datasets[0].row_count, 5);
 
         // Drop.
-        let req = crate::handlers::test_helpers::delete(
-            "/api/datasets/events?user_id=alice",
-        );
-        let (status, body): (StatusCode, DropDatasetResponse) =
-            send_typed(app.clone(), req).await;
+        let req = crate::handlers::test_helpers::delete("/api/datasets/events?user_id=alice");
+        let (status, body): (StatusCode, DropDatasetResponse) = send_typed(app.clone(), req).await;
         assert_eq!(status, StatusCode::OK, "drop");
         assert!(body.dropped);
     }

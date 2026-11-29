@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 authors = ["Portll <john@portll.net>"]
 description = "Veld status monitor — system-tray GUI"
-license = "BUSL-1.1"
+license = "LicenseRef-Veld-Evaluation-1.0"
 
 [[bin]]
 name = "veld-monitor"
@@ -15,6 +15,7 @@ tauri-build = { version = "2.0", features = [] }
 
 [dependencies]
 tauri = { version = "2.0", features = ["tray-icon"] }
+tauri-plugin-dialog = "2"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 tokio = { version = "1.40", features = ["macros", "rt-multi-thread", "sync", "time"] }

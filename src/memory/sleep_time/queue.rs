@@ -1,6 +1,6 @@
 //! Persistent debounced work queue for sleep-time triggers.
 //!
-//! Queue items live in the `sleep_time_queue` RocksDB column family so
+//! Queue items live in the `sleep_time_queue` column family so
 //! triggers survive process restart. Workers claim items with a time-bounded
 //! lease (R3) — if a worker dies mid-process the claim expires and the item
 //! is re-claimable.
@@ -14,12 +14,11 @@
 //!     introduced the bump owns the migration.
 //!
 //! Key layout: `{user_id}:{iso8601_enqueued_at}:{item_id}` — sorts items
-//! chronologically per-user via RocksDB's lexicographic ordering, which makes
+//! chronologically per-user via the store's lexicographic ordering, which makes
 //! `claim_next_for_user` a cheap prefix scan that returns the oldest first.
 
 use anyhow::{Context, Result};
 use chrono::{Duration, Utc};
-use rocksdb::{ColumnFamily, ColumnFamilyDescriptor, IteratorMode, Options, DB};
 use std::sync::Arc;
 
 use super::types::{QueueItem, SleepMode, SleepTimeTrigger, QUEUE_ITEM_SCHEMA_VERSION};
@@ -33,27 +32,17 @@ pub const CF_SLEEP_TIME_QUEUE: &str = "sleep_time_queue";
 pub const DEFAULT_CLAIM_LEASE_SECS: i64 = 600; // 10 minutes
 
 pub struct Queue {
-    db: Arc<DB>,
+    /// One family, so a CF-bound handle rather than the multi-family one.
+    store: Arc<dyn crate::storage::KeyValueStore>,
 }
 
 impl Queue {
-    pub fn cf_descriptors() -> Vec<ColumnFamilyDescriptor> {
-        let mut opts = Options::default();
-        opts.set_compression_type(rocksdb::DBCompressionType::Lz4);
-        vec![ColumnFamilyDescriptor::new(CF_SLEEP_TIME_QUEUE, opts)]
+    /// Bind a handle directly — the constructor a backend-agnostic caller uses.
+    pub fn with_store(store: Arc<dyn crate::storage::KeyValueStore>) -> Self {
+        Self { store }
     }
 
-    pub fn new(db: Arc<DB>) -> Self {
-        Self { db }
-    }
-
-    fn cf(&self) -> &ColumnFamily {
-        self.db
-            .cf_handle(CF_SLEEP_TIME_QUEUE)
-            .expect("sleep_time_queue CF must exist in shared DB")
-    }
-
-    /// Build the RocksDB key for an item. The middle component is the
+    /// Build the storage key for an item. The middle component is the
     /// enqueued_at timestamp in lexicographically-sortable form so `next_*`
     /// scans return oldest-first.
     fn key(item: &QueueItem) -> String {
@@ -79,8 +68,8 @@ impl Queue {
         let key = Self::key(&item);
         let bytes = bincode::serde::encode_to_vec(&item, bincode::config::standard())
             .context("encode QueueItem")?;
-        self.db
-            .put_cf(self.cf(), key.as_bytes(), bytes)
+        self.store
+            .put_bytes(key.as_bytes(), &bytes)
             .context("write sleep_time_queue")?;
         tracing::debug!(
             user_id = %item.user_id,
@@ -124,13 +113,9 @@ impl Queue {
     pub fn scan_user(&self, user_id: &str) -> Result<Vec<QueueItem>> {
         let prefix = format!("{user_id}:");
         let mut out = Vec::new();
-        let iter = self.db.prefix_iterator_cf(self.cf(), prefix.as_bytes());
-        for entry in iter {
-            let (k, v) = entry.context("iterate sleep_time_queue")?;
+        // scan_prefix enforces the bound; the hand-written break is gone.
+        for (k, v) in self.store.scan_prefix(prefix.as_bytes(), None)? {
             let k_str = String::from_utf8_lossy(&k);
-            if !k_str.starts_with(&prefix) {
-                break;
-            }
             match decode_item(&v) {
                 Ok(Some(item)) => out.push(item),
                 Ok(None) => {
@@ -159,9 +144,8 @@ impl Queue {
     /// applying per-user fairness on top.
     pub fn next_unclaimed(&self) -> Result<Option<QueueItem>> {
         let now = Utc::now();
-        let iter = self.db.iterator_cf(self.cf(), IteratorMode::Start);
-        for entry in iter {
-            let (_, v) = entry.context("iterate sleep_time_queue")?;
+        // empty prefix = the whole family, ascending
+        for (_k, v) in self.store.scan_prefix(b"", None)? {
             match decode_item(&v) {
                 Ok(Some(item)) if item.claim_expired(now) => return Ok(Some(item)),
                 Ok(Some(_)) => continue, // currently-claimed, skip
@@ -194,7 +178,7 @@ impl Queue {
         lease_secs: i64,
     ) -> Result<Option<QueueItem>> {
         let key = Self::key(item);
-        let raw = self.db.get_cf(self.cf(), key.as_bytes())?;
+        let raw = self.store.get_bytes(key.as_bytes())?;
         let Some(bytes) = raw else { return Ok(None) };
         let current = match decode_item(&bytes) {
             Ok(Some(c)) => c,
@@ -211,8 +195,8 @@ impl Queue {
 
         let new_bytes = bincode::serde::encode_to_vec(&claimed, bincode::config::standard())
             .context("encode claimed QueueItem")?;
-        self.db
-            .put_cf(self.cf(), key.as_bytes(), new_bytes)
+        self.store
+            .put_bytes(key.as_bytes(), &new_bytes)
             .context("write claimed sleep_time_queue")?;
         Ok(Some(claimed))
     }
@@ -220,8 +204,8 @@ impl Queue {
     /// Release `item` after successful processing — deletes it.
     pub fn complete(&self, item: &QueueItem) -> Result<()> {
         let key = Self::key(item);
-        self.db
-            .delete_cf(self.cf(), key.as_bytes())
+        self.store
+            .delete_bytes(key.as_bytes())
             .context("delete completed sleep_time_queue")?;
         Ok(())
     }
@@ -231,7 +215,7 @@ impl Queue {
     /// attempt count separately and call [`Self::complete`] to give up.
     pub fn release(&self, item: &QueueItem) -> Result<()> {
         let key = Self::key(item);
-        let raw = self.db.get_cf(self.cf(), key.as_bytes())?;
+        let raw = self.store.get_bytes(key.as_bytes())?;
         let Some(bytes) = raw else { return Ok(()) };
         let Ok(Some(mut current)) = decode_item(&bytes) else {
             return Ok(());
@@ -240,8 +224,8 @@ impl Queue {
         current.claim_expires_at = None;
         let new_bytes = bincode::serde::encode_to_vec(&current, bincode::config::standard())
             .context("encode released QueueItem")?;
-        self.db
-            .put_cf(self.cf(), key.as_bytes(), new_bytes)
+        self.store
+            .put_bytes(key.as_bytes(), &new_bytes)
             .context("write released sleep_time_queue")?;
         Ok(())
     }
@@ -253,9 +237,7 @@ impl Queue {
         let cutoff = Utc::now() - ttl;
         let mut purged = 0usize;
         let mut to_delete: Vec<Vec<u8>> = Vec::new();
-        let iter = self.db.iterator_cf(self.cf(), IteratorMode::Start);
-        for entry in iter {
-            let (k, v) = entry.context("iterate sleep_time_queue cold-start")?;
+        for (k, v) in self.store.scan_prefix(b"", None)? {
             let decoded = decode_item(&v);
             let drop = match decoded {
                 Ok(Some(item)) => item.enqueued_at < cutoff,
@@ -263,13 +245,11 @@ impl Queue {
                 Err(_) => true,   // unreadable — drop on cold start
             };
             if drop {
-                to_delete.push(k.into_vec());
+                to_delete.push(k);
             }
         }
         for k in to_delete {
-            self.db
-                .delete_cf(self.cf(), &k)
-                .context("cold-start delete")?;
+            self.store.delete_bytes(&k).context("cold-start delete")?;
             purged += 1;
         }
         if purged > 0 {
@@ -287,9 +267,7 @@ impl Queue {
     /// fairness scheduling.
     pub fn distinct_users(&self) -> Result<Vec<String>> {
         let mut users = std::collections::BTreeSet::new();
-        let iter = self.db.iterator_cf(self.cf(), IteratorMode::Start);
-        for entry in iter {
-            let (k, _) = entry.context("iterate sleep_time_queue users")?;
+        for (k, _) in self.store.scan_prefix(b"", None)? {
             if let Some(u) = Self::parse_user_from_key(&k) {
                 users.insert(u.to_string());
             }
@@ -310,10 +288,9 @@ impl Queue {
 /// callers can `continue` past stale entries (R32). Hard decode failures
 /// surface as `Err`.
 fn decode_item(bytes: &[u8]) -> Result<Option<QueueItem>> {
-    let item: QueueItem =
-        bincode::serde::decode_from_slice(bytes, bincode::config::standard())
-            .map(|(s, _)| s)
-            .context("decode QueueItem")?;
+    let item: QueueItem = bincode::serde::decode_from_slice(bytes, bincode::config::standard())
+        .map(|(s, _)| s)
+        .context("decode QueueItem")?;
     if item.schema_version != QUEUE_ITEM_SCHEMA_VERSION {
         return Ok(None);
     }
@@ -327,111 +304,181 @@ fn decode_item(bytes: &[u8]) -> Result<Option<QueueItem>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::StorageBackend;
+    use crate::storage::test_support::{assert_both_backends, column_stores};
+    use crate::storage::FamilyKeyValueStore;
     use tempfile::TempDir;
     use uuid::Uuid;
 
-    fn open_test_db() -> (Arc<DB>, TempDir) {
-        let tmp = TempDir::new().unwrap();
-        let mut db_opts = Options::default();
-        db_opts.create_if_missing(true);
-        db_opts.create_missing_column_families(true);
-        let cfs = Queue::cf_descriptors();
-        let db = DB::open_cf_descriptors(&db_opts, tmp.path(), cfs).unwrap();
-        (Arc::new(db), tmp)
+    fn queues() -> Vec<(StorageBackend, Queue, TempDir)> {
+        let out: Vec<_> = column_stores(&[CF_SLEEP_TIME_QUEUE])
+            .into_iter()
+            .map(|(backend, column, tmp)| {
+                let kv = FamilyKeyValueStore::new(column, CF_SLEEP_TIME_QUEUE).unwrap();
+                (backend, Queue::with_store(Arc::new(kv)), tmp)
+            })
+            .collect();
+        assert_both_backends(&out);
+        out
     }
 
     #[test]
     fn enqueue_then_scan_returns_item() {
-        let (db, _tmp) = open_test_db();
-        let q = Queue::new(db);
-        let item = QueueItem::new("alice", SleepTimeTrigger::Idle, SleepMode::Nrem);
-        q.enqueue(item.clone()).unwrap();
-        let scanned = q.scan_user("alice").unwrap();
-        assert_eq!(scanned.len(), 1);
-        assert_eq!(scanned[0].id, item.id);
+        for (backend, q, _tmp) in queues() {
+            let item = QueueItem::new("alice", SleepTimeTrigger::Idle, SleepMode::Nrem);
+            q.enqueue(item.clone()).unwrap();
+            let scanned = q.scan_user("alice").unwrap();
+            assert_eq!(scanned.len(), 1, "{backend:?}");
+            assert_eq!(scanned[0].id, item.id, "{backend:?}");
+        }
     }
 
     #[test]
     fn enqueue_debounced_drops_duplicates() {
-        let (db, _tmp) = open_test_db();
-        let q = Queue::new(db);
-        let first = q
-            .enqueue_debounced("u", SleepMode::Nrem, SleepTimeTrigger::Idle, Duration::seconds(60))
-            .unwrap();
-        assert!(first.is_some());
-        let second = q
-            .enqueue_debounced("u", SleepMode::Nrem, SleepTimeTrigger::Idle, Duration::seconds(60))
-            .unwrap();
-        assert!(second.is_none(), "duplicate within window should be dropped");
-        // Different mode bypasses the debounce.
-        let third = q
-            .enqueue_debounced("u", SleepMode::Rem, SleepTimeTrigger::Idle, Duration::seconds(60))
-            .unwrap();
-        assert!(third.is_some());
+        for (backend, q, _tmp) in queues() {
+            let first = q
+                .enqueue_debounced(
+                    "u",
+                    SleepMode::Nrem,
+                    SleepTimeTrigger::Idle,
+                    Duration::seconds(60),
+                )
+                .unwrap();
+            assert!(first.is_some(), "{backend:?}");
+            let second = q
+                .enqueue_debounced(
+                    "u",
+                    SleepMode::Nrem,
+                    SleepTimeTrigger::Idle,
+                    Duration::seconds(60),
+                )
+                .unwrap();
+            assert!(
+                second.is_none(),
+                "{backend:?}: duplicate within window should be dropped"
+            );
+            // Different mode bypasses the debounce.
+            let third = q
+                .enqueue_debounced(
+                    "u",
+                    SleepMode::Rem,
+                    SleepTimeTrigger::Idle,
+                    Duration::seconds(60),
+                )
+                .unwrap();
+            assert!(third.is_some(), "{backend:?}");
+        }
     }
 
     #[test]
     fn claim_then_release_makes_re_claimable() {
-        let (db, _tmp) = open_test_db();
-        let q = Queue::new(db);
-        let item = QueueItem::new("u", SleepTimeTrigger::Manual, SleepMode::Nrem);
-        let stored = q.enqueue(item).unwrap();
+        for (backend, q, _tmp) in queues() {
+            let item = QueueItem::new("u", SleepTimeTrigger::Manual, SleepMode::Nrem);
+            let stored = q.enqueue(item).unwrap();
 
-        let claimed = q.claim(&stored, "worker-1", 300).unwrap().unwrap();
-        assert_eq!(claimed.claimed_by.as_deref(), Some("worker-1"));
-        // Re-claim attempt should fail while leased.
-        let racey = q.claim(&claimed, "worker-2", 300).unwrap();
-        assert!(racey.is_none());
+            let claimed = q.claim(&stored, "worker-1", 300).unwrap().unwrap();
+            assert_eq!(
+                claimed.claimed_by.as_deref(),
+                Some("worker-1"),
+                "{backend:?}"
+            );
+            // Re-claim attempt should fail while leased.
+            let racey = q.claim(&claimed, "worker-2", 300).unwrap();
+            assert!(
+                racey.is_none(),
+                "{backend:?}: a leased item was claimed twice"
+            );
 
-        q.release(&claimed).unwrap();
-        let re_claimed = q.claim(&claimed, "worker-2", 300).unwrap().unwrap();
-        assert_eq!(re_claimed.claimed_by.as_deref(), Some("worker-2"));
+            q.release(&claimed).unwrap();
+            let re_claimed = q.claim(&claimed, "worker-2", 300).unwrap().unwrap();
+            assert_eq!(
+                re_claimed.claimed_by.as_deref(),
+                Some("worker-2"),
+                "{backend:?}"
+            );
+        }
     }
 
     #[test]
     fn complete_removes_item() {
-        let (db, _tmp) = open_test_db();
-        let q = Queue::new(db);
-        let stored = q
-            .enqueue(QueueItem::new("u", SleepTimeTrigger::Idle, SleepMode::Nrem))
-            .unwrap();
-        let claimed = q.claim(&stored, "w", 60).unwrap().unwrap();
-        q.complete(&claimed).unwrap();
-        assert_eq!(q.scan_user("u").unwrap().len(), 0);
+        for (backend, q, _tmp) in queues() {
+            let stored = q
+                .enqueue(QueueItem::new("u", SleepTimeTrigger::Idle, SleepMode::Nrem))
+                .unwrap();
+            let claimed = q.claim(&stored, "w", 60).unwrap().unwrap();
+            q.complete(&claimed).unwrap();
+            assert_eq!(q.scan_user("u").unwrap().len(), 0, "{backend:?}");
+        }
     }
 
     #[test]
     fn cold_start_purge_drops_old_items() {
-        let (db, _tmp) = open_test_db();
-        let q = Queue::new(db);
+        for (backend, q, _tmp) in queues() {
+            let mut ancient = QueueItem::new("u", SleepTimeTrigger::Idle, SleepMode::Nrem);
+            ancient.enqueued_at = Utc::now() - Duration::days(7);
+            q.enqueue(ancient).unwrap();
 
-        let mut ancient = QueueItem::new("u", SleepTimeTrigger::Idle, SleepMode::Nrem);
-        ancient.enqueued_at = Utc::now() - Duration::days(7);
-        q.enqueue(ancient).unwrap();
+            let fresh = QueueItem::new("u", SleepTimeTrigger::Idle, SleepMode::Rem);
+            q.enqueue(fresh).unwrap();
 
-        let fresh = QueueItem::new("u", SleepTimeTrigger::Idle, SleepMode::Rem);
-        q.enqueue(fresh).unwrap();
-
-        let purged = q.cold_start_purge(Duration::hours(2)).unwrap();
-        assert_eq!(purged, 1);
-        let left = q.scan_user("u").unwrap();
-        assert_eq!(left.len(), 1);
-        assert_eq!(left[0].mode, SleepMode::Rem);
+            let purged = q.cold_start_purge(Duration::hours(2)).unwrap();
+            assert_eq!(purged, 1, "{backend:?}");
+            let left = q.scan_user("u").unwrap();
+            assert_eq!(left.len(), 1, "{backend:?}");
+            assert_eq!(left[0].mode, SleepMode::Rem, "{backend:?}");
+        }
     }
 
     #[test]
     fn distinct_users_returns_unique_set() {
-        let (db, _tmp) = open_test_db();
-        let q = Queue::new(db);
-        q.enqueue(QueueItem::new("alice", SleepTimeTrigger::Idle, SleepMode::Nrem))
+        for (backend, q, _tmp) in queues() {
+            q.enqueue(QueueItem::new(
+                "alice",
+                SleepTimeTrigger::Idle,
+                SleepMode::Nrem,
+            ))
             .unwrap();
-        q.enqueue(QueueItem::new("alice", SleepTimeTrigger::Idle, SleepMode::Rem))
+            q.enqueue(QueueItem::new(
+                "alice",
+                SleepTimeTrigger::Idle,
+                SleepMode::Rem,
+            ))
             .unwrap();
-        q.enqueue(QueueItem::new("bob", SleepTimeTrigger::Manual, SleepMode::Nrem))
+            q.enqueue(QueueItem::new(
+                "bob",
+                SleepTimeTrigger::Manual,
+                SleepMode::Nrem,
+            ))
             .unwrap();
-        let mut users = q.distinct_users().unwrap();
-        users.sort();
-        assert_eq!(users, vec!["alice".to_string(), "bob".to_string()]);
+            let mut users = q.distinct_users().unwrap();
+            users.sort();
+            assert_eq!(
+                users,
+                vec!["alice".to_string(), "bob".to_string()],
+                "{backend:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn scan_user_does_not_leak_a_neighbouring_prefix() {
+        // `al:` must not match `alice:` rows; the bound is the store's, not a hand break.
+        for (backend, q, _tmp) in queues() {
+            q.enqueue(QueueItem::new(
+                "alice",
+                SleepTimeTrigger::Idle,
+                SleepMode::Nrem,
+            ))
+            .unwrap();
+            q.enqueue(QueueItem::new(
+                "al",
+                SleepTimeTrigger::Idle,
+                SleepMode::Nrem,
+            ))
+            .unwrap();
+            assert_eq!(q.scan_user("al").unwrap().len(), 1, "{backend:?}");
+            assert_eq!(q.pending_count("alice").unwrap(), 1, "{backend:?}");
+        }
     }
 
     #[test]
@@ -453,16 +500,16 @@ mod tests {
 
     #[test]
     fn next_unclaimed_returns_oldest_first() {
-        let (db, _tmp) = open_test_db();
-        let q = Queue::new(db);
-        // Insert in non-monotonic order; scan should still return oldest first.
-        let mut newer = QueueItem::new("u", SleepTimeTrigger::Idle, SleepMode::Nrem);
-        newer.enqueued_at = Utc::now();
-        let mut older = QueueItem::new("u", SleepTimeTrigger::Manual, SleepMode::Rem);
-        older.enqueued_at = Utc::now() - Duration::minutes(10);
-        q.enqueue(newer).unwrap();
-        q.enqueue(older.clone()).unwrap();
-        let next = q.next_unclaimed().unwrap().unwrap();
-        assert_eq!(next.id, older.id);
+        for (backend, q, _tmp) in queues() {
+            // Insert in non-monotonic order; scan should still return oldest first.
+            let mut newer = QueueItem::new("u", SleepTimeTrigger::Idle, SleepMode::Nrem);
+            newer.enqueued_at = Utc::now();
+            let mut older = QueueItem::new("u", SleepTimeTrigger::Manual, SleepMode::Rem);
+            older.enqueued_at = Utc::now() - Duration::minutes(10);
+            q.enqueue(newer).unwrap();
+            q.enqueue(older.clone()).unwrap();
+            let next = q.next_unclaimed().unwrap().unwrap();
+            assert_eq!(next.id, older.id, "{backend:?}");
+        }
     }
 }

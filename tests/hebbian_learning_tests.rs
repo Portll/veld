@@ -9,12 +9,12 @@
 
 use std::sync::Arc;
 
+use tempfile::TempDir;
 use veld::embeddings::ner::{NerConfig, NeuralNer};
 use veld::graph_memory::GraphMemory;
 use veld::memory::{
     Experience, ExperienceType, MemoryConfig, MemorySystem, Query, RetrievalOutcome,
 };
-use tempfile::TempDir;
 
 /// Create fallback NER instance for testing
 fn setup_fallback_ner() -> NeuralNer {
@@ -42,9 +42,7 @@ fn setup_memory_system() -> (MemorySystem, TempDir) {
     // Wire up GraphMemory for Hebbian association tests
     let graph_path = temp_dir.path().join("graph");
     let graph_memory = GraphMemory::new(&graph_path, None).expect("Failed to create graph memory");
-    memory_system.set_graph_memory(Arc::new(veld::parking_lot::RwLock::new(
-        graph_memory,
-    )));
+    memory_system.set_graph_memory(Arc::new(veld::parking_lot::RwLock::new(graph_memory)));
 
     (memory_system, temp_dir)
 }
@@ -737,9 +735,7 @@ fn create_system_with_graph(config: MemoryConfig) -> MemorySystem {
     let graph_path = config.storage_path.join("graph");
     let mut system = MemorySystem::new(config, None).expect("Failed to create memory system");
     let graph_memory = GraphMemory::new(&graph_path, None).expect("Failed to create graph memory");
-    system.set_graph_memory(Arc::new(veld::parking_lot::RwLock::new(
-        graph_memory,
-    )));
+    system.set_graph_memory(Arc::new(veld::parking_lot::RwLock::new(graph_memory)));
     system
 }
 
@@ -821,11 +817,16 @@ fn test_hebbian_edge_strength_persists() {
             .remember(create_experience("Edge strength test B"), None)
             .unwrap();
 
-        // Strengthen many times to increase edge strength
+        // One source strengthens an edge once, so the strength has to come from
+        // distinct sessions corroborating the pair, not one caller repeating it.
         let ids = vec![id1.clone(), id2.clone()];
-        for _ in 0..10 {
+        for session in 0..10 {
             memory
-                .reinforce_recall(&ids, RetrievalOutcome::Helpful)
+                .reinforce_recall_from(
+                    &ids,
+                    RetrievalOutcome::Helpful,
+                    &format!("session-{session}"),
+                )
                 .unwrap();
         }
 
@@ -852,6 +853,37 @@ fn test_hebbian_edge_strength_persists() {
             avg_strength_before,
             (avg_strength_after - avg_strength_before).abs()
         );
+
+        // The sources behind the strength persist with it, so a session that
+        // strengthened the edge before the restart is still a repeat after it.
+        let graph = memory
+            .graph_memory()
+            .expect("graph memory is wired")
+            .clone();
+        let edge = || {
+            graph
+                .read()
+                .memory_edge_between(&id1.0, &id2.0)
+                .unwrap()
+                .expect("co-retrieval edge should persist")
+        };
+        let persisted = edge();
+        assert_eq!(persisted.distinct_sources(), 10);
+
+        memory
+            .reinforce_recall_from(
+                &[id1.clone(), id2.clone()],
+                RetrievalOutcome::Helpful,
+                "session-0",
+            )
+            .unwrap();
+        let repeated = edge();
+        assert_eq!(
+            repeated.strength, persisted.strength,
+            "A source recorded before restart must not strengthen the edge again"
+        );
+        assert_eq!(repeated.activation_count, persisted.activation_count);
+        assert_eq!(repeated.strengthening_sources["session-0"], 2);
     }
 }
 
@@ -918,11 +950,16 @@ fn test_ltp_persists_across_restart() {
             .remember(create_experience("LTP persistence test B"), None)
             .unwrap();
 
-        // Reinforce many times to trigger LTP (threshold typically 5-10)
+        // Reinforce from many distinct sessions to trigger LTP (threshold typically
+        // 5-10); repetition from a single source never reaches it.
         let ids = vec![id1.clone(), id2.clone()];
-        for _ in 0..15 {
+        for session in 0..15 {
             memory
-                .reinforce_recall(&ids, RetrievalOutcome::Helpful)
+                .reinforce_recall_from(
+                    &ids,
+                    RetrievalOutcome::Helpful,
+                    &format!("session-{session}"),
+                )
                 .unwrap();
         }
 

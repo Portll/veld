@@ -1,6 +1,6 @@
 #![allow(dead_code)]
 
-use crate::logo::{ELEPHANT, ELEPHANT_GRADIENT, GRASS_SUFFIX, VELD_GRADIENT, VELD_TEXT};
+use crate::logo::{GRASS, GRASS_GRADIENT, VELD_GRADIENT, VELD_TEXT};
 use crate::types::{
     truncate_safe, AppState, DisplayEvent, FocusPanel, SearchMode, SearchResult, TuiFileMemory,
     TuiPriority, TuiProject, TuiTodo, TuiTodoStatus, ViewMode, VERSION,
@@ -167,13 +167,13 @@ pub fn render_header(f: &mut Frame, area: Rect, state: &AppState) {
         ])
         .split(inner);
 
-    // Elephant logo with breathing animation when connected
-    let logo_lines: Vec<Line> = ELEPHANT
+    // Grass mark with breathing animation when connected
+    let logo_lines: Vec<Line> = GRASS
         .iter()
         .enumerate()
         .map(|(i, l)| {
             let (r, g, b) = if state.connected {
-                let (base_r, base_g, base_b) = ELEPHANT_GRADIENT[i % ELEPHANT_GRADIENT.len()];
+                let (base_r, base_g, base_b) = GRASS_GRADIENT[i % GRASS_GRADIENT.len()];
 
                 // Breathing effect: subtle brightness oscillation
                 let breath_phase = (state.animation_tick as f32 * 0.05 + i as f32 * 0.1).sin();
@@ -194,15 +194,7 @@ pub fn render_header(f: &mut Frame, area: Rect, state: &AppState) {
                 let gray = (60.0 + pulse * 40.0) as u8;
                 (gray, gray, gray)
             };
-            let elephant_style = Style::default().fg(Color::Rgb(r, g, b));
-            if let Some(body) = l.strip_suffix(GRASS_SUFFIX) {
-                Line::from(vec![
-                    Span::styled(body, elephant_style),
-                    Span::styled(GRASS_SUFFIX, Style::default().fg(Color::Rgb(88, 172, 74))),
-                ])
-            } else {
-                Line::from(Span::styled(*l, elephant_style))
-            }
+            Line::from(Span::styled(*l, Style::default().fg(Color::Rgb(r, g, b))))
         })
         .collect();
     f.render_widget(Paragraph::new(logo_lines), chunks[0]);
@@ -483,6 +475,9 @@ pub fn render_main(f: &mut Frame, area: Rect, state: &AppState) {
         ViewMode::ActivityLogs => render_activity_logs(f, area, state),
         ViewMode::GraphMap => render_graph_map(f, area, state),
         ViewMode::Git => crate::tabs::git::render(f, area, state),
+        ViewMode::Dials => crate::tabs::dials::render(f, area, state),
+        ViewMode::Loops => crate::tabs::loops::render(f, area, state),
+        ViewMode::Spine => crate::tabs::spine::render(f, area, state),
     }
 
     // View transition overlay - renders on top of content
@@ -577,7 +572,7 @@ fn render_search_results(f: &mut Frame, area: Rect, state: &AppState) {
                 .add_modifier(Modifier::BOLD),
         ))
         .title(
-            block::Title::from(Span::styled(
+            Line::from(Span::styled(
                 format!(" [{}] ", state.search_mode.label()),
                 Style::default().fg(Color::Rgb(255, 200, 150)),
             ))
@@ -802,7 +797,7 @@ fn render_search_detail(f: &mut Frame, area: Rect, state: &AppState) {
                 .add_modifier(Modifier::BOLD),
         ))
         .title(
-            block::Title::from(Span::styled(
+            Line::from(Span::styled(
                 " Esc=back ",
                 Style::default().fg(Color::DarkGray),
             ))
@@ -4450,7 +4445,7 @@ fn render_activity_feed(f: &mut Frame, area: Rect, state: &AppState) {
                 .add_modifier(Modifier::BOLD),
         ))
         .title(
-            block::Title::from(Span::styled(
+            Line::from(Span::styled(
                 " j/k Enter ",
                 Style::default().fg(Color::DarkGray),
             ))
@@ -4752,7 +4747,7 @@ fn render_event_card(f: &mut Frame, area: Rect, event: &DisplayEvent, _index: us
             title_style,
         ))
         .title(
-            block::Title::from(Span::styled(
+            Line::from(Span::styled(
                 format!(" {} ", event.time_ago()),
                 Style::default().fg(if is_new {
                     Color::White
@@ -4826,7 +4821,7 @@ fn render_event_detail(f: &mut Frame, area: Rect, event: &DisplayEvent, state: &
                 .add_modifier(Modifier::BOLD),
         ))
         .title(
-            block::Title::from(Span::styled(
+            Line::from(Span::styled(
                 right_hint,
                 Style::default().fg(Color::DarkGray),
             ))
@@ -5208,7 +5203,7 @@ fn render_activity_logs(f: &mut Frame, area: Rect, state: &AppState) {
                 .add_modifier(Modifier::BOLD),
         ))
         .title(
-            block::Title::from(Span::styled(
+            Line::from(Span::styled(
                 format!(" {} events ", state.events.len()),
                 Style::default().fg(Color::Magenta),
             ))
@@ -5649,7 +5644,7 @@ fn render_graph_entity_selector(f: &mut Frame, area: Rect, state: &AppState) {
             Style::default().fg(GOLD).add_modifier(Modifier::BOLD),
         ))
         .title(
-            block::Title::from(Span::styled(
+            Line::from(Span::styled(
                 format!(" {} ", entity_count),
                 Style::default().fg(TEXT_DISABLED),
             ))
@@ -5773,7 +5768,7 @@ fn render_graph_connections_panel(f: &mut Frame, area: Rect, state: &AppState) {
             Style::default().fg(GOLD).add_modifier(Modifier::BOLD),
         ))
         .title(
-            block::Title::from(Span::styled(" ←→ ", Style::default().fg(TEXT_DISABLED)))
+            Line::from(Span::styled(" ←→ ", Style::default().fg(TEXT_DISABLED)))
                 .alignment(Alignment::Right),
         );
     let inner = block.inner(area);
@@ -5927,7 +5922,7 @@ fn render_graph_visualization(f: &mut Frame, area: Rect, state: &AppState) {
             Style::default().fg(GOLD).add_modifier(Modifier::BOLD),
         ))
         .title(
-            block::Title::from(Span::styled(
+            Line::from(Span::styled(
                 " ↑↓ navigate ",
                 Style::default().fg(TEXT_DISABLED),
             ))
@@ -6164,7 +6159,7 @@ fn render_graph_top_entities(f: &mut Frame, area: Rect, state: &AppState) {
                 .add_modifier(Modifier::BOLD),
         ))
         .title(
-            block::Title::from(Span::styled(
+            Line::from(Span::styled(
                 format!(" [{}/{}] ", selected_idx + 1, node_count),
                 Style::default().fg(Color::Yellow),
             ))
@@ -6300,7 +6295,7 @@ fn render_graph_focus_view(f: &mut Frame, area: Rect, state: &AppState) {
             Style::default().fg(GOLD).add_modifier(Modifier::BOLD),
         ))
         .title(
-            block::Title::from(Span::styled(
+            Line::from(Span::styled(
                 " ↑↓ navigate ",
                 Style::default().fg(TEXT_DISABLED),
             ))
@@ -6504,7 +6499,7 @@ fn render_graph_type_summary(f: &mut Frame, area: Rect, state: &AppState) {
                 .add_modifier(Modifier::BOLD),
         ))
         .title(
-            block::Title::from(Span::styled(
+            Line::from(Span::styled(
                 format!(" {}e ", state.graph_data.edges.len()),
                 Style::default().fg(Color::Yellow),
             ))
@@ -6631,6 +6626,9 @@ pub fn render_footer(f: &mut Frame, area: Rect, state: &AppState) {
         ViewMode::ActivityLogs => "Activity",
         ViewMode::GraphMap => "Graph",
         ViewMode::Git => "Git",
+        ViewMode::Dials => "Dials",
+        ViewMode::Loops => "Loops",
+        ViewMode::Spine => "Spine",
     };
 
     // Check for error message

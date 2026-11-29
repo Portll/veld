@@ -435,6 +435,9 @@ pub enum ViewMode {
     ActivityLogs,
     GraphMap,
     Git,
+    Dials,
+    Loops,
+    Spine,
 }
 
 /// Which pane is focused inside the Git tab.
@@ -2044,7 +2047,10 @@ impl AppState {
             ViewMode::Projects => ViewMode::ActivityLogs,
             ViewMode::ActivityLogs => ViewMode::GraphMap,
             ViewMode::GraphMap => ViewMode::Git,
-            ViewMode::Git => ViewMode::Dashboard,
+            ViewMode::Git => ViewMode::Dials,
+            ViewMode::Dials => ViewMode::Loops,
+            ViewMode::Loops => ViewMode::Spine,
+            ViewMode::Spine => ViewMode::Dashboard,
         };
         self.set_view(new_mode);
     }
@@ -2417,6 +2423,10 @@ impl AppState {
                     }
                     FocusPanel::Detail => {} // Not used in GraphMap
                 }
+            }
+            // The Loops tab wraps the selection to however many loops have reported.
+            ViewMode::Loops => {
+                self.scroll_offset = self.scroll_offset.wrapping_add(1);
             }
             _ => {
                 let max = self.events.len().saturating_sub(1);

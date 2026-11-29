@@ -5,14 +5,22 @@
 //! and clone the fields they need — never hold the lock across an `.await`.
 
 mod client;
+mod discovery;
 mod dto;
+mod restart;
 mod snapshot;
 mod sse;
 
-pub use client::{StatusClient, StatusClientConfig};
+pub use client::{StatusClient, StatusClientConfig, ENV_CA_CERT};
+pub use discovery::{discover_instances, instances_dir, DiscoveredInstance, LaunchRecipe};
+pub use restart::{
+    inspect_process, launch_recipes_path, load_launch_recipes, parse_env_file, restart_instance,
+    restart_request, rewrite_env_var, server_env_path, server_log_path, LaunchSpec, RestartOutcome,
+    RestartRequest,
+};
 pub use snapshot::{
-    ActivityEntry, ContextSession, GraphStats, ReachState, ServerHealth, StatusSnapshot,
-    TierStats, TodoStats,
+    ActivityEntry, ContextSession, GraphStats, ReachState, ServerHealth, StatusSnapshot, TierStats,
+    TodoStats,
 };
 
 use thiserror::Error;
@@ -39,6 +47,12 @@ pub enum StatusError {
     },
     #[error("config file '{path}' contained no api key")]
     ConfigEmpty { path: String },
+    #[error("restart: {0}")]
+    Restart(String),
+    #[error("launch recipes: {0}")]
+    LaunchRecipes(String),
+    #[error("{}={path}: {reason}", ENV_CA_CERT)]
+    CaBundle { path: String, reason: String },
 }
 
 pub type Result<T> = std::result::Result<T, StatusError>;

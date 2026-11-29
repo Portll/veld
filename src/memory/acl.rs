@@ -24,7 +24,6 @@
 //! so single-user scans don't fan out.
 
 use anyhow::Result;
-use rocksdb::{IteratorMode, DB};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -46,9 +45,7 @@ impl MemoryAcl {
     /// True if `viewer` can read this memory (is owner, explicit reader,
     /// or writer — writers always include read).
     pub fn can_read(&self, owner: &str, viewer: &str) -> bool {
-        owner == viewer
-            || self.readers.contains(viewer)
-            || self.writers.contains(viewer)
+        owner == viewer || self.readers.contains(viewer) || self.writers.contains(viewer)
     }
 
     /// True if `actor` can modify this memory.
@@ -59,12 +56,16 @@ impl MemoryAcl {
 
 /// Persistence layer for memory ACLs.
 pub struct MemoryAclStore {
-    db: Arc<DB>,
+    store: Arc<dyn crate::storage::KeyValueStore>,
 }
 
 impl MemoryAclStore {
-    pub fn new(db: Arc<DB>) -> Self {
-        Self { db }
+    /// Takes a key-value handle, not a database. It MUST be over the default
+    /// keyspace: these records are written with bare `db.put`, so a handle bound
+    /// to a named column family would read and write a different keyspace and
+    /// every existing grant would come back absent.
+    pub fn new(store: Arc<dyn crate::storage::KeyValueStore>) -> Self {
+        Self { store }
     }
 
     fn key(owner: &str, memory_id: &MemoryId) -> String {
@@ -75,7 +76,7 @@ impl MemoryAclStore {
     /// record exists, which means "owner-only".
     pub fn get(&self, owner: &str, memory_id: &MemoryId) -> Result<MemoryAcl> {
         let key = Self::key(owner, memory_id);
-        match self.db.get(key.as_bytes())? {
+        match self.store.get_bytes(key.as_bytes())? {
             Some(bytes) => {
                 let (acl, _): (MemoryAcl, _) =
                     bincode::serde::decode_from_slice(&bytes, bincode::config::standard())?;
@@ -88,7 +89,7 @@ impl MemoryAclStore {
     fn put(&self, owner: &str, memory_id: &MemoryId, acl: &MemoryAcl) -> Result<()> {
         let key = Self::key(owner, memory_id);
         let bytes = bincode::serde::encode_to_vec(acl, bincode::config::standard())?;
-        self.db.put(key.as_bytes(), &bytes)?;
+        self.store.put_bytes(key.as_bytes(), &bytes)?;
         Ok(())
     }
 
@@ -117,12 +118,7 @@ impl MemoryAclStore {
     }
 
     /// Revoke any read or write grant for `target_user_id`.
-    pub fn revoke(
-        &self,
-        owner: &str,
-        memory_id: &MemoryId,
-        target_user_id: &str,
-    ) -> Result<bool> {
+    pub fn revoke(&self, owner: &str, memory_id: &MemoryId, target_user_id: &str) -> Result<bool> {
         let mut acl = self.get(owner, memory_id)?;
         let r = acl.readers.remove(target_user_id);
         let w = acl.writers.remove(target_user_id);
@@ -137,27 +133,17 @@ impl MemoryAclStore {
     /// Delete the ACL record entirely (back to owner-only).
     pub fn clear(&self, owner: &str, memory_id: &MemoryId) -> Result<()> {
         let key = Self::key(owner, memory_id);
-        self.db.delete(key.as_bytes())?;
+        self.store.delete_bytes(key.as_bytes())?;
         Ok(())
     }
 
     /// True if `viewer` can read the memory owned by `owner`.
-    pub fn can_read(
-        &self,
-        owner: &str,
-        memory_id: &MemoryId,
-        viewer: &str,
-    ) -> Result<bool> {
+    pub fn can_read(&self, owner: &str, memory_id: &MemoryId, viewer: &str) -> Result<bool> {
         Ok(self.get(owner, memory_id)?.can_read(owner, viewer))
     }
 
     /// True if `actor` can modify the memory owned by `owner`.
-    pub fn can_write(
-        &self,
-        owner: &str,
-        memory_id: &MemoryId,
-        actor: &str,
-    ) -> Result<bool> {
+    pub fn can_write(&self, owner: &str, memory_id: &MemoryId, actor: &str) -> Result<bool> {
         Ok(self.get(owner, memory_id)?.can_write(owner, actor))
     }
 
@@ -166,16 +152,12 @@ impl MemoryAclStore {
     pub fn list_shared(&self, owner: &str) -> Result<Vec<(MemoryId, MemoryAcl)>> {
         let prefix = format!("acl:{}:", owner);
         let mut out = Vec::new();
-        let iter = self.db.iterator(IteratorMode::From(
-            prefix.as_bytes(),
-            rocksdb::Direction::Forward,
-        ));
-        for item in iter {
-            let (key, value) = item?;
+        // scan_prefix enforces the bound. The raw iterator ran past the prefix,
+        // so this carried its own `starts_with` break — the third copy of that
+        // guard found in this codebase today, and the only kind whose absence is
+        // silent.
+        for (key, value) in self.store.scan_prefix(prefix.as_bytes(), None)? {
             let key_str = String::from_utf8_lossy(&key);
-            if !key_str.starts_with(&prefix) {
-                break;
-            }
             let id_str = &key_str[prefix.len()..];
             let Ok(uuid) = uuid::Uuid::parse_str(id_str) else {
                 continue;
@@ -191,18 +173,25 @@ impl MemoryAclStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tempfile::TempDir;
     use uuid::Uuid;
 
-    fn store() -> (MemoryAclStore, TempDir) {
-        let dir = TempDir::new().unwrap();
-        let db = Arc::new(DB::open_default(dir.path()).unwrap());
-        (MemoryAclStore::new(db), dir)
+    /// Run a store test on every backend. These tests built a rocksdb DB
+    /// directly, so this store had never executed against redb even though
+    /// its constructor has taken either engine.
+    fn on_both_backends(body: fn(MemoryAclStore)) {
+        let stores = crate::storage::test_support::key_value_stores("acl_test");
+        crate::storage::test_support::assert_both_backends(&stores);
+        for (_backend, kv, _keyspace) in stores {
+            body(MemoryAclStore::new(kv));
+        }
     }
 
     #[test]
     fn owner_can_always_read_and_write() {
-        let (s, _d) = store();
+        on_both_backends(owner_can_always_read_and_write_body);
+    }
+
+    fn owner_can_always_read_and_write_body(s: MemoryAclStore) {
         let mid = MemoryId(Uuid::new_v4());
         assert!(s.can_read("alice", &mid, "alice").unwrap());
         assert!(s.can_write("alice", &mid, "alice").unwrap());
@@ -210,7 +199,10 @@ mod tests {
 
     #[test]
     fn stranger_default_denied() {
-        let (s, _d) = store();
+        on_both_backends(stranger_default_denied_body);
+    }
+
+    fn stranger_default_denied_body(s: MemoryAclStore) {
         let mid = MemoryId(Uuid::new_v4());
         assert!(!s.can_read("alice", &mid, "bob").unwrap());
         assert!(!s.can_write("alice", &mid, "bob").unwrap());
@@ -218,7 +210,10 @@ mod tests {
 
     #[test]
     fn grant_read_then_check() {
-        let (s, _d) = store();
+        on_both_backends(grant_read_then_check_body);
+    }
+
+    fn grant_read_then_check_body(s: MemoryAclStore) {
         let mid = MemoryId(Uuid::new_v4());
         s.grant_read("alice", &mid, "bob").unwrap();
         assert!(s.can_read("alice", &mid, "bob").unwrap());
@@ -227,7 +222,10 @@ mod tests {
 
     #[test]
     fn grant_write_implies_read() {
-        let (s, _d) = store();
+        on_both_backends(grant_write_implies_read_body);
+    }
+
+    fn grant_write_implies_read_body(s: MemoryAclStore) {
         let mid = MemoryId(Uuid::new_v4());
         s.grant_write("alice", &mid, "bob").unwrap();
         assert!(s.can_write("alice", &mid, "bob").unwrap());
@@ -236,7 +234,10 @@ mod tests {
 
     #[test]
     fn revoke_removes_access() {
-        let (s, _d) = store();
+        on_both_backends(revoke_removes_access_body);
+    }
+
+    fn revoke_removes_access_body(s: MemoryAclStore) {
         let mid = MemoryId(Uuid::new_v4());
         s.grant_read("alice", &mid, "bob").unwrap();
         s.grant_write("alice", &mid, "carol").unwrap();
@@ -252,7 +253,10 @@ mod tests {
 
     #[test]
     fn list_shared_returns_all() {
-        let (s, _d) = store();
+        on_both_backends(list_shared_returns_all_body);
+    }
+
+    fn list_shared_returns_all_body(s: MemoryAclStore) {
         let m1 = MemoryId(Uuid::new_v4());
         let m2 = MemoryId(Uuid::new_v4());
         s.grant_read("alice", &m1, "bob").unwrap();
@@ -263,7 +267,10 @@ mod tests {
 
     #[test]
     fn clear_removes_record() {
-        let (s, _d) = store();
+        on_both_backends(clear_removes_record_body);
+    }
+
+    fn clear_removes_record_body(s: MemoryAclStore) {
         let mid = MemoryId(Uuid::new_v4());
         s.grant_read("alice", &mid, "bob").unwrap();
         s.clear("alice", &mid).unwrap();

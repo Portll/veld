@@ -7,6 +7,7 @@ FROM rust:1-slim-bookworm AS builder
 #   llvm-14         — libclang for bindgen
 #   cmake / make    — native dep build systems
 #   libssl-dev      — OpenSSL headers for TLS
+#   unzip           — the ONNX Runtime NuGet package is a zip
 RUN apt-get update && apt-get install -y --no-install-recommends \
     pkg-config \
     libssl-dev \
@@ -16,6 +17,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     g++ \
     make \
     curl \
+    unzip \
     cmake \
     && rustup component add rustfmt \
     && rm -rf /var/lib/apt/lists/*
@@ -24,16 +26,22 @@ ENV LIBCLANG_PATH=/usr/lib/llvm-14/lib
 
 WORKDIR /app
 
-# Copy manifests first for Docker layer caching
+# Copy manifests first for Docker layer caching, with the path dependency they name
 COPY Cargo.toml Cargo.lock ./
+COPY status-core ./status-core
 
-# Download ONNX Runtime for embedding model inference (cacheable independent of source)
+# Download ONNX Runtime for embedding model inference (cacheable independent of source).
+# Microsoft removed the microsoft/onnxruntime GitHub releases in November 2026; the NuGet package
+# carries the same linux-x64 build. Both pins match src/embeddings/downloader.rs.
 ARG ORT_VERSION=1.23.2
-RUN curl -L -o ort.tgz "https://github.com/microsoft/onnxruntime/releases/download/v${ORT_VERSION}/onnxruntime-linux-x64-${ORT_VERSION}.tgz" \
-    && tar -xzf ort.tgz \
-    && cp onnxruntime-linux-x64-${ORT_VERSION}/lib/libonnxruntime.so.${ORT_VERSION} /usr/local/lib/libonnxruntime.so \
+ARG ORT_NUPKG_SHA256=25fe172f7fcdf34f2b5b02c8b997f6b88abc282956849d4af4335af23d0c4e4a
+ARG ORT_LIB_SHA256=13ab8084954fa4a47c777880180b90810d6020f021441395712b48a75b74c68b
+RUN curl -fsSL -o ort.nupkg "https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime/${ORT_VERSION}/microsoft.ml.onnxruntime.${ORT_VERSION}.nupkg" \
+    && echo "${ORT_NUPKG_SHA256}  ort.nupkg" | sha256sum -c - \
+    && unzip -p ort.nupkg runtimes/linux-x64/native/libonnxruntime.so > /usr/local/lib/libonnxruntime.so \
+    && echo "${ORT_LIB_SHA256}  /usr/local/lib/libonnxruntime.so" | sha256sum -c - \
     && ldconfig \
-    && rm -rf ort.tgz onnxruntime-linux-x64-${ORT_VERSION}
+    && rm -f ort.nupkg
 
 ENV ORT_DYLIB_PATH=/usr/local/lib/libonnxruntime.so
 

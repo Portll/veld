@@ -14,13 +14,21 @@
 //!
 //! ## Schema evolution
 //!
-//! `IntentPayload` is `#[non_exhaustive]` and each variant uses serde's
-//! `default` attribute on every optional field. Adding a new variant or
-//! field is forward-compatible — older binaries skip records they don't
-//! recognise without crashing, and newer binaries deserialise older
-//! records by filling in defaults. A breaking change (renaming a field,
-//! changing a type) requires both a `format_version` bump on the log
-//! header (see [`super::header::IntentLogHeader`]) AND a per-record
+//! Bincode is positional: it writes a variant's index and then its fields
+//! in order, with no names and no lengths. Two rules follow.
+//!
+//! - **Never add a field to an existing variant.** `#[serde(default)]` does
+//!   not help: decoding a frame written before the field existed runs out
+//!   of bytes (`UnexpectedEnd`), so every existing log becomes unreadable.
+//!   Add a new variant instead.
+//! - **Only append variants, never reorder or remove them.** The index is
+//!   the wire identity. A binary that predates a variant fails to decode
+//!   frames carrying it, so a follower must be upgraded before its leader
+//!   writes the new variant.
+//!
+//! A change that cannot be expressed as a new variant (a type widened, a
+//! field's meaning changed) requires both a `format_version` bump on the
+//! log header (see [`super::header::IntentLogHeader`]) AND a per-record
 //! `schema_version` bump, with a migration arm registered in
 //! [`super::migrations::migrate_payload`].
 //!
@@ -98,10 +106,23 @@ pub enum IntentPayload {
         #[serde(default)]
         schema_version: Option<u16>,
     },
-    /// An existing memory was anchored (decay-resistant boost).
+    /// An existing memory was anchored or released, written before the flag was
+    /// journaled: only the importance after the change is known. Kept so older
+    /// logs decode; new writes use [`IntentPayload::SetAnchored`].
     Anchor {
         user_id: String,
         memory_id: String,
+        importance: f32,
+        #[serde(default)]
+        schema_version: Option<u16>,
+    },
+    /// An existing memory was anchored (`anchored: true`, decay-resistant) or
+    /// released, with its importance after the change. A release can leave
+    /// importance unchanged, so the flag cannot be inferred from it.
+    SetAnchored {
+        user_id: String,
+        memory_id: String,
+        anchored: bool,
         importance: f32,
         #[serde(default)]
         schema_version: Option<u16>,
@@ -118,6 +139,7 @@ impl IntentPayload {
             IntentPayload::Forget { user_id, .. } => user_id,
             IntentPayload::Update { user_id, .. } => user_id,
             IntentPayload::Anchor { user_id, .. } => user_id,
+            IntentPayload::SetAnchored { user_id, .. } => user_id,
         }
     }
 
@@ -130,6 +152,7 @@ impl IntentPayload {
             IntentPayload::Forget { memory_id, .. } => memory_id,
             IntentPayload::Update { memory_id, .. } => memory_id,
             IntentPayload::Anchor { memory_id, .. } => memory_id,
+            IntentPayload::SetAnchored { memory_id, .. } => memory_id,
         }
     }
 
@@ -141,6 +164,7 @@ impl IntentPayload {
             IntentPayload::Forget { schema_version, .. } => *schema_version,
             IntentPayload::Update { schema_version, .. } => *schema_version,
             IntentPayload::Anchor { schema_version, .. } => *schema_version,
+            IntentPayload::SetAnchored { schema_version, .. } => *schema_version,
         }
     }
 }
@@ -158,13 +182,8 @@ pub enum PayloadError {
     /// `schema_version` this binary does not recognise. The caller is
     /// expected to either upgrade the binary or pipe the bytes through
     /// [`super::migrations::migrate_payload`] before re-decoding.
-    #[error(
-        "unknown payload schema_version: {found} (this binary knows {known:?})"
-    )]
-    UnknownSchemaVersion {
-        found: u16,
-        known: &'static [u16],
-    },
+    #[error("unknown payload schema_version: {found} (this binary knows {known:?})")]
+    UnknownSchemaVersion { found: u16, known: &'static [u16] },
     /// A migration step failed while decoding an older payload shape.
     /// Wraps [`MigrationError`] verbatim so the caller can match on it.
     #[error("payload migration failed: {0}")]
@@ -173,10 +192,8 @@ pub enum PayloadError {
 
 /// Bincode configuration used for every payload. Pinned so the same bytes
 /// always come out — change this only behind a format-version bump.
-fn bincode_cfg() -> bincode::config::Configuration<
-    bincode::config::LittleEndian,
-    bincode::config::Fixint,
-> {
+fn bincode_cfg(
+) -> bincode::config::Configuration<bincode::config::LittleEndian, bincode::config::Fixint> {
     bincode::config::standard()
         .with_little_endian()
         .with_fixed_int_encoding()
@@ -228,6 +245,53 @@ pub fn decode_record(record: &IntentRecord) -> Result<(Lsn, IntentPayload), Payl
     Ok((record.lsn, payload))
 }
 
+/// C4 (W-020): build the clock-independent ordering of memories from the
+/// log — `memory_id -> highest Lsn seen`. The `Lsn` is the monotonic
+/// per-tenant sequence assigned at append time, so it is the correct
+/// last-write-wins tie-break: wall-clock `created_at` / `updated_at` can
+/// skew across concurrent writers, but Lsn order is the order the journal
+/// actually accepted the writes. `Forget` removes the key — the memory's
+/// most recent intent is deletion, so it is no longer "live".
+///
+/// Propagates the first corrupt/truncated-frame error the iterator
+/// reports; a clean log has none (`IntentLog::open` truncates a partial
+/// tail on startup).
+pub fn latest_lsn_per_memory(
+    log: &IntentLog,
+) -> Result<std::collections::HashMap<String, Lsn>, PayloadError> {
+    let mut latest: std::collections::HashMap<String, Lsn> = std::collections::HashMap::new();
+    for record in log.iter()? {
+        let record = record?;
+        let (lsn, payload) = decode_record(&record)?;
+        match payload {
+            IntentPayload::Forget { memory_id, .. } => {
+                latest.remove(&memory_id);
+            }
+            other => {
+                let id = other.memory_id().to_string();
+                latest
+                    .entry(id)
+                    .and_modify(|cur| {
+                        if lsn > *cur {
+                            *cur = lsn;
+                        }
+                    })
+                    .or_insert(lsn);
+            }
+        }
+    }
+    Ok(latest)
+}
+
+/// The set of memory ids the log currently considers live (created/updated
+/// and not subsequently forgotten). Thin wrapper over
+/// [`latest_lsn_per_memory`] for callers that only need membership — e.g.
+/// the store↔log reconcile (C2 / W-001) deciding which store records the
+/// log has never recorded.
+pub fn live_memory_ids(log: &IntentLog) -> Result<std::collections::HashSet<String>, PayloadError> {
+    Ok(latest_lsn_per_memory(log)?.into_keys().collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -242,6 +306,65 @@ mod tests {
             .as_nanos();
         p.push(format!("veld-intent-payload-{name}-{pid}-{stamp}.log"));
         p
+    }
+
+    #[test]
+    fn latest_lsn_per_memory_tracks_max_and_forget() {
+        // m-0: Remember then Update -> live at the Update's (higher) Lsn.
+        // m-1: Remember then Forget -> not live.
+        let path = tmp_path("latest-lsn");
+        let mut log = IntentLog::open(&path).unwrap();
+        append(
+            &mut log,
+            &IntentPayload::Remember {
+                user_id: "u".into(),
+                memory_id: "m-0".into(),
+                memory_bincode: vec![1],
+                schema_version: Some(CURRENT_PAYLOAD_SCHEMA_VERSION),
+            },
+        )
+        .unwrap();
+        let m0_update = append(
+            &mut log,
+            &IntentPayload::Update {
+                user_id: "u".into(),
+                memory_id: "m-0".into(),
+                memory_bincode: vec![2],
+                schema_version: Some(CURRENT_PAYLOAD_SCHEMA_VERSION),
+            },
+        )
+        .unwrap();
+        append(
+            &mut log,
+            &IntentPayload::Remember {
+                user_id: "u".into(),
+                memory_id: "m-1".into(),
+                memory_bincode: vec![3],
+                schema_version: Some(CURRENT_PAYLOAD_SCHEMA_VERSION),
+            },
+        )
+        .unwrap();
+        append(
+            &mut log,
+            &IntentPayload::Forget {
+                user_id: "u".into(),
+                memory_id: "m-1".into(),
+                schema_version: Some(CURRENT_PAYLOAD_SCHEMA_VERSION),
+            },
+        )
+        .unwrap();
+        log.sync().unwrap();
+
+        let latest = latest_lsn_per_memory(&log).unwrap();
+        assert_eq!(latest.get("m-0"), Some(&m0_update));
+        assert!(!latest.contains_key("m-1"));
+
+        let live = live_memory_ids(&log).unwrap();
+        assert!(live.contains("m-0"));
+        assert!(!live.contains("m-1"));
+        assert_eq!(live.len(), 1);
+
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
@@ -272,7 +395,10 @@ mod tests {
         let bytes = encode(&original).unwrap();
         let restored = decode(&bytes).unwrap();
         assert_eq!(original, restored);
-        assert_eq!(restored.schema_version(), Some(CURRENT_PAYLOAD_SCHEMA_VERSION));
+        assert_eq!(
+            restored.schema_version(),
+            Some(CURRENT_PAYLOAD_SCHEMA_VERSION)
+        );
     }
 
     #[test]
@@ -296,6 +422,43 @@ mod tests {
         };
         let bytes = encode(&original).unwrap();
         assert_eq!(decode(&bytes).unwrap(), original);
+    }
+
+    /// An `Anchor` frame as 0.8.3 wrote it. If this stops decoding, a change
+    /// broke every log on disk: add a variant instead of a field.
+    #[test]
+    fn anchor_frame_from_before_set_anchored_still_decodes() {
+        let frame: &[u8] = &[
+            3, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 117, 1, 0, 0, 0, 0, 0, 0, 0, 109, 0, 0, 0, 63, 1,
+            1, 0,
+        ];
+        assert_eq!(
+            decode(frame).unwrap(),
+            IntentPayload::Anchor {
+                user_id: "u".to_string(),
+                memory_id: "m".to_string(),
+                importance: 0.5,
+                schema_version: Some(1),
+            }
+        );
+    }
+
+    #[test]
+    fn set_anchored_round_trips_as_an_appended_variant() {
+        let release = IntentPayload::SetAnchored {
+            user_id: "carol".to_string(),
+            memory_id: "mem-7".to_string(),
+            anchored: false,
+            importance: 0.83,
+            schema_version: Some(CURRENT_PAYLOAD_SCHEMA_VERSION),
+        };
+        let bytes = encode(&release).unwrap();
+        assert_eq!(
+            &bytes[..4],
+            &4u32.to_le_bytes(),
+            "variant index after Anchor"
+        );
+        assert_eq!(decode(&bytes).unwrap(), release);
     }
 
     #[test]
@@ -393,7 +556,11 @@ mod tests {
         assert_eq!(records.len(), 3);
         assert_eq!(records[0].0, Lsn(0));
         match &records[0].1 {
-            IntentPayload::Remember { memory_id, memory_bincode, .. } => {
+            IntentPayload::Remember {
+                memory_id,
+                memory_bincode,
+                ..
+            } => {
                 assert_eq!(memory_id, "m-0");
                 assert_eq!(memory_bincode, b"first");
             }

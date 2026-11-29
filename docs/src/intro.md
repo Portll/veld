@@ -33,14 +33,16 @@ Veld exposes an HTTP API and two MCP transports:
 
 ## Licence and distribution
 
-Veld is licensed under the **Business Source License 1.1 (BUSL-1.1)**. The production-use restrictions convert to Apache-2.0 on the change date specified in the licence file.
+Veld is published under the **Veld Evaluation Licence**: install, run, read and assess it on your own hardware, nothing more. Internal business use is licensed under the **PolyForm Internal Use License 1.0.0** by written agreement. Portll intends to release veld 2.0 under AGPL-3.0-or-later; that is a stated intention, not a grant. See LICENSING.md.
+
+Veld is a derivative work of [shodh-memory](https://github.com/varun29ankuS/shodh-memory) (Apache-2.0); upstream portions remain under Apache-2.0 per NOTICE.
 
 | Surface | Identifier |
 |---|---|
 | Rust crate | `veld` on crates.io |
 | Node / MCP | `@veld/memory-mcp` on npm |
 | Python | `veld` on PyPI |
-| Docker | `varunveld/veld` |
+| Docker | `ghcr.io/portll/veld` |
 | MCP Registry | `veld` |
 
 ## Project status

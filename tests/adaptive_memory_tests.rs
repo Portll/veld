@@ -519,6 +519,8 @@ fn test_semantic_fact_structure() {
         valid_until: None,
         superseded_by: None,
         supersedes: Vec::new(),
+        purged_at: None,
+        purge_reason: None,
     };
 
     assert_eq!(fact.id, "fact_001");
@@ -546,6 +548,8 @@ fn test_reinforce_fact_increases_confidence() {
         valid_until: None,
         superseded_by: None,
         supersedes: Vec::new(),
+        purged_at: None,
+        purge_reason: None,
     };
 
     let initial_confidence = fact.confidence;
@@ -581,6 +585,8 @@ fn test_reinforce_fact_adds_source() {
         valid_until: None,
         superseded_by: None,
         supersedes: Vec::new(),
+        purged_at: None,
+        purge_reason: None,
     };
 
     let memory = create_memory("Evidence", ExperienceType::Learning, vec!["test"], 0.5);
@@ -610,6 +616,8 @@ fn test_should_decay_fact_old_unreinforced() {
         valid_until: None,
         superseded_by: None,
         supersedes: Vec::new(),
+        purged_at: None,
+        purge_reason: None,
     };
 
     assert!(consolidator.should_decay_fact(&old_fact));
@@ -633,6 +641,8 @@ fn test_should_not_decay_high_confidence_fact() {
         valid_until: None,
         superseded_by: None,
         supersedes: Vec::new(),
+        purged_at: None,
+        purge_reason: None,
     };
 
     assert!(!consolidator.should_decay_fact(&strong_fact));
@@ -648,6 +658,7 @@ fn test_fact_type_default() {
 fn test_consolidation_result_structure() {
     let result = ConsolidationResult {
         memories_processed: 10,
+        memories_eligible: 7,
         facts_extracted: 3,
         facts_reinforced: 5,
         new_fact_ids: vec!["f1".to_string(), "f2".to_string(), "f3".to_string()],
@@ -655,6 +666,7 @@ fn test_consolidation_result_structure() {
     };
 
     assert_eq!(result.memories_processed, 10);
+    assert_eq!(result.memories_eligible, 7);
     assert_eq!(result.facts_extracted, 3);
     assert_eq!(result.facts_reinforced, 5);
     assert_eq!(result.new_fact_ids.len(), 3);
@@ -973,9 +985,6 @@ fn test_adaptive_memory_workflow() {
         .expect("Failed");
     assert!(stats.memories_processed > 0);
 
-    let graph_stats = system.graph_stats();
-    assert!(graph_stats.node_count > 0 || graph_stats.edge_count >= 0);
-
     let prefetch = AnticipatoryPrefetch::new();
     let ctx = PrefetchContext {
         recent_entities: vec!["rust".to_string()],
@@ -1000,10 +1009,11 @@ fn test_graph_maintenance() {
         .reinforce_recall(&[id1, id2], RetrievalOutcome::Helpful)
         .expect("Failed");
 
+    let before = system.graph_stats();
     system.graph_maintenance();
 
-    let stats = system.graph_stats();
-    assert!(stats.node_count >= 0);
+    let after = system.graph_stats();
+    assert!(after.node_count <= before.node_count);
 }
 
 #[test]

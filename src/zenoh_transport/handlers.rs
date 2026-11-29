@@ -5,7 +5,7 @@
 //! reusing the same core types, validation, and processing pipeline.
 //!
 //! # Design Principles
-//! - All blocking Earth operations use `spawn_blocking`
+//! - All blocking user-memory operations use `spawn_blocking`
 //! - Post-processing (graph, lineage, facts) is fire-and-forget (async, non-fatal)
 //! - Handlers never panic — all errors are logged and the subscriber continues
 //! - JSON is the primary wire format (matches existing serde derives)
@@ -18,20 +18,21 @@ use zenoh::bytes::ZBytes;
 use zenoh::query::Query;
 use zenoh::sample::Sample;
 
-use crate::earth::SharedEarth;
 use crate::errors::ValidationErrorExt;
-use crate::handlers::remember::{build_rich_context, parse_experience_type};
-use crate::handlers::state::MultiUserMemoryManager;
-use crate::handlers::types::{
-    MemoryEvent, RecallExperience, RecallFact, RecallMemory, RecallResponse, RecallTodo,
+use crate::handlers::crud::journal_bulk_forget;
+use crate::handlers::recall::recall_memory_view;
+use crate::handlers::remember::{
+    build_rich_context, parse_experience_type, remember_journaled, WriteOrigin,
 };
+use crate::handlers::replica::READ_ONLY_REPLICA;
+use crate::handlers::state::MultiUserMemoryManager;
+use crate::handlers::types::{MemoryEvent, RecallFact, RecallMemory, RecallResponse, RecallTodo};
 use crate::memory::feedback::{self, PendingFeedback, SurfacedMemoryInfo, ToolAction};
 use crate::memory::types::{ForgetCriteria, GeoFilter, MemoryId};
-use crate::memory::{
-    Experience, Query as MemoryQuery, RetrievalMode, SessionEvent, TodoStatus,
-};
+use crate::memory::{Experience, Query as MemoryQuery, RetrievalMode, SessionEvent, TodoStatus};
 use crate::metrics;
 use crate::streaming::{ExtractionConfig, StreamHandshake, StreamMessage, StreamMode};
+use crate::user_memory::SharedUserMemory;
 use crate::validation;
 
 // =============================================================================
@@ -96,6 +97,21 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
         diff |= (x ^ y) as u32;
     }
     diff == 0
+}
+
+/// Refuse a write on a follower as the HTTP routes do, with `READ_ONLY_REPLICA`. A
+/// sample has no reply channel, so the refusal is logged under that code.
+fn refused_on_replica(manager: &MultiUserMemoryManager, key: &str, operation: &str) -> bool {
+    if manager.replication.client_writes_allowed() {
+        return false;
+    }
+    warn!(
+        key = %key,
+        code = READ_ONLY_REPLICA,
+        operation,
+        "Zenoh write refused: this instance is a read-only replica; send writes to its leader"
+    );
+    true
 }
 
 // =============================================================================
@@ -175,6 +191,11 @@ pub struct ZenohRememberRequest {
     pub run_id: Option<String>,
     #[serde(default)]
     pub parent_id: Option<String>,
+    /// The publisher's own description of itself, recorded verbatim under
+    /// `session.declared` as on the HTTP path. See
+    /// [`crate::memory::facets::DeclaredWriter`]; nothing here is verified.
+    #[serde(default)]
+    pub writer: Option<crate::memory::facets::DeclaredWriter>,
 
     // === Robotics fields ===
     /// Robot/drone identifier for multi-agent fleet systems
@@ -299,10 +320,13 @@ fn default_recall_mode() -> String {
 /// 1. Deserialize JSON → ZenohRememberRequest (includes spatial, sensor, mission fields)
 /// 2. Validate user_id and content
 /// 3. Extract entities (NER + YAKE) in parallel
-/// 4. Build Experience with robotics fields, store via Earth
+/// 4. Build Experience with robotics fields, store via UserMemory
 /// 5. Fire-and-forget graph + lineage processing
 pub async fn handle_remember(sample: Sample, manager: Arc<MultiUserMemoryManager>) {
     let key = sample.key_expr().as_str().to_string();
+    if refused_on_replica(&manager, &key, "remember") {
+        return;
+    }
 
     let req: ZenohRememberRequest = match deserialize_json(sample.payload()) {
         Ok(r) => r,
@@ -323,7 +347,13 @@ pub async fn handle_remember(sample: Sample, manager: Arc<MultiUserMemoryManager
     }
 
     let op_start = std::time::Instant::now();
-    let experience_type = parse_experience_type(req.memory_type.as_ref());
+    let experience_type = match parse_experience_type(req.memory_type.as_ref()) {
+        Ok(t) => t,
+        Err(e) => {
+            warn!(user_id = %req.user_id, "Validation failed: {}", e);
+            return;
+        }
+    };
 
     // Parallel NER + YAKE extraction (same as HTTP handler)
     let ner = manager.get_neural_ner();
@@ -364,6 +394,8 @@ pub async fn handle_remember(sample: Sample, manager: Arc<MultiUserMemoryManager
 
     // Merge entities with dedup (same as HTTP handler)
     let mut merged_entities: Vec<String> = req.tags.clone();
+    // Derived from here on — see crate::entity_cap.
+    let authored_entity_count = merged_entities.len();
     let mut seen: HashSet<String> = merged_entities.iter().map(|t| t.to_lowercase()).collect();
     for record in &ner_entities {
         if seen.insert(record.text.to_lowercase()) {
@@ -375,8 +407,31 @@ pub async fn handle_remember(sample: Sample, manager: Arc<MultiUserMemoryManager
             merged_entities.push(keyword);
         }
     }
+    // Redact before the cap — same reasoning as handlers/remember.rs. This is a separate entry
+    // path to the same graph, and a control on one door is not a control.
+    crate::redaction::redact_entities(&mut merged_entities);
     if merged_entities.len() > validation::MAX_ENTITIES_PER_MEMORY {
-        merged_entities.truncate(validation::MAX_ENTITIES_PER_MEMORY);
+        // Selectivity-ordered, same as the HTTP paths. `manager` IS the AppState type, so the same
+        // helper serves — a fourth door to one graph gets the same rule as the other three.
+        let mentions = crate::handlers::remember::mention_counts_for_async(
+            &manager,
+            &req.user_id,
+            &merged_entities,
+        )
+        .await;
+        let (kept, report) = crate::entity_cap::cap_by_selectivity(
+            std::mem::take(&mut merged_entities),
+            authored_entity_count,
+            validation::MAX_ENTITIES_PER_MEMORY,
+            &mentions,
+        );
+        merged_entities = kept;
+        tracing::debug!(
+            considered = report.considered,
+            dropped = report.dropped,
+            rescued_by_ordering = report.rescued_by_ordering,
+            "Capped zenoh entities by selectivity"
+        );
     }
 
     let context = build_rich_context(
@@ -388,6 +443,8 @@ pub async fn handle_remember(sample: Sample, manager: Arc<MultiUserMemoryManager
         req.episode_id.clone(),
         req.sequence_number,
         req.preceding_memory_id.clone(),
+        req.writer.clone(),
+        None,
     );
 
     let experience = Experience {
@@ -419,32 +476,41 @@ pub async fn handle_remember(sample: Sample, manager: Arc<MultiUserMemoryManager
         ..Default::default()
     };
 
-    let earth = match manager.get_user_earth(&req.user_id) {
+    let user_mem = match manager.get_user_memory_async(&req.user_id).await {
         Ok(m) => m,
         Err(e) => {
-            error!(user_id = %req.user_id, "Failed to get user earth: {}", e);
+            error!(user_id = %req.user_id, "Failed to get user memory: {}", e);
             return;
         }
     };
 
     // Store memory (blocking)
     let exp_clone = experience.clone();
-    let earth_clone = earth.clone();
+    let user_mem_clone = user_mem.clone();
     let agent_id = req.agent_id.clone();
     let run_id = req.run_id.clone();
+    let external_id = req.external_id.clone();
     let created_at = req.created_at;
 
-    let memory_id = match tokio::task::spawn_blocking(move || {
-        let guard = earth_clone.read();
-        if agent_id.is_some() || run_id.is_some() {
-            guard.remember_with_agent(exp_clone, created_at, agent_id, run_id)
-        } else {
-            guard.remember(exp_clone, created_at)
-        }
+    let journal = Arc::clone(&manager);
+    let journal_user_id = req.user_id.clone();
+    let outcome = match tokio::task::spawn_blocking(move || {
+        remember_journaled(
+            &journal,
+            &user_mem_clone,
+            &journal_user_id,
+            exp_clone,
+            created_at,
+            WriteOrigin {
+                agent_id,
+                run_id,
+                external_id,
+            },
+        )
     })
     .await
     {
-        Ok(Ok(id)) => id,
+        Ok(Ok(outcome)) => outcome,
         Ok(Err(e)) => {
             error!(user_id = %req.user_id, "Failed to store memory: {}", e);
             return;
@@ -454,6 +520,11 @@ pub async fn handle_remember(sample: Sample, manager: Arc<MultiUserMemoryManager
             return;
         }
     };
+    // The same observation re-sent with a geo fix or a reward the first copy lacked merges
+    // into it; the graph pass then needs the merged experience and a rebuilt episode.
+    let memory_id = outcome.id.clone();
+    let rebuild_graph = outcome.needs_graph_rebuild();
+    let experience = outcome.merged_experience.unwrap_or(experience);
 
     // Tool-aware feedback attribution for robotics:
     // If this remember() carries an action+reward, attribute it to the most recent recall.
@@ -571,14 +642,29 @@ pub async fn handle_remember(sample: Sample, manager: Arc<MultiUserMemoryManager
     let user_id = req.user_id.clone();
     let parent_id = req.parent_id.clone();
     tokio::spawn(async move {
-        if let Err(e) = state.process_experience_into_graph(&user_id, &experience, &memory_id) {
+        // The graph pass can open the tenant's graph and writes it, so it leaves the worker.
+        let graph_pass = {
+            let user_id = user_id.clone();
+            let experience = experience.clone();
+            let memory_id = memory_id.clone();
+            tokio::task::spawn_blocking(move || {
+                if rebuild_graph {
+                    state.rebuild_experience_graph(&user_id, &experience, &memory_id)
+                } else {
+                    state.process_experience_into_graph(&user_id, &experience, &memory_id)
+                }
+            })
+            .await
+            .unwrap_or_else(|e| Err(anyhow::anyhow!("graph task panicked: {e}")))
+        };
+        if let Err(e) = graph_pass {
             debug!("Graph processing failed (non-fatal): {}", e);
         }
 
         if let Some(ref parent_id_str) = parent_id {
             if let Ok(parent_uuid) = uuid::Uuid::parse_str(parent_id_str) {
                 let parent = MemoryId(parent_uuid);
-                let mem = memory.clone();
+                let mem = user_mem.clone();
                 let mid = memory_id.clone();
                 let _ = tokio::task::spawn_blocking(move || {
                     let guard = mem.read();
@@ -590,7 +676,7 @@ pub async fn handle_remember(sample: Sample, manager: Arc<MultiUserMemoryManager
 
         // Temporal fact extraction
         {
-            let mem = memory.clone();
+            let mem = user_mem.clone();
             let mid = memory_id.clone();
             let uid = user_id.clone();
             let content = experience.content.clone();
@@ -624,8 +710,8 @@ pub async fn handle_remember(sample: Sample, manager: Arc<MultiUserMemoryManager
 /// 3. Augment with todos, facts, reminders, lineage
 /// 4. Reply with RecallResponse JSON
 /// 5. Publish results to `{prefix}/{user_id}/recall/results` for robot subscribers
+#[tracing::instrument(name = "zenoh.recall", skip_all)]
 pub async fn handle_recall(query: Query, manager: Arc<MultiUserMemoryManager>) {
-    let _span = tracing::info_span!("zenoh.recall").entered();
     let op_start = std::time::Instant::now();
     let key = query.key_expr().as_str().to_string();
 
@@ -651,10 +737,10 @@ pub async fn handle_recall(query: Query, manager: Arc<MultiUserMemoryManager>) {
         return;
     }
 
-    let earth = match manager.get_user_earth(&req.user_id) {
+    let user_mem = match manager.get_user_memory_async(&req.user_id).await {
         Ok(m) => m,
         Err(e) => {
-            reply_error(&query, &format!("Failed to get user earth: {e}")).await;
+            reply_error(&query, &format!("Failed to get user memory: {e}")).await;
             return;
         }
     };
@@ -679,7 +765,7 @@ pub async fn handle_recall(query: Query, manager: Arc<MultiUserMemoryManager>) {
     };
 
     // Execute recall in blocking task
-    let earth_for_recall = earth.clone();
+    let user_mem_for_recall = user_mem.clone();
     let user_id_for_recall = user_id.clone();
     let query_for_recall = query_text.clone();
     let robot_id = req.robot_id.clone();
@@ -690,7 +776,7 @@ pub async fn handle_recall(query: Query, manager: Arc<MultiUserMemoryManager>) {
     let terrain_type = req.terrain_type.clone();
 
     let memories = match tokio::task::spawn_blocking(move || {
-        let guard = earth_for_recall.read();
+        let guard = user_mem_for_recall.read();
         let mq = MemoryQuery {
             user_id: Some(user_id_for_recall),
             query_text: Some(query_for_recall),
@@ -707,11 +793,16 @@ pub async fn handle_recall(query: Query, manager: Arc<MultiUserMemoryManager>) {
             terrain_type,
             ..Default::default()
         };
-        guard.recall(&mq).unwrap_or_default()
+        guard.recall(&mq)
     })
     .await
     {
-        Ok(memories) => memories,
+        Ok(Ok(memories)) => memories,
+        Ok(Err(e)) => {
+            error!(user_id = %user_id, "Recall failed: {e:#}");
+            reply_error(&query, "Recall failed").await;
+            return;
+        }
         Err(e) => {
             error!("Recall task panicked: {:?}", e);
             reply_error(&query, "Internal error during recall").await;
@@ -719,44 +810,34 @@ pub async fn handle_recall(query: Query, manager: Arc<MultiUserMemoryManager>) {
         }
     };
 
-    // Record metrics
+    // Record metrics, labelled by the requested mode as `/api/recall` labels them. Both
+    // retrieve vectors carry a `retrieval_mode` label, and the counter a `result` label too.
     let duration = op_start.elapsed().as_secs_f64();
-    crate::metrics::MEMORY_RETRIEVE_DURATION.observe(duration);
+    crate::metrics::MEMORY_RETRIEVE_DURATION
+        .with_label_values(&[req.mode.as_str()])
+        .observe(duration);
     crate::metrics::MEMORY_RETRIEVE_TOTAL
-        .with_label_values(&["success"])
+        .with_label_values(&[req.mode.as_str(), "success"])
         .inc();
-    crate::metrics::MEMORY_RETRIEVE_RESULTS.observe(memories.len() as f64);
+    crate::metrics::MEMORY_RETRIEVE_RESULTS
+        .with_label_values(&[req.mode.as_str()])
+        .observe(memories.len() as f64);
 
     // Convert to response format
     let total = memories.len();
+    let top_score = memories.first().and_then(|m| m.score);
     let recall_memories: Vec<RecallMemory> = memories
         .iter()
         .enumerate()
-        .map(|(rank, m)| {
-            let rank_score = 1.0 - (rank as f32 / total.max(1) as f32);
-            let salience = m.salience_score_with_access();
-            let score = rank_score * 0.7 + salience * 0.3;
-            RecallMemory {
-                id: m.id.0.to_string(),
-                experience: RecallExperience {
-                    content: m.experience.content.clone(),
-                    memory_type: Some(format!("{:?}", m.experience.experience_type)),
-                    tags: m.experience.entities.clone(),
-                },
-                importance: m.importance(),
-                created_at: m.created_at.to_rfc3339(),
-                score,
-                tier: format!("{:?}", m.tier),
-            }
-        })
+        .map(|(rank, m)| recall_memory_view(m, rank, total, top_score))
         .collect();
 
     // Search related todos
     let todos: Vec<RecallTodo> = {
         let query_for_embed = query_text.clone();
-        let earth_for_embed = earth.clone();
+        let user_mem_for_embed = user_mem.clone();
         let embedding: Option<Vec<f32>> = tokio::task::spawn_blocking(move || {
-            let guard = earth_for_embed.read();
+            let guard = user_mem_for_embed.read();
             guard.compute_embedding(&query_for_embed).ok()
         })
         .await
@@ -819,7 +900,7 @@ pub async fn handle_recall(query: Query, manager: Arc<MultiUserMemoryManager>) {
         }
 
         let entity_list: Vec<String> = all_entities.into_iter().take(10).collect();
-        let memory_for_facts = memory.clone();
+        let memory_for_facts = user_mem.clone();
         let user_for_facts = user_id.clone();
         tokio::task::spawn_blocking(move || {
             let guard = memory_for_facts.read();
@@ -874,6 +955,9 @@ pub async fn handle_recall(query: Query, manager: Arc<MultiUserMemoryManager>) {
         reminder_count: None,
         lineage: Vec::new(),
         lineage_count: None,
+        tokens_estimated: None,
+        metacognition: None,
+        derived_answer: None,
     };
 
     match serde_json::to_vec(&response) {
@@ -889,9 +973,10 @@ pub async fn handle_recall(query: Query, manager: Arc<MultiUserMemoryManager>) {
     }
 
     // Store PendingFeedback so subsequent remember() calls with action+reward
-    // can attribute outcomes to the memories we just surfaced.
-    if !recall_memories.is_empty() {
-        let memory_for_embed = memory.clone();
+    // can attribute outcomes to the memories we just surfaced. A usage write, as on
+    // the HTTP path: not under read-only recall or on a follower.
+    if !memories.is_empty() && !manager.recall_readonly() {
+        let memory_for_embed = user_mem.clone();
         let query_for_embed = query_text.clone();
         let user_id_for_fb = user_id.clone();
         let feedback_store = manager.feedback_store().clone();
@@ -956,6 +1041,9 @@ pub async fn handle_forget(sample: Sample, manager: Arc<MultiUserMemoryManager>)
     }
 
     let key = sample.key_expr().as_str().to_string();
+    if refused_on_replica(&manager, &key, "forget") {
+        return;
+    }
 
     let req: ForgetRequest = match deserialize_json(sample.payload()) {
         Ok(r) => r,
@@ -985,18 +1073,23 @@ pub async fn handle_forget(sample: Sample, manager: Arc<MultiUserMemoryManager>)
         }
     };
 
-    let earth = match manager.get_user_earth(&user_id) {
+    let user_mem = match manager.get_user_memory_async(&user_id).await {
         Ok(m) => m,
         Err(e) => {
-            error!(user_id = %user_id, "Failed to get user earth: {}", e);
+            error!(user_id = %user_id, "Failed to get user memory: {}", e);
             return;
         }
     };
 
     let mid = MemoryId(memory_uuid);
+    let journal = Arc::clone(&manager);
+    let journal_user_id = user_id.clone();
     match tokio::task::spawn_blocking(move || {
-        let guard = earth.read();
-        guard.forget(ForgetCriteria::ById(mid))
+        let count = user_mem
+            .read()
+            .forget_journaled(ForgetCriteria::ById(mid.clone()))?;
+        journal_bulk_forget(&journal, &journal_user_id, [mid]);
+        anyhow::Ok(count)
     })
     .await
     {
@@ -1062,12 +1155,12 @@ pub async fn create_stream_session(
 pub async fn handle_stream_message(
     message: StreamMessage,
     session_id: &str,
-    memory: SharedEarth,
-    manager: &MultiUserMemoryManager,
+    memory: SharedUserMemory,
+    manager: &Arc<MultiUserMemoryManager>,
 ) {
     let result = manager
         .streaming_extractor()
-        .process_message(session_id, message, memory)
+        .process_message(session_id, message, memory, Arc::clone(manager))
         .await;
 
     match result {
@@ -1085,8 +1178,8 @@ pub async fn handle_stream_message(
                 );
             }
         }
-        crate::streaming::ExtractionResult::Error { message, .. } => {
-            warn!(session_id = %session_id, "Stream extraction error: {}", message);
+        crate::streaming::ExtractionResult::Error { code, message, .. } => {
+            warn!(session_id = %session_id, code = %code, "Stream extraction error: {}", message);
         }
         _ => {} // ContextInjection, Closed — logged internally
     }
@@ -1141,6 +1234,9 @@ pub async fn handle_mission_start(sample: Sample, manager: Arc<MultiUserMemoryMa
     }
 
     let key = sample.key_expr().as_str().to_string();
+    if refused_on_replica(&manager, &key, "mission start") {
+        return;
+    }
 
     let req: MissionStartRequest = match deserialize_json(sample.payload()) {
         Ok(r) => r,
@@ -1181,18 +1277,19 @@ pub async fn handle_mission_start(sample: Sample, manager: Arc<MultiUserMemoryMa
         None => format!("Mission started: {}", req.mission_id),
     };
 
-    let earth = match manager.get_user_earth(&user_id) {
+    let user_mem = match manager.get_user_memory_async(&user_id).await {
         Ok(m) => m,
         Err(e) => {
-            error!(user_id = %user_id, "Failed to get user earth: {}", e);
+            error!(user_id = %user_id, "Failed to get user memory: {}", e);
             return;
         }
     };
 
     let mission_id = req.mission_id.clone();
     let robot_id = req.robot_id.clone();
+    let journal = Arc::clone(&manager);
+    let journal_user_id = user_id.clone();
     let _ = tokio::task::spawn_blocking(move || {
-        let guard = earth.read();
         let experience = Experience {
             content,
             mission_id: Some(mission_id),
@@ -1201,7 +1298,14 @@ pub async fn handle_mission_start(sample: Sample, manager: Arc<MultiUserMemoryMa
             entities: vec!["mission".to_string(), "mission_start".to_string()],
             ..Default::default()
         };
-        guard.remember(experience, None)
+        remember_journaled(
+            &journal,
+            &user_mem,
+            &journal_user_id,
+            experience,
+            None,
+            WriteOrigin::default(),
+        )
     })
     .await;
 
@@ -1247,6 +1351,9 @@ pub async fn handle_mission_end(sample: Sample, manager: Arc<MultiUserMemoryMana
     }
 
     let key = sample.key_expr().as_str().to_string();
+    if refused_on_replica(&manager, &key, "mission end") {
+        return;
+    }
 
     let req: MissionEndRequest = match deserialize_json(sample.payload()) {
         Ok(r) => r,
@@ -1279,10 +1386,10 @@ pub async fn handle_mission_end(sample: Sample, manager: Arc<MultiUserMemoryMana
         ),
     };
 
-    let earth = match manager.get_user_earth(&user_id) {
+    let user_mem = match manager.get_user_memory_async(&user_id).await {
         Ok(m) => m,
         Err(e) => {
-            error!(user_id = %user_id, "Failed to get user earth: {}", e);
+            error!(user_id = %user_id, "Failed to get user memory: {}", e);
             return;
         }
     };
@@ -1291,8 +1398,9 @@ pub async fn handle_mission_end(sample: Sample, manager: Arc<MultiUserMemoryMana
     let robot_id = req.robot_id.clone();
     let outcome_type = req.outcome.clone();
     let reward = req.reward;
+    let journal = Arc::clone(&manager);
+    let journal_user_id = user_id.clone();
     let _ = tokio::task::spawn_blocking(move || {
-        let guard = earth.read();
         let experience = Experience {
             content,
             mission_id: Some(mission_id),
@@ -1303,7 +1411,14 @@ pub async fn handle_mission_end(sample: Sample, manager: Arc<MultiUserMemoryMana
             entities: vec!["mission".to_string(), "mission_end".to_string()],
             ..Default::default()
         };
-        guard.remember(experience, None)
+        remember_journaled(
+            &journal,
+            &user_mem,
+            &journal_user_id,
+            experience,
+            None,
+            WriteOrigin::default(),
+        )
     })
     .await;
 

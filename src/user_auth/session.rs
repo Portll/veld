@@ -49,7 +49,17 @@ pub struct SessionRecord {
     pub expires_at: DateTime<Utc>,
 }
 
+/// A session's name in listings: the first 16 hex characters of its token hash.
+/// Enough to tell sessions apart, useless for presenting one.
+pub fn public_id(token_hash: &[u8; 32]) -> String {
+    hex::encode(&token_hash[..8])
+}
+
 impl SessionRecord {
+    pub fn public_id(&self) -> String {
+        public_id(&self.token_hash)
+    }
+
     /// Has this session passed its expiry timestamp?
     pub fn is_expired(&self, now: DateTime<Utc>) -> bool {
         now >= self.expires_at
@@ -103,7 +113,11 @@ mod tests {
         let user = Uuid::new_v4();
         let now = Utc::now();
         let (SessionToken(token), record) = issue(user, now);
-        assert_eq!(token.len(), 43, "base64 url-safe no-pad of 32 bytes = 43 chars");
+        assert_eq!(
+            token.len(),
+            43,
+            "base64 url-safe no-pad of 32 bytes = 43 chars"
+        );
         let derived = hash_token(&token).expect("hash plaintext");
         assert_eq!(derived, record.token_hash);
     }

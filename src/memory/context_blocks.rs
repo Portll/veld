@@ -9,7 +9,8 @@
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
-use rocksdb::{ColumnFamily, ColumnFamilyDescriptor, Options, DB};
+#[cfg(feature = "rocksdb")]
+use rocksdb::{ColumnFamilyDescriptor, Options};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
@@ -69,12 +70,20 @@ pub enum OccOutcome {
 
 /// Storage for agent context blocks, backed by a shared RocksDB instance.
 pub struct ContextBlockStore {
-    db: Arc<DB>,
+    /// A handle bound to CF_CONTEXT_BLOCKS, not a database.
+    ///
+    /// This store addresses ONE column family, so `KeyValueStore` is the right
+    /// surface — `ColumnStore` exists for the three that address several and would
+    /// be a wider grant than this needs. The distinction is worth keeping: a store
+    /// holding a multi-family handle can reach keyspaces it has no business in, and
+    /// nothing at a call site would show it.
+    store: Arc<dyn crate::storage::KeyValueStore>,
 }
 
 impl ContextBlockStore {
     /// Column family descriptors required by the ContextBlockStore.
     /// The caller must include these when opening the shared DB.
+    #[cfg(feature = "rocksdb")]
     pub fn cf_descriptors() -> Vec<ColumnFamilyDescriptor> {
         let mut cf_opts = Options::default();
         cf_opts.create_if_missing(true);
@@ -82,15 +91,9 @@ impl ContextBlockStore {
         vec![ColumnFamilyDescriptor::new(CF_CONTEXT_BLOCKS, cf_opts)]
     }
 
-    /// Create a new context block store backed by the given shared DB.
-    pub fn new(db: Arc<DB>) -> Self {
-        Self { db }
-    }
-
-    fn cf(&self) -> &ColumnFamily {
-        self.db
-            .cf_handle(CF_CONTEXT_BLOCKS)
-            .expect("context_blocks CF must exist in shared DB")
+    /// Bind a handle directly — the constructor a backend-agnostic caller uses.
+    pub fn with_store(store: Arc<dyn crate::storage::KeyValueStore>) -> Self {
+        Self { store }
     }
 
     /// Build the RocksDB key for a given user + block key.
@@ -101,7 +104,7 @@ impl ContextBlockStore {
     /// Retrieve a single context block by key.
     pub fn get(&self, user_id: &str, block_key: &str) -> Result<Option<ContextBlock>> {
         let key = Self::db_key(user_id, block_key);
-        match self.db.get_cf(self.cf(), key.as_bytes())? {
+        match self.store.get_bytes(key.as_bytes())? {
             Some(data) => {
                 let (block, _): (ContextBlock, _) =
                     bincode::serde::decode_from_slice(&data, bincode::config::standard())
@@ -153,8 +156,8 @@ impl ContextBlockStore {
 
         let value = bincode::serde::encode_to_vec(&block, bincode::config::standard())
             .context("Failed to serialize context block")?;
-        self.db
-            .put_cf(self.cf(), key.as_bytes(), &value)
+        self.store
+            .put_bytes(key.as_bytes(), &value)
             .context("Failed to write context block to RocksDB")?;
 
         tracing::debug!(
@@ -216,8 +219,8 @@ impl ContextBlockStore {
 
         let value = bincode::serde::encode_to_vec(&block, bincode::config::standard())
             .context("Failed to serialize context block (OCC)")?;
-        self.db
-            .put_cf(self.cf(), key.as_bytes(), &value)
+        self.store
+            .put_bytes(key.as_bytes(), &value)
             .context("Failed to write context block to RocksDB (OCC)")?;
 
         tracing::debug!(
@@ -245,8 +248,8 @@ impl ContextBlockStore {
         let key = Self::db_key(user_id, block_key);
         let value = bincode::serde::encode_to_vec(&prev, bincode::config::standard())
             .context("Failed to serialize context block lock toggle")?;
-        self.db
-            .put_cf(self.cf(), key.as_bytes(), &value)
+        self.store
+            .put_bytes(key.as_bytes(), &value)
             .context("Failed to write context block lock toggle")?;
         tracing::info!(
             user_id = user_id,
@@ -262,17 +265,10 @@ impl ContextBlockStore {
         let prefix = format!("{user_id}:");
         let mut blocks = Vec::new();
 
-        let iter = self
-            .db
-            .prefix_iterator_cf(self.cf(), prefix.as_bytes());
-
-        for item in iter {
-            let (key, value) = item.context("Failed to iterate context blocks")?;
-            let key_str = String::from_utf8_lossy(&key);
-
-            if !key_str.starts_with(&prefix) {
-                break;
-            }
+        // scan_prefix enforces the bound; the hand-written `starts_with` break that
+        // was here is the fourth copy of that guard removed from this codebase.
+        for (key, value) in self.store.scan_prefix(prefix.as_bytes(), None)? {
+            let _ = &key;
 
             if let Ok((block, _)) = bincode::serde::decode_from_slice::<ContextBlock, _>(
                 &value,
@@ -290,11 +286,11 @@ impl ContextBlockStore {
     /// Delete a context block. Returns `true` if the block existed.
     pub fn delete(&self, user_id: &str, block_key: &str) -> Result<bool> {
         let key = Self::db_key(user_id, block_key);
-        let existed = self.db.get_cf(self.cf(), key.as_bytes())?.is_some();
+        let existed = self.store.get_bytes(key.as_bytes())?.is_some();
 
         if existed {
-            self.db
-                .delete_cf(self.cf(), key.as_bytes())
+            self.store
+                .delete_bytes(key.as_bytes())
                 .context("Failed to delete context block from RocksDB")?;
             tracing::debug!(
                 user_id = user_id,
@@ -307,9 +303,11 @@ impl ContextBlockStore {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "rocksdb"))]
 mod tests {
     use super::*;
+    use crate::storage::legacy_rocksdb::RocksDbColumnFamilyStore;
+    use rocksdb::DB;
     use tempfile::TempDir;
 
     fn open_test_db() -> (Arc<DB>, TempDir) {
@@ -323,12 +321,21 @@ mod tests {
         (Arc::new(db), tmp)
     }
 
+    fn bind(db: Arc<DB>) -> ContextBlockStore {
+        ContextBlockStore::with_store(Arc::new(RocksDbColumnFamilyStore::new(
+            db,
+            CF_CONTEXT_BLOCKS,
+        )))
+    }
+
     #[test]
     fn test_set_and_get() {
         let (db, _tmp) = open_test_db();
-        let store = ContextBlockStore::new(db);
+        let store = bind(db);
 
-        let block = store.set("user1", "persona", "You are a helpful assistant.", None).unwrap();
+        let block = store
+            .set("user1", "persona", "You are a helpful assistant.", None)
+            .unwrap();
         assert_eq!(block.key, "persona");
         assert_eq!(block.version, 1);
         assert_eq!(block.max_tokens, DEFAULT_MAX_TOKENS);
@@ -341,7 +348,7 @@ mod tests {
     #[test]
     fn test_version_increment() {
         let (db, _tmp) = open_test_db();
-        let store = ContextBlockStore::new(db);
+        let store = bind(db);
 
         store.set("user1", "state", "v1 content", None).unwrap();
         let block = store.set("user1", "state", "v2 content", None).unwrap();
@@ -355,7 +362,7 @@ mod tests {
     #[test]
     fn test_max_tokens_preserved() {
         let (db, _tmp) = open_test_db();
-        let store = ContextBlockStore::new(db);
+        let store = bind(db);
 
         store.set("user1", "x", "content", Some(500)).unwrap();
         // Update without specifying max_tokens — should preserve 500
@@ -370,7 +377,7 @@ mod tests {
     #[test]
     fn test_list() {
         let (db, _tmp) = open_test_db();
-        let store = ContextBlockStore::new(db);
+        let store = bind(db);
 
         store.set("user1", "alpha", "a", None).unwrap();
         store.set("user1", "beta", "b", None).unwrap();
@@ -388,7 +395,7 @@ mod tests {
     #[test]
     fn test_delete() {
         let (db, _tmp) = open_test_db();
-        let store = ContextBlockStore::new(db);
+        let store = bind(db);
 
         store.set("user1", "temp", "data", None).unwrap();
         assert!(store.delete("user1", "temp").unwrap());
@@ -399,7 +406,7 @@ mod tests {
     #[test]
     fn test_get_nonexistent() {
         let (db, _tmp) = open_test_db();
-        let store = ContextBlockStore::new(db);
+        let store = bind(db);
 
         assert!(store.get("user1", "missing").unwrap().is_none());
     }
@@ -411,7 +418,7 @@ mod tests {
     #[test]
     fn new_block_starts_unlocked() {
         let (db, _tmp) = open_test_db();
-        let store = ContextBlockStore::new(db);
+        let store = bind(db);
         let block = store.set("u", "persona", "x", None).unwrap();
         assert!(!block.locked);
     }
@@ -419,7 +426,7 @@ mod tests {
     #[test]
     fn set_locked_persists_across_get() {
         let (db, _tmp) = open_test_db();
-        let store = ContextBlockStore::new(db);
+        let store = bind(db);
         store.set("u", "persona", "x", None).unwrap();
         store.set_locked("u", "persona", true).unwrap();
         let got = store.get("u", "persona").unwrap().unwrap();
@@ -429,7 +436,7 @@ mod tests {
     #[test]
     fn set_preserves_lock_across_content_update() {
         let (db, _tmp) = open_test_db();
-        let store = ContextBlockStore::new(db);
+        let store = bind(db);
         store.set("u", "persona", "v1", None).unwrap();
         store.set_locked("u", "persona", true).unwrap();
         let updated = store.set("u", "persona", "v2", None).unwrap();
@@ -442,7 +449,7 @@ mod tests {
     #[test]
     fn set_locked_idempotent() {
         let (db, _tmp) = open_test_db();
-        let store = ContextBlockStore::new(db);
+        let store = bind(db);
         store.set("u", "persona", "x", None).unwrap();
         store.set_locked("u", "persona", true).unwrap();
         store.set_locked("u", "persona", true).unwrap();
@@ -455,7 +462,7 @@ mod tests {
     #[test]
     fn set_locked_on_missing_block_errors() {
         let (db, _tmp) = open_test_db();
-        let store = ContextBlockStore::new(db);
+        let store = bind(db);
         assert!(store.set_locked("u", "ghost", true).is_err());
     }
 
@@ -466,7 +473,7 @@ mod tests {
     #[test]
     fn occ_applied_on_matching_version() {
         let (db, _tmp) = open_test_db();
-        let store = ContextBlockStore::new(db);
+        let store = bind(db);
         let v1 = store.set("u", "persona", "v1", None).unwrap();
         let out = store
             .set_with_version_check("u", "persona", "v2", v1.version)
@@ -483,7 +490,7 @@ mod tests {
     #[test]
     fn occ_version_conflict_does_not_write() {
         let (db, _tmp) = open_test_db();
-        let store = ContextBlockStore::new(db);
+        let store = bind(db);
         let v1 = store.set("u", "persona", "v1", None).unwrap();
         // Foreground writer bumps version to 2.
         store.set("u", "persona", "v1.5", None).unwrap();
@@ -505,7 +512,7 @@ mod tests {
     #[test]
     fn occ_locked_block_aborts() {
         let (db, _tmp) = open_test_db();
-        let store = ContextBlockStore::new(db);
+        let store = bind(db);
         let v1 = store.set("u", "persona", "v1", None).unwrap();
         store.set_locked("u", "persona", true).unwrap();
         let out = store
@@ -523,7 +530,7 @@ mod tests {
     #[test]
     fn occ_missing_block_returns_missing() {
         let (db, _tmp) = open_test_db();
-        let store = ContextBlockStore::new(db);
+        let store = bind(db);
         let out = store
             .set_with_version_check("u", "ghost", "anything", 1)
             .unwrap();

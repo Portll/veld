@@ -8,26 +8,27 @@
 //! - Project grouping
 //! - Recurring tasks with automatic next instance creation
 //! - Due date tracking with overdue detection
-//! - Vector embeddings for semantic search (MiniLM-L6-v2)
-//! - Vamana HNSW index for fast similarity search
+//! - Semantic search: an exact cosine scan over the embedding stored on each todo, with a
+//!   lexical path that always finds exact word matches
+//! - Structured dependencies (`depends_on`) with cycle rejection
+//! - Memory links (`related_memory_ids`)
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use chrono::Utc;
-use parking_lot::RwLock;
-use rocksdb::{ColumnFamily, ColumnFamilyDescriptor, Options, WriteBatch, DB};
-use std::collections::HashMap;
+#[cfg(feature = "rocksdb")]
+use rocksdb::{ColumnFamilyDescriptor, Options};
 use std::path::Path;
 use std::sync::Arc;
 use uuid::Uuid;
 
 use super::types::{
-    Project, ProjectId, ProjectStatus, Todo, TodoComment, TodoCommentId, TodoCommentType, TodoId,
-    TodoStatus,
+    MemoryId, Project, ProjectId, ProjectStatus, Todo, TodoComment, TodoCommentId, TodoCommentType,
+    TodoId, TodoStatus,
 };
-use crate::vector_db::{VamanaConfig, VamanaIndex};
 
-/// Embedding dimension (MiniLM-L6-v2)
-const EMBEDDING_DIM: usize = 384;
+/// Minimum cosine similarity for a semantic todo match. An exact scan with no floor returns
+/// `limit` todos for any query. Lexical matches are exempt.
+pub const MIN_SEMANTIC_SIMILARITY: f32 = 0.3;
 
 const CF_TODOS: &str = "todos";
 const CF_PROJECTS: &str = "projects";
@@ -38,12 +39,13 @@ const CF_TODO_INDEX: &str = "todo_index";
 /// Prior versions wrote bare timestamps (e.g. `due:1739404800:user:uuid`), which break
 /// lexicographic ordering (`"9" > "10"`). Zero-padding to 20 digits ensures
 /// lex order = chronological order, enabling ordered range scans.
-fn migrate_due_key_padding(db: &DB, index_cf: &ColumnFamily) -> Result<usize> {
-    let mut batch = WriteBatch::default();
+fn migrate_due_key_padding(store: &dyn crate::storage::ColumnStore) -> Result<usize> {
+    // A logical key rewrite, not a rocksdb-to-rocksdb import — so it runs on the
+    // trait and applies to whichever backend holds the rows.
+    let mut batch = crate::storage::WriteBatch::new();
     let mut count = 0;
 
-    for item in db.prefix_iterator_cf(index_cf, b"due:") {
-        let (key, value) = item.context("Failed to read due index during migration")?;
+    for (key, value) in store.scan_cf(CF_TODO_INDEX, Some(b"due:"), None)? {
         let key_str = std::str::from_utf8(&key).context("Non-UTF8 key in todo due index")?;
 
         // Key format: due:{timestamp}:{user_id}:{todo_id}
@@ -59,14 +61,15 @@ fn migrate_due_key_padding(db: &DB, index_cf: &ColumnFamily) -> Result<usize> {
 
         if let Ok(ts) = parts[1].parse::<i64>() {
             let new_key = format!("due:{:020}:{}:{}", ts, parts[2], parts[3]);
-            batch.delete_cf(index_cf, &*key);
-            batch.put_cf(index_cf, new_key.as_bytes(), &*value);
+            batch.delete_cf(CF_TODO_INDEX, key);
+            batch.put_cf(CF_TODO_INDEX, new_key.as_bytes(), value);
             count += 1;
         }
     }
 
     if count > 0 {
-        db.write(batch)
+        store
+            .write_batch(&batch)
             .context("Failed to write migrated todo due keys")?;
         tracing::info!(count, "Migrated todo due keys to zero-padded format");
     }
@@ -76,19 +79,21 @@ fn migrate_due_key_padding(db: &DB, index_cf: &ColumnFamily) -> Result<usize> {
 
 /// Storage and query engine for todos and projects
 pub struct TodoStore {
-    /// Shared RocksDB instance with column families for todos, projects, and indices
-    db: Arc<DB>,
-    /// Vector index for semantic search (per-user indices)
-    vector_indices: RwLock<HashMap<String, VamanaIndex>>,
-    /// Storage path for persisting vector indices
+    /// Three families — CF_TODOS, CF_PROJECTS, CF_TODO_INDEX — so this takes the
+    /// multi-family handle rather than a KeyValueStore bound to one.
+    store: Arc<dyn crate::storage::ColumnStore>,
+    /// Where earlier versions kept per-user vector index files; user purge removes them.
     storage_path: std::path::PathBuf,
     /// Mutex for atomic sequence number allocation (prevents TOCTOU race)
     seq_mutex: parking_lot::Mutex<()>,
+    /// Serialises memory-link writes, which run from background tasks alongside user updates.
+    link_mutex: parking_lot::Mutex<()>,
 }
 
 impl TodoStore {
     /// Column family descriptors required by the TodoStore.
     /// The caller must include these (plus `"default"`) when opening the shared DB.
+    #[cfg(feature = "rocksdb")]
     pub fn cf_descriptors() -> Vec<ColumnFamilyDescriptor> {
         let mut cf_opts = Options::default();
         cf_opts.create_if_missing(true);
@@ -100,234 +105,125 @@ impl TodoStore {
         ]
     }
 
-    fn todos_cf(&self) -> &ColumnFamily {
-        self.db.cf_handle(CF_TODOS).expect("todos CF must exist")
-    }
-    fn projects_cf(&self) -> &ColumnFamily {
-        self.db
-            .cf_handle(CF_PROJECTS)
-            .expect("projects CF must exist")
-    }
-    fn todo_index_cf(&self) -> &ColumnFamily {
-        self.db
-            .cf_handle(CF_TODO_INDEX)
-            .expect("todo_index CF must exist")
-    }
+    #[cfg_attr(not(feature = "rocksdb"), allow(dead_code))]
+    /// Pre-column-family standalone DBs under the data root, imported into these
+    /// families by the rocksdb boot path before the store is bound.
+    pub(crate) const LEGACY_SEPARATE_DBS: &'static [(&'static str, &'static str)] = &[
+        ("todos/items", CF_TODOS),
+        ("todos/projects", CF_PROJECTS),
+        ("todos/index", CF_TODO_INDEX),
+    ];
 
-    /// Create a new todo store backed by the given shared DB
-    pub fn new(db: Arc<DB>, storage_path: &Path) -> Result<Self> {
+    /// Bind a handle directly. Runs the logical due-key migration; `storage_path`
+    /// is needed for the vector indices.
+    pub fn with_store(
+        store: Arc<dyn crate::storage::ColumnStore>,
+        storage_path: &Path,
+    ) -> Result<Self> {
         let todos_path = storage_path.join("todos");
         std::fs::create_dir_all(&todos_path)?;
 
-        // Migrate from old separate-DB layout if needed
-        Self::migrate_from_separate_dbs(&todos_path, &db)?;
-
-        // Migrate any unpadded due keys from prior versions
-        let index_cf = db
-            .cf_handle(CF_TODO_INDEX)
-            .expect("todo_index CF must exist");
-        migrate_due_key_padding(&db, index_cf)?;
+        for cf in [CF_TODOS, CF_PROJECTS, CF_TODO_INDEX] {
+            store.ensure_cf(cf)?;
+        }
+        migrate_due_key_padding(store.as_ref())?;
 
         tracing::info!("Todo store initialized");
-
         Ok(Self {
-            db,
-            vector_indices: RwLock::new(HashMap::new()),
+            store,
             storage_path: todos_path,
             seq_mutex: parking_lot::Mutex::new(()),
+            link_mutex: parking_lot::Mutex::new(()),
         })
     }
 
-    /// Migrate data from the old separate-DB layout (items/, projects/, index/ sub-dirs)
-    /// into the unified column-family DB. After migration, old dirs are renamed to
-    /// `{name}.pre_cf_migration` so the migration is idempotent.
-    fn migrate_from_separate_dbs(todos_path: &Path, db: &DB) -> Result<()> {
-        let old_dirs: &[(&str, &str)] = &[
-            ("items", CF_TODOS),
-            ("projects", CF_PROJECTS),
-            ("index", CF_TODO_INDEX),
-        ];
-
-        for (old_name, cf_name) in old_dirs {
-            let old_dir = todos_path.join(old_name);
-            if !old_dir.is_dir() {
-                continue;
-            }
-
-            let cf = db
-                .cf_handle(cf_name)
-                .unwrap_or_else(|| panic!("{cf_name} CF must exist"));
-            let old_opts = Options::default();
-            match DB::open_for_read_only(&old_opts, &old_dir, false) {
-                Ok(old_db) => {
-                    let mut batch = WriteBatch::default();
-                    let mut count = 0usize;
-                    for (key, value) in old_db.iterator(rocksdb::IteratorMode::Start).flatten() {
-                        batch.put_cf(cf, &key, &value);
-                        count += 1;
-                        if count.is_multiple_of(10_000) {
-                            db.write(std::mem::take(&mut batch))?;
-                        }
-                    }
-                    if !batch.is_empty() {
-                        db.write(batch)?;
-                    }
-                    drop(old_db);
-                    tracing::info!("  todos/{old_name}: migrated {count} entries to {cf_name} CF");
-
-                    let backup = todos_path.join(format!("{old_name}.pre_cf_migration"));
-                    if backup.exists() {
-                        let _ = std::fs::remove_dir_all(&backup);
-                    }
-                    if let Err(e) = std::fs::rename(&old_dir, &backup) {
-                        tracing::warn!("Could not rename old {old_name} dir: {e}");
-                    }
-                }
-                Err(e) => {
-                    tracing::warn!("Could not open old {old_name} DB for migration: {e}");
-                }
-            }
+    /// Cosine similarity, or None on a dimension mismatch or a zero vector.
+    fn cosine_similarity(a: &[f32], b: &[f32]) -> Option<f32> {
+        if a.len() != b.len() || a.is_empty() {
+            return None;
         }
-
-        Ok(())
+        let (mut dot, mut norm_a, mut norm_b) = (0.0f32, 0.0f32, 0.0f32);
+        for (x, y) in a.iter().zip(b) {
+            dot += x * y;
+            norm_a += x * x;
+            norm_b += y * y;
+        }
+        if norm_a <= f32::EPSILON || norm_b <= f32::EPSILON {
+            return None;
+        }
+        Some(dot / (norm_a.sqrt() * norm_b.sqrt()))
     }
 
-    /// Get or create a Vamana vector index for a user
-    fn get_or_create_index(&self, user_id: &str) -> Result<()> {
-        let mut indices = self.vector_indices.write();
-        if !indices.contains_key(user_id) {
-            let config = VamanaConfig {
-                dimension: EMBEDDING_DIM,
-                max_degree: 32,
-                search_list_size: 75,
-                alpha: 1.2,
-                ..Default::default()
-            };
-            let index = VamanaIndex::new(config)?;
-            indices.insert(user_id.to_string(), index);
-        }
-        Ok(())
-    }
-
-    /// Add or update a todo in the vector index
-    /// Returns the vector ID assigned to this todo
-    pub fn index_todo_embedding(
-        &self,
-        user_id: &str,
-        _todo_id: &TodoId,
-        embedding: &[f32],
-    ) -> Result<u32> {
-        self.get_or_create_index(user_id)?;
-
-        let mut indices = self.vector_indices.write();
-        if let Some(index) = indices.get_mut(user_id) {
-            // Add vector and get assigned ID
-            let vector_id = index.add_vector(embedding.to_vec())?;
-            return Ok(vector_id);
-        }
-        anyhow::bail!("Failed to get vector index for user: {}", user_id)
-    }
-
-    /// Search for similar todos by embedding
+    /// Todos similar to an embedding: an exact cosine scan over the embedding stored on each
+    /// todo, clamped to [0, 1] and above [`MIN_SEMANTIC_SIMILARITY`]. The stored embedding is
+    /// the only copy, so nothing can go stale, and todo counts are human-scale.
     pub fn search_similar(
         &self,
         user_id: &str,
         query_embedding: &[f32],
         limit: usize,
     ) -> Result<Vec<(Todo, f32)>> {
-        let indices = self.vector_indices.read();
-        if let Some(index) = indices.get(user_id) {
-            let results = index.search(query_embedding, limit)?;
-
-            // Find todos by vector_id (stored in todo_index CF)
-            let mut todo_results = Vec::new();
-            for (vector_id, score) in results {
-                if let Some(todo) = self.get_todo_by_vector_id(user_id, vector_id)? {
-                    todo_results.push((todo, score));
-                }
-            }
-            Ok(todo_results)
-        } else {
-            Ok(Vec::new())
-        }
+        let mut scored: Vec<(Todo, f32)> = self
+            .list_todos_for_user(user_id, None)?
+            .into_iter()
+            .filter_map(|todo| {
+                let sim = Self::cosine_similarity(query_embedding, todo.embedding.as_deref()?)?
+                    .clamp(0.0, 1.0);
+                (sim >= MIN_SEMANTIC_SIMILARITY).then_some((todo, sim))
+            })
+            .collect();
+        scored.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.id.0.cmp(&b.0.id.0)));
+        scored.truncate(limit);
+        Ok(scored)
     }
 
-    /// Get a todo by its vector index ID (stored in todo_index CF)
-    fn get_todo_by_vector_id(&self, user_id: &str, vector_id: u32) -> Result<Option<Todo>> {
-        let key = format!("vector_id:{}:{}", user_id, vector_id);
-        if let Some(data) = self.db.get_cf(self.todo_index_cf(), key.as_bytes())? {
-            let todo_id_str = String::from_utf8_lossy(&data);
-            if let Ok(uuid) = Uuid::parse_str(&todo_id_str) {
-                return self.get_todo(user_id, &TodoId(uuid));
-            }
-        }
-        Ok(None)
-    }
-
-    /// Store the mapping from vector_id to todo_id (and reverse)
-    pub fn store_vector_id_mapping(
+    /// Semantic matches unioned with lexical ones over content, notes and tags. A lexical hit
+    /// (the whole query, or every query word) always surfaces, including todos without an
+    /// embedding and queries the embedder could not encode. Lexical hits rank first, then by
+    /// semantic score.
+    pub fn search_todos(
         &self,
         user_id: &str,
-        vector_id: u32,
-        todo_id: &TodoId,
-    ) -> Result<()> {
-        let mut batch = WriteBatch::default();
-        let index_cf = self.todo_index_cf();
-
-        // Forward: vector_id → todo_id (for search result resolution)
-        let fwd_key = format!("vector_id:{}:{}", user_id, vector_id);
-        batch.put_cf(
-            index_cf,
-            fwd_key.as_bytes(),
-            todo_id.0.to_string().as_bytes(),
-        );
-
-        // Reverse: todo_id → vector_id (for cleanup on delete)
-        let rev_key = format!("todo_vector:{}:{}", user_id, todo_id.0);
-        batch.put_cf(index_cf, rev_key.as_bytes(), vector_id.to_le_bytes());
-
-        self.db.write(batch)?;
-        Ok(())
-    }
-
-    /// Save vector indices to disk
-    pub fn save_vector_indices(&self) -> Result<()> {
-        let indices = self.vector_indices.read();
-        for (user_id, index) in indices.iter() {
-            let index_path = self.storage_path.join("vectors").join(user_id);
-            std::fs::create_dir_all(&index_path)?;
-            index.save(&index_path)?;
+        query: &str,
+        query_embedding: Option<&[f32]>,
+        limit: usize,
+    ) -> Result<Vec<(Todo, f32)>> {
+        let query_lower = query.trim().to_lowercase();
+        if query_lower.is_empty() {
+            return Ok(Vec::new());
         }
-        Ok(())
-    }
+        let query_tokens: Vec<&str> = query_lower.split_whitespace().collect();
 
-    /// Load vector indices from disk
-    pub fn load_vector_indices(&self) -> Result<()> {
-        let vectors_path = self.storage_path.join("vectors");
-        if !vectors_path.exists() {
-            return Ok(());
-        }
-
-        let mut indices = self.vector_indices.write();
-        for entry in std::fs::read_dir(&vectors_path)? {
-            let entry = entry?;
-            if entry.file_type()?.is_dir() {
-                let user_id = entry.file_name().to_string_lossy().to_string();
-                let index_path = entry.path();
-
-                // Create a new index and load from disk
-                let config = VamanaConfig {
-                    dimension: EMBEDDING_DIM,
-                    ..Default::default()
-                };
-                let mut index = VamanaIndex::new(config)?;
-                if index.load(&index_path).is_ok() {
-                    indices.insert(user_id.clone(), index);
-                    tracing::debug!("Loaded todo vector index for user: {}", user_id);
-                }
+        let mut results: Vec<(Todo, f32, bool)> = Vec::new();
+        for todo in self.list_todos_for_user(user_id, None)? {
+            let haystack = format!(
+                "{} {} {}",
+                todo.content,
+                todo.notes.as_deref().unwrap_or(""),
+                todo.tags.join(" ")
+            )
+            .to_lowercase();
+            let lexical_hit = haystack.contains(&query_lower)
+                || query_tokens.iter().all(|tok| haystack.contains(tok));
+            let semantic_score = query_embedding
+                .and_then(|q| Self::cosine_similarity(q, todo.embedding.as_deref()?))
+                .map(|s| s.clamp(0.0, 1.0));
+            let semantic_hit = semantic_score.is_some_and(|s| s >= MIN_SEMANTIC_SIMILARITY);
+            if lexical_hit || semantic_hit {
+                results.push((todo, semantic_score.unwrap_or(0.0), lexical_hit));
             }
         }
-        Ok(())
+
+        results.sort_by(|a, b| {
+            b.2.cmp(&a.2)
+                .then(b.1.total_cmp(&a.1))
+                .then_with(|| a.0.id.0.cmp(&b.0.id.0))
+        });
+        results.truncate(limit);
+        Ok(results
+            .into_iter()
+            .map(|(todo, score, _)| (todo, score))
+            .collect())
     }
 
     // =========================================================================
@@ -343,20 +239,15 @@ impl TodoStore {
             Some(pid) => format!("seq:{}:{}", user_id, pid.0),
             None => format!("seq:{}:_standalone_", user_id),
         };
-        let current = match self.db.get_cf(self.todo_index_cf(), key.as_bytes())? {
-            Some(data) => {
-                if data.len() >= 4 {
-                    let bytes: [u8; 4] = [data[0], data[1], data[2], data[3]];
-                    u32::from_le_bytes(bytes)
-                } else {
-                    0
-                }
+        let current = match self.store.get_cf(CF_TODO_INDEX, key.as_bytes())? {
+            Some(data) if data.len() >= 4 => {
+                u32::from_le_bytes([data[0], data[1], data[2], data[3]])
             }
-            None => 0,
+            _ => 0,
         };
         let next = current + 1;
-        self.db
-            .put_cf(self.todo_index_cf(), key.as_bytes(), next.to_le_bytes())?;
+        self.store
+            .put_cf(CF_TODO_INDEX, key.as_bytes(), &next.to_le_bytes())?;
         Ok(next)
     }
 
@@ -400,8 +291,8 @@ impl TodoStore {
         let key = format!("{}:{}", todo_to_store.user_id, todo_to_store.id.0);
         let value = serde_json::to_vec(&todo_to_store).context("Failed to serialize todo")?;
 
-        self.db
-            .put_cf(self.todos_cf(), key.as_bytes(), &value)
+        self.store
+            .put_cf(CF_TODOS, key.as_bytes(), &value)
             .context("Failed to store todo")?;
 
         self.update_todo_indices(&todo_to_store)?;
@@ -419,17 +310,16 @@ impl TodoStore {
 
     /// Update todo indices
     fn update_todo_indices(&self, todo: &Todo) -> Result<()> {
-        let mut batch = WriteBatch::default();
+        let mut batch = crate::storage::WriteBatch::new();
         let id_str = todo.id.0.to_string();
-        let index_cf = self.todo_index_cf();
 
         // Index by user (for listing)
         let user_key = format!("user:{}:{}", todo.user_id, id_str);
-        batch.put_cf(index_cf, user_key.as_bytes(), b"1");
+        batch.put_cf(CF_TODO_INDEX, user_key.as_bytes(), b"1");
 
         // Index by status
         let status_key = format!("status:{:?}:{}:{}", todo.status, todo.user_id, id_str);
-        batch.put_cf(index_cf, status_key.as_bytes(), b"1");
+        batch.put_cf(CF_TODO_INDEX, status_key.as_bytes(), b"1");
 
         // Index by priority
         let priority_key = format!(
@@ -438,40 +328,44 @@ impl TodoStore {
             todo.user_id,
             id_str
         );
-        batch.put_cf(index_cf, priority_key.as_bytes(), b"1");
+        batch.put_cf(CF_TODO_INDEX, priority_key.as_bytes(), b"1");
 
         // Index by project
         if let Some(ref project_id) = todo.project_id {
             let project_key = format!("project:{}:{}:{}", project_id.0, todo.user_id, id_str);
-            batch.put_cf(index_cf, project_key.as_bytes(), b"1");
+            batch.put_cf(CF_TODO_INDEX, project_key.as_bytes(), b"1");
         }
 
         // Index by due date (zero-padded for correct lexicographic ordering)
         if let Some(ref due) = todo.due_date {
             let due_key = format!("due:{:020}:{}:{}", due.timestamp(), todo.user_id, id_str);
-            batch.put_cf(index_cf, due_key.as_bytes(), b"1");
+            batch.put_cf(CF_TODO_INDEX, due_key.as_bytes(), b"1");
         }
 
         // Index by context
         for ctx in &todo.contexts {
             let ctx_key = format!("context:{}:{}:{}", ctx.to_lowercase(), todo.user_id, id_str);
-            batch.put_cf(index_cf, ctx_key.as_bytes(), b"1");
+            batch.put_cf(CF_TODO_INDEX, ctx_key.as_bytes(), b"1");
         }
 
         // Index by parent (for subtasks)
         if let Some(ref parent_id) = todo.parent_id {
             let parent_key = format!("parent:{}:{}", parent_id.0, id_str);
-            batch.put_cf(index_cf, parent_key.as_bytes(), todo.user_id.as_bytes());
+            batch.put_cf(
+                CF_TODO_INDEX,
+                parent_key.as_bytes(),
+                todo.user_id.as_bytes(),
+            );
         }
 
         // Index dependencies: forward (dep:{dep_id}:{this_id}) for "who depends on dep_id?"
         for dep_id in &todo.depends_on {
             let dep_key = format!("dep:{}:{}", dep_id.0, id_str);
-            batch.put_cf(index_cf, dep_key.as_bytes(), todo.user_id.as_bytes());
+            batch.put_cf(CF_TODO_INDEX, dep_key.as_bytes(), todo.user_id.as_bytes());
         }
 
-        self.db
-            .write(batch)
+        self.store
+            .write_batch(&batch)
             .context("Failed to update todo indices")?;
 
         Ok(())
@@ -479,15 +373,14 @@ impl TodoStore {
 
     /// Remove todo indices and clean up vector embeddings
     fn remove_todo_indices(&self, todo: &Todo) -> Result<()> {
-        let mut batch = WriteBatch::default();
+        let mut batch = crate::storage::WriteBatch::new();
         let id_str = todo.id.0.to_string();
-        let index_cf = self.todo_index_cf();
 
         let user_key = format!("user:{}:{}", todo.user_id, id_str);
-        batch.delete_cf(index_cf, user_key.as_bytes());
+        batch.delete_cf(CF_TODO_INDEX, user_key.as_bytes());
 
         let status_key = format!("status:{:?}:{}:{}", todo.status, todo.user_id, id_str);
-        batch.delete_cf(index_cf, status_key.as_bytes());
+        batch.delete_cf(CF_TODO_INDEX, status_key.as_bytes());
 
         let priority_key = format!(
             "priority:{}:{}:{}",
@@ -495,56 +388,47 @@ impl TodoStore {
             todo.user_id,
             id_str
         );
-        batch.delete_cf(index_cf, priority_key.as_bytes());
+        batch.delete_cf(CF_TODO_INDEX, priority_key.as_bytes());
 
         if let Some(ref project_id) = todo.project_id {
             let project_key = format!("project:{}:{}:{}", project_id.0, todo.user_id, id_str);
-            batch.delete_cf(index_cf, project_key.as_bytes());
+            batch.delete_cf(CF_TODO_INDEX, project_key.as_bytes());
         }
 
         if let Some(ref due) = todo.due_date {
             let due_key = format!("due:{:020}:{}:{}", due.timestamp(), todo.user_id, id_str);
-            batch.delete_cf(index_cf, due_key.as_bytes());
+            batch.delete_cf(CF_TODO_INDEX, due_key.as_bytes());
         }
 
         for ctx in &todo.contexts {
             let ctx_key = format!("context:{}:{}:{}", ctx.to_lowercase(), todo.user_id, id_str);
-            batch.delete_cf(index_cf, ctx_key.as_bytes());
+            batch.delete_cf(CF_TODO_INDEX, ctx_key.as_bytes());
         }
 
         if let Some(ref parent_id) = todo.parent_id {
             let parent_key = format!("parent:{}:{}", parent_id.0, id_str);
-            batch.delete_cf(index_cf, parent_key.as_bytes());
+            batch.delete_cf(CF_TODO_INDEX, parent_key.as_bytes());
         }
 
         // Remove dependency index entries
         for dep_id in &todo.depends_on {
             let dep_key = format!("dep:{}:{}", dep_id.0, id_str);
-            batch.delete_cf(index_cf, dep_key.as_bytes());
+            batch.delete_cf(CF_TODO_INDEX, dep_key.as_bytes());
         }
 
-        // Clean up vector index mapping: look up vector_id from reverse mapping
+        // Vector-id mappings that stores from before the exact scan still hold.
         let rev_key = format!("todo_vector:{}:{}", todo.user_id, id_str);
-        if let Some(vid_bytes) = self.db.get_cf(index_cf, rev_key.as_bytes())? {
+        if let Some(vid_bytes) = self.store.get_cf(CF_TODO_INDEX, rev_key.as_bytes())? {
             if vid_bytes.len() >= 4 {
                 let vector_id =
                     u32::from_le_bytes([vid_bytes[0], vid_bytes[1], vid_bytes[2], vid_bytes[3]]);
-
-                // Mark deleted in Vamana index
-                let indices = self.vector_indices.read();
-                if let Some(index) = indices.get(&todo.user_id) {
-                    index.mark_deleted(vector_id);
-                }
-
-                // Remove forward mapping
                 let fwd_key = format!("vector_id:{}:{}", todo.user_id, vector_id);
-                batch.delete_cf(index_cf, fwd_key.as_bytes());
+                batch.delete_cf(CF_TODO_INDEX, fwd_key.as_bytes());
             }
-            // Remove reverse mapping
-            batch.delete_cf(index_cf, rev_key.as_bytes());
+            batch.delete_cf(CF_TODO_INDEX, rev_key.as_bytes());
         }
 
-        self.db.write(batch)?;
+        self.store.write_batch(&batch)?;
         Ok(())
     }
 
@@ -552,7 +436,7 @@ impl TodoStore {
     pub fn get_todo(&self, user_id: &str, todo_id: &TodoId) -> Result<Option<Todo>> {
         let key = format!("{}:{}", user_id, todo_id.0);
 
-        match self.db.get_cf(self.todos_cf(), key.as_bytes())? {
+        match self.store.get_cf(CF_TODOS, key.as_bytes())? {
             Some(value) => {
                 let mut todo: Todo =
                     serde_json::from_slice(&value).context("Failed to deserialize todo")?;
@@ -651,7 +535,7 @@ impl TodoStore {
             for subtask in &subtasks {
                 self.remove_todo_indices(subtask)?;
                 let subtask_key = format!("{}:{}", subtask.user_id, subtask.id.0);
-                self.db.delete_cf(self.todos_cf(), subtask_key.as_bytes())?;
+                self.store.delete_cf(CF_TODOS, subtask_key.as_bytes())?;
                 tracing::debug!(
                     todo_id = %subtask.id,
                     parent_id = %todo_id,
@@ -660,7 +544,7 @@ impl TodoStore {
             }
 
             self.remove_todo_indices(&todo)?;
-            self.db.delete_cf(self.todos_cf(), key.as_bytes())?;
+            self.store.delete_cf(CF_TODOS, key.as_bytes())?;
             tracing::debug!(
                 todo_id = %todo_id,
                 subtasks_deleted = subtasks.len(),
@@ -807,6 +691,9 @@ impl TodoStore {
         todo_id: &TodoId,
         direction: &str,
     ) -> Result<Option<Todo>> {
+        if direction != "up" && direction != "down" {
+            bail!("Invalid reorder direction '{direction}'. Valid values: up, down");
+        }
         let todo = match self.get_todo(user_id, todo_id)? {
             Some(t) => t,
             None => return Ok(None),
@@ -840,7 +727,7 @@ impl TodoStore {
                 }
                 pos + 1
             }
-            _ => return Ok(Some(todo)), // Invalid direction
+            _ => unreachable!("direction validated above"),
         };
 
         // Swap sort_order values with adjacent todo
@@ -872,17 +759,12 @@ impl TodoStore {
         let prefix = format!("user:{}:", user_id);
         let mut todos = Vec::new();
 
-        let iter = self
-            .db
-            .prefix_iterator_cf(self.todo_index_cf(), prefix.as_bytes());
-
-        for item in iter {
-            let (key, _) = item?;
+        // scan_cf enforces the prefix bound.
+        for (key, _) in self
+            .store
+            .scan_cf(CF_TODO_INDEX, Some(prefix.as_bytes()), None)?
+        {
             let key_str = String::from_utf8_lossy(&key);
-
-            if !key_str.starts_with(&prefix) {
-                break;
-            }
 
             // Extract todo_id from key "user:{user_id}:{todo_id}"
             let todo_id_str = key_str.strip_prefix(&prefix).unwrap_or("");
@@ -934,17 +816,12 @@ impl TodoStore {
         let prefix = format!("project:{}:{}:", project_id.0, user_id);
         let mut todos = Vec::new();
 
-        let iter = self
-            .db
-            .prefix_iterator_cf(self.todo_index_cf(), prefix.as_bytes());
-
-        for item in iter {
-            let (key, _) = item?;
+        // scan_cf enforces the prefix bound.
+        for (key, _) in self
+            .store
+            .scan_cf(CF_TODO_INDEX, Some(prefix.as_bytes()), None)?
+        {
             let key_str = String::from_utf8_lossy(&key);
-
-            if !key_str.starts_with(&prefix) {
-                break;
-            }
 
             let todo_id_str = key_str.strip_prefix(&prefix).unwrap_or("");
             if let Ok(uuid) = Uuid::parse_str(todo_id_str) {
@@ -963,17 +840,12 @@ impl TodoStore {
         let prefix = format!("context:{}:{}:", ctx_lower, user_id);
         let mut todos = Vec::new();
 
-        let iter = self
-            .db
-            .prefix_iterator_cf(self.todo_index_cf(), prefix.as_bytes());
-
-        for item in iter {
-            let (key, _) = item?;
+        // scan_cf enforces the prefix bound.
+        for (key, _) in self
+            .store
+            .scan_cf(CF_TODO_INDEX, Some(prefix.as_bytes()), None)?
+        {
             let key_str = String::from_utf8_lossy(&key);
-
-            if !key_str.starts_with(&prefix) {
-                break;
-            }
 
             let todo_id_str = key_str.strip_prefix(&prefix).unwrap_or("");
             if let Ok(uuid) = Uuid::parse_str(todo_id_str) {
@@ -1022,17 +894,12 @@ impl TodoStore {
         let prefix = format!("parent:{}:", parent_id.0);
         let mut todos = Vec::new();
 
-        let iter = self
-            .db
-            .prefix_iterator_cf(self.todo_index_cf(), prefix.as_bytes());
-
-        for item in iter {
-            let (key, value) = item?;
+        // scan_cf enforces the prefix bound.
+        for (key, value) in self
+            .store
+            .scan_cf(CF_TODO_INDEX, Some(prefix.as_bytes()), None)?
+        {
             let key_str = String::from_utf8_lossy(&key);
-
-            if !key_str.starts_with(&prefix) {
-                break;
-            }
 
             let todo_id_str = key_str.strip_prefix(&prefix).unwrap_or("");
             let user_id = String::from_utf8_lossy(&value);
@@ -1081,15 +948,12 @@ impl TodoStore {
         let prefix = format!("dep:{}:", todo_id.0);
         let mut dependents = Vec::new();
 
-        for item in self
-            .db
-            .prefix_iterator_cf(self.todo_index_cf(), prefix.as_bytes())
+        // scan_cf enforces the prefix bound.
+        for (key, value) in self
+            .store
+            .scan_cf(CF_TODO_INDEX, Some(prefix.as_bytes()), None)?
         {
-            let (key, value) = item?;
             let key_str = String::from_utf8_lossy(&key);
-            if !key_str.starts_with(&prefix) {
-                break;
-            }
             let dependent_id_str = key_str.strip_prefix(&prefix).unwrap_or("");
             let user_id = String::from_utf8_lossy(&value);
             if let Ok(uuid) = uuid::Uuid::parse_str(dependent_id_str) {
@@ -1208,12 +1072,12 @@ impl TodoStore {
         let key = format!("{}:{}", project.user_id, project.id.0);
         let value = serde_json::to_vec(project).context("Failed to serialize project")?;
 
-        self.db.put_cf(self.projects_cf(), key.as_bytes(), &value)?;
+        self.store.put_cf(CF_PROJECTS, key.as_bytes(), &value)?;
 
         // Index by user
         let user_key = format!("user:{}:{}", project.user_id, project.id.0);
-        self.db
-            .put_cf(self.todo_index_cf(), user_key.as_bytes(), b"p")?; // 'p' for project
+        self.store
+            .put_cf(CF_TODO_INDEX, user_key.as_bytes(), b"p")?; // 'p' for project
 
         // Index by name (for lookup) - store as string for easy parsing
         let name_key = format!(
@@ -1221,8 +1085,8 @@ impl TodoStore {
             project.name.to_lowercase(),
             project.user_id
         );
-        self.db.put_cf(
-            self.todo_index_cf(),
+        self.store.put_cf(
+            CF_TODO_INDEX,
             name_key.as_bytes(),
             project.id.0.to_string().as_bytes(),
         )?;
@@ -1233,8 +1097,8 @@ impl TodoStore {
                 "project_parent:{}:{}:{}",
                 project.user_id, parent_id.0, project.id.0
             );
-            self.db
-                .put_cf(self.todo_index_cf(), parent_key.as_bytes(), b"1")?;
+            self.store
+                .put_cf(CF_TODO_INDEX, parent_key.as_bytes(), b"1")?;
         }
 
         tracing::debug!(project_id = %project.id.0, name = %project.name, parent = ?project.parent_id, "Stored project");
@@ -1246,7 +1110,7 @@ impl TodoStore {
     pub fn get_project(&self, user_id: &str, project_id: &ProjectId) -> Result<Option<Project>> {
         let key = format!("{}:{}", user_id, project_id.0);
 
-        match self.db.get_cf(self.projects_cf(), key.as_bytes())? {
+        match self.store.get_cf(CF_PROJECTS, key.as_bytes())? {
             Some(value) => {
                 let project: Project =
                     serde_json::from_slice(&value).context("Failed to deserialize project")?;
@@ -1260,7 +1124,7 @@ impl TodoStore {
     pub fn find_project_by_name(&self, user_id: &str, name: &str) -> Result<Option<Project>> {
         let name_key = format!("project_name:{}:{}", name.to_lowercase(), user_id);
 
-        if let Some(value) = self.db.get_cf(self.todo_index_cf(), name_key.as_bytes())? {
+        if let Some(value) = self.store.get_cf(CF_TODO_INDEX, name_key.as_bytes())? {
             if let Ok(uuid) = Uuid::parse_str(&String::from_utf8_lossy(&value)) {
                 return self.get_project(user_id, &ProjectId(uuid));
             }
@@ -1284,24 +1148,18 @@ impl TodoStore {
     pub fn list_projects(&self, user_id: &str) -> Result<Vec<Project>> {
         let mut projects = Vec::new();
 
-        let iter = self
-            .db
-            .prefix_iterator_cf(self.projects_cf(), format!("{}:", user_id).as_bytes());
-
-        for item in iter {
-            let (key, value) = item?;
-            let key_str = String::from_utf8_lossy(&key);
-
-            if !key_str.starts_with(&format!("{}:", user_id)) {
-                break;
-            }
-
+        let prefix = format!("{}:", user_id);
+        // scan_cf enforces the prefix bound.
+        for (_key, value) in self
+            .store
+            .scan_cf(CF_PROJECTS, Some(prefix.as_bytes()), None)?
+        {
             let project: Project = serde_json::from_slice(&value)?;
             projects.push(project);
         }
 
         // Sort by name
-        projects.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        projects.sort_by_key(|project| project.name.to_lowercase());
 
         Ok(projects)
     }
@@ -1311,17 +1169,12 @@ impl TodoStore {
         let mut subprojects = Vec::new();
 
         let prefix = format!("project_parent:{}:{}:", user_id, parent_id.0);
-        let iter = self
-            .db
-            .prefix_iterator_cf(self.todo_index_cf(), prefix.as_bytes());
-
-        for item in iter {
-            let (key, _) = item?;
+        // scan_cf enforces the prefix bound.
+        for (key, _) in self
+            .store
+            .scan_cf(CF_TODO_INDEX, Some(prefix.as_bytes()), None)?
+        {
             let key_str = String::from_utf8_lossy(&key);
-
-            if !key_str.starts_with(&prefix) {
-                break;
-            }
 
             // Extract project ID from key
             let parts: Vec<&str> = key_str.split(':').collect();
@@ -1335,7 +1188,7 @@ impl TodoStore {
         }
 
         // Sort by name
-        subprojects.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        subprojects.sort_by_key(|project| project.name.to_lowercase());
 
         Ok(subprojects)
     }
@@ -1422,8 +1275,8 @@ impl TodoStore {
                 if project.name != old_name {
                     let old_name_key =
                         format!("project_name:{}:{}", old_name.to_lowercase(), user_id);
-                    self.db
-                        .delete_cf(self.todo_index_cf(), old_name_key.as_bytes())?;
+                    self.store
+                        .delete_cf(CF_TODO_INDEX, old_name_key.as_bytes())?;
                 }
 
                 self.store_project(&project)?;
@@ -1459,16 +1312,14 @@ impl TodoStore {
 
             // Delete project
             let key = format!("{}:{}", user_id, project_id.0);
-            self.db.delete_cf(self.projects_cf(), key.as_bytes())?;
+            self.store.delete_cf(CF_PROJECTS, key.as_bytes())?;
 
             // Delete indices
             let user_key = format!("user:{}:{}", user_id, project_id.0);
-            self.db
-                .delete_cf(self.todo_index_cf(), user_key.as_bytes())?;
+            self.store.delete_cf(CF_TODO_INDEX, user_key.as_bytes())?;
 
             let name_key = format!("project_name:{}:{}", project.name.to_lowercase(), user_id);
-            self.db
-                .delete_cf(self.todo_index_cf(), name_key.as_bytes())?;
+            self.store.delete_cf(CF_TODO_INDEX, name_key.as_bytes())?;
 
             // Delete parent index (if this was a sub-project)
             if let Some(ref parent_id) = project.parent_id {
@@ -1476,8 +1327,7 @@ impl TodoStore {
                     "project_parent:{}:{}:{}",
                     user_id, parent_id.0, project_id.0
                 );
-                self.db
-                    .delete_cf(self.todo_index_cf(), parent_key.as_bytes())?;
+                self.store.delete_cf(CF_TODO_INDEX, parent_key.as_bytes())?;
             }
 
             Ok(true)
@@ -1486,40 +1336,82 @@ impl TodoStore {
         }
     }
 
-    /// Purge a user's vector index from memory (used during GDPR user deletion)
+    /// Removes a user's vector index files left by versions that kept a separate index (GDPR
+    /// user deletion). Embeddings now live only on the todo records.
     pub fn purge_user_vectors(&self, user_id: &str) {
-        let mut indices = self.vector_indices.write();
-        indices.remove(user_id);
+        let legacy_dir = self.storage_path.join("vectors").join(user_id);
+        if legacy_dir.exists() {
+            if let Err(e) = std::fs::remove_dir_all(&legacy_dir) {
+                tracing::warn!(
+                    user_id = %user_id,
+                    error = %e,
+                    "Failed to remove legacy todo vector index dir during purge"
+                );
+            }
+        }
+    }
+
+    // =========================================================================
+    // MEMORY LINKS AND DEPENDENCIES
+    // =========================================================================
+
+    /// Links a memory to a todo, idempotently. Returns false when the todo does not exist.
+    pub fn add_related_memory(
+        &self,
+        user_id: &str,
+        todo_id: &TodoId,
+        memory_id: MemoryId,
+    ) -> Result<bool> {
+        let _lock = self.link_mutex.lock();
+        let Some(mut todo) = self.get_todo(user_id, todo_id)? else {
+            return Ok(false);
+        };
+        if !todo.related_memory_ids.contains(&memory_id) {
+            todo.related_memory_ids.push(memory_id);
+            self.update_todo(&todo)?;
+        }
+        Ok(true)
+    }
+
+    /// Open todos that `completed_id` was the last open dependency of: they depend on it and
+    /// every other dependency is done, cancelled or deleted.
+    pub fn unblocked_by_completion(
+        &self,
+        user_id: &str,
+        completed_id: &TodoId,
+    ) -> Result<Vec<Todo>> {
+        let closed =
+            |status: &TodoStatus| matches!(status, TodoStatus::Done | TodoStatus::Cancelled);
+        let mut unblocked = Vec::new();
+        'todos: for todo in self.list_todos_for_user(user_id, None)? {
+            if closed(&todo.status) || !todo.depends_on.contains(completed_id) {
+                continue;
+            }
+            for dep_id in todo.depends_on.iter().filter(|d| *d != completed_id) {
+                if let Some(dep) = self.get_todo(user_id, dep_id)? {
+                    if !closed(&dep.status) {
+                        continue 'todos;
+                    }
+                }
+            }
+            unblocked.push(todo);
+        }
+        Ok(unblocked)
     }
 
     // =========================================================================
     // STATS
     // =========================================================================
 
-    /// Flush all RocksDB column families and save vector indices to disk (critical for graceful shutdown)
+    /// Flush all column families (critical for graceful shutdown)
     pub fn flush(&self) -> Result<()> {
-        use rocksdb::FlushOptions;
-        let mut flush_opts = FlushOptions::default();
-        flush_opts.set_wait(true);
-
-        for cf_name in &[CF_TODOS, CF_PROJECTS, CF_TODO_INDEX] {
-            if let Some(cf) = self.db.cf_handle(cf_name) {
-                self.db
-                    .flush_cf_opt(cf, &flush_opts)
-                    .map_err(|e| anyhow::anyhow!("Failed to flush {cf_name}: {e}"))?;
-            }
+        // One flush per family, errors propagated; the trait's flush is synchronous.
+        for cf_name in [CF_TODOS, CF_PROJECTS, CF_TODO_INDEX] {
+            self.store
+                .flush_cf(cf_name)
+                .map_err(|e| anyhow::anyhow!("Failed to flush {cf_name}: {e}"))?;
         }
-
-        // Save vector indices
-        self.save_vector_indices()
-            .map_err(|e| anyhow::anyhow!("Failed to save todo vector indices: {e}"))?;
-
         Ok(())
-    }
-
-    /// Get reference to the shared RocksDB database for backup
-    pub fn databases(&self) -> Vec<(&str, &Arc<DB>)> {
-        vec![("todos_shared", &self.db)]
     }
 
     /// Get overall todo stats for a user
@@ -1580,10 +1472,12 @@ pub struct UserTodoStats {
     pub projects: usize,
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "rocksdb"))]
 mod tests {
     use super::*;
     use crate::memory::types::Recurrence;
+    use crate::storage::legacy_rocksdb::RocksDbColumnStore;
+    use rocksdb::DB;
     use tempfile::TempDir;
 
     fn open_test_shared_db(path: &Path) -> Arc<DB> {
@@ -1605,8 +1499,49 @@ mod tests {
     fn setup_store() -> (TodoStore, TempDir) {
         let temp_dir = TempDir::new().unwrap();
         let db = open_test_shared_db(temp_dir.path());
-        let store = TodoStore::new(db, temp_dir.path()).unwrap();
+        let store =
+            TodoStore::with_store(Arc::new(RocksDbColumnStore::new(db)), temp_dir.path()).unwrap();
         (store, temp_dir)
+    }
+
+    #[cfg(feature = "storage-redb")]
+    #[test]
+    fn test_with_store_redb_round_trip() {
+        // The point of with_store: the same store logic over the other backend,
+        // crossing all three families (todos, todo_index via seq_num, projects).
+        let temp_dir = TempDir::new().unwrap();
+        let redb_db = crate::storage::redb::create_redb_database_for_test(
+            &temp_dir.path().join("todos.redb"),
+        )
+        .unwrap();
+        let store = TodoStore::with_store(
+            Arc::new(crate::storage::redb::RedbColumnStore::new(redb_db)),
+            temp_dir.path(),
+        )
+        .unwrap();
+
+        let todo = Todo::new("u".to_string(), "task".to_string());
+        let stored = store.store_todo(&todo).unwrap();
+        assert!(
+            stored.seq_num > 0,
+            "seq_num allocation crosses the index CF"
+        );
+        assert!(store.get_todo("u", &stored.id).unwrap().is_some());
+        assert_eq!(store.list_todos_for_user("u", None).unwrap().len(), 1);
+
+        let project = store.find_or_create_project("u", "alpha").unwrap();
+        assert_eq!(
+            store
+                .find_project_by_name("u", "alpha")
+                .unwrap()
+                .unwrap()
+                .id,
+            project.id
+        );
+        assert_eq!(store.list_projects("u").unwrap().len(), 1);
+
+        assert!(store.delete_todo("u", &stored.id).unwrap());
+        assert!(store.list_todos_for_user("u", None).unwrap().is_empty());
     }
 
     #[test]
@@ -1678,8 +1613,9 @@ mod tests {
         )
         .unwrap();
 
-        // Run migration
-        let migrated = migrate_due_key_padding(&db, index_cf).unwrap();
+        // Run migration through the trait, as with_store() does
+        let store = RocksDbColumnStore::new(Arc::clone(&db));
+        let migrated = migrate_due_key_padding(&store).unwrap();
         assert_eq!(migrated, 2);
 
         // Verify old keys are gone
@@ -1705,7 +1641,7 @@ mod tests {
         );
 
         // Re-running migration should be a no-op
-        let migrated_again = migrate_due_key_padding(&db, index_cf).unwrap();
+        let migrated_again = migrate_due_key_padding(&store).unwrap();
         assert_eq!(migrated_again, 0);
     }
 
@@ -1777,5 +1713,162 @@ mod tests {
             .unwrap();
         assert_eq!(in_progress.len(), 1);
         assert_eq!(in_progress[0].content, "Task 1");
+    }
+}
+
+#[cfg(test)]
+mod exact_search_tests {
+    use super::*;
+
+    /// A todo store per storage engine, with the store handle so a test can bind a second
+    /// TodoStore to the same data.
+    fn stores() -> Vec<(
+        crate::config::StorageBackend,
+        Arc<dyn crate::storage::ColumnStore>,
+        tempfile::TempDir,
+    )> {
+        let stores =
+            crate::storage::test_support::column_stores(&[CF_TODOS, CF_PROJECTS, CF_TODO_INDEX]);
+        crate::storage::test_support::assert_both_backends(&stores);
+        stores
+    }
+
+    fn todo_with(content: &str, embedding: Option<Vec<f32>>) -> Todo {
+        let mut todo = Todo::new("u".to_string(), content.to_string());
+        todo.embedding = embedding;
+        todo
+    }
+
+    #[test]
+    fn semantic_search_reads_the_stored_embeddings_and_survives_a_reopen() {
+        for (backend, column_store, tmp) in stores() {
+            let store = TodoStore::with_store(column_store.clone(), tmp.path()).unwrap();
+            store
+                .store_todo(&todo_with(
+                    "Deploy the API server",
+                    Some(vec![1.0, 0.0, 0.0, 0.0]),
+                ))
+                .unwrap();
+            store
+                .store_todo(&todo_with("Buy groceries", Some(vec![0.0, 1.0, 0.0, 0.0])))
+                .unwrap();
+
+            let results = store
+                .search_similar("u", &[0.9, 0.1, 0.0, 0.0], 10)
+                .unwrap();
+            assert_eq!(results.len(), 1, "{backend}: only the todo above the floor");
+            assert_eq!(results[0].0.content, "Deploy the API server");
+
+            let reopened = TodoStore::with_store(column_store, tmp.path()).unwrap();
+            let results = reopened
+                .search_similar("u", &[0.9, 0.1, 0.0, 0.0], 10)
+                .unwrap();
+            assert_eq!(
+                results.first().map(|(t, _)| t.content.as_str()),
+                Some("Deploy the API server"),
+                "{backend}: no in-memory state is needed to search"
+            );
+        }
+    }
+
+    #[test]
+    fn lexical_search_finds_exact_words_without_any_embedding() {
+        for (backend, column_store, tmp) in stores() {
+            let store = TodoStore::with_store(column_store, tmp.path()).unwrap();
+            store
+                .store_todo(&todo_with("Audit-2 parent task", None))
+                .unwrap();
+            let mut tagged = todo_with("Second task", None);
+            tagged.tags = vec!["release-blocker".to_string()];
+            store.store_todo(&tagged).unwrap();
+
+            let hit = store.search_todos("u", "parent Audit-2", None, 10).unwrap();
+            assert_eq!(hit.len(), 1, "{backend}: word order does not matter");
+            assert_eq!(hit[0].0.content, "Audit-2 parent task");
+            let by_tag = store
+                .search_todos("u", "RELEASE-BLOCKER", None, 10)
+                .unwrap();
+            assert_eq!(by_tag.len(), 1, "{backend}: tags are searched");
+            assert_eq!(by_tag[0].0.content, "Second task");
+        }
+    }
+
+    #[test]
+    fn a_lexical_hit_ranks_before_a_semantic_one() {
+        for (backend, column_store, tmp) in stores() {
+            let store = TodoStore::with_store(column_store, tmp.path()).unwrap();
+            store
+                .store_todo(&todo_with("Related work", Some(vec![1.0, 0.0])))
+                .unwrap();
+            store
+                .store_todo(&todo_with("Fix login bug", Some(vec![0.8, 0.6])))
+                .unwrap();
+            let results = store
+                .search_todos("u", "login", Some(&[1.0, 0.0]), 10)
+                .unwrap();
+            assert_eq!(results[0].0.content, "Fix login bug", "{backend}");
+            assert_eq!(results.len(), 2, "{backend}");
+        }
+    }
+
+    #[test]
+    fn an_invalid_reorder_direction_is_an_error() {
+        for (backend, column_store, tmp) in stores() {
+            let store = TodoStore::with_store(column_store, tmp.path()).unwrap();
+            let todo = store.store_todo(&todo_with("Task", None)).unwrap();
+            let err = store.reorder_todo("u", &todo.id, "sideways").unwrap_err();
+            assert!(err.to_string().contains("up, down"), "{backend}: {err}");
+            assert!(store.reorder_todo("u", &todo.id, "up").unwrap().is_some());
+        }
+    }
+
+    #[test]
+    fn completing_the_last_open_dependency_unblocks_its_dependents() {
+        for (backend, column_store, tmp) in stores() {
+            let store = TodoStore::with_store(column_store, tmp.path()).unwrap();
+            let a = store.store_todo(&todo_with("Design schema", None)).unwrap();
+            let b = store
+                .store_todo(&todo_with("Write migration", None))
+                .unwrap();
+            let mut c = todo_with("Run migration", None);
+            c.depends_on = vec![a.id, b.id];
+            let c = store.store_todo(&c).unwrap();
+
+            store.complete_todo("u", &a.id).unwrap();
+            assert!(
+                store
+                    .unblocked_by_completion("u", &a.id)
+                    .unwrap()
+                    .is_empty(),
+                "{backend}: b is still open"
+            );
+            store.complete_todo("u", &b.id).unwrap();
+            let unblocked = store.unblocked_by_completion("u", &b.id).unwrap();
+            assert_eq!(unblocked.len(), 1, "{backend}");
+            assert_eq!(unblocked[0].id, c.id, "{backend}");
+        }
+    }
+
+    #[test]
+    fn a_memory_link_is_added_once() {
+        for (backend, column_store, tmp) in stores() {
+            let store = TodoStore::with_store(column_store, tmp.path()).unwrap();
+            let todo = store.store_todo(&todo_with("Task", None)).unwrap();
+            let memory = MemoryId(Uuid::new_v4());
+            assert!(store
+                .add_related_memory("u", &todo.id, memory.clone())
+                .unwrap());
+            assert!(store
+                .add_related_memory("u", &todo.id, memory.clone())
+                .unwrap());
+            let stored = store.get_todo("u", &todo.id).unwrap().unwrap();
+            assert_eq!(stored.related_memory_ids, vec![memory], "{backend}");
+            assert!(
+                !store
+                    .add_related_memory("u", &TodoId::new(), MemoryId(Uuid::new_v4()))
+                    .unwrap(),
+                "{backend}: no todo, no link"
+            );
+        }
     }
 }

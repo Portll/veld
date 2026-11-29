@@ -27,81 +27,31 @@
 //! - VELD_NOMIC_EMBED_TIMEOUT_MS: Embedding timeout in ms (default: 5000)
 //! - VELD_NOMIC_DIM: Matryoshka output dimension — 64|128|256|512|768 (default: 768)
 //! - VELD_LAZY_LOAD: Set to "false" to load model at startup (default: true)
-//! - VELD_ONNX_THREADS: Number of ONNX threads (default: 1 on macOS ARM64, min(cores,8) elsewhere)
+//! - VELD_ONNX_THREADS: intra-op threads per session (default: 1 on macOS ARM64,
+//!   min(cores, 8) elsewhere); see [`super::minilm::OrtThreading`]
 //! - VELD_NOMIC_POOL_SIZE: Number of ONNX sessions in the pool, each independently
 //!   lockable. Trades memory (~150-200 MB per session) for concurrent throughput.
-//!   Default: 2 on macOS ARM64, min(cores/2, 4) elsewhere. Set to 1 for low-memory
-//!   deployments.
+//!   The pool is shared by every tenant on the model, so this bounds Nomic's concurrent
+//!   inferences for the whole process. Default: 2 on macOS ARM64, min(cores/2, 4)
+//!   elsewhere. Set to 1 for low-memory deployments.
 
 use anyhow::{Context, Result};
 use ort::session::Session;
 use ort::value::Value;
-use parking_lot::Mutex;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use tokenizers::Tokenizer;
 
+use super::minilm::{OrtThreading, SessionPool};
 use super::Embedder;
 
-/// Thread-pool / spinning knobs handed to the ORT session builder.
-#[derive(Clone, Copy)]
-struct ThreadsConfig {
-    intra: usize,
-    inter: usize,
-    intra_spin: bool,
-    inter_spin: bool,
-}
-
-/// Per-platform safe defaults for ORT threading.
-///
-/// macOS aarch64 (M-series) hits an Eigen spin-to-block deadlock on heterogeneous
-/// P/E cores (microsoft/onnxruntime#10270), so we keep a single non-spinning
-/// thread there. Every other platform gets a wide thread pool and enables
-/// spinning — leaving these off costs 3-5x on x86 CPUs that are not vulnerable
-/// to the macOS bug.
-fn default_threads_config() -> ThreadsConfig {
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    {
-        ThreadsConfig {
-            intra: 1,
-            inter: 1,
-            intra_spin: false,
-            inter_spin: false,
-        }
-    }
-    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
-    {
-        let cores = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(4)
-            .min(8);
-        ThreadsConfig {
-            intra: cores,
-            inter: 1,
-            intra_spin: true,
-            inter_spin: true,
-        }
-    }
-}
-
-/// Default number of independently-lockable sessions in the pool.
-///
-/// Each session is ~150-200 MB resident; the pool multiplies throughput by N
-/// at the cost of N× model memory. A modest pool (~cores/2 capped at 4) gives
-/// good concurrency without ballooning RSS.
-fn default_pool_size() -> usize {
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    {
-        2
-    }
-    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
-    {
-        std::thread::available_parallelism()
-            .map(|n| (n.get() / 2).max(2))
-            .unwrap_or(2)
-            .min(4)
-    }
+/// `VELD_NOMIC_POOL_SIZE` when set to at least 1, else the shared default.
+pub fn pool_size_from_env() -> usize {
+    std::env::var("VELD_NOMIC_POOL_SIZE")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .filter(|n: &usize| *n >= 1)
+        .unwrap_or_else(super::minilm::default_session_pool_size)
 }
 
 /// Round a sequence length up to the next multiple of 32, capped at `max_length`.
@@ -111,18 +61,10 @@ fn align_seq_len(n: usize, max_length: usize) -> usize {
     aligned.clamp(32, max_length)
 }
 
-/// Build a single ORT session with the supplied threading config.
-fn build_session(model_path: &Path, threads: ThreadsConfig) -> Result<Session> {
-    Session::builder()
-        .context("Failed to create session builder")?
-        .with_intra_threads(threads.intra)
-        .context("Failed to set intra thread count")?
-        .with_inter_threads(threads.inter)
-        .context("Failed to set inter thread count")?
-        .with_intra_op_spinning(threads.intra_spin)
-        .context("Failed to set intra-op spinning")?
-        .with_inter_op_spinning(threads.inter_spin)
-        .context("Failed to set inter-op spinning")?
+/// Build a single ORT session with the supplied threading.
+fn build_session(model_path: &Path, threading: OrtThreading) -> Result<Session> {
+    threading
+        .apply(Session::builder().context("Failed to create session builder")?)?
         .commit_from_file(model_path)
         .context("Failed to load Nomic ONNX model")
 }
@@ -175,77 +117,45 @@ fn resolve_output_dim() -> usize {
 
 /// Pool of independently-lockable ONNX sessions sharing one tokenizer.
 ///
-/// The `ort` v2 API requires `&mut Session` for `Session::run`, so concurrent
-/// inference on one session is impossible. The pool sidesteps that by holding
-/// N sessions, each guarded by its own mutex, and round-robins requests across
-/// them. Real-world throughput scales close to linearly with pool size until
-/// CPU saturates.
+/// Real-world throughput scales close to linearly with pool size until CPU saturates.
 struct LazyNomicModel {
-    /// One `Mutex<Session>` per pool slot. Pool size is fixed at construction.
-    sessions: Vec<Mutex<Session>>,
-    /// Wrapping counter used to pick the next pool slot for a request.
-    next: AtomicUsize,
+    sessions: SessionPool,
     tokenizer: Tokenizer,
 }
 
 impl LazyNomicModel {
-    fn new(config: &NomicConfig) -> Result<Self> {
-        let threads_env = std::env::var("VELD_ONNX_THREADS")
-            .ok()
-            .and_then(|s| s.parse().ok());
-        let mut threads = default_threads_config();
-        if let Some(n) = threads_env {
-            threads.intra = n;
-        }
-
-        let pool_size = std::env::var("VELD_NOMIC_POOL_SIZE")
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .filter(|n: &usize| *n >= 1)
-            .unwrap_or_else(default_pool_size);
-
+    fn new(config: &NomicConfig, threading: OrtThreading, pool_size: usize) -> Result<Self> {
         tracing::info!(
-            "Loading Nomic-embed-text-v1.5 from {:?} (pool={}, intra={}, inter={}, spin_intra={}, spin_inter={})",
+            "Loading Nomic-embed-text-v1.5 from {:?} (pool={}, intra={}, inter={}, spinning={})",
             config.model_path,
             pool_size,
-            threads.intra,
-            threads.inter,
-            threads.intra_spin,
-            threads.inter_spin
+            threading.intra,
+            threading.inter,
+            threading.spinning
         );
 
         let tokenizer = Tokenizer::from_file(&config.tokenizer_path)
             .map_err(|e| anyhow::anyhow!("Failed to load Nomic tokenizer: {e}"))?;
 
-        let mut sessions = Vec::with_capacity(pool_size);
-        for slot in 0..pool_size {
-            let session = build_session(&config.model_path, threads)
-                .with_context(|| format!("Failed to build Nomic session #{slot}"))?;
-            sessions.push(Mutex::new(session));
-        }
+        let sessions = SessionPool::build(pool_size, |slot| {
+            build_session(&config.model_path, threading)
+                .with_context(|| format!("Failed to build Nomic session #{slot}"))
+        })?;
 
         tracing::info!(
             "Nomic-embed-text-v1.5 model loaded successfully ({} sessions)",
-            pool_size
+            sessions.len()
         );
 
         Ok(Self {
             sessions,
-            next: AtomicUsize::new(0),
             tokenizer,
         })
-    }
-
-    /// Pick the next pool slot. Round-robin via a wrapping counter — cheaper than
-    /// scanning for the least-contended slot and good enough for uniform loads.
-    fn acquire(&self) -> &Mutex<Session> {
-        let i = self.next.fetch_add(1, Ordering::Relaxed) % self.sessions.len();
-        &self.sessions[i]
     }
 }
 
 /// Configuration for Nomic embedder
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct NomicConfig {
     /// Path to ONNX model file
     pub model_path: PathBuf,
@@ -359,6 +269,8 @@ impl NomicConfig {
 /// - `encode()` (trait method) defaults to "search_document: " prefix
 pub struct NomicEmbedder {
     config: NomicConfig,
+    threading: OrtThreading,
+    pool_size: usize,
     /// Lazily initialized model (OnceLock for thread-safe init)
     lazy_model: OnceLock<Result<Arc<LazyNomicModel>, String>>,
     /// Flag for simplified mode (no ONNX)
@@ -415,6 +327,16 @@ impl NomicEmbedder {
     /// - If ONNX Runtime not found, downloads from GitHub (~50MB)
     /// - Files cached in ~/.cache/veld/models/nomic-embed-v1.5/
     pub fn new(config: NomicConfig) -> Result<Self> {
+        Self::with_runtime(config, OrtThreading::resolve(), pool_size_from_env())
+    }
+
+    /// [`Self::new`] with the session threading and pool size given rather than resolved, so a
+    /// shared instance is built from exactly the values its spec was keyed on.
+    pub fn with_runtime(
+        config: NomicConfig,
+        threading: OrtThreading,
+        pool_size: usize,
+    ) -> Result<Self> {
         let lazy_load = std::env::var("VELD_LAZY_LOAD")
             .map(|v| v != "0" && v.to_lowercase() != "false")
             .unwrap_or(true);
@@ -423,11 +345,7 @@ impl NomicEmbedder {
 
         // Ensure ORT_DYLIB_PATH is set before any ort code runs
         if let Err(e) = Self::ensure_onnx_runtime_available(offline_mode) {
-            tracing::warn!(
-                "Failed to set up ONNX Runtime: {}. Using simplified Nomic embeddings.",
-                e
-            );
-            return Self::new_simplified(config);
+            return Self::simplified_or_fail(config, &format!("ONNX Runtime setup failed: {e}"));
         }
 
         // Check if model files exist
@@ -435,17 +353,17 @@ impl NomicEmbedder {
 
         if !model_available {
             if offline_mode {
-                tracing::warn!(
-                    "Nomic model files not found and VELD_OFFLINE=true. Using simplified embeddings.",
+                return Self::simplified_or_fail(
+                    config,
+                    "Nomic model files not found and VELD_OFFLINE=true",
                 );
-                return Self::new_simplified(config);
             }
 
             if !super::auto_download_models_enabled() {
-                tracing::warn!(
-                    "Nomic model files not found locally and VELD_AUTO_DOWNLOAD_MODELS is not enabled. Using simplified embeddings.",
+                return Self::simplified_or_fail(
+                    config,
+                    "Nomic model files not found locally and VELD_AUTO_DOWNLOAD_MODELS is not enabled",
                 );
-                return Self::new_simplified(config);
             }
 
             // Try to auto-download model files
@@ -483,14 +401,13 @@ impl NomicEmbedder {
                         ..config
                     };
 
-                    return Self::new(updated_config);
+                    return Self::with_runtime(updated_config, threading, pool_size);
                 }
                 Err(e) => {
-                    tracing::warn!(
-                        "Failed to download Nomic models: {}. Using simplified embeddings.",
-                        e
+                    return Self::simplified_or_fail(
+                        config,
+                        &format!("Nomic model download failed: {e}"),
                     );
-                    return Self::new_simplified(config);
                 }
             }
         }
@@ -498,6 +415,8 @@ impl NomicEmbedder {
         let embedder = Self {
             dimension: config.output_dim,
             config: config.clone(),
+            threading,
+            pool_size,
             lazy_model: OnceLock::new(),
             simplified_mode: false,
         };
@@ -515,7 +434,7 @@ impl NomicEmbedder {
     /// Ensure the model is loaded (thread-safe, idempotent)
     fn ensure_model_loaded(&self) -> Result<&Arc<LazyNomicModel>> {
         let result = self.lazy_model.get_or_init(|| {
-            LazyNomicModel::new(&self.config)
+            LazyNomicModel::new(&self.config, self.threading, self.pool_size)
                 .map(Arc::new)
                 .map_err(|e| e.to_string())
         });
@@ -531,10 +450,46 @@ impl NomicEmbedder {
         self.lazy_model.get().is_some()
     }
 
+    /// True once a load was attempted and failed. The failure is kept for this instance's
+    /// lifetime, so a shared registry replaces such an instance rather than handing it out.
+    pub fn model_load_failed(&self) -> bool {
+        matches!(self.lazy_model.get(), Some(Err(_)))
+    }
+
+    /// Degrade to hash embeddings, but only if someone asked for that.
+    ///
+    /// See the MiniLM twin for the full reasoning. In short: simplified mode
+    /// returns non-semantic vectors while nothing errors, so every recall and
+    /// benchmark figure is measured against noise and still reports success.
+    /// Refuse unless `VELD_ALLOW_SIMPLIFIED_EMBEDDINGS=1`.
+    ///
+    /// Returning `Err` here is safe for the primary-embedder selection in
+    /// `memory::mod`: it already treats `Err(_)` and `Ok(simplified)` the same
+    /// way — warn, and fall back to MiniLM as primary.
+    fn simplified_or_fail(config: NomicConfig, why: &str) -> Result<Self> {
+        if super::allow_simplified_embeddings() {
+            tracing::warn!(
+                reason = why,
+                "DEGRADED: using non-semantic hash embeddings for Nomic because \
+                 VELD_ALLOW_SIMPLIFIED_EMBEDDINGS is set. Any recall quality or \
+                 benchmark figure from this process is meaningless.",
+            );
+            return Self::new_simplified(config);
+        }
+        anyhow::bail!(
+            "refusing to run Nomic on non-semantic hash embeddings: {why}. Fix the \
+             model setup, or set VELD_ALLOW_SIMPLIFIED_EMBEDDINGS=1 to accept a \
+             degraded embedder deliberately."
+        )
+    }
+
     /// Create simplified embedder as fallback when model files are missing
     ///
     /// Uses hash-based embeddings that are fast but less semantic.
     /// Suitable for edge devices without enough RAM for ONNX.
+    ///
+    /// Prefer [`Self::simplified_or_fail`] on failure paths. Tests that
+    /// deliberately want hash mode are the legitimate direct callers.
     pub fn new_simplified(config: NomicConfig) -> Result<Self> {
         tracing::warn!(
             "Using SIMPLIFIED Nomic embeddings (hash-based). Semantic search will be limited."
@@ -548,6 +503,8 @@ impl NomicEmbedder {
         Ok(Self {
             dimension: config.output_dim,
             config,
+            threading: OrtThreading::resolve(),
+            pool_size: 1,
             lazy_model: OnceLock::new(),
             simplified_mode: true,
         })
@@ -604,30 +561,15 @@ impl NomicEmbedder {
         self.encode_raw(&prefixed)
     }
 
-    /// Batch encode documents (prepends "search_document: " prefix to each)
+    /// [`Self::encode_document`] for each text, one inference apiece (see
+    /// [`Embedder::encode_batch`] for why not one batched run).
     pub fn encode_documents(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
-        if texts.is_empty() {
-            return Ok(Vec::new());
-        }
-        let prefixed: Vec<String> = texts
-            .iter()
-            .map(|t| format!("{SEARCH_DOCUMENT_PREFIX}{t}"))
-            .collect();
-        let prefixed_refs: Vec<&str> = prefixed.iter().map(|s| s.as_str()).collect();
-        self.encode_batch_raw(&prefixed_refs)
+        texts.iter().map(|t| self.encode_document(t)).collect()
     }
 
-    /// Batch encode queries (prepends "search_query: " prefix to each)
+    /// [`Self::encode_query`] for each text, one inference apiece.
     pub fn encode_queries(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
-        if texts.is_empty() {
-            return Ok(Vec::new());
-        }
-        let prefixed: Vec<String> = texts
-            .iter()
-            .map(|t| format!("{SEARCH_QUERY_PREFIX}{t}"))
-            .collect();
-        let prefixed_refs: Vec<&str> = prefixed.iter().map(|s| s.as_str()).collect();
-        self.encode_batch_raw(&prefixed_refs)
+        texts.iter().map(|t| self.encode_query(t)).collect()
     }
 
     /// Raw encode without any prefix (text must already include prefix if needed)
@@ -704,108 +646,6 @@ impl NomicEmbedder {
                     e
                 );
                 self.generate_embedding_simplified(text)
-            }
-        }
-    }
-
-    /// Batch encode without prefix manipulation (texts must already include prefixes)
-    fn encode_batch_raw(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
-        if texts.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        let empty_embedding = vec![0.0; self.dimension];
-        if texts.iter().all(|t| t.is_empty()) {
-            return Ok(vec![empty_embedding; texts.len()]);
-        }
-
-        if self.simplified_mode {
-            let start = std::time::Instant::now();
-            let results: Result<Vec<_>> = texts
-                .iter()
-                .map(|text| {
-                    if text.is_empty() {
-                        Ok(vec![0.0; self.dimension])
-                    } else {
-                        self.generate_embedding_simplified(text)
-                    }
-                })
-                .collect();
-            let duration = start.elapsed().as_secs_f64();
-
-            crate::metrics::EMBEDDING_GENERATE_DURATION
-                .with_label_values(&["nomic_simplified_batch"])
-                .observe(duration);
-            crate::metrics::EMBEDDING_GENERATE_TOTAL
-                .with_label_values(&[
-                    "nomic_simplified_batch",
-                    if results.is_ok() {
-                        "success"
-                    } else {
-                        "failure"
-                    },
-                ])
-                .inc();
-
-            return results;
-        }
-
-        let start = std::time::Instant::now();
-
-        // Filter out empty strings and track their positions
-        let (non_empty_texts, empty_indices): (Vec<_>, Vec<_>) =
-            texts.iter().enumerate().partition(|(_, t)| !t.is_empty());
-
-        let non_empty_texts: Vec<&str> = non_empty_texts.into_iter().map(|(_, t)| *t).collect();
-        let empty_indices: Vec<usize> = empty_indices.into_iter().map(|(i, _)| i).collect();
-
-        match self.generate_embeddings_batch_onnx(&non_empty_texts) {
-            Ok(embeddings) => {
-                let duration = start.elapsed().as_secs_f64();
-                crate::metrics::EMBEDDING_GENERATE_DURATION
-                    .with_label_values(&["nomic_onnx_batch"])
-                    .observe(duration);
-                crate::metrics::EMBEDDING_GENERATE_TOTAL
-                    .with_label_values(&["nomic_onnx_batch", "success"])
-                    .inc();
-
-                // Reconstruct results with empty embeddings in correct positions
-                let mut results = Vec::with_capacity(texts.len());
-                let mut embedding_iter = embeddings.into_iter();
-
-                for i in 0..texts.len() {
-                    if empty_indices.contains(&i) {
-                        results.push(vec![0.0; self.dimension]);
-                    } else {
-                        results.push(
-                            embedding_iter
-                                .next()
-                                .unwrap_or_else(|| vec![0.0; self.dimension]),
-                        );
-                    }
-                }
-
-                Ok(results)
-            }
-            Err(e) => {
-                crate::metrics::EMBEDDING_GENERATE_TOTAL
-                    .with_label_values(&["nomic_onnx_batch", "failure"])
-                    .inc();
-                tracing::warn!(
-                    "Nomic batch ONNX inference failed: {}. Falling back to sequential simplified.",
-                    e
-                );
-
-                texts
-                    .iter()
-                    .map(|text| {
-                        if text.is_empty() {
-                            Ok(vec![0.0; self.dimension])
-                        } else {
-                            self.generate_embedding_simplified(text)
-                        }
-                    })
-                    .collect()
             }
         }
     }
@@ -927,8 +767,7 @@ impl NomicEmbedder {
         // run so the operator can tell which one is hot.
         let lock_timeout = std::time::Duration::from_secs(30);
         let queue_start = std::time::Instant::now();
-        let session_mutex = model.acquire();
-        let mut session = session_mutex.try_lock_for(lock_timeout).ok_or_else(|| {
+        let mut session = model.sessions.acquire(lock_timeout).ok_or_else(|| {
             tracing::error!(
                 "Nomic ONNX session lock acquisition timed out after {}s",
                 lock_timeout.as_secs()
@@ -939,10 +778,7 @@ impl NomicEmbedder {
             )
         })?;
         let queue_ms = queue_start.elapsed().as_secs_f64() * 1000.0;
-        tracing::debug!(
-            "Nomic ONNX: session lock acquired after {:.1}ms",
-            queue_ms
-        );
+        tracing::debug!("Nomic ONNX: session lock acquired after {:.1}ms", queue_ms);
 
         // Create input tensors
         let input_ids_value = Value::from_array((vec![1, seq_len], input_ids))?;
@@ -1007,145 +843,18 @@ impl NomicEmbedder {
         // Matryoshka: truncate to the configured dimension and re-normalize.
         Ok((self.apply_matryoshka(pooled), queue_ms, run_ms))
     }
-
-    /// Generate embeddings for multiple texts in a single ONNX batch
-    fn generate_embeddings_batch_onnx(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
-        if texts.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        let model = self.ensure_model_loaded()?;
-        let batch_size = texts.len();
-        let max_length = self.config.max_length;
-
-        // Tokenize all texts before grabbing a session — purely CPU work, no
-        // reason to serialize it behind the model lock.
-        let encodings: Vec<_> = texts
-            .iter()
-            .map(|text| {
-                model
-                    .tokenizer
-                    .encode(*text, true)
-                    .map_err(|e| anyhow::anyhow!("Nomic tokenization failed: {e}"))
-            })
-            .collect::<Result<Vec<_>>>()?;
-
-        // The batched seq_len is the longest tokenization in the batch, aligned
-        // to the next multiple of 32, capped at max_length. Empty batches and
-        // short queries no longer pay full 512-token cost.
-        let longest = encodings
-            .iter()
-            .map(|e| e.get_ids().len())
-            .max()
-            .unwrap_or(0);
-        let seq_len = align_seq_len(longest.min(max_length), max_length);
-
-        // Prepare batched tensors
-        let total_elements = batch_size * seq_len;
-        let mut input_ids = vec![0i64; total_elements];
-        let mut attention_masks = vec![0i64; total_elements];
-        let token_type_ids = vec![0i64; total_elements];
-
-        for (batch_idx, encoding) in encodings.iter().enumerate() {
-            let tokens = encoding.get_ids();
-            let attention_mask = encoding.get_attention_mask();
-            let offset = batch_idx * seq_len;
-
-            for (i, &token) in tokens.iter().take(seq_len).enumerate() {
-                input_ids[offset + i] = token as i64;
-            }
-            for (i, &mask) in attention_mask.iter().take(seq_len).enumerate() {
-                attention_masks[offset + i] = mask as i64;
-            }
-        }
-
-        // Acquire a pool slot for the run only.
-        let lock_timeout = std::time::Duration::from_secs(30);
-        let session_mutex = model.acquire();
-        let mut session = session_mutex.try_lock_for(lock_timeout).ok_or_else(|| {
-            tracing::error!(
-                "Nomic ONNX session lock timed out after {}s in batch embed",
-                lock_timeout.as_secs()
-            );
-            anyhow::anyhow!(
-                "Nomic ONNX session lock timeout ({}s) in batch embed",
-                lock_timeout.as_secs()
-            )
-        })?;
-
-        // Create batched input tensors
-        let input_ids_value = Value::from_array((vec![batch_size, seq_len], input_ids))?;
-        let attention_mask_value =
-            Value::from_array((vec![batch_size, seq_len], attention_masks.clone()))?;
-        let token_type_ids_value =
-            Value::from_array((vec![batch_size, seq_len], token_type_ids))?;
-
-        // Run batch inference. `outputs` borrows from `session`, so the lock
-        // stays held through pooling below; pool size (VELD_NOMIC_POOL_SIZE)
-        // is what enables concurrent batches across slots.
-        let outputs = session.run(ort::inputs![
-            "input_ids" => &input_ids_value,
-            "attention_mask" => &attention_mask_value,
-            "token_type_ids" => &token_type_ids_value,
-        ])?;
-
-        // Extract embeddings - output shape is [batch_size, seq_length, hidden_size]
-        let output_tensor = outputs[0].try_extract_tensor::<f32>()?;
-        let (_shape, output_data) = output_tensor;
-
-        // Mean pooling for each item in batch
-        let mut results = Vec::with_capacity(batch_size);
-
-        for batch_idx in 0..batch_size {
-            // Pool at NOMIC_NATIVE_DIM (the model's row stride), truncate after.
-            let mut pooled = vec![0.0; NOMIC_NATIVE_DIM];
-            let mut mask_sum = 0.0;
-
-            let batch_offset = batch_idx * seq_len * NOMIC_NATIVE_DIM;
-            let attention_offset = batch_idx * seq_len;
-
-            for seq_idx in 0..seq_len {
-                if attention_masks[attention_offset + seq_idx] == 1 {
-                    for (dim_idx, pooled_val) in
-                        pooled.iter_mut().enumerate().take(NOMIC_NATIVE_DIM)
-                    {
-                        let idx = batch_offset + seq_idx * NOMIC_NATIVE_DIM + dim_idx;
-                        *pooled_val += output_data[idx];
-                    }
-                    mask_sum += 1.0;
-                }
-            }
-
-            if mask_sum > 0.0 {
-                for val in &mut pooled {
-                    *val /= mask_sum;
-                }
-            }
-
-            for val in pooled.iter_mut() {
-                if val.is_nan() || val.is_infinite() {
-                    *val = 0.0;
-                }
-            }
-
-            let norm: f32 = pooled.iter().map(|x| x * x).sum::<f32>().sqrt();
-            if norm > f32::EPSILON && !norm.is_nan() {
-                for val in &mut pooled {
-                    *val /= norm;
-                }
-            }
-
-            // Matryoshka: truncate to the configured dimension and re-normalize.
-            results.push(self.apply_matryoshka(pooled));
-        }
-
-        Ok(results)
-    }
 }
 
+/// The model name this embedder reports, and the one a corpus marker of `nomic` maps to.
+pub const MODEL_ID: &str = "nomic-embed-text-v1.5";
+
 impl Embedder for NomicEmbedder {
+    fn id(&self) -> &str {
+        "nomic"
+    }
+
     fn model_id(&self) -> &str {
-        "nomic-embed-text-v1.5"
+        MODEL_ID
     }
 
     /// Default encode uses the "search_document: " prefix (content being stored).
@@ -1340,7 +1049,9 @@ mod tests {
             assert_eq!(embedder.dimension(), dim);
 
             // A non-trivial native-width vector.
-            let mut full: Vec<f32> = (0..NOMIC_NATIVE_DIM).map(|i| (i as f32) * 0.013 + 1.0).collect();
+            let mut full: Vec<f32> = (0..NOMIC_NATIVE_DIM)
+                .map(|i| (i as f32) * 0.013 + 1.0)
+                .collect();
             NomicEmbedder::normalize(&mut full);
 
             let truncated = embedder.apply_matryoshka(full.clone());
@@ -1348,12 +1059,14 @@ mod tests {
 
             // Result must be unit-normalized.
             let norm: f32 = truncated.iter().map(|x| x * x).sum::<f32>().sqrt();
-            assert!((norm - 1.0).abs() < 1e-5, "truncated embedding must be re-normalized");
+            assert!(
+                (norm - 1.0).abs() < 1e-5,
+                "truncated embedding must be re-normalized"
+            );
 
             // The truncated vector is the renormalized prefix of the original.
             if dim < NOMIC_NATIVE_DIM {
-                let prefix_norm: f32 =
-                    full[..dim].iter().map(|x| x * x).sum::<f32>().sqrt();
+                let prefix_norm: f32 = full[..dim].iter().map(|x| x * x).sum::<f32>().sqrt();
                 for (t, f) in truncated.iter().zip(full[..dim].iter()) {
                     assert!((t - f / prefix_norm).abs() < 1e-5);
                 }

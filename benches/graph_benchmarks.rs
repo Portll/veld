@@ -10,14 +10,14 @@
 //! Compare against industry standards (Neo4j, Memgraph, etc.)
 
 use criterion::{criterion_group, criterion_main, BatchSize, BenchmarkId, Criterion};
+use std::collections::HashMap;
+use tempfile::TempDir;
 use veld::chrono::Utc;
 use veld::embeddings::ner::{NerConfig, NerEntityType, NeuralNer};
 use veld::graph_memory::{
     EdgeSource, EntityLabel, EntityNode, GraphMemory, LtpStatus, RelationType, RelationshipEdge,
 };
 use veld::uuid::Uuid;
-use std::collections::HashMap;
-use tempfile::TempDir;
 
 /// Create fallback NER instance for testing
 fn setup_fallback_ner() -> NeuralNer {
@@ -86,6 +86,8 @@ fn create_relationship(
         created_by: EdgeSource::CoOccurrence,
         forward_strength: strength,
         backward_strength: strength,
+        strengthening_sources: Default::default(),
+        last_corroborated: None,
     }
 }
 
@@ -349,7 +351,7 @@ fn bench_synapse_strengthen(c: &mut Criterion) {
                 // Strengthen a random synapse
                 let idx = rand::random::<usize>() % edge_ids.len();
                 graph
-                    .strengthen_synapse(&edge_ids[idx])
+                    .strengthen_synapse(&edge_ids[idx], "bench")
                     .expect("Failed to strengthen");
             });
         });

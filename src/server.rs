@@ -9,27 +9,35 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::signal;
 use tower::ServiceBuilder;
-use tower_http::timeout::TimeoutLayer;
 use tracing::{error, info, warn};
 
 use crate::{
     auth,
     config::{ServerConfig, StorageBackend},
     embeddings::minilm::pre_init_ort_runtime,
-    rate_limit_governance::{RateLimitGovernanceLayer, ResetHandle},
-    roots::{AppState, RootsRuntime},
     metrics, middleware,
+    rate_limit_governance::{RateLimitGovernanceLayer, ResetHandle},
+    server_runtime::{AppState, ServerRuntime},
 };
 
 #[cfg(feature = "telemetry")]
 use crate::tracing_setup;
 
 use crate::constants::{
-    DATABASE_FLUSH_TIMEOUT_SECS, GRACEFUL_SHUTDOWN_TIMEOUT_SECS, VECTOR_INDEX_SAVE_TIMEOUT_SECS,
+    BACKGROUND_TASK_DRAIN_TIMEOUT_SECS, DATABASE_FLUSH_TIMEOUT_SECS,
+    GRACEFUL_SHUTDOWN_TIMEOUT_SECS, VECTOR_INDEX_SAVE_TIMEOUT_SECS,
 };
 
 // Timeout for draining in-flight requests (server-specific, not in constants.rs)
 const SERVER_DRAIN_TIMEOUT_SECS: u64 = 5;
+
+/// How long closing the tenants' write gates may take: one write per tenant, the one
+/// in progress when the gate closes.
+const WRITE_CLOSE_TIMEOUT_SECS: u64 = 10;
+
+/// After the gates close, how long requests that were queued behind them get to send
+/// their 503s before the server task is aborted.
+const CLOSED_WRITES_DRAIN_TIMEOUT_SECS: u64 = 2;
 
 // =============================================================================
 // PUBLIC API
@@ -44,6 +52,8 @@ pub struct ServerRunConfig {
     pub production: bool,
     pub rate_limit: u64,
     pub max_concurrent: usize,
+    /// The optional TLS listener beside the plain one.
+    pub tls: crate::config::TlsSettings,
 }
 
 /// Start the veld HTTP server.
@@ -56,16 +66,8 @@ pub struct ServerRunConfig {
 /// Environment variables are set **before** the tokio runtime is created, so no
 /// threads exist yet. This avoids the `set_var` unsoundness on multi-threaded runtimes.
 pub fn run(config: ServerRunConfig) -> Result<()> {
-    let local_dev_rate_limit_default =
-        !config.production
-            && crate::config::is_local_bind_host(&config.host)
-            && std::env::var("VELD_RATE_LIMIT").is_err()
-            && config.rate_limit == 4000;
-    let effective_rate_limit = if local_dev_rate_limit_default {
-        0
-    } else {
-        config.rate_limit
-    };
+    let file_limit = raise_open_file_limit();
+    let rate_limit_env_set = std::env::var("VELD_RATE_LIMIT").is_ok();
 
     // SAFETY: These set_var calls run before any threads are spawned — the tokio
     // runtime is not yet built, and pre_init_ort_runtime (below) is also single-threaded.
@@ -83,8 +85,12 @@ pub fn run(config: ServerRunConfig) -> Result<()> {
         if config.production {
             std::env::set_var("VELD_ENV", "production");
         }
-        std::env::set_var("VELD_RATE_LIMIT", effective_rate_limit.to_string());
         std::env::set_var("VELD_MAX_CONCURRENT", config.max_concurrent.to_string());
+        for (name, value) in config.tls.vars() {
+            if let Some(value) = value {
+                std::env::set_var(name, value);
+            }
+        }
     }
 
     // Pre-initialize ORT_DYLIB_PATH before any threads are spawned.
@@ -100,19 +106,143 @@ pub fn run(config: ServerRunConfig) -> Result<()> {
     // Load .env file if present (won't override CLI-set vars)
     let _ = dotenvy::dotenv();
 
+    // Decided after .env loads, from what ServerConfig::from_env will read, so TLS
+    // settings or VELD_ENV given only in .env count.
+    let effective_rate_limit = if crate::config::local_dev_disables_rate_limit(
+        crate::auth::is_production_mode(),
+        &config.host,
+        &crate::config::TlsSettings::from_lookup(|name| std::env::var(name).ok()),
+        rate_limit_env_set,
+        config.rate_limit,
+    ) {
+        0
+    } else {
+        config.rate_limit
+    };
+    // SAFETY: Still single-threaded — the runtime is built below.
+    unsafe {
+        std::env::set_var("VELD_RATE_LIMIT", effective_rate_limit.to_string());
+    }
+
     // Build and enter the tokio runtime
-    tokio::runtime::Builder::new_multi_thread()
+    let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
-        .expect("Failed to build tokio runtime")
-        .block_on(async_main())
+        .expect("Failed to build tokio runtime");
+    let result = runtime.block_on(async_main(file_limit));
+    // The gap between "Server shutdown complete" and exit was 10.2 s on 2026-10-20 and
+    // 4.5 s on 2026-10-21 with nothing in flight. These two lines split it: up to the
+    // first is async_main dropping its state, between them is blocking work outliving
+    // the drain, after the second is process teardown. Tenant stores closed between
+    // them, one at a time, until the shutdown sequence closed them (close_tenants).
+    let stopping = std::time::Instant::now();
+    info!("Shutdown sequence returned; stopping the runtime");
+    // Dropping a runtime waits without limit for blocking work still running. On
+    // 2026-10-18 a SlowStore sync and a gap detection kept the process alive 3 min 23 s
+    // after "Server shutdown complete". Stores are flushed by now; give stragglers a
+    // bounded moment, then exit. RocksDB's WAL and SQLite's journal keep an
+    // interrupted write atomic.
+    runtime.shutdown_timeout(std::time::Duration::from_secs(
+        RUNTIME_SHUTDOWN_TIMEOUT_SECS,
+    ));
+    info!(
+        waited_ms = stopping.elapsed().as_millis() as u64,
+        bound_ms = RUNTIME_SHUTDOWN_TIMEOUT_SECS * 1000,
+        "Runtime stopped"
+    );
+    result
+}
+
+/// How long the runtime waits for blocking work after the shutdown sequence ends.
+const RUNTIME_SHUTDOWN_TIMEOUT_SECS: u64 = 10;
+
+/// Set once the shutdown signal arrives; background schedulers start nothing new.
+static SHUTTING_DOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn shutting_down() -> bool {
+    SHUTTING_DOWN.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// Build the optional relational backend selected by
+/// `VELD_RELATIONAL_BACKEND` (see [`crate::config::RelationalBackendChoice`]).
+///
+/// Returns `Ok(None)` when unset — the default rusqlite-only path. When set,
+/// connects (and, for SQLite, creates) the database and returns it
+/// type-erased behind `Arc<dyn RelationalStore<Error = BoxError>>`; the
+/// caller runs schema setup and wires it onto the manager. A misconfigured
+/// backend (missing env vars, unknown value, Postgres requested without the
+/// `postgres` feature) is a hard startup error rather than a silent fallback.
+async fn build_relational_backend() -> Result<
+    Option<
+        Arc<
+            dyn crate::storage::relational::RelationalStore<
+                Error = crate::storage::relational::BoxError,
+            >,
+        >,
+    >,
+> {
+    use crate::config::RelationalBackendChoice;
+    use crate::storage::relational::{
+        BoxError, ErasedRelationalStore, RelationalStore, SqliteRelationalStore,
+    };
+
+    let choice = match RelationalBackendChoice::from_env() {
+        Ok(c) => c,
+        Err(msg) => {
+            error!("relational backend misconfigured: {msg}");
+            anyhow::bail!("relational backend misconfigured: {msg}");
+        }
+    };
+
+    let store: Option<Arc<dyn RelationalStore<Error = BoxError>>> = match choice {
+        None => None,
+        Some(RelationalBackendChoice::Sqlite { path }) => {
+            let s = SqliteRelationalStore::open(&path)
+                .await
+                .with_context(|| format!("open relational sqlite at {path}"))?;
+            info!(backend = "sqlite", path = %path, "relational backend connected");
+            Some(Arc::new(ErasedRelationalStore::new(s)))
+        }
+        #[cfg(feature = "postgres")]
+        Some(RelationalBackendChoice::Postgres { url }) => {
+            let s = crate::storage::relational::PostgresRelationalStore::connect(&url)
+                .await
+                .context("connect relational postgres")?;
+            info!(backend = "postgres", "relational backend connected");
+            Some(Arc::new(ErasedRelationalStore::new(s)))
+        }
+        #[cfg(feature = "postgres")]
+        Some(RelationalBackendChoice::Supabase {
+            project_ref,
+            db_password,
+        }) => {
+            let s = crate::storage::relational::SupabaseRelationalStore::connect(
+                &project_ref,
+                &db_password,
+            )
+            .await
+            .context("connect relational supabase")?;
+            info!(backend = "supabase", project_ref = %project_ref, "relational backend connected");
+            Some(Arc::new(ErasedRelationalStore::new(s)))
+        }
+        #[cfg(feature = "mssql")]
+        Some(RelationalBackendChoice::Mssql { ado_string }) => {
+            let s = crate::storage::relational::MssqlRelationalStore::connect(&ado_string)
+                .await
+                .map_err(|e| anyhow::anyhow!("connect relational mssql: {e}"))?;
+            info!(backend = "mssql", "relational backend connected");
+            // MssqlRelationalStore already presents `Error = BoxError`.
+            Some(Arc::new(s))
+        }
+    };
+    Ok(store)
 }
 
 // =============================================================================
 // ASYNC MAIN
 // =============================================================================
 
-async fn async_main() -> Result<()> {
+async fn async_main(file_limit: FileLimit) -> Result<()> {
     // Initialize tracing
     #[cfg(feature = "telemetry")]
     {
@@ -122,6 +252,7 @@ async fn async_main() -> Result<()> {
     {
         tracing_subscriber::fmt::init();
     }
+    file_limit.log();
 
     // Print startup banner
     print_banner();
@@ -144,14 +275,52 @@ async fn async_main() -> Result<()> {
     log_production_security_warnings(&server_config);
     print_config(&server_config);
 
+    // Before any store opens, so a TLS misconfiguration refuses the start at once.
+    let tls_setup = server_config
+        .tls_listener()
+        .and_then(|listener| listener.map(|l| crate::tls::TlsSetup::load(&l)).transpose())
+        .context("Refusing to start: the TLS listener is misconfigured")?;
+
+    // Before any tenant opens: a tenant enrolled in the keyring may have no other way in.
+    crate::keyring::install(&server_config.storage_path).context("Failed to unseal the keyring")?;
+
     // Initialize runtime-configurable decay scales from config
     crate::decay::init_runtime_scales(&server_config.log_periodic_scales);
 
-    // Create orchestration runtime
-    let runtime = RootsRuntime::new(
+    // Create orchestration runtime. Optionally wire a relational backend
+    // (W4 cutover + W7 datasets + W6 query planner) when
+    // VELD_RELATIONAL_BACKEND is set; otherwise the manager runs
+    // rusqlite-only, exactly as before.
+    let relational = build_relational_backend().await?;
+    let mut manager_inner = crate::handlers::MultiUserMemoryManager::new(
         server_config.storage_path.clone(),
         server_config.clone(),
     )?;
+    if let Some(store) = relational {
+        // Ensure the `memories` projection table exists in the backend (with
+        // dialect-correct DDL) so the projection's first write doesn't hit a
+        // missing table. Only the memories table is created here — the
+        // gap-analysis tables stay in the rusqlite slow store.
+        crate::memory::slow_store::RelationalSlowStoreAdapter::new(store.clone())
+            .init_memories_schema()
+            .await
+            .context("initialise relational memories schema")?;
+        let dataset_store = Arc::new(
+            crate::datasets::RelationalDatasetStore::new(store.clone())
+                .await
+                .context("initialise relational dataset catalog")?,
+        );
+        let link_store = Arc::new(
+            crate::datasets::RelationalLinkStore::new(store.clone())
+                .await
+                .context("initialise relational link table")?,
+        );
+        manager_inner = manager_inner.with_dataset_stores(dataset_store, link_store, store);
+        info!(
+            "relational backend wired: memories projection cutover + datasets + query planner active"
+        );
+    }
+    let runtime = ServerRuntime::from_manager(Arc::new(manager_inner));
     let manager: AppState = runtime.state();
 
     // Print storage stats
@@ -168,6 +337,25 @@ async fn async_main() -> Result<()> {
 
     // Start active reminder scheduler (checks every 60s for due reminders)
     start_reminder_scheduler(Arc::clone(&manager));
+
+    // Live replication: idle until this instance follows a leader, by
+    // VELD_REPLICATE_FROM at boot or POST /api/admin/replication/follow later.
+    match manager.replication.follow_from_env(&manager.base_path) {
+        Ok(Some(status)) => {
+            if let Some(t) = &status.target {
+                info!("Replication: following {}", t.source);
+            }
+        }
+        Ok(None) => {}
+        Err(e) => error!("Replication: not following at boot: {e:#}"),
+    }
+    let replication_shutdown = tokio_util::sync::CancellationToken::new();
+    manager.task_tracker.spawn(crate::replication::run_follower(
+        Arc::clone(&manager),
+        replication_shutdown.clone(),
+    ));
+    start_embedding_backlog_drainer(Arc::clone(&manager));
+    start_embed_queue_drainer(Arc::clone(&manager));
 
     // Start backup scheduler if enabled
     if server_config.backup_enabled && server_config.backup_interval_secs > 0 {
@@ -275,22 +463,22 @@ async fn async_main() -> Result<()> {
             let requested_storage_backend = requested_storage_backend.clone();
             let effective_storage_backend = effective_storage_backend.clone();
             async move {
-            axum::Json(serde_json::json!({
-                "name": "veld",
-                "version": env!("VELD_VERSION_FULL"),
-                "description": "Cognitive Memory for AI Agents",
-                "requested_storage_backend": requested_storage_backend,
-                "effective_storage_backend": effective_storage_backend,
-                "health": "/health",
-                "api": {
-                    "remember": "POST /api/remember",
-                    "recall": "POST /api/recall",
-                    "forget": "POST /api/forget",
-                    "todos": "GET /api/todos",
-                    "graph": "GET /api/graph/stats"
-                },
-                "docs": "https://github.com/Portll/veld"
-            }))
+                axum::Json(serde_json::json!({
+                    "name": "veld",
+                    "version": env!("VELD_VERSION_FULL"),
+                    "description": "Cognitive Memory for AI Agents",
+                    "requested_storage_backend": requested_storage_backend,
+                    "effective_storage_backend": effective_storage_backend,
+                    "health": "/health",
+                    "api": {
+                        "remember": "POST /api/remember",
+                        "recall": "POST /api/recall",
+                        "forget": "POST /api/forget",
+                        "todos": "GET /api/todos",
+                        "graph": "GET /api/graph/stats"
+                    },
+                    "docs": "https://github.com/Portll/veld"
+                }))
             }
         }),
     );
@@ -329,7 +517,10 @@ async fn async_main() -> Result<()> {
     // (Kubernetes must always be able to determine liveness/readiness)
 
     // Combine routes with global middleware
-    let request_timeout = std::time::Duration::from_secs(server_config.request_timeout_secs);
+    let timeouts = middleware::Timeouts {
+        general: std::time::Duration::from_secs(server_config.request_timeout_secs),
+        gap: std::time::Duration::from_secs(server_config.gap_request_timeout_secs),
+    };
     let app = axum::Router::new()
         .merge(probe_routes)
         .merge(public_routes)
@@ -339,9 +530,9 @@ async fn async_main() -> Result<()> {
                 .layer(axum::extract::DefaultBodyLimit::max(2 * 1024 * 1024)) // 2 MB
                 .layer(axum::middleware::from_fn(middleware::security_headers))
                 .layer(axum::middleware::from_fn(middleware::track_metrics))
-                .layer(TimeoutLayer::with_status_code(
-                    axum::http::StatusCode::REQUEST_TIMEOUT,
-                    request_timeout,
+                .layer(axum::middleware::from_fn_with_state(
+                    timeouts,
+                    middleware::request_timeout,
                 ))
                 .layer(tower::limit::ConcurrencyLimitLayer::new(
                     server_config.max_concurrent_requests,
@@ -366,53 +557,98 @@ async fn async_main() -> Result<()> {
     let listener = tokio::net::TcpListener::bind(addr)
         .await
         .with_context(|| format!("Failed to bind TCP listener on {}", addr))?;
+    let tls_listener = match &tls_setup {
+        Some(setup) => {
+            Some(crate::tls::TlsListener::bind(setup.addr, Arc::clone(&setup.config)).await?)
+        }
+        None => None,
+    };
+    let tls_ready = tls_listener
+        .as_ref()
+        .zip(tls_setup.as_ref())
+        .map(|(listener, setup)| (listener.addr(), setup.client_auth));
+    // A leader shows it beside this instance's id; polls made before the bind omit it.
+    manager.replication.set_advertised_url(
+        tls_ready.map(|(tls_addr, _)| crate::instance_registry::tls_url(tls_addr)),
+    );
 
     // Small delay for log flush
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
 
-    print_ready_message(addr);
+    print_ready_message(addr, tls_ready);
 
-    // Use a notify to signal the server to stop accepting new connections
-    let shutdown_notify = Arc::new(tokio::sync::Notify::new());
-    let shutdown_listener = shutdown_notify.clone();
+    // Make this instance discoverable to the Veld Monitor / statusline via the
+    // shared filesystem registry. Best-effort: a failure here never blocks serving.
+    // Registered only after a successful bind, so a port-collision loser never
+    // advertises itself.
+    let registry_guard = crate::instance_registry::register(
+        host,
+        port,
+        tls_ready.map(|(tls_addr, _)| tls_addr),
+        &server_config.storage_path,
+    );
 
+    // Cancelled to make every listener stop accepting new connections
+    let stop_serving = tokio_util::sync::CancellationToken::new();
+
+    let tls_server = tls_listener.map(|listener| {
+        crate::tls::serve(
+            listener,
+            app.clone(),
+            stop_serving.clone().cancelled_owned(),
+        )
+    });
     let server = axum::serve(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
-    .with_graceful_shutdown(async move {
-        shutdown_listener.notified().await;
-    });
+    .with_graceful_shutdown(stop_serving.clone().cancelled_owned());
 
-    let mut server_handle = tokio::spawn(async move { server.await });
+    let mut servers = vec![ServerTask::spawn("http", async move { server.await })];
+    if let Some(tls_server) = tls_server {
+        servers.push(ServerTask::spawn("https", tls_server));
+    }
+    if let Some(setup) = tls_setup {
+        crate::tls::spawn_reloader(setup.certs, stop_serving.clone());
+    }
 
     // Wait for shutdown signal (Ctrl+C / SIGTERM)
     shutdown_signal_with_drain().await;
+    SHUTTING_DOWN.store(true, std::sync::atomic::Ordering::Release);
+    replication_shutdown.cancel();
 
-    // Tell the server to stop accepting new connections
-    shutdown_notify.notify_one();
+    // Tell the servers to stop accepting new connections
+    stop_serving.cancel();
 
-    // Give the server a brief moment to finish in-flight requests
+    // Give the servers a brief moment to finish in-flight requests
     info!(
         "Waiting up to {}s for in-flight requests...",
         SERVER_DRAIN_TIMEOUT_SECS
     );
-    match tokio::time::timeout(
-        std::time::Duration::from_secs(SERVER_DRAIN_TIMEOUT_SECS),
-        &mut server_handle,
-    )
-    .await
-    {
-        Ok(Ok(Ok(()))) => info!("Server stopped gracefully"),
-        Ok(Ok(Err(e))) => error!("Server error: {}", e),
-        Ok(Err(e)) => error!("Server task panicked: {}", e),
-        Err(_) => {
-            info!(
-                "Server drain timed out after {}s, aborting server task",
-                SERVER_DRAIN_TIMEOUT_SECS
-            );
-            server_handle.abort();
+    let drained = await_servers_stop(&mut servers, SERVER_DRAIN_TIMEOUT_SECS).await;
+
+    // Requests accepted before the signal can still be queued on a tenant's write gate,
+    // each served in turn. Aborting the server task does not stop them (each connection
+    // is its own task), so on 2026-10-20 they kept writing for ten seconds after the
+    // flush. Closing the gates before the flush makes the flush the last write either way.
+    close_tenant_writes(&manager_for_shutdown).await;
+    if !drained {
+        info!(
+            "Server drain timed out after {}s; writes are closed, waiting up to {}s for the queued requests' 503s",
+            SERVER_DRAIN_TIMEOUT_SECS, CLOSED_WRITES_DRAIN_TIMEOUT_SECS
+        );
+        if !await_servers_stop(&mut servers, CLOSED_WRITES_DRAIN_TIMEOUT_SECS).await {
+            info!("Connections still open (event streams, websockets); aborting server task");
+            for server in &mut servers {
+                server.abort();
+            }
         }
+    }
+
+    // Stop heartbeating and remove our registry file so consumers see us go
+    // offline promptly (heartbeat task is stopped before the file is unlinked).
+    if let Some(guard) = registry_guard {
+        guard.deregister().await;
     }
 
     // Shut down Zenoh transport before flushing databases
@@ -425,6 +661,145 @@ async fn async_main() -> Result<()> {
     run_shutdown_cleanup(manager_for_shutdown).await;
 
     Ok(())
+}
+
+/// One listener's `axum::serve` task; `handle` is `None` once it has been seen to end.
+struct ServerTask {
+    listener: &'static str,
+    handle: Option<tokio::task::JoinHandle<std::io::Result<()>>>,
+}
+
+impl ServerTask {
+    fn spawn(
+        listener: &'static str,
+        serve: impl std::future::Future<Output = std::io::Result<()>> + Send + 'static,
+    ) -> Self {
+        Self {
+            listener,
+            handle: Some(tokio::spawn(serve)),
+        }
+    }
+
+    fn abort(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            handle.abort();
+        }
+    }
+}
+
+/// Wait up to `secs`, all told, for every server task to finish. False when one is
+/// still running.
+async fn await_servers_stop(servers: &mut [ServerTask], secs: u64) -> bool {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(secs);
+    let mut stopped = true;
+    for server in servers.iter_mut() {
+        let Some(handle) = server.handle.as_mut() else {
+            continue;
+        };
+        let Ok(outcome) = tokio::time::timeout_at(deadline, handle).await else {
+            stopped = false;
+            continue;
+        };
+        server.handle = None;
+        match outcome {
+            Ok(Ok(())) => info!(listener = server.listener, "Server stopped gracefully"),
+            Ok(Err(e)) => error!(listener = server.listener, "Server error: {}", e),
+            Err(e) => error!(listener = server.listener, "Server task panicked: {}", e),
+        }
+    }
+    stopped
+}
+
+/// Close every tenant's write gate on the blocking pool; the wait is for the write in
+/// progress in each.
+async fn close_tenant_writes(manager: &AppState) {
+    let manager = Arc::clone(manager);
+    let closing = tokio::task::spawn_blocking(move || manager.close_all_writes());
+    match tokio::time::timeout(
+        std::time::Duration::from_secs(WRITE_CLOSE_TIMEOUT_SECS),
+        closing,
+    )
+    .await
+    {
+        Ok(Ok(tenants)) => info!(tenants, "Tenant writes closed"),
+        Ok(Err(e)) => error!("Closing tenant writes panicked: {}", e),
+        Err(_) => error!(
+            "Closing tenant writes timed out after {}s; a write is still running",
+            WRITE_CLOSE_TIMEOUT_SECS
+        ),
+    }
+}
+
+/// Raise the soft open-file limit to the hard limit. Every tenant holds a redb or
+/// RocksDB store, a SQLite projection and two Tantivy indexes (20 to 30 files
+/// each), so sixty tenants need thousands of descriptors. A launchd agent starts
+/// with a soft limit of 256; the redb replica hung on EMFILE under it on
+/// 2026-10-19. Logged, never fatal: a server that cannot raise it still serves
+/// what the limit allows.
+#[cfg(unix)]
+// rlim_t is u64 on macOS and 64-bit Linux but narrower on some targets, so the
+// casts stay.
+#[allow(clippy::unnecessary_cast)]
+fn raise_open_file_limit() -> FileLimit {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: getrlimit/setrlimit only read and write the struct passed to them.
+    unsafe {
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) != 0 {
+            return FileLimit::Unknown;
+        }
+        let want = if limit.rlim_max == libc::RLIM_INFINITY {
+            65_536
+        } else {
+            limit.rlim_max
+        };
+        if limit.rlim_cur >= want {
+            return FileLimit::Unchanged(limit.rlim_cur as u64);
+        }
+        let before = limit.rlim_cur as u64;
+        limit.rlim_cur = want;
+        if libc::setrlimit(libc::RLIMIT_NOFILE, &limit) == 0 {
+            FileLimit::Raised {
+                from: before,
+                to: want as u64,
+            }
+        } else {
+            FileLimit::Refused {
+                at: before,
+                wanted: want as u64,
+            }
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn raise_open_file_limit() -> FileLimit {
+    FileLimit::Unknown
+}
+
+/// The outcome of [`raise_open_file_limit`], which runs before logging starts and
+/// is reported once it has.
+enum FileLimit {
+    Unknown,
+    Unchanged(u64),
+    Raised { from: u64, to: u64 },
+    Refused { at: u64, wanted: u64 },
+}
+
+impl FileLimit {
+    fn log(&self) {
+        match self {
+            FileLimit::Unknown => {}
+            FileLimit::Unchanged(n) => info!("Open-file limit: {n}"),
+            FileLimit::Raised { from, to } => info!("Open-file limit raised from {from} to {to}"),
+            FileLimit::Refused { at, wanted } => warn!(
+                "Open-file limit stays at {at} (could not raise to {wanted}); \
+                 many tenants will exhaust it"
+            ),
+        }
+    }
 }
 
 // =============================================================================
@@ -454,9 +829,13 @@ fn start_maintenance_scheduler(manager: AppState, interval_secs: u64) {
                 tracing::debug!("Ended {} stale user sessions", session_cleaned);
             }
 
-            // Run maintenance in blocking thread pool
+            if shutting_down() {
+                break;
+            }
+            // Tracked, so the shutdown drain waits for a pass in progress instead of
+            // leaving it to hold the process open after the stores are flushed.
             let manager_clone = Arc::clone(&manager);
-            tokio::task::spawn_blocking(move || {
+            manager.task_tracker.spawn_blocking(move || {
                 manager_clone.run_maintenance_all_users();
             });
         }
@@ -590,7 +969,7 @@ fn start_sleep_time_orchestrator(manager: AppState) {
 
     let orch = match SleepTimeOrchestrator::new(
         cfg,
-        Arc::clone(&manager.shared_db),
+        manager.shared_db.column_store(),
         Arc::downgrade(&manager),
         Arc::clone(&manager.context_block_store),
         rewriter,
@@ -671,50 +1050,114 @@ async fn shutdown_signal_with_drain() {
     info!("Shutdown signal received, starting graceful shutdown");
 }
 
+/// How long shutdown waits for the tenants to close before it goes on; the runtime's
+/// own bound then covers what is still closing. With the 10 s task drain and the
+/// flush's 30 s + 60 s, the cleanup stays inside `GRACEFUL_SHUTDOWN_TIMEOUT_SECS`.
+const TENANT_CLOSE_TIMEOUT_SECS: u64 = 10;
+
+async fn close_tenants(manager: &AppState) {
+    let started = std::time::Instant::now();
+    let manager = Arc::clone(manager);
+    let closing = tokio::task::spawn_blocking(move || manager.close_all_tenants());
+    match tokio::time::timeout(
+        std::time::Duration::from_secs(TENANT_CLOSE_TIMEOUT_SECS),
+        closing,
+    )
+    .await
+    {
+        Ok(Ok(closed)) => info!(
+            tenants = closed.tenants,
+            held_elsewhere = closed.held_elsewhere,
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "Tenants closed"
+        ),
+        Ok(Err(e)) => error!("Tenant close task panicked: {e}"),
+        Err(_) => warn!(
+            "Tenants still closing after {TENANT_CLOSE_TIMEOUT_SECS}s; the runtime stop waits for the rest"
+        ),
+    }
+}
+
 async fn run_shutdown_cleanup(manager: AppState) {
     info!("Proceeding with database flush...");
 
     let cleanup_future = async {
+        info!(
+            "Waiting up to {}s for background tasks...",
+            BACKGROUND_TASK_DRAIN_TIMEOUT_SECS
+        );
+        if manager
+            .drain_background_tasks(std::time::Duration::from_secs(
+                BACKGROUND_TASK_DRAIN_TIMEOUT_SECS,
+            ))
+            .await
+        {
+            info!("Background tasks completed");
+        } else {
+            warn!(
+                "Background task drain timed out after {}s; flushing anyway",
+                BACKGROUND_TASK_DRAIN_TIMEOUT_SECS
+            );
+        }
+
         // Flush databases (blocking operation, must use spawn_blocking)
         let manager_for_flush = Arc::clone(&manager);
-        let flush_handle =
+        let mut flush_handle =
             tokio::task::spawn_blocking(move || manager_for_flush.flush_all_databases());
 
-        match tokio::time::timeout(
-            std::time::Duration::from_secs(DATABASE_FLUSH_TIMEOUT_SECS),
-            flush_handle,
-        )
-        .await
-        {
-            Ok(Ok(Ok(()))) => info!("Databases flushed successfully"),
-            Ok(Ok(Err(e))) => error!("Failed to flush databases: {}", e),
-            Ok(Err(e)) => error!("Flush task panicked: {}", e),
-            Err(_) => error!(
-                "Database flush timed out after {}s",
-                DATABASE_FLUSH_TIMEOUT_SECS
-            ),
+        let mut flush = await_flush(&mut flush_handle, DATABASE_FLUSH_TIMEOUT_SECS).await;
+        if flush == FlushOutcome::StillRunning {
+            // A timeout does not stop a blocking task: the flush goes on saving each
+            // tenant's vector index. A fallback save beside it doubled every write and
+            // raced it on the same files, so the flush gets the fallback's budget.
+            warn!(
+                "Database flush still running after {}s; waiting up to {}s more",
+                DATABASE_FLUSH_TIMEOUT_SECS, VECTOR_INDEX_SAVE_TIMEOUT_SECS
+            );
+            flush = await_flush(&mut flush_handle, VECTOR_INDEX_SAVE_TIMEOUT_SECS).await;
         }
 
-        // Save vector indices (blocking operation, must use spawn_blocking)
-        info!("Persisting vector indices...");
-        let manager_for_save = Arc::clone(&manager);
-        let save_handle =
-            tokio::task::spawn_blocking(move || manager_for_save.save_all_vector_indices());
+        // A successful flush already saved every vector index (flush_storage saves the
+        // retriever). Saving again wrote the same 413 MB file a second time on every
+        // stop; it is now only the fallback when the flush ended without finishing.
+        match flush {
+            FlushOutcome::Flushed => info!("Databases flushed successfully"),
+            FlushOutcome::StillRunning => {
+                error!(
+                    "Database flush timed out after {}s; tenants it had not reached repair \
+                     their vector index on the next start",
+                    DATABASE_FLUSH_TIMEOUT_SECS + VECTOR_INDEX_SAVE_TIMEOUT_SECS
+                );
+                // The flush still holds the tenants it has not reached, so they are not
+                // closed here: they close when it lets go, inside the runtime bound.
+                #[cfg(feature = "telemetry")]
+                tracing_setup::shutdown_tracing();
+                return;
+            }
+            FlushOutcome::Failed => {
+                info!("Persisting vector indices (the flush did not complete)...");
+                let manager_for_save = Arc::clone(&manager);
+                let save_handle =
+                    tokio::task::spawn_blocking(move || manager_for_save.save_all_vector_indices());
 
-        match tokio::time::timeout(
-            std::time::Duration::from_secs(VECTOR_INDEX_SAVE_TIMEOUT_SECS),
-            save_handle,
-        )
-        .await
-        {
-            Ok(Ok(Ok(()))) => info!("Vector indices saved successfully"),
-            Ok(Ok(Err(e))) => error!("Failed to save vector indices: {}", e),
-            Ok(Err(e)) => error!("Save task panicked: {}", e),
-            Err(_) => error!(
-                "Vector index save timed out after {}s",
-                VECTOR_INDEX_SAVE_TIMEOUT_SECS
-            ),
+                match tokio::time::timeout(
+                    std::time::Duration::from_secs(VECTOR_INDEX_SAVE_TIMEOUT_SECS),
+                    save_handle,
+                )
+                .await
+                {
+                    Ok(Ok(Ok(()))) => info!("Vector indices saved successfully"),
+                    Ok(Ok(Err(e))) => error!("Failed to save vector indices: {}", e),
+                    Ok(Err(e)) => error!("Save task panicked: {}", e),
+                    Err(_) => error!(
+                        "Vector index save timed out after {}s",
+                        VECTOR_INDEX_SAVE_TIMEOUT_SECS
+                    ),
+                }
+            }
         }
+
+        close_tenants(&manager).await;
 
         #[cfg(feature = "telemetry")]
         tracing_setup::shutdown_tracing();
@@ -739,6 +1182,63 @@ async fn run_shutdown_cleanup(manager: AppState) {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum FlushOutcome {
+    Flushed,
+    Failed,
+    StillRunning,
+}
+
+/// Wait up to `secs` for the shutdown flush. The handle stays valid after a timeout,
+/// so a second call keeps waiting on the same flush rather than starting another.
+async fn await_flush(handle: &mut tokio::task::JoinHandle<Result<()>>, secs: u64) -> FlushOutcome {
+    match tokio::time::timeout(std::time::Duration::from_secs(secs), handle).await {
+        Ok(Ok(Ok(()))) => FlushOutcome::Flushed,
+        Ok(Ok(Err(e))) => {
+            error!("Failed to flush databases: {}", e);
+            FlushOutcome::Failed
+        }
+        Ok(Err(e)) => {
+            error!("Flush task panicked: {}", e);
+            FlushOutcome::Failed
+        }
+        Err(_) => FlushOutcome::StillRunning,
+    }
+}
+
+#[cfg(test)]
+mod flush_wait_tests {
+    use super::{await_flush, FlushOutcome};
+
+    #[tokio::test]
+    async fn a_flush_that_outlives_its_wait_is_waited_on_again_not_restarted() {
+        let runs = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = std::sync::Arc::clone(&runs);
+        let mut handle = tokio::task::spawn_blocking(move || {
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            std::thread::sleep(std::time::Duration::from_millis(1_500));
+            Ok(())
+        });
+
+        assert_eq!(
+            await_flush(&mut handle, 1).await,
+            FlushOutcome::StillRunning
+        );
+        assert_eq!(await_flush(&mut handle, 5).await, FlushOutcome::Flushed);
+        assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_flush_that_errors_or_panics_is_failed_so_the_fallback_runs() {
+        let mut errors = tokio::task::spawn_blocking(|| Err(anyhow::anyhow!("shared db")));
+        assert_eq!(await_flush(&mut errors, 5).await, FlushOutcome::Failed);
+
+        let mut panics =
+            tokio::task::spawn_blocking(|| -> anyhow::Result<()> { panic!("flush panicked") });
+        assert_eq!(await_flush(&mut panics, 5).await, FlushOutcome::Failed);
+    }
+}
+
 // =============================================================================
 // Startup Output
 // =============================================================================
@@ -755,10 +1255,21 @@ fn print_banner() {
     eprintln!();
 }
 
+/// Whether record-level encryption-at-rest is actually wired up: the keystore
+/// path is set and an unseal secret (passphrase or KMS wrap key) is available.
+/// Mirrors the gate in `memory::storage` and `keystore::SecretCryptor::from_env`.
+/// The legacy `VELD_ENCRYPTION_KEY` no longer drives any cipher.
+fn encryption_at_rest_configured() -> bool {
+    let set = |k: &str| {
+        std::env::var(k)
+            .map(|v| !v.trim().is_empty())
+            .unwrap_or(false)
+    };
+    set("VELD_KEYSTORE_PATH") && (set("VELD_MASTER_PASSPHRASE") || set("VELD_KMS_WRAP_KEY"))
+}
+
 fn print_config(config: &ServerConfig) {
-    let encryption_enabled = std::env::var("VELD_ENCRYPTION_KEY")
-        .map(|value| !value.trim().is_empty())
-        .unwrap_or(false);
+    let encryption_enabled = encryption_at_rest_configured();
 
     eprintln!("  Configuration:");
     eprintln!(
@@ -782,7 +1293,11 @@ fn print_config(config: &ServerConfig) {
     }
     eprintln!(
         "     Encryption: {}",
-        if encryption_enabled { "enabled" } else { "disabled" }
+        if encryption_enabled {
+            "enabled"
+        } else {
+            "disabled"
+        }
     );
     if config.cors.deny_all {
         eprintln!("     CORS:    deny-all (set VELD_CORS_ORIGINS)");
@@ -807,26 +1322,22 @@ fn log_production_security_warnings(config: &ServerConfig) {
         return;
     }
 
-    let encryption_enabled = std::env::var("VELD_ENCRYPTION_KEY")
-        .map(|value| !value.trim().is_empty())
-        .unwrap_or(false);
-
-    if !encryption_enabled {
+    if !encryption_at_rest_configured() {
         warn!(
-            "PRODUCTION WARNING: VELD_ENCRYPTION_KEY is not set. Memory content will be stored in plaintext at rest."
+            "PRODUCTION WARNING: encryption-at-rest is not configured (set VELD_KEYSTORE_PATH and VELD_MASTER_PASSPHRASE). Memory content will be stored in plaintext at rest."
         );
     }
 
     if config.rate_limit_per_second == 0 {
-        warn!(
-            "PRODUCTION WARNING: rate limiting is disabled (VELD_RATE_LIMIT=0)."
-        );
+        warn!("PRODUCTION WARNING: rate limiting is disabled (VELD_RATE_LIMIT=0).");
     }
 
-    // TLS posture: Veld does not terminate TLS itself. Binding to a non-local
-    // interface in production means the operator must have a TLS-terminating
-    // reverse proxy in front (nginx/Caddy/ALB/Cloudflare) — otherwise API
-    // keys, memory content, and webhook payloads cross the wire in plaintext.
+    // TLS posture: the plain listener does not terminate TLS. Binding it to a
+    // non-local interface in production means the operator must have a
+    // TLS-terminating reverse proxy in front (nginx/Caddy/ALB/Cloudflare) —
+    // otherwise API keys, memory content, and webhook payloads cross the wire in
+    // plaintext. The native alternative is the TLS listener (VELD_TLS_PORT) with
+    // the plain listener left on loopback.
     //
     // Operators who have such a proxy can set `VELD_TLS_ACK=true` to silence
     // this warning. Localhost binds never warn because the loopback interface
@@ -841,11 +1352,12 @@ fn log_production_security_warnings(config: &ServerConfig) {
         if !tls_ack {
             warn!(
                 bind = %config.host,
-                "PRODUCTION WARNING: Veld does not terminate TLS. Bind host '{}' is not \
-                 a loopback interface — API keys and memory content will cross the wire \
-                 in plaintext unless a TLS-terminating reverse proxy (nginx/Caddy/ALB/\
-                 Cloudflare) is in front of this process. Set VELD_TLS_ACK=true to \
-                 acknowledge and silence this warning.",
+                "PRODUCTION WARNING: the plain listener does not terminate TLS. Bind host \
+                 '{}' is not a loopback interface — API keys and memory content will cross \
+                 the wire in plaintext unless a TLS-terminating reverse proxy (nginx/Caddy/\
+                 ALB/Cloudflare) is in front of this process. To serve TLS natively, set \
+                 VELD_TLS_PORT, VELD_TLS_CERT and VELD_TLS_KEY and keep VELD_HOST on \
+                 loopback. Set VELD_TLS_ACK=true to acknowledge and silence this warning.",
                 config.host
             );
         }
@@ -873,7 +1385,8 @@ fn print_storage_stats(storage_path: &std::path::Path) {
     }
 }
 
-fn print_ready_message(addr: SocketAddr) {
+/// `tls`: the TLS listener's address and whether it requires a client certificate.
+fn print_ready_message(addr: SocketAddr, tls: Option<(SocketAddr, bool)>) {
     use std::io::Write;
     let _ = std::io::stderr().flush();
     eprintln!();
@@ -881,14 +1394,25 @@ fn print_ready_message(addr: SocketAddr) {
     eprintln!("     API:       http://{}", addr);
     eprintln!("     Health:    http://{}/health", addr);
     eprintln!("     Stream:    ws://{}/api/stream", addr);
+    if let Some((tls_addr, client_auth)) = tls {
+        eprintln!(
+            "     HTTPS:     https://{}{}",
+            tls_addr,
+            if client_auth {
+                " (client certificate required)"
+            } else {
+                ""
+            }
+        );
+        info!(addr = %tls_addr, client_auth, "TLS listener ready: https://{}", tls_addr);
+    }
     #[cfg(feature = "zenoh")]
     {
         let zenoh_enabled = std::env::var("VELD_ZENOH_ENABLED")
             .map(|v| v == "true" || v == "1")
             .unwrap_or(false);
         if zenoh_enabled {
-            let prefix =
-                std::env::var("VELD_ZENOH_PREFIX").unwrap_or_else(|_| "veld".to_string());
+            let prefix = std::env::var("VELD_ZENOH_PREFIX").unwrap_or_else(|_| "veld".to_string());
             eprintln!(
                 "     Zenoh:     {}/*/{{remember,recall,forget,stream,mission}}",
                 prefix
@@ -897,9 +1421,63 @@ fn print_ready_message(addr: SocketAddr) {
         }
     }
     eprintln!();
+    eprintln!("     Tenants:   {}", tenant_isolation_posture());
+    eprintln!();
     eprintln!("  Press Ctrl+C to stop");
     eprintln!();
     let _ = std::io::stderr().flush();
+}
+
+/// What tenant isolation is ACTUALLY doing in this binary, said out loud at every start.
+///
+/// Handlers call `resolve_request_user_id`, and a dozen doc comments say it "rejects a `user_id`
+/// that does not match the API key's tenant binding". That is true of the source and says nothing
+/// about the build: the binding is populated only by `attach_bound_user_to_request`, which is
+/// `#[cfg(feature = "multi-tenant")]`, and `multi-tenant` is **not** in `default`. Without it
+/// `authenticated_user` is always `None`, `resolve_request_user_id` returns whatever user_id the
+/// caller asked for, and the `cross_tenant_rejected` audit warning is unreachable code.
+///
+/// Found 2026-08-27 by reading the deployed binary rather than the source: `strings` on it has
+/// `cross_tenant_rejected` and neither `BOUND_USER_MISMATCH` nor `KeyUserBindings`. A check that is
+/// compiled, tested, and fed by nothing reads exactly like a check that works, which is why this
+/// line exists instead of another comment.
+///
+/// Single-tenant is a legitimate deployment and this is not a warning about it. It is a refusal to
+/// let the two regimes look identical from outside.
+fn tenant_isolation_posture() -> &'static str {
+    if cfg!(feature = "multi-tenant") {
+        "multi-tenant — API keys are bound to a user_id and a mismatch is refused"
+    } else {
+        "SINGLE-TENANT BUILD — any valid API key may name any user_id; per-handler \
+         tenant binding is compiled but never fed (build with --features multi-tenant to enforce)"
+    }
+}
+
+#[cfg(test)]
+mod tenant_posture_tests {
+    use super::tenant_isolation_posture;
+
+    #[test]
+    fn the_posture_line_tracks_the_feature_rather_than_asserting_one() {
+        let posture = tenant_isolation_posture();
+
+        if cfg!(feature = "multi-tenant") {
+            assert!(
+                posture.starts_with("multi-tenant"),
+                "multi-tenant build must say so, got: {posture}"
+            );
+        } else {
+            // The only failure that matters: a stock build claiming enforcement it does not have.
+            assert!(
+                posture.contains("SINGLE-TENANT"),
+                "a build without the feature must name itself single-tenant, got: {posture}"
+            );
+            assert!(
+                posture.contains("any valid API key may name any user_id"),
+                "the consequence must be stated, not implied, got: {posture}"
+            );
+        }
+    }
 }
 
 // =============================================================================
@@ -957,4 +1535,105 @@ fn format_bytes(bytes: u64) -> String {
     } else {
         format!("{} bytes", bytes)
     }
+}
+
+/// Gives memories written without a vector their vectors, a batch per tenant per tick, so one
+/// embedder call carries many texts and no request waits on the embedder. Tick from
+/// VELD_EMBED_QUEUE_INTERVAL_MS (default 250), batch from VELD_EMBED_BATCH (default 64, at
+/// most 256). A tick that finds work runs the next at once; an idle one waits the interval.
+fn start_embed_queue_drainer(manager: AppState) {
+    let interval_ms = std::env::var("VELD_EMBED_QUEUE_INTERVAL_MS")
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .filter(|ms| *ms > 0)
+        .unwrap_or(250);
+    let batch = std::env::var("VELD_EMBED_BATCH")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .filter(|n| *n > 0)
+        .unwrap_or(64)
+        .min(256);
+    tokio::spawn(async move {
+        let idle = std::time::Duration::from_millis(interval_ms);
+        loop {
+            if shutting_down() {
+                return;
+            }
+            let manager_clone = Arc::clone(&manager);
+            let drained =
+                match tokio::task::spawn_blocking(move || manager_clone.drain_embed_queues(batch))
+                    .await
+                {
+                    Ok(n) => n,
+                    Err(e) => {
+                        error!("Embed queue drainer task panicked: {e}");
+                        0
+                    }
+                };
+            if drained == 0 {
+                tokio::time::sleep(idle).await;
+            }
+        }
+    });
+}
+
+/// Gives backlogged memories their vectors once the embedder answers again. Interval from
+/// VELD_EMBED_BACKLOG_INTERVAL_SECS (default 60; 0 disables), batch from
+/// VELD_EMBED_BACKLOG_BATCH (default 50). Every tenth tick reconciles the backlog against the
+/// store and the index first, so a memory whose failure was never recorded is still found.
+fn start_embedding_backlog_drainer(manager: AppState) {
+    let interval_secs = std::env::var("VELD_EMBED_BACKLOG_INTERVAL_SECS")
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(60);
+    if interval_secs == 0 {
+        info!("Embedding backlog drainer disabled (VELD_EMBED_BACKLOG_INTERVAL_SECS=0)");
+        return;
+    }
+    let batch = std::env::var("VELD_EMBED_BACKLOG_BATCH")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .filter(|n| *n > 0)
+        .unwrap_or(50);
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(interval_secs));
+        interval.tick().await;
+        let mut tick: u64 = 0;
+        loop {
+            interval.tick().await;
+            tick += 1;
+            let reconcile = tick % 10 == 1;
+            let manager_clone = Arc::clone(&manager);
+            match tokio::task::spawn_blocking(move || {
+                manager_clone.drain_embedding_backlogs(batch, reconcile)
+            })
+            .await
+            {
+                Ok(results) => {
+                    for (user, result) in results {
+                        match result {
+                            Ok(report) => {
+                                if report.drained > 0 {
+                                    crate::metrics::EMBEDDING_BACKLOG_DRAINED_TOTAL
+                                        .inc_by(report.drained as u64);
+                                }
+                                if report.attempted > 0 {
+                                    info!(
+                                        user = %user,
+                                        drained = report.drained,
+                                        failed = report.failed,
+                                        remaining = report.remaining,
+                                        stopped = report.stopped.as_deref().unwrap_or(""),
+                                        "Embedding backlog drain"
+                                    );
+                                }
+                            }
+                            Err(e) => error!(user = %user, "Embedding backlog drain failed: {e}"),
+                        }
+                    }
+                }
+                Err(e) => error!("Embedding backlog drainer task panicked: {e}"),
+            }
+        }
+    });
 }

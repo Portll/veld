@@ -54,21 +54,33 @@
 //! a shared [`CheckpointStore`] file. The static `Projection` arm
 //! flushes the checkpoint via `persist_checkpoint`. The dyn
 //! `TypedProjection` arm — used by the journaled writer at live-write
-//! time — also persists after each apply so a crash between live writes
-//! resumes from the most recent durable position, not from the start of
-//! the log.
+//! time — persists on a cadence (see below), so a crash between live
+//! writes resumes at most [`ID_MAP_PERSIST_EVERY`] records behind the
+//! head, never from the start of the log; replay re-applies that tail
+//! idempotently.
 //!
 //! ## `memory_id → vector_id` persistence
 //!
-//! The in-memory map of memory_id → vector_id is also persisted to the
-//! checkpoint store as side data after each apply. On open, the
-//! projection loads its side data and uses it instead of rebuilding from
-//! the log — but only if the side-data's stamped LSN matches the
-//! projection's checkpoint LSN exactly. Any mismatch (corrupt side data,
-//! stale snapshot, replayed log under it) discards the side data and
-//! falls back to a fresh replay. This is defence in depth: the log is
-//! the canonical source of truth; side data is just opportunistic
-//! acceleration that we never let outvote the log.
+//! The in-memory map of memory_id → vector_id is persisted to the
+//! checkpoint store as side data. On open, the projection loads its side
+//! data and uses it instead of rebuilding from the log — but only if the
+//! checkpoint provably describes that snapshot: either the snapshot's
+//! stamped LSN equals the checkpoint, or the snapshot is the one this
+//! projection last vouched for (`{name}#id-map-stamp`) and the checkpoint
+//! is at or past it. Any other combination (corrupt side data, stale
+//! snapshot, a checkpoint that ran ahead of its snapshot) discards the
+//! side data and falls back to replay. The log is the canonical source of
+//! truth; side data is opportunistic acceleration that never outvotes it.
+//!
+//! A snapshot bincodes the WHOLE map, so it is written only when the map
+//! changed: every [`ID_MAP_PERSIST_EVERY`] live applies while it is dirty,
+//! whenever the checkpoint is persisted, and on drop. The snapshot is made
+//! durable BEFORE the checkpoint record that refers to it, so the
+//! checkpoint never names a map that is not on disk. While the map is
+//! clean (no embedding for this kind, an anchor, a stale replay, a forget
+//! of an unknown id) a live apply advances the checkpoint with one small
+//! buffered record and no side-data write or fsync; the vouch record is
+//! what lets the load check accept a snapshot older than that checkpoint.
 
 use std::collections::HashMap;
 use std::error::Error;
@@ -77,6 +89,7 @@ use std::sync::Arc;
 
 use parking_lot::{Mutex, RwLock};
 
+use crate::embeddings::space::SpaceId;
 use crate::intent_log::{
     CheckpointStore, CheckpointStoreError, IntentPayload, IntentRecord, Lsn, PayloadError,
     Projection, TypedProjection,
@@ -182,13 +195,55 @@ impl VamanaEmbeddingKind {
     pub fn extract_embedding(self, memory: &Memory) -> Option<Vec<f32>> {
         match self {
             VamanaEmbeddingKind::TextPrimary => memory.experience.embeddings.clone(),
-            VamanaEmbeddingKind::TextSecondary => {
-                memory.experience.embeddings_secondary.clone()
-            }
+            VamanaEmbeddingKind::TextSecondary => memory.experience.embeddings_secondary.clone(),
             VamanaEmbeddingKind::Image => memory.experience.image_embeddings.clone(),
             VamanaEmbeddingKind::Audio => memory.experience.audio_embeddings.clone(),
             VamanaEmbeddingKind::Video => memory.experience.video_embeddings.clone(),
         }
+    }
+
+    /// The space the memory records for this kind's vector. Only the text kinds carry one; an
+    /// absent space is a vector written before spaces were recorded.
+    pub fn recorded_space(self, memory: &Memory) -> Option<SpaceId> {
+        match self {
+            VamanaEmbeddingKind::TextPrimary => memory.experience.embedding_space.clone(),
+            VamanaEmbeddingKind::TextSecondary => {
+                memory.experience.embedding_space_secondary.clone()
+            }
+            VamanaEmbeddingKind::Image
+            | VamanaEmbeddingKind::Audio
+            | VamanaEmbeddingKind::Video => None,
+        }
+    }
+
+    /// Checkpoint-store name under which this kind records the stamp of the
+    /// id-map snapshot it vouches for: the map has not changed since that
+    /// snapshot up to the projection's persisted checkpoint. Stable on disk,
+    /// like [`projection_name`](Self::projection_name).
+    fn id_map_vouch_name(self) -> &'static str {
+        match self {
+            VamanaEmbeddingKind::TextPrimary => "vamana-text-primary#id-map-stamp",
+            VamanaEmbeddingKind::TextSecondary => "vamana-text-secondary#id-map-stamp",
+            VamanaEmbeddingKind::Image => "vamana-image#id-map-stamp",
+            VamanaEmbeddingKind::Audio => "vamana-audio#id-map-stamp",
+            VamanaEmbeddingKind::Video => "vamana-video#id-map-stamp",
+        }
+    }
+
+    /// Whether this kind reads a text embedding, which every remembered memory carries.
+    pub fn is_text(self) -> bool {
+        matches!(
+            self,
+            VamanaEmbeddingKind::TextPrimary | VamanaEmbeddingKind::TextSecondary
+        )
+    }
+
+    /// Whether this kind's projection has ever indexed a vector for the tenant whose
+    /// checkpoint store this is: it persists an id map only once the map holds one.
+    pub fn has_persisted_vectors(self, store: &CheckpointStore) -> bool {
+        store
+            .get_side_data(self.projection_name(), SIDE_DATA_KEY_ID_MAP)
+            .is_some()
     }
 
     /// Enumerate every supported kind in stable order. Used by the
@@ -210,6 +265,11 @@ impl VamanaEmbeddingKind {
 /// projection — different kinds use different projection names so
 /// there's no collision.
 const SIDE_DATA_KEY_ID_MAP: &str = "id_map";
+
+/// Live applies between id-map snapshots while the map is dirty: each
+/// snapshot is O(map) bytes plus two fsyncs, and 64 bounds the replay tail
+/// after a crash to 64 idempotent records.
+pub const ID_MAP_PERSIST_EVERY: u32 = 64;
 
 /// Per-`memory_id` bookkeeping kept inside the projection. We need the
 /// `u32` vector-id assigned by Vamana so a later `Forget`/`Update` can
@@ -277,6 +337,32 @@ pub struct VamanaProjection {
     /// LSN of the last record this projection successfully applied. Lives
     /// in memory; `persist_checkpoint` synchronises it to disk.
     checkpoint: Option<Lsn>,
+    /// The embedding space this projection's index holds, bound from the first vector that
+    /// records one. A vector in another space, or of another width, is skipped: one index holds
+    /// one space, and a log spanning an embedder change holds several.
+    space: Option<SpaceId>,
+    /// Vectors skipped for being in another space or width than the index's.
+    skipped_other_space: u64,
+
+    /// `memories` differs from the latest durable side-data snapshot, so the
+    /// checkpoint cannot advance on disk until a new snapshot is written.
+    map_dirty: bool,
+    /// Live applies since the map became dirty without a snapshot.
+    dirty_applies: u32,
+    /// Checkpoint last written to the store, so a persist with nothing new
+    /// writes nothing.
+    persisted_checkpoint: Option<Lsn>,
+}
+
+/// What [`load_checkpoint_and_map`] did with the persisted id map.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MapLoad {
+    /// The snapshot was accepted: the in-memory map equals it.
+    Restored,
+    /// No snapshot exists: the empty map is exactly what a reload yields.
+    Absent,
+    /// A snapshot exists but was refused: the in-memory map differs from it.
+    Discarded,
 }
 
 /// Either an already-open Vamana index or a template waiting to learn
@@ -312,13 +398,21 @@ impl VamanaProjection {
         index: Arc<RwLock<VamanaIndex>>,
         checkpoint_store: Arc<Mutex<CheckpointStore>>,
     ) -> Self {
-        let (checkpoint, memories) = load_checkpoint_and_map(kind, &checkpoint_store);
+        let (checkpoint, memories, load) = load_checkpoint_and_map(kind, &checkpoint_store);
+        let restored = memories.len();
+        let memories = reconcile_map_with_index(kind, memories, &index);
+        let map_dirty = load == MapLoad::Discarded || memories.len() != restored;
         Self {
             kind,
             state: IndexState::Ready(index),
             checkpoint_store,
             memories,
             checkpoint,
+            space: None,
+            skipped_other_space: 0,
+            map_dirty,
+            dirty_applies: 0,
+            persisted_checkpoint: checkpoint,
         }
     }
 
@@ -332,13 +426,18 @@ impl VamanaProjection {
         bootstrap: VamanaProjectionBootstrap,
         checkpoint_store: Arc<Mutex<CheckpointStore>>,
     ) -> Self {
-        let (checkpoint, memories) = load_checkpoint_and_map(kind, &checkpoint_store);
+        let (checkpoint, memories, load) = load_checkpoint_and_map(kind, &checkpoint_store);
         Self {
             kind,
             state: IndexState::Pending(bootstrap),
             checkpoint_store,
             memories,
             checkpoint,
+            space: None,
+            skipped_other_space: 0,
+            map_dirty: load == MapLoad::Discarded,
+            dirty_applies: 0,
+            persisted_checkpoint: checkpoint,
         }
     }
 
@@ -371,6 +470,27 @@ impl VamanaProjection {
         }
         // Safe because we just set Ready above (or it was already Ready).
         Ok(self.state.as_ready().expect("projection index ready"))
+    }
+
+    /// Bind the index to `space` before any vector arrives: the tenant's active space, known
+    /// when the projection opens. A log replayed from the start then builds the index in that
+    /// space and skips every vector of another, instead of taking the width of whatever the log
+    /// holds first — on a tenant whose log spans an embedder change, the old one.
+    pub fn bind_space(mut self, space: Option<SpaceId>) -> Self {
+        if let Some(space) = space.filter(SpaceId::is_recorded) {
+            self.space = Some(space);
+        }
+        self
+    }
+
+    /// The space this projection's index is bound to, once a vector recorded one.
+    pub fn space(&self) -> Option<&SpaceId> {
+        self.space.as_ref()
+    }
+
+    /// Vectors skipped for being in another space or width than the index's.
+    pub fn skipped_other_space(&self) -> u64 {
+        self.skipped_other_space
     }
 
     /// Borrow the underlying index if it has been materialised. Returns
@@ -454,7 +574,17 @@ impl VamanaProjection {
                         // no image, and an image projection should
                         // happily skip it. Advance the checkpoint so
                         // replay doesn't loop on this frame forever.
-                        tracing::warn!(
+                        // DEBUG, not WARN. Image/Audio/Video embeddings are never
+                        // written anywhere in the tree — those three fields only
+                        // ever get `None` — so their projections emit this for
+                        // EVERY memory, forever. Measured 2026-08-25: 35,015 of
+                        // 131,912 lines, 26.5% of everything veld had ever logged,
+                        // were this one message. A warning that fires on every
+                        // normal operation is not a warning; it buries the ones
+                        // that mean something. The skip itself is correct and the
+                        // checkpoint must still advance, so the behaviour is
+                        // unchanged — only the volume.
+                        tracing::debug!(
                             projection = self.kind.projection_name(),
                             memory_id = %memory_id,
                             lsn = lsn.0,
@@ -465,24 +595,70 @@ impl VamanaProjection {
                     }
                 };
 
+                // A bound space decides the width before the index exists, so the first vector
+                // off the log cannot set it to another space's.
+                if self
+                    .space
+                    .as_ref()
+                    .is_some_and(|bound| bound.dimension() != embedding.len())
+                {
+                    if let (Some(existing), Some(index)) =
+                        (self.memories.remove(memory_id), self.state.as_ready())
+                    {
+                        index.read().mark_deleted(existing.vector_id);
+                    }
+                    self.skipped_other_space += 1;
+                    if self.skipped_other_space.is_power_of_two() {
+                        tracing::warn!(
+                            projection = self.kind.projection_name(),
+                            memory_id = %memory_id,
+                            memory_dim = embedding.len(),
+                            index_space = ?self.space,
+                            skipped = self.skipped_other_space,
+                            "vamana projection: skipping a vector of another width than the bound space",
+                        );
+                    }
+                    self.checkpoint = Some(self.bumped_checkpoint(lsn));
+                    return Ok(());
+                }
+
                 // Materialise the index (no-op if eager / already
                 // ready). Lazy projections learn their dim here from
                 // the first embedded memory off the log.
                 let index_arc = self.ensure_ready(embedding.len())?.clone();
 
-                // Dimension check is a hard error — silently indexing a
-                // wrong-dim vector would corrupt the graph (see
-                // `VamanaIndex::add_vector`'s own guard). After
-                // `ensure_ready`, the index dim is fixed for the
-                // lifetime of the projection; subsequent applies must
-                // match it or fail loudly.
+                // One index holds one space. A vector of another width would corrupt the graph
+                // (see `VamanaIndex::add_vector`'s own guard), and one recording another space
+                // would be compared by a cosine that means nothing. Either is skipped, not an
+                // error: a log spanning an embedder change holds several spaces, and replay
+                // must pass them. A skipped memory loses any vector it had here, since its
+                // current one is no longer in this space.
                 let index_dim = index_arc.read().config_dimension();
-                if embedding.len() != index_dim {
-                    return Err(VamanaProjectionError::DimensionMismatch {
-                        memory_id: memory_id.clone(),
-                        memory_dim: embedding.len(),
-                        index_dim,
-                    });
+                let recorded = self.kind.recorded_space(&memory);
+                let other_space =
+                    matches!((&self.space, &recorded), (Some(bound), Some(s)) if bound != s);
+                if embedding.len() != index_dim || other_space {
+                    if let Some(existing) = self.memories.remove(memory_id) {
+                        index_arc.read().mark_deleted(existing.vector_id);
+                    }
+                    self.skipped_other_space += 1;
+                    if self.skipped_other_space.is_power_of_two() {
+                        tracing::warn!(
+                            projection = self.kind.projection_name(),
+                            memory_id = %memory_id,
+                            memory_dim = embedding.len(),
+                            index_dim,
+                            memory_space = ?recorded,
+                            index_space = ?self.space,
+                            skipped = self.skipped_other_space,
+                            "vamana projection: skipping a vector in another space than the index's",
+                        );
+                    }
+                    self.checkpoint = Some(self.bumped_checkpoint(lsn));
+                    return Ok(());
+                }
+                if self.space.is_none() {
+                    self.space = recorded.filter(SpaceId::is_recorded);
                 }
 
                 // Re-applying the same memory_id at a NEWER LSN means
@@ -508,12 +684,14 @@ impl VamanaProjection {
                         last_applied_lsn: lsn,
                     },
                 );
+                self.map_dirty = true;
             }
             IntentPayload::Forget { memory_id, .. } => {
                 // Already-forgotten memories are a no-op (idempotent).
                 // We still advance the checkpoint so the driver
                 // progresses past this frame.
                 if let Some(existing) = self.memories.remove(memory_id) {
+                    self.map_dirty = true;
                     // Only touch the index if it's been materialised —
                     // a `Forget` on a pending lazy projection means we
                     // saw the create-then-forget pair without ever
@@ -527,7 +705,7 @@ impl VamanaProjection {
                 }
                 // Else: nothing to delete — checkpoint advance below.
             }
-            IntentPayload::Anchor { .. } => {
+            IntentPayload::Anchor { .. } | IntentPayload::SetAnchored { .. } => {
                 // Anchors are an importance bump on the memory, not a
                 // vector-state change. Vamana doesn't care.
             }
@@ -547,29 +725,89 @@ impl VamanaProjection {
         }
     }
 
+    /// Durably persist the checkpoint, snapshotting the id map first when it
+    /// changed since the last snapshot.
     fn persist(&mut self) -> Result<(), VamanaProjectionError> {
-        if let Some(lsn) = self.checkpoint {
-            let mut store = self.checkpoint_store.lock();
-            store.set(self.kind.projection_name(), lsn)?;
-            // Snapshot the id map under the same projection name so a
-            // later open can restore it without replaying the log.
+        let Some(lsn) = self.checkpoint else {
+            return Ok(());
+        };
+        let name = self.kind.projection_name();
+        if self.map_dirty {
             // Encoded with `bincode::config::standard()` to match every
             // other on-disk encoding in this codebase.
-            let encoded = bincode::serde::encode_to_vec(
-                &self.memories,
-                bincode::config::standard(),
-            )
-            .map_err(|e| {
-                VamanaProjectionError::Vamana(format!("encode id_map: {e}"))
-            })?;
-            store.set_side_data(
-                self.kind.projection_name(),
-                SIDE_DATA_KEY_ID_MAP,
-                &encoded,
-            )?;
-            store.sync()?;
+            let encoded =
+                bincode::serde::encode_to_vec(&self.memories, bincode::config::standard())
+                    .map_err(|e| VamanaProjectionError::Vamana(format!("encode id_map: {e}")))?;
+            let mut store = self.checkpoint_store.lock();
+            store.set_side_data_at(name, SIDE_DATA_KEY_ID_MAP, lsn, &encoded)?;
+            store.sync_side_data()?;
+            store.set(name, lsn)?;
+            store.sync_checkpoints()?;
+            self.map_dirty = false;
+        } else if self.persisted_checkpoint != Some(lsn) {
+            let mut store = self.checkpoint_store.lock();
+            advance_clean_checkpoint(&mut store, self.kind, lsn)?;
+            store.sync_checkpoints()?;
+        }
+        self.persisted_checkpoint = Some(lsn);
+        self.dirty_applies = 0;
+        Ok(())
+    }
+
+    /// Live-write persistence. A dirty map is snapshotted every
+    /// [`ID_MAP_PERSIST_EVERY`] applies and the checkpoint waits for it; a
+    /// clean map advances the checkpoint with one buffered record and no
+    /// fsync, since replay recovers an unsynced tail idempotently.
+    fn persist_live(&mut self) -> Result<(), VamanaProjectionError> {
+        let Some(lsn) = self.checkpoint else {
+            return Ok(());
+        };
+        if self.map_dirty {
+            self.dirty_applies += 1;
+            if self.dirty_applies >= ID_MAP_PERSIST_EVERY {
+                self.persist()?;
+            }
+            return Ok(());
+        }
+        if self.persisted_checkpoint != Some(lsn) {
+            let mut store = self.checkpoint_store.lock();
+            advance_clean_checkpoint(&mut store, self.kind, lsn)?;
+            self.persisted_checkpoint = Some(lsn);
         }
         Ok(())
+    }
+}
+
+/// Write `lsn` as `kind`'s checkpoint while its id map equals the latest
+/// snapshot on disk. The first such advance after a snapshot records that
+/// snapshot's stamp as vouched for, which is what lets the load check accept
+/// a snapshot older than the checkpoint. The vouch record precedes the
+/// checkpoint record in the same append-only file, so a torn tail can drop
+/// the checkpoint but never keep it without its vouch.
+fn advance_clean_checkpoint(
+    store: &mut CheckpointStore,
+    kind: VamanaEmbeddingKind,
+    lsn: Lsn,
+) -> Result<(), CheckpointStoreError> {
+    if let Some(stamp) = store.side_data_checkpoint(kind.projection_name(), SIDE_DATA_KEY_ID_MAP) {
+        if store.get(kind.id_map_vouch_name()) != Some(stamp) {
+            store.set(kind.id_map_vouch_name(), stamp)?;
+        }
+    }
+    store.set(kind.projection_name(), lsn)
+}
+
+/// Flush what the cadence has not persisted yet, so a graceful drop does not
+/// leave the next boot a replay tail.
+impl Drop for VamanaProjection {
+    fn drop(&mut self) {
+        if let Err(e) = self.persist() {
+            tracing::warn!(
+                projection = self.kind.projection_name(),
+                error = %e,
+                "vamana projection: final checkpoint persist failed; replay will re-apply the tail",
+            );
+        }
     }
 }
 
@@ -582,29 +820,33 @@ impl VamanaProjection {
 fn load_checkpoint_and_map(
     kind: VamanaEmbeddingKind,
     checkpoint_store: &Arc<Mutex<CheckpointStore>>,
-) -> (Option<Lsn>, HashMap<String, MemoryEntry>) {
+) -> (Option<Lsn>, HashMap<String, MemoryEntry>, MapLoad) {
     let store = checkpoint_store.lock();
     let checkpoint = store.get(kind.projection_name());
-    let map = match (
+    let vouched = store.get(kind.id_map_vouch_name());
+    let (map, load) = match (
         checkpoint,
         store.get_side_data(kind.projection_name(), SIDE_DATA_KEY_ID_MAP),
         store.side_data_checkpoint(kind.projection_name(), SIDE_DATA_KEY_ID_MAP),
     ) {
-        // Side data present AND its stamp matches the projection's
-        // current checkpoint — trust it.
-        (Some(ckpt), Some(bytes), Some(stamp)) if stamp == ckpt => {
+        // Side data present AND the checkpoint describes it: its stamp is
+        // the checkpoint, or it is the snapshot the projection vouched for
+        // when it last advanced the checkpoint over an unchanged map.
+        (Some(ckpt), Some(bytes), Some(stamp))
+            if stamp == ckpt || (vouched == Some(stamp) && stamp <= ckpt) =>
+        {
             match bincode::serde::decode_from_slice::<HashMap<String, MemoryEntry>, _>(
                 bytes,
                 bincode::config::standard(),
             ) {
-                Ok((map, _)) => map,
+                Ok((map, _)) => (map, MapLoad::Restored),
                 Err(e) => {
                     tracing::warn!(
                         projection = kind.projection_name(),
                         error = %e,
                         "vamana projection: id_map side data failed to decode; falling back to replay-rebuild",
                     );
-                    HashMap::new()
+                    (HashMap::new(), MapLoad::Discarded)
                 }
             }
         }
@@ -618,30 +860,78 @@ fn load_checkpoint_and_map(
                 checkpoint_lsn = ckpt.map(|l| l.0 as i128).unwrap_or(-1),
                 "vamana projection: id_map side data stamp != checkpoint; discarding and replaying",
             );
-            HashMap::new()
+            (HashMap::new(), MapLoad::Discarded)
         }
         // No side data at all — first boot of this projection, or it
         // has only ever persisted checkpoints (older binary). Replay
         // will populate.
-        _ => HashMap::new(),
+        _ => (HashMap::new(), MapLoad::Absent),
     };
-    (checkpoint, map)
+    (checkpoint, map, load)
 }
 
-/// Decode a bincoded `Memory` snapshot off the wire. Mirrors the
-/// `bincode::config::standard()` config used in `handlers::remember` and
-/// `handlers::crud` when the snapshot was encoded — keep these in sync.
+/// A RESTORED ID MAP IS ONLY VALID FOR THE INDEX IT WAS BUILT AGAINST.
+///
+/// `load_checkpoint_and_map` validates the side data's stamp against the projection's
+/// checkpoint LSN, which proves the map is not STALE. It cannot prove the map still
+/// DESCRIBES anything, because the index is a separate artifact with its own lifetime.
+///
+/// The gap that leaves is not a missing lookup, it is a WRONG one.
+/// `VamanaIndex::add_vector` allocates ids from that index's own counter starting at 0.
+/// Restore a map naming vector ids 0,1,2 alongside a freshly-built empty index and replay
+/// hands 0,1,2 straight back out — to different memories. Measured 2026-08-20: six
+/// memory_ids sharing three vector_ids, so `vector_id_for()` on a pre-checkpoint memory
+/// returned a vector belonging to someone else, and `memory_id_for()` — which walks this
+/// same forward map — was ambiguous in the other direction. For a memory store that is
+/// returning the wrong memory's content.
+///
+/// So: every id the map names must exist in the index. Ids are dense from 0, so the test
+/// is `max(vector_id) < index.len()`. On failure the whole map is DISCARDED and replay
+/// rebuilds it, which is the treatment the stale-stamp arm already applies one function
+/// up — this extends an existing defence rather than inventing one.
+///
+/// Discarding is not a loss of the side-data feature. That feature buys "restore without
+/// replaying the log", and it still does — whenever the index was persisted too, which is
+/// the only case where the map meant anything. What it stops doing is answering confidently
+/// from a map whose index is gone.
+fn reconcile_map_with_index(
+    kind: VamanaEmbeddingKind,
+    memories: HashMap<String, MemoryEntry>,
+    index: &Arc<RwLock<VamanaIndex>>,
+) -> HashMap<String, MemoryEntry> {
+    if memories.is_empty() {
+        return memories;
+    }
+    let index_len = index.read().len();
+    let highest = memories.values().map(|e| e.vector_id as usize).max();
+    match highest {
+        Some(max_vid) if max_vid >= index_len => {
+            tracing::warn!(
+                projection = kind.projection_name(),
+                mapped_entries = memories.len(),
+                highest_vector_id = max_vid,
+                index_len,
+                "vamana projection: restored id_map names vector ids the index does not have \
+                 (index rebuilt without its vectors); DISCARDING the map and replaying. Keeping \
+                 it would alias pre-checkpoint memories onto vectors replay is about to write.",
+            );
+            HashMap::new()
+        }
+        _ => memories,
+    }
+}
+
+/// Decode a bincoded `Memory` snapshot off the wire. Goes through the store's
+/// decoder, legacy arms included: a snapshot journaled before a positional
+/// layout change is the old wire, exactly as a stored record would be.
 fn decode_memory(bytes: &[u8]) -> Result<Memory, VamanaProjectionError> {
-    let (memory, _consumed): (Memory, usize) =
-        bincode::serde::decode_from_slice(bytes, bincode::config::standard())
-            .map_err(|e| VamanaProjectionError::MemoryDecode(e.to_string()))?;
-    Ok(memory)
+    crate::memory::storage::decode_memory_snapshot(bytes)
+        .map_err(|e| VamanaProjectionError::MemoryDecode(e.to_string()))
 }
 
 /// Dyn-friendly arm: the [`JournaledWriter`] hands us typed payloads at
-/// live-write time. We immediately persist the checkpoint so a crash
-/// after one successful apply doesn't silently roll back to the start of
-/// the log.
+/// live-write time and the checkpoint is persisted on the live cadence
+/// described in the module docs.
 impl TypedProjection for VamanaProjection {
     fn name(&self) -> &str {
         self.kind.projection_name()
@@ -654,10 +944,7 @@ impl TypedProjection for VamanaProjection {
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
         self.apply_typed(lsn, payload)
             .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?;
-        // Live-write path persists every step. Replay batches use the
-        // static `Projection` arm below which can amortise via
-        // `persist_every`.
-        self.persist()
+        self.persist_live()
             .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?;
         Ok(())
     }
@@ -708,6 +995,20 @@ impl VamanaIndexConfigExt for VamanaIndex {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Persisted with bincode, which cannot decode a type needing deserialize_any (an
+    // internally tagged enum, say); tests/persisted_layout.rs cannot reach this private root.
+    #[test]
+    fn persisted_snapshot_is_bincode_decodable() {
+        use serde_reflection::{Samples, Tracer, TracerConfig};
+        let mut tracer = Tracer::new(TracerConfig::default().is_human_readable(false));
+        tracer
+            .trace_type::<std::collections::HashMap<String, MemoryEntry>>(&Samples::new())
+            .unwrap_or_else(|e| panic!("tracing id-map snapshot: {e}"));
+        tracer
+            .registry()
+            .unwrap_or_else(|e| panic!("incomplete trace of id-map snapshot: {e}"));
+    }
     use crate::intent_log::{payload::CURRENT_PAYLOAD_SCHEMA_VERSION, replay, IntentLog};
     use crate::memory::types::{Experience, ExperienceType, Memory, MemoryId};
     use crate::vector_db::vamana::{DistanceMetric, VamanaConfig};
@@ -769,8 +1070,7 @@ mod tests {
             ..Experience::default()
         };
         let memory = Memory::new(id.clone(), experience, 0.5, None, None, None, None);
-        let bytes =
-            bincode::serde::encode_to_vec(&memory, bincode::config::standard()).unwrap();
+        let bytes = bincode::serde::encode_to_vec(&memory, bincode::config::standard()).unwrap();
         (id, bytes)
     }
 
@@ -795,8 +1095,7 @@ mod tests {
             ..Experience::default()
         };
         let memory = Memory::new(id.clone(), experience, 0.5, None, None, None, None);
-        let bytes =
-            bincode::serde::encode_to_vec(&memory, bincode::config::standard()).unwrap();
+        let bytes = bincode::serde::encode_to_vec(&memory, bincode::config::standard()).unwrap();
         (id, bytes)
     }
 
@@ -831,12 +1130,9 @@ mod tests {
         let (mid_b, b_b) = mk_memory_with_embedding(axis_vec(2));
         let (mid_c, b_c) = mk_memory_with_embedding(axis_vec(5));
 
-        TypedProjection::apply(&mut proj, Lsn(0), &mk_remember(&mid_a.0.to_string(), b_a))
-            .unwrap();
-        TypedProjection::apply(&mut proj, Lsn(1), &mk_remember(&mid_b.0.to_string(), b_b))
-            .unwrap();
-        TypedProjection::apply(&mut proj, Lsn(2), &mk_remember(&mid_c.0.to_string(), b_c))
-            .unwrap();
+        TypedProjection::apply(&mut proj, Lsn(0), &mk_remember(&mid_a.0.to_string(), b_a)).unwrap();
+        TypedProjection::apply(&mut proj, Lsn(1), &mk_remember(&mid_b.0.to_string(), b_b)).unwrap();
+        TypedProjection::apply(&mut proj, Lsn(2), &mk_remember(&mid_c.0.to_string(), b_c)).unwrap();
 
         // Vamana now holds three vectors, projection tracks three ids.
         assert_eq!(index.read().len(), 3);
@@ -900,11 +1196,7 @@ mod tests {
         let log = IntentLog::open(&log_path).unwrap();
         let index = Arc::new(RwLock::new(VamanaIndex::new(test_config()).unwrap()));
         let ckpt = Arc::new(Mutex::new(CheckpointStore::open(&ckpt_path).unwrap()));
-        let mut proj = VamanaProjection::new(
-            VamanaEmbeddingKind::TextPrimary,
-            index.clone(),
-            ckpt,
-        );
+        let mut proj = VamanaProjection::new(VamanaEmbeddingKind::TextPrimary, index.clone(), ckpt);
 
         let applied = replay(&log, &mut proj, Some(2)).unwrap();
         assert_eq!(applied, 5);
@@ -924,8 +1216,7 @@ mod tests {
         let (index, _ckpt, mut proj, _log, _ckptp) = open_projection();
 
         let (mid, bytes) = mk_memory_with_embedding(axis_vec(3));
-        TypedProjection::apply(&mut proj, Lsn(0), &mk_remember(&mid.0.to_string(), bytes))
-            .unwrap();
+        TypedProjection::apply(&mut proj, Lsn(0), &mk_remember(&mid.0.to_string(), bytes)).unwrap();
         assert_eq!(index.read().len(), 1);
 
         let forget = IntentPayload::Forget {
@@ -942,7 +1233,11 @@ mod tests {
         // Apply the same Forget again — no row in the mapping anymore,
         // no error.
         TypedProjection::apply(&mut proj, Lsn(2), &forget).unwrap();
-        assert_eq!(index.read().deleted_count(), 1, "second forget must not add a delete");
+        assert_eq!(
+            index.read().deleted_count(),
+            1,
+            "second forget must not add a delete"
+        );
 
         // And a Forget for a memory the projection has never seen is
         // also a no-op.
@@ -1067,12 +1362,7 @@ mod tests {
         let (index, _ckpt, mut proj, _log, _ckptp) = open_projection();
 
         let (mid, bytes) = mk_memory_with_embedding(axis_vec(6));
-        TypedProjection::apply(
-            &mut proj,
-            Lsn(0),
-            &mk_remember(&mid.0.to_string(), bytes),
-        )
-        .unwrap();
+        TypedProjection::apply(&mut proj, Lsn(0), &mk_remember(&mid.0.to_string(), bytes)).unwrap();
 
         let before = (
             index.read().len(),
@@ -1113,15 +1403,9 @@ mod tests {
             ..Experience::default()
         };
         let memory = Memory::new(id.clone(), experience, 0.5, None, None, None, None);
-        let bytes =
-            bincode::serde::encode_to_vec(&memory, bincode::config::standard()).unwrap();
+        let bytes = bincode::serde::encode_to_vec(&memory, bincode::config::standard()).unwrap();
 
-        TypedProjection::apply(
-            &mut proj,
-            Lsn(0),
-            &mk_remember(&id.0.to_string(), bytes),
-        )
-        .unwrap();
+        TypedProjection::apply(&mut proj, Lsn(0), &mk_remember(&id.0.to_string(), bytes)).unwrap();
 
         // No vector landed in Vamana, no mapping, but the checkpoint
         // moved forward so replay doesn't loop on this frame.
@@ -1151,9 +1435,15 @@ mod tests {
             log.sync().unwrap();
         }
 
-        // First boot: apply only LSN 0..=2 via the static Projection arm.
-        // Note: this run does NOT call persist_checkpoint via the dyn
-        // arm, so no id_map side data is persisted — only the LSN.
+        // First boot: apply only LSN 0..=2 via the static Projection arm, then
+        // persist. THIS WRITES THE id_map SIDE DATA AS WELL AS THE LSN —
+        // `Projection::persist_checkpoint` calls `persist()`, which snapshots
+        // `self.memories` under SIDE_DATA_KEY_ID_MAP precisely "so a later open
+        // can restore it without replaying the log". A previous comment here
+        // claimed the opposite ("no id_map side data is persisted — only the
+        // LSN"); that was true only before a7bb7c4 added the side-data path on
+        // 2026-05-28, the same day this test landed in b398301, and it is what
+        // made the final assertion below wrong for three months.
         {
             let log = IntentLog::open(&log_path).unwrap();
             let config = VamanaConfig {
@@ -1166,11 +1456,7 @@ mod tests {
             };
             let index = Arc::new(RwLock::new(VamanaIndex::new(config).unwrap()));
             let ckpt = Arc::new(Mutex::new(CheckpointStore::open(&ckpt_path).unwrap()));
-            let mut proj = VamanaProjection::new(
-                VamanaEmbeddingKind::TextPrimary,
-                index,
-                ckpt,
-            );
+            let mut proj = VamanaProjection::new(VamanaEmbeddingKind::TextPrimary, index, ckpt);
             let records: Vec<_> = log
                 .iter()
                 .unwrap()
@@ -1195,11 +1481,7 @@ mod tests {
         let log = IntentLog::open(&log_path).unwrap();
         let index = Arc::new(RwLock::new(VamanaIndex::new(test_config()).unwrap()));
         let ckpt = Arc::new(Mutex::new(CheckpointStore::open(&ckpt_path).unwrap()));
-        let mut proj = VamanaProjection::new(
-            VamanaEmbeddingKind::TextPrimary,
-            index.clone(),
-            ckpt,
-        );
+        let mut proj = VamanaProjection::new(VamanaEmbeddingKind::TextPrimary, index.clone(), ckpt);
         assert_eq!(proj.checkpoint(), Some(Lsn(2)));
         let applied = replay(&log, &mut proj, None).unwrap();
         assert_eq!(applied, 3, "replay should only touch lsn 3,4,5");
@@ -1211,17 +1493,119 @@ mod tests {
                 "missing mapping for {mid} after restart-replay"
             );
         }
-        // And the first three (already applied on the previous boot)
-        // are NOT in the new projection's map — they live only in the
-        // SQLite projection / RocksDB. This matches the intent: the
-        // Vamana projection is rebuildable from the log starting at any
-        // checkpoint, and the operator is expected to wipe-and-replay
-        // from `Lsn::ZERO` if they want full reconstruction.
+        // THE MAP COMES BACK; THE INDEX DOES NOT. This is the distinction the
+        // test exists to pin, and it is the one an operator has to understand.
+        //
+        // The first three were applied on the previous boot and are NOT replayed
+        // (see `applied == 3` above — the checkpoint did its job). Their
+        // memory_id → vector_id mappings still resolve, because `persist()`
+        // snapshotted them into CheckpointStore side data and the second boot
+        // restored them; `id_map_survives_reopen_via_side_data` pins that path
+        // directly. What is NOT restored is their VECTORS: the Vamana index
+        // starts empty and only replay writes to it, which is why
+        // `index.len() == 3` above rather than 6.
+        //
+        // So the projection can NAME a pre-checkpoint memory but cannot SEARCH
+        // it. That asymmetry is the real operational fact: the operator must
+        // wipe-and-replay from `Lsn::ZERO` for full reconstruction, and a
+        // restored id map is not evidence that the index is whole.
+        // Pre-checkpoint ids do NOT resolve — and the REASON matters, because this
+        // assertion has now been right, wrong, and right again for three different
+        // reasons in three months.
+        //
+        //   originally: "no id_map side data is persisted" — simply FALSE;
+        //               persist_checkpoint() has snapshotted the map since a7bb7c4.
+        //   2026-08-20: changed to is_some(), which was true and was the BUG —
+        //               the map came back naming vectors this fresh index lacks.
+        //   now:        the map is DISCARDED at open because the index cannot back
+        //               it, so replay rebuilds from the checkpoint and only the
+        //               post-checkpoint memories are mapped.
+        //
+        // Same assertion as the original, opposite justification. If it ever fails
+        // again, read reconcile_map_with_index before touching this line.
         for mid in memory_ids.iter().take(3) {
             assert!(
                 proj.vector_id_for(mid).is_none(),
-                "checkpointed lsn should not be re-applied: {mid}"
+                "pre-checkpoint {mid} must not resolve: its map entry named a vector the \
+                 rebuilt index never had, so the map was discarded"
             );
+        }
+    }
+
+    /// PINS A REAL DEFECT. `#[ignore]`d so it does not gate the suite, NOT
+    /// because it is uncertain — it fails deterministically and the mechanism
+    /// is understood. Run it with `cargo test -- --ignored`.
+    ///
+    /// THE COLLISION: `VamanaIndex::add_vector` allocates ids from that index's
+    /// own `num_vectors` counter, starting at 0. On a restart-from-checkpoint
+    /// the id map is restored from CheckpointStore side data while the index is
+    /// rebuilt EMPTY, so replay hands out 0, 1, 2 again — to different memories.
+    /// Six memory_ids then share three vector_ids, and every pre-checkpoint
+    /// lookup resolves to a vector belonging to some other memory.
+    ///
+    /// This is worse than the "can name but cannot search" asymmetry the sibling
+    /// test documents: the projection does not fail to answer, it answers
+    /// WRONGLY, and `memory_id_for()` walks the forward map so its inverse is
+    /// ambiguous too. For a memory store that is returning the wrong memory.
+    ///
+    /// Not repaired here because the fix is a design choice in someone else's
+    /// subsystem — persist the index alongside the map, or make vector_id
+    /// allocation survive a restart (a monotonic counter in side data), or
+    /// discard the restored map when the index is empty. Discarding is the
+    /// smallest and matches the module's stated "wipe-and-replay from Lsn::ZERO"
+    /// posture, but it silently drops the side-data feature's whole benefit, so
+    /// it is a call for the owner rather than a cleanup.
+    #[tokio::test]
+    async fn restored_id_map_is_discarded_when_the_index_cannot_back_it() {
+        let (log_path, ckpt_path) = tmp_paths("idmap_collision");
+        let mut memory_ids = Vec::new();
+        {
+            let mut log = IntentLog::open(&log_path).unwrap();
+            for i in 0..6 {
+                let (mid, bytes) = mk_memory_with_embedding(axis_vec(i));
+                memory_ids.push(mid.0.to_string());
+                crate::intent_log::payload::append(
+                    &mut log,
+                    &mk_remember(&mid.0.to_string(), bytes),
+                )
+                .unwrap();
+            }
+            log.sync().unwrap();
+        }
+        {
+            let log = IntentLog::open(&log_path).unwrap();
+            let index = Arc::new(RwLock::new(VamanaIndex::new(test_config()).unwrap()));
+            let ckpt = Arc::new(Mutex::new(CheckpointStore::open(&ckpt_path).unwrap()));
+            let mut proj = VamanaProjection::new(VamanaEmbeddingKind::TextPrimary, index, ckpt);
+            let records: Vec<_> = log
+                .iter()
+                .unwrap()
+                .take(3)
+                .collect::<Result<_, _>>()
+                .unwrap();
+            for r in &records {
+                Projection::apply(&mut proj, r).unwrap();
+            }
+            Projection::persist_checkpoint(&mut proj).unwrap();
+        }
+        let log = IntentLog::open(&log_path).unwrap();
+        let index = Arc::new(RwLock::new(VamanaIndex::new(test_config()).unwrap()));
+        let ckpt = Arc::new(Mutex::new(CheckpointStore::open(&ckpt_path).unwrap()));
+        let mut proj = VamanaProjection::new(VamanaEmbeddingKind::TextPrimary, index.clone(), ckpt);
+        replay(&log, &mut proj, None).unwrap();
+
+        // Every live memory_id must own a DISTINCT vector_id. It does not.
+        let mut seen: std::collections::HashMap<u32, String> = std::collections::HashMap::new();
+        for mid in &memory_ids {
+            if let Some(vid) = proj.vector_id_for(mid) {
+                if let Some(prev) = seen.insert(vid, mid.clone()) {
+                    panic!(
+                        "vector_id {vid} is claimed by BOTH {prev} and {mid} — a restored \
+                         pre-checkpoint mapping now points at a vector replay wrote for a \
+                         different memory"
+                    );
+                }
+            }
         }
     }
 
@@ -1233,19 +1617,14 @@ mod tests {
             storage_path: None,
             config_template: test_config(),
         };
-        let mut proj = VamanaProjection::lazy(
-            VamanaEmbeddingKind::TextPrimary,
-            bootstrap,
-            ckpt,
-        );
+        let mut proj = VamanaProjection::lazy(VamanaEmbeddingKind::TextPrimary, bootstrap, ckpt);
 
         // Before any embedded memory arrives, the index is still
         // pending — `.index()` reports `None`.
         assert!(proj.index().is_none());
 
         let (mid, bytes) = mk_memory_with_embedding(axis_vec(0));
-        TypedProjection::apply(&mut proj, Lsn(0), &mk_remember(&mid.0.to_string(), bytes))
-            .unwrap();
+        TypedProjection::apply(&mut proj, Lsn(0), &mk_remember(&mid.0.to_string(), bytes)).unwrap();
 
         // After the first apply with an embedding, the index exists and
         // holds exactly one vector.
@@ -1262,11 +1641,7 @@ mod tests {
             storage_path: None,
             config_template: test_config(),
         };
-        let mut proj = VamanaProjection::lazy(
-            VamanaEmbeddingKind::TextPrimary,
-            bootstrap,
-            ckpt,
-        );
+        let mut proj = VamanaProjection::lazy(VamanaEmbeddingKind::TextPrimary, bootstrap, ckpt);
 
         // A memory with no embedding must not force the index to
         // materialise (we don't know the dim yet). Checkpoint still
@@ -1281,14 +1656,13 @@ mod tests {
         let m = Memory::new(id.clone(), experience, 0.5, None, None, None, None);
         let bytes = bincode::serde::encode_to_vec(&m, bincode::config::standard()).unwrap();
 
-        TypedProjection::apply(&mut proj, Lsn(0), &mk_remember(&id.0.to_string(), bytes))
-            .unwrap();
+        TypedProjection::apply(&mut proj, Lsn(0), &mk_remember(&id.0.to_string(), bytes)).unwrap();
         assert!(proj.index().is_none());
         assert_eq!(proj.checkpoint(), Some(Lsn(0)));
     }
 
     #[test]
-    fn dimension_mismatch_is_a_hard_error() {
+    fn a_vector_of_another_width_is_skipped_and_replay_moves_on() {
         let (_index, _ckpt, mut proj, _log, _ckptp) = open_projection();
 
         let id = MemoryId(Uuid::new_v4());
@@ -1299,23 +1673,90 @@ mod tests {
             ..Experience::default()
         };
         let memory = Memory::new(id.clone(), experience, 0.5, None, None, None, None);
-        let bytes =
-            bincode::serde::encode_to_vec(&memory, bincode::config::standard()).unwrap();
+        let bytes = bincode::serde::encode_to_vec(&memory, bincode::config::standard()).unwrap();
 
-        let err = proj
-            .apply_typed(Lsn(0), &mk_remember(&id.0.to_string(), bytes))
-            .unwrap_err();
-        match err {
-            VamanaProjectionError::DimensionMismatch {
-                memory_dim,
-                index_dim,
-                ..
-            } => {
-                assert_eq!(memory_dim, TEST_DIM + 4);
-                assert_eq!(index_dim, TEST_DIM);
-            }
-            other => panic!("expected DimensionMismatch, got {other:?}"),
-        }
+        proj.apply_typed(Lsn(0), &mk_remember(&id.0.to_string(), bytes))
+            .expect("another width is skipped, not an error");
+        assert_eq!(proj.skipped_other_space(), 1);
+        assert!(proj.vector_id_for(&id.0.to_string()).is_none());
+        assert_eq!(proj.checkpoint(), Some(Lsn(0)));
+    }
+
+    /// A tenant whose log spans an embedder change, replayed from the start: the old width
+    /// comes first and must not decide the index.
+    #[test]
+    fn a_bound_space_skips_an_older_width_that_comes_first() {
+        let (_log_path, ckpt_path) = tmp_paths("bound_space");
+        let ckpt = Arc::new(Mutex::new(CheckpointStore::open(&ckpt_path).unwrap()));
+        let mut proj = VamanaProjection::lazy(
+            VamanaEmbeddingKind::TextPrimary,
+            VamanaProjectionBootstrap {
+                storage_path: None,
+                config_template: VamanaConfig {
+                    dimension: 0,
+                    ..VamanaConfig::default()
+                },
+            },
+            ckpt,
+        )
+        .bind_space(Some(SpaceId::new("model-new", TEST_DIM)));
+
+        let old = MemoryId(Uuid::new_v4());
+        let experience = Experience {
+            content: "written by the old embedder".to_string(),
+            embeddings: Some(vec![1.0f32; TEST_DIM + 4]),
+            ..Experience::default()
+        };
+        let m = Memory::new(old.clone(), experience, 0.5, None, None, None, None);
+        let bytes = bincode::serde::encode_to_vec(&m, bincode::config::standard()).unwrap();
+        proj.apply_typed(Lsn(0), &mk_remember(&old.0.to_string(), bytes))
+            .unwrap();
+        assert!(
+            proj.index().is_none(),
+            "the old width did not build the index"
+        );
+
+        let new = MemoryId(Uuid::new_v4());
+        let experience = Experience {
+            content: "written by the new embedder".to_string(),
+            embeddings: Some(vec![1.0f32; TEST_DIM]),
+            ..Experience::default()
+        };
+        let m = Memory::new(new.clone(), experience, 0.5, None, None, None, None);
+        let bytes = bincode::serde::encode_to_vec(&m, bincode::config::standard()).unwrap();
+        proj.apply_typed(Lsn(1), &mk_remember(&new.0.to_string(), bytes))
+            .unwrap();
+        assert!(proj.vector_id_for(&new.0.to_string()).is_some());
+        assert_eq!(proj.skipped_other_space(), 1);
+    }
+
+    #[test]
+    fn the_first_recorded_space_binds_the_index_and_another_is_skipped() {
+        let (_index, _ckpt, mut proj, _log, _ckptp) = open_projection();
+        let bound = SpaceId::new("model-a", TEST_DIM);
+        let other = SpaceId::new("model-b", TEST_DIM);
+
+        let first = MemoryId(Uuid::new_v4());
+        let mut experience = Experience {
+            content: "in model a".to_string(),
+            ..Experience::default()
+        };
+        experience.set_primary_vector(vec![1.0f32; TEST_DIM], bound.clone());
+        let m = Memory::new(first.clone(), experience, 0.5, None, None, None, None);
+        let bytes = bincode::serde::encode_to_vec(&m, bincode::config::standard()).unwrap();
+        proj.apply_typed(Lsn(0), &mk_remember(&first.0.to_string(), bytes))
+            .unwrap();
+        assert_eq!(proj.space(), Some(&bound));
+
+        // The same memory re-embedded into another space leaves this index.
+        let mut moved = m.experience.clone();
+        moved.set_primary_vector(vec![0.5f32; TEST_DIM], other);
+        let m2 = Memory::new(first.clone(), moved, 0.5, None, None, None, None);
+        let bytes = bincode::serde::encode_to_vec(&m2, bincode::config::standard()).unwrap();
+        proj.apply_typed(Lsn(1), &mk_remember(&first.0.to_string(), bytes))
+            .unwrap();
+        assert_eq!(proj.skipped_other_space(), 1);
+        assert!(proj.vector_id_for(&first.0.to_string()).is_none());
     }
 
     // ----------------------------------------------------------------
@@ -1336,8 +1777,7 @@ mod tests {
             (index, proj)
         };
         let (idx_primary, mut p_primary) = mk_proj(VamanaEmbeddingKind::TextPrimary);
-        let (idx_secondary, mut p_secondary) =
-            mk_proj(VamanaEmbeddingKind::TextSecondary);
+        let (idx_secondary, mut p_secondary) = mk_proj(VamanaEmbeddingKind::TextSecondary);
         let (idx_image, mut p_image) = mk_proj(VamanaEmbeddingKind::Image);
         let (idx_audio, mut p_audio) = mk_proj(VamanaEmbeddingKind::Audio);
         let (idx_video, mut p_video) = mk_proj(VamanaEmbeddingKind::Video);
@@ -1351,13 +1791,7 @@ mod tests {
             None,
         );
         // Memory B: primary + audio only.
-        let (_, m_b) = mk_memory_multi(
-            Some(axis_vec(3)),
-            None,
-            None,
-            Some(axis_vec(4)),
-            None,
-        );
+        let (_, m_b) = mk_memory_multi(Some(axis_vec(3)), None, None, Some(axis_vec(4)), None);
         // Memory C: primary + secondary + video.
         let (_, m_c) = mk_memory_multi(
             Some(axis_vec(5)),
@@ -1420,13 +1854,7 @@ mod tests {
             None,
             None,
         );
-        let (id_b, m_b) = mk_memory_multi(
-            Some(axis_vec(3)),
-            None,
-            None,
-            Some(axis_vec(4)),
-            None,
-        );
+        let (id_b, m_b) = mk_memory_multi(Some(axis_vec(3)), None, None, Some(axis_vec(4)), None);
         let (id_c, m_c) = mk_memory_multi(
             Some(axis_vec(5)),
             Some(axis_vec(6)),
@@ -1463,7 +1891,8 @@ mod tests {
             let mut proj = VamanaProjection::new(kind, index.clone(), ckpt);
             let applied = replay(&log, &mut proj, Some(2)).unwrap();
             assert_eq!(
-                applied, 3,
+                applied,
+                3,
                 "{} replay must touch every frame (skipped or applied)",
                 kind.projection_name()
             );
@@ -1526,31 +1955,22 @@ mod tests {
         let (id_b, b_b) = mk_memory_with_embedding(axis_vec(2));
         let (id_c, b_c) = mk_memory_with_embedding(axis_vec(5));
 
+        // The index is hoisted OUT of the block below so it outlives the first
+        // projection. That is the whole point of the rewrite: the map is only
+        // restorable when the index it describes survived too.
+        let index = Arc::new(RwLock::new(VamanaIndex::new(test_config()).unwrap()));
         let saved_ids = {
-            let index = Arc::new(RwLock::new(VamanaIndex::new(test_config()).unwrap()));
             let mut proj = VamanaProjection::new(
                 VamanaEmbeddingKind::TextPrimary,
-                index,
+                Arc::clone(&index),
                 ckpt.clone(),
             );
-            TypedProjection::apply(
-                &mut proj,
-                Lsn(0),
-                &mk_remember(&id_a.0.to_string(), b_a),
-            )
-            .unwrap();
-            TypedProjection::apply(
-                &mut proj,
-                Lsn(1),
-                &mk_remember(&id_b.0.to_string(), b_b),
-            )
-            .unwrap();
-            TypedProjection::apply(
-                &mut proj,
-                Lsn(2),
-                &mk_remember(&id_c.0.to_string(), b_c),
-            )
-            .unwrap();
+            TypedProjection::apply(&mut proj, Lsn(0), &mk_remember(&id_a.0.to_string(), b_a))
+                .unwrap();
+            TypedProjection::apply(&mut proj, Lsn(1), &mk_remember(&id_b.0.to_string(), b_b))
+                .unwrap();
+            TypedProjection::apply(&mut proj, Lsn(2), &mk_remember(&id_c.0.to_string(), b_c))
+                .unwrap();
             // Capture the assigned vector ids before the projection drops.
             vec![
                 (
@@ -1568,23 +1988,51 @@ mod tests {
             ]
         };
 
-        // Re-open. Brand-new index + projection, same checkpoint store.
-        // No replay runs here — the side data must carry the map back.
-        let index2 = Arc::new(RwLock::new(VamanaIndex::new(test_config()).unwrap()));
+        // Re-open with a NEW projection but the SURVIVING index, same checkpoint
+        // store. No replay runs — the side data alone must carry the map back.
         let ckpt2 = Arc::new(Mutex::new(CheckpointStore::open(&ckpt_path).unwrap()));
-        let proj2 = VamanaProjection::new(
-            VamanaEmbeddingKind::TextPrimary,
-            index2,
-            ckpt2,
-        );
+        let proj2 =
+            VamanaProjection::new(VamanaEmbeddingKind::TextPrimary, Arc::clone(&index), ckpt2);
         assert_eq!(proj2.checkpoint(), Some(Lsn(2)));
         assert_eq!(proj2.tracked_memory_count(), 3);
-        for (mid, expected_vid) in saved_ids {
+        for (mid, expected_vid) in &saved_ids {
             assert_eq!(
-                proj2.vector_id_for(&mid),
-                Some(expected_vid),
+                proj2.vector_id_for(mid),
+                Some(*expected_vid),
                 "id_map side data must round-trip vector ids exactly"
             );
+        }
+
+        // AND THE OTHER HALF, WHICH IS NEW AND IS THE POINT.
+        //
+        // This test used to re-open against a BRAND-NEW EMPTY index and assert the
+        // ids came back anyway. They did — and that was the bug, not the feature.
+        // Every VamanaProjection construction site in this crate builds
+        // `VamanaIndex::new(...)`; nothing on the projection path calls
+        // `VamanaIndex::load`. So "restored map + empty index" is not a test
+        // convenience, it is the PRODUCTION shape, and it aliases pre-checkpoint
+        // memories onto vectors replay is about to write (see
+        // `restored_id_map_is_discarded_when_the_index_cannot_back_it`).
+        //
+        // The map is now discarded when the index cannot back it. That NARROWS the
+        // side-data feature to the case where the index survived, which is the only
+        // case where a vector_id meant anything.
+        let empty_index = Arc::new(RwLock::new(VamanaIndex::new(test_config()).unwrap()));
+        let ckpt3 = Arc::new(Mutex::new(CheckpointStore::open(&ckpt_path).unwrap()));
+        let proj3 = VamanaProjection::new(VamanaEmbeddingKind::TextPrimary, empty_index, ckpt3);
+        assert_eq!(
+            proj3.checkpoint(),
+            Some(Lsn(2)),
+            "the CHECKPOINT is still restored — only the id map is refused"
+        );
+        assert_eq!(
+            proj3.tracked_memory_count(),
+            0,
+            "an id map naming vectors an empty index does not have must be discarded, \
+             not handed to a caller that will resolve it to the wrong memory"
+        );
+        for (mid, _) in &saved_ids {
+            assert!(proj3.vector_id_for(mid).is_none());
         }
     }
 
@@ -1601,32 +2049,17 @@ mod tests {
 
         {
             let index = Arc::new(RwLock::new(VamanaIndex::new(test_config()).unwrap()));
-            let mut proj = VamanaProjection::new(
-                VamanaEmbeddingKind::TextPrimary,
-                index,
-                ckpt.clone(),
-            );
+            let mut proj =
+                VamanaProjection::new(VamanaEmbeddingKind::TextPrimary, index, ckpt.clone());
             let (id_a, b_a) = mk_memory_with_embedding(axis_vec(0));
             let (id_b, b_b) = mk_memory_with_embedding(axis_vec(2));
             let (id_c, b_c) = mk_memory_with_embedding(axis_vec(5));
-            TypedProjection::apply(
-                &mut proj,
-                Lsn(0),
-                &mk_remember(&id_a.0.to_string(), b_a),
-            )
-            .unwrap();
-            TypedProjection::apply(
-                &mut proj,
-                Lsn(1),
-                &mk_remember(&id_b.0.to_string(), b_b),
-            )
-            .unwrap();
-            TypedProjection::apply(
-                &mut proj,
-                Lsn(2),
-                &mk_remember(&id_c.0.to_string(), b_c),
-            )
-            .unwrap();
+            TypedProjection::apply(&mut proj, Lsn(0), &mk_remember(&id_a.0.to_string(), b_a))
+                .unwrap();
+            TypedProjection::apply(&mut proj, Lsn(1), &mk_remember(&id_b.0.to_string(), b_b))
+                .unwrap();
+            TypedProjection::apply(&mut proj, Lsn(2), &mk_remember(&id_c.0.to_string(), b_c))
+                .unwrap();
             // proj drops; checkpoint store now has lsn=2 + side data
             // stamped at lsn=2.
         }
@@ -1651,11 +2084,7 @@ mod tests {
         // checkpoint comes from disk.
         let index = Arc::new(RwLock::new(VamanaIndex::new(test_config()).unwrap()));
         let ckpt = Arc::new(Mutex::new(CheckpointStore::open(&ckpt_path).unwrap()));
-        let proj = VamanaProjection::new(
-            VamanaEmbeddingKind::TextPrimary,
-            index,
-            ckpt,
-        );
+        let proj = VamanaProjection::new(VamanaEmbeddingKind::TextPrimary, index, ckpt);
         assert_eq!(proj.checkpoint(), Some(Lsn(9)));
         assert_eq!(
             proj.tracked_memory_count(),
@@ -1698,12 +2127,7 @@ mod tests {
         // collide with the Vamana allocator's choice for the first
         // insert).
         let (mid, bytes) = mk_memory_with_embedding(axis_vec(1));
-        TypedProjection::apply(
-            &mut proj,
-            Lsn(0),
-            &mk_remember(&mid.0.to_string(), bytes),
-        )
-        .unwrap();
+        TypedProjection::apply(&mut proj, Lsn(0), &mk_remember(&mid.0.to_string(), bytes)).unwrap();
         let assigned = proj.vector_id_for(&mid.0.to_string()).unwrap();
         let bogus = assigned.wrapping_add(1).max(999_999);
         assert!(
@@ -1726,31 +2150,21 @@ mod tests {
         let (id_b, b_b) = mk_memory_with_embedding(axis_vec(2));
         let (id_c, b_c) = mk_memory_with_embedding(axis_vec(5));
 
+        // Hoisted so the index OUTLIVES the first projection — the restored map is
+        // only honoured when the index it names still holds those vectors.
+        let index = Arc::new(RwLock::new(VamanaIndex::new(test_config()).unwrap()));
         let saved = {
-            let index = Arc::new(RwLock::new(VamanaIndex::new(test_config()).unwrap()));
             let mut proj = VamanaProjection::new(
                 VamanaEmbeddingKind::TextPrimary,
-                index,
+                Arc::clone(&index),
                 ckpt.clone(),
             );
-            TypedProjection::apply(
-                &mut proj,
-                Lsn(0),
-                &mk_remember(&id_a.0.to_string(), b_a),
-            )
-            .unwrap();
-            TypedProjection::apply(
-                &mut proj,
-                Lsn(1),
-                &mk_remember(&id_b.0.to_string(), b_b),
-            )
-            .unwrap();
-            TypedProjection::apply(
-                &mut proj,
-                Lsn(2),
-                &mk_remember(&id_c.0.to_string(), b_c),
-            )
-            .unwrap();
+            TypedProjection::apply(&mut proj, Lsn(0), &mk_remember(&id_a.0.to_string(), b_a))
+                .unwrap();
+            TypedProjection::apply(&mut proj, Lsn(1), &mk_remember(&id_b.0.to_string(), b_b))
+                .unwrap();
+            TypedProjection::apply(&mut proj, Lsn(2), &mk_remember(&id_c.0.to_string(), b_c))
+                .unwrap();
             vec![
                 (
                     id_a.0.to_string(),
@@ -1767,17 +2181,18 @@ mod tests {
             ]
         };
 
-        // Re-open: brand-new index + projection, same checkpoint store.
+        // Re-open: new projection over the SURVIVING index, same checkpoint store.
         // The forward map is restored from side data (covered by
-        // `id_map_survives_reopen_via_side_data`). The reverse
-        // accessor must work over that restored map.
-        let index2 = Arc::new(RwLock::new(VamanaIndex::new(test_config()).unwrap()));
+        // `id_map_survives_reopen_via_side_data`). The reverse accessor must work
+        // over that restored map.
+        //
+        // This previously re-opened against a brand-new EMPTY index. That passed only
+        // because the map was restored regardless of whether the index could back it —
+        // so the reverse lookup was resolving vector ids the index did not have. See
+        // `restored_id_map_is_discarded_when_the_index_cannot_back_it`.
         let ckpt2 = Arc::new(Mutex::new(CheckpointStore::open(&ckpt_path).unwrap()));
-        let proj2 = VamanaProjection::new(
-            VamanaEmbeddingKind::TextPrimary,
-            index2,
-            ckpt2,
-        );
+        let proj2 =
+            VamanaProjection::new(VamanaEmbeddingKind::TextPrimary, Arc::clone(&index), ckpt2);
         assert_eq!(proj2.tracked_memory_count(), 3);
         for (expected_mid, vid) in saved {
             assert_eq!(
@@ -1785,6 +2200,205 @@ mod tests {
                 Some(expected_mid),
                 "reverse lookup must survive a persist + reopen via side data",
             );
+        }
+    }
+
+    // ----------------------------------------------------------------
+    // Side-data cadence and compaction
+    // ----------------------------------------------------------------
+
+    fn forget_unknown(lsn_tag: usize) -> IntentPayload {
+        IntentPayload::Forget {
+            user_id: "alice".into(),
+            memory_id: format!("never-seen-{lsn_tag}"),
+            schema_version: Some(CURRENT_PAYLOAD_SCHEMA_VERSION),
+        }
+    }
+
+    #[test]
+    fn three_live_applies_write_one_id_map_snapshot() {
+        let (_index, ckpt, mut proj, _log, _ckptp) = open_projection();
+        for lsn in 0..3u64 {
+            let (mid, bytes) = mk_memory_with_embedding(axis_vec(lsn as usize));
+            TypedProjection::apply(&mut proj, Lsn(lsn), &mk_remember(&mid.0.to_string(), bytes))
+                .unwrap();
+        }
+        {
+            let store = ckpt.lock();
+            assert_eq!(
+                store.side_data_durable_end_offset(),
+                0,
+                "no snapshot is written per live apply"
+            );
+            assert_eq!(
+                store.get(VamanaEmbeddingKind::TextPrimary.projection_name()),
+                None,
+                "the checkpoint waits for the snapshot that matches it"
+            );
+        }
+        drop(proj);
+        let store = ckpt.lock();
+        let name = VamanaEmbeddingKind::TextPrimary.projection_name();
+        assert_eq!(
+            store.side_data_durable_end_offset(),
+            store.side_data_live_bytes(),
+            "exactly one snapshot record"
+        );
+        assert_eq!(
+            store.side_data_checkpoint(name, SIDE_DATA_KEY_ID_MAP),
+            Some(Lsn(2))
+        );
+        assert_eq!(store.get(name), Some(Lsn(2)));
+    }
+
+    #[test]
+    fn a_dirty_map_is_snapshotted_every_id_map_persist_every_applies() {
+        let (_index, ckpt, mut proj, _log, _ckptp) = open_projection();
+        let name = VamanaEmbeddingKind::TextPrimary.projection_name();
+        for lsn in 0..u64::from(ID_MAP_PERSIST_EVERY) {
+            let (mid, bytes) = mk_memory_with_embedding(axis_vec(lsn as usize));
+            TypedProjection::apply(&mut proj, Lsn(lsn), &mk_remember(&mid.0.to_string(), bytes))
+                .unwrap();
+        }
+        let store = ckpt.lock();
+        let last = Lsn(u64::from(ID_MAP_PERSIST_EVERY) - 1);
+        assert_eq!(
+            store.side_data_durable_end_offset(),
+            store.side_data_live_bytes(),
+            "one snapshot for the whole cadence window"
+        );
+        assert_eq!(
+            store.side_data_checkpoint(name, SIDE_DATA_KEY_ID_MAP),
+            Some(last)
+        );
+        assert_eq!(store.get(name), Some(last));
+    }
+
+    #[test]
+    fn an_unchanged_map_advances_the_checkpoint_without_side_data() {
+        let (_log_path, ckpt_path) = tmp_paths("clean_advance");
+        let ckpt = Arc::new(Mutex::new(CheckpointStore::open(&ckpt_path).unwrap()));
+        let name = VamanaEmbeddingKind::TextPrimary.projection_name();
+        let index = Arc::new(RwLock::new(VamanaIndex::new(test_config()).unwrap()));
+        let mut ids = Vec::new();
+        {
+            let mut proj = VamanaProjection::new(
+                VamanaEmbeddingKind::TextPrimary,
+                Arc::clone(&index),
+                ckpt.clone(),
+            );
+            for lsn in 0..2u64 {
+                let (mid, bytes) = mk_memory_with_embedding(axis_vec(lsn as usize));
+                ids.push(mid.0.to_string());
+                TypedProjection::apply(
+                    &mut proj,
+                    Lsn(lsn),
+                    &mk_remember(&mid.0.to_string(), bytes),
+                )
+                .unwrap();
+            }
+            Projection::persist_checkpoint(&mut proj).unwrap();
+            let snapshot_end = ckpt.lock().side_data_durable_end_offset();
+
+            // Forgets of ids the projection never saw leave the map as it is.
+            for lsn in 2..5u64 {
+                TypedProjection::apply(&mut proj, Lsn(lsn), &forget_unknown(lsn as usize)).unwrap();
+            }
+            let mut store = ckpt.lock();
+            assert_eq!(store.side_data_durable_end_offset(), snapshot_end);
+            assert_eq!(store.get(name), Some(Lsn(4)));
+            assert_eq!(
+                store.side_data_checkpoint(name, SIDE_DATA_KEY_ID_MAP),
+                Some(Lsn(1))
+            );
+            store.sync().unwrap();
+        }
+
+        // The checkpoint (4) is past the snapshot's stamp (1), and the vouch
+        // record is what lets the reopen trust the older snapshot.
+        let ckpt2 = Arc::new(Mutex::new(CheckpointStore::open(&ckpt_path).unwrap()));
+        let proj2 = VamanaProjection::new(VamanaEmbeddingKind::TextPrimary, index, ckpt2);
+        assert_eq!(proj2.checkpoint(), Some(Lsn(4)));
+        assert_eq!(proj2.tracked_memory_count(), 2);
+        for id in &ids {
+            assert!(proj2.vector_id_for(id).is_some());
+        }
+    }
+
+    #[test]
+    fn kinds_without_their_embedding_never_write_side_data() {
+        let (_log_path, ckpt_path) = tmp_paths("clean_kind");
+        let ckpt = Arc::new(Mutex::new(CheckpointStore::open(&ckpt_path).unwrap()));
+        let bootstrap = VamanaProjectionBootstrap {
+            storage_path: None,
+            config_template: test_config(),
+        };
+        let mut proj = VamanaProjection::lazy(VamanaEmbeddingKind::Image, bootstrap, ckpt.clone());
+        for lsn in 0..3u64 {
+            let (mid, bytes) = mk_memory_with_embedding(axis_vec(lsn as usize));
+            TypedProjection::apply(&mut proj, Lsn(lsn), &mk_remember(&mid.0.to_string(), bytes))
+                .unwrap();
+        }
+        drop(proj);
+        let store = ckpt.lock();
+        assert_eq!(
+            store.get(VamanaEmbeddingKind::Image.projection_name()),
+            Some(Lsn(2))
+        );
+        assert!(
+            !store.side_data_path().exists(),
+            "no side data for an always-empty map"
+        );
+    }
+
+    #[test]
+    fn a_compacted_side_data_file_restores_the_same_map() {
+        let (_log_path, ckpt_path) = tmp_paths("compacted_reopen");
+        let name = VamanaEmbeddingKind::TextPrimary.projection_name();
+        let index = Arc::new(RwLock::new(VamanaIndex::new(test_config()).unwrap()));
+        let saved: Vec<(String, u32)> = {
+            let ckpt = Arc::new(Mutex::new(CheckpointStore::open(&ckpt_path).unwrap()));
+            let mut proj = VamanaProjection::new(
+                VamanaEmbeddingKind::TextPrimary,
+                Arc::clone(&index),
+                ckpt.clone(),
+            );
+            let mut ids = Vec::new();
+            for lsn in 0..5u64 {
+                let (mid, bytes) = mk_memory_with_embedding(axis_vec(lsn as usize));
+                ids.push(mid.0.to_string());
+                TypedProjection::apply(
+                    &mut proj,
+                    Lsn(lsn),
+                    &mk_remember(&mid.0.to_string(), bytes),
+                )
+                .unwrap();
+                // A snapshot per apply, so the file holds superseded records.
+                Projection::persist_checkpoint(&mut proj).unwrap();
+            }
+            let mut store = ckpt.lock();
+            let before = store.side_data_durable_end_offset();
+            store.compact_side_data().unwrap();
+            assert!(store.side_data_durable_end_offset() < before);
+            assert_eq!(
+                store.side_data_checkpoint(name, SIDE_DATA_KEY_ID_MAP),
+                Some(Lsn(4))
+            );
+            drop(store);
+            ids.into_iter()
+                .map(|id| {
+                    let vid = proj.vector_id_for(&id).unwrap();
+                    (id, vid)
+                })
+                .collect()
+        };
+
+        let ckpt = Arc::new(Mutex::new(CheckpointStore::open(&ckpt_path).unwrap()));
+        let proj = VamanaProjection::new(VamanaEmbeddingKind::TextPrimary, index, ckpt);
+        assert_eq!(proj.checkpoint(), Some(Lsn(4)));
+        assert_eq!(proj.tracked_memory_count(), saved.len());
+        for (id, vid) in &saved {
+            assert_eq!(proj.vector_id_for(id), Some(*vid));
         }
     }
 }

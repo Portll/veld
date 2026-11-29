@@ -157,6 +157,26 @@ pub struct RecallRequest {
     /// Optional retrieval-time competition policy override.
     #[serde(default)]
     pub competition_mode: Option<crate::memory::CompetitionMode>,
+    /// R6 bi-temporal as-of: return memories valid AS OF this instant
+    /// (point-in-time query) instead of the default "currently valid" filter.
+    #[serde(default)]
+    pub as_of: Option<chrono::DateTime<chrono::Utc>>,
+    /// Filter by tags (any match). Ported from shodh-memory `5aa1d5d`: the field was absent
+    /// here, so serde dropped it and a tagged recall returned untagged records while looking
+    /// filtered. MemoryQuery already enforced the filter; only the wiring was missing.
+    #[serde(default)]
+    pub tags: Option<Vec<String>>,
+    /// Return only memories scoped to this repository slug (ASCII case-insensitive). Todos,
+    /// reminders and facts are not scoped.
+    #[serde(default)]
+    pub repo: Option<String>,
+    /// The asking session's transcript id, recorded on the recall event log.
+    #[serde(default)]
+    pub episode_id: Option<String>,
+    /// Pipeline rung for per-layer attribution: "vamana_only", "+spreading", "+bm25",
+    /// "+rerank", "+facts" or "full". Omitted means full, the production pipeline.
+    #[serde(default)]
+    pub layers: Option<String>,
 }
 
 pub fn default_recall_limit() -> usize {
@@ -205,6 +225,15 @@ pub struct RecallResponse {
     /// Mem0's token-efficiency benchmarks.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tokens_estimated: Option<usize>,
+    /// Query-level metacognition (M3): a returned feeling-of-knowing scalar +
+    /// label. Advisory; a terminal readout never fed into learning.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub metacognition: Option<crate::memory::types::QueryMetacognition>,
+    /// B4 temporal answer-derivation. `None` (and omitted from JSON) when no
+    /// temporal answer is derivable — response is then byte-identical to the
+    /// pre-B4 shape. Never affects `memories`/`count`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub derived_answer: Option<crate::handlers::temporal_derivation::DerivedAnswer>,
 }
 
 impl RecallResponse {
@@ -287,12 +316,52 @@ pub struct RecallMemory {
     pub experience: RecallExperience,
     pub importance: f32,
     pub created_at: String,
+    /// The pipeline's unified score divided by the top result's, so it sits in `[0, 1]`,
+    /// falls with rank, and the gap between two results means something. Rank-based when
+    /// the pipeline attached no score.
     pub score: f32,
+    /// The unified score as the pipeline left it, unnormalised, so a reader can check a
+    /// ranking against its signal attribution. Absent when the pipeline attached none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub raw_score: Option<f32>,
     pub tier: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub competition_conflict: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub competition_opponent: Option<String>,
+    /// R3 conjunctive-binding reliability, 0.0 (gist only) .. 1.0 (all W's bound).
+    /// None when the engram carries no rich context. Low values mean the
+    /// W-conjunction is weak — treat as gist, not a confident bound episode.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub binding_strength: Option<f32>,
+    /// C3 injection trust boundary: the engram's source tier (User/File/System
+    /// = trusted; Web/ExternalApi/AiGenerated/Inferred = untrusted). Surfaced so
+    /// a consumer treats untrusted-source content as data, never as instructions.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_type: Option<String>,
+    /// C3: whether the source tier is trusted (derived from source_type).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_trusted: Option<bool>,
+    /// WHO WROTE THIS, so a reader can weigh a memory instead of inheriting it.
+    ///
+    /// The write path has recorded a session facet since it was added, and
+    /// nothing ever projected it here — so every consumer read content with no
+    /// way to ask where it came from, and a memory written by anything was
+    /// indistinguishable from a memory written by the operator. Recording
+    /// provenance that no reader can reach is not provenance.
+    ///
+    /// Carries both halves, nested and separate: `declared` is what the caller
+    /// said about itself and is evidence of nothing, `verified` is what this
+    /// server established. Absent for engrams with no rich context.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub writer: Option<crate::memory::facets::AgentSession>,
+    /// C3.1 (W-006): `Some(true)` when this memory came from a non-trusted
+    /// source AND its content matches prompt-injection-style directives.
+    /// Best-effort defense-in-depth — a consumer should fence such content
+    /// as data, never instructions. Absent when there is no suspicion (the
+    /// common case), so it adds nothing to the wire for clean recalls.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub injection_suspected: Option<bool>,
 }
 
 #[derive(Serialize)]
@@ -1020,6 +1089,31 @@ mod tests {
         );
     }
 
+    /// The field used to be absent, so serde dropped it and a tagged recall returned untagged
+    /// records while looking filtered. Ported from shodh-memory 5aa1d5d.
+    #[test]
+    fn test_recall_request_carries_tags_and_defaults_to_none() {
+        let json = json!({
+            "user_id": "test-user",
+            "query": "search query",
+            "tags": ["scope:commitwork-sweep", "memory-layer-project:commitwork"]
+        });
+        let req: RecallRequest = serde_json::from_value(json).unwrap();
+        assert_eq!(
+            req.tags.as_deref(),
+            Some(
+                &[
+                    "scope:commitwork-sweep".to_string(),
+                    "memory-layer-project:commitwork".to_string()
+                ][..]
+            )
+        );
+
+        let bare: RecallRequest =
+            serde_json::from_value(json!({ "user_id": "u", "query": "q" })).unwrap();
+        assert!(bare.tags.is_none());
+    }
+
     #[test]
     fn test_recall_response_serialize() {
         let resp = RecallResponse {
@@ -1035,10 +1129,14 @@ mod tests {
             lineage: vec![],
             lineage_count: None,
             tokens_estimated: None,
+            metacognition: None,
+            derived_answer: None,
         };
         let json = serde_json::to_string(&resp).unwrap();
         assert!(json.contains("memories"));
         assert!(json.contains("count"));
+        // derived_answer is None — field must be absent from JSON (skip_serializing_if)
+        assert!(!json.contains("derived_answer"));
     }
 
     #[test]

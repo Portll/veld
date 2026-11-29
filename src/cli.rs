@@ -7,11 +7,13 @@
 //!   veld init                - First-time setup wizard
 //!   veld status              - Check server health
 //!   veld doctor              - Diagnose common issues
+//!   veld restart [--port N]  - Restart a server the way the monitor does
 //!   veld hook session-start  - Output session start hook JSON
 //!   veld hook prompt <msg>   - Output prompt submit hook JSON
 //!   veld hook commit         - Sync the latest git commit into Veld memory
 //!   veld claude [args...]    - Launch Claude Code with Veld memory
 //!   veld version             - Print version and build info
+//!   veld export / import / migrate - Verified backend migration (ADR 0006)
 
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
@@ -21,14 +23,14 @@ use clap::{Parser, Subcommand};
 use rmcp::{
     handler::server::{router::tool::ToolRouter, wrapper::Parameters},
     model::{
-        CallToolResult, Content, ErrorCode, Implementation, ProtocolVersion, ServerCapabilities,
-        ServerInfo,
+        CallToolResult, ContentBlock, ErrorCode, Implementation, ProtocolVersion,
+        ServerCapabilities, ServerInfo,
     },
     schemars, tool, tool_handler, tool_router, ErrorData as McpError, ServerHandler, ServiceExt,
 };
 use serde::{Deserialize, Serialize};
-use veld::config::StorageBackend;
 use std::{borrow::Cow, path::PathBuf, sync::Arc};
+use veld::config::StorageBackend;
 
 // =============================================================================
 // CLI STRUCTURE
@@ -77,8 +79,8 @@ enum Commands {
         )]
         storage_path: PathBuf,
 
-        /// Requested storage backend (`redb` target, `rocksdb` legacy compatibility)
-        #[arg(long, env = "VELD_STORAGE_BACKEND", default_value = "redb")]
+        /// Storage engine: `rocksdb` (the default when built in) or `redb`
+        #[arg(long, env = "VELD_STORAGE_BACKEND", default_value_t = veld::config::default_requested_storage_backend())]
         storage_backend: StorageBackend,
 
         /// Production mode: deny-all CORS fallback, backup auto-enable, and startup safety warnings
@@ -86,28 +88,48 @@ enum Commands {
         production: bool,
 
         /// Rate limit: max requests per second per client (0 = disabled)
-        #[arg(long, env = "VELD_RATE_LIMIT", default_value_t = 4000)]
+        #[arg(long, env = "VELD_RATE_LIMIT", default_value_t = veld::config::RATE_LIMIT_DEFAULT)]
         rate_limit: u64,
 
         /// Maximum concurrent requests before load shedding
         #[arg(long, env = "VELD_MAX_CONCURRENT", default_value_t = 200)]
         max_concurrent: usize,
+
+        // The --tls-* values are text, not u16 or paths: clap refuses a blank or padded
+        // VELD_TLS_* value as either and exits, and a supervisor then respawns it every
+        // few seconds. TlsSettings trims them, treats blank as unset and names a bad port.
+        /// PEM certificate chain for the HTTPS listener (with --tls-key and --tls-port)
+        #[arg(long, env = "VELD_TLS_CERT")]
+        tls_cert: Option<String>,
+
+        /// PEM private key for the HTTPS listener: PKCS#8, RSA or SEC1
+        #[arg(long, env = "VELD_TLS_KEY")]
+        tls_key: Option<String>,
+
+        /// Port of an HTTPS listener serving the same API beside the plain one
+        #[arg(long, env = "VELD_TLS_PORT")]
+        tls_port: Option<String>,
+
+        /// Bind address of the HTTPS listener [default: 0.0.0.0]
+        #[arg(long, env = "VELD_TLS_HOST")]
+        tls_host: Option<String>,
+
+        /// CA a client certificate must chain to on the HTTPS listener (mTLS)
+        #[arg(long, env = "VELD_TLS_CLIENT_CA")]
+        tls_client_ca: Option<String>,
     },
 
     /// Launch the TUI dashboard
     Tui {
         /// API URL for the Veld server
-        #[arg(
-            long,
-            env = "VELD_SERVER_URL",
-            default_value = "http://127.0.0.1:3030"
-        )]
+        #[arg(long, env = "VELD_SERVER_URL", default_value = "http://127.0.0.1:3030")]
         api_url: String,
 
         /// API key for authentication
         #[arg(
             long,
             env = "VELD_API_KEY",
+            hide_env_values = true,
             default_value = "sk-veld-dev-local-testing-key"
         )]
         api_key: String,
@@ -123,6 +145,7 @@ enum Commands {
         #[arg(
             long,
             env = "VELD_API_KEY",
+            hide_env_values = true,
             default_value = "sk-veld-dev-local-testing-key"
         )]
         api_key: String,
@@ -155,6 +178,7 @@ enum Commands {
         #[arg(
             long,
             env = "VELD_API_KEY",
+            hide_env_values = true,
             default_value = "sk-veld-dev-local-testing-key"
         )]
         api_key: String,
@@ -162,6 +186,49 @@ enum Commands {
 
     /// Diagnose common issues (storage, ONNX, port, server health)
     Doctor,
+
+    /// Embedding spaces of one user's corpus, through the running server
+    Spaces {
+        #[command(subcommand)]
+        action: SpacesAction,
+
+        /// API URL for the Veld server
+        #[arg(long, env = "VELD_API_URL", default_value = "http://127.0.0.1:3030")]
+        api_url: String,
+
+        /// API key for authentication
+        #[arg(
+            long,
+            env = "VELD_API_KEY",
+            hide_env_values = true,
+            default_value = "sk-veld-dev-local-testing-key"
+        )]
+        api_key: String,
+
+        /// User whose corpus to act on
+        #[arg(long, env = "VELD_USER_ID", default_value = "claude-code")]
+        user_id: String,
+    },
+
+    /// Stop a running veld server by its port
+    Stop {
+        /// Port the target server is listening on (e.g. --port 3032)
+        #[arg(long)]
+        port: u16,
+    },
+
+    /// Restart a veld server the way the monitor does: stop it gracefully, then let
+    /// its launchd job or supervisor bring it back, else relaunch it from its recipe
+    Restart {
+        /// Port the server listens on (defaults to the configured port)
+        #[arg(
+            long,
+            env = "VELD_PORT",
+            default_value_t = 3030,
+            value_parser = clap::value_parser!(u16).range(1..)
+        )]
+        port: u16,
+    },
 
     /// Output Claude Code hook JSON
     Hook {
@@ -182,6 +249,205 @@ enum Commands {
 
     /// Print version and build information
     Version,
+
+    /// Export one user's stores, or every store, to a directory of verified dumps
+    Export {
+        /// User id, or `all` for every user plus the shared stores
+        #[arg(long)]
+        user: String,
+
+        /// Directory to write into; must be absent or empty
+        #[arg(long)]
+        out: PathBuf,
+
+        /// Backend to read (never modified)
+        #[arg(long, env = "VELD_STORAGE_BACKEND")]
+        backend: StorageBackend,
+
+        /// Write records no decoder accepts, byte for byte, to this directory instead of
+        /// failing. They are NOT exported and are reported as quarantined.
+        #[arg(long = "quarantine-undecodable")]
+        quarantine: Option<PathBuf>,
+
+        /// Data directory
+        #[arg(long = "storage", env = "VELD_MEMORY_PATH", default_value_os_t = veld::config::default_storage_path())]
+        storage_path: PathBuf,
+    },
+
+    /// Import a dump file or export directory into empty targets, verifying each against its trailer
+    Import {
+        /// A `.veldport` dump, or a directory written by `veld export`
+        #[arg(long = "in")]
+        input: PathBuf,
+
+        /// Backend to write
+        #[arg(long, env = "VELD_STORAGE_BACKEND")]
+        backend: StorageBackend,
+
+        /// Data directory
+        #[arg(long = "storage", env = "VELD_MEMORY_PATH", default_value_os_t = veld::config::default_storage_path())]
+        storage_path: PathBuf,
+    },
+
+    /// One-off: seal intent-log frames and slow-store payloads written before they were encrypted. Stop the server first.
+    ResealJournal {
+        /// Storage backend the tenants use (decides where each store keystore lives)
+        #[arg(long, env = "VELD_STORAGE_BACKEND", default_value_t = veld::config::default_requested_storage_backend())]
+        backend: StorageBackend,
+
+        /// User id, or `all` for every tenant with an intent log
+        #[arg(long, default_value = "all")]
+        user: String,
+
+        /// Count the plaintext frames and write nothing
+        #[arg(long)]
+        dry_run: bool,
+
+        /// Data directory
+        #[arg(long = "storage", env = "VELD_MEMORY_PATH", default_value_os_t = veld::config::default_storage_path())]
+        storage_path: PathBuf,
+    },
+
+    /// Manage the keyring: recovery codes, device factors, passphrase and key rotation
+    Keys {
+        #[command(subcommand)]
+        action: KeysAction,
+
+        /// Data directory
+        #[arg(long = "storage", global = true, env = "VELD_MEMORY_PATH", default_value_os_t = veld::config::default_storage_path())]
+        storage_path: PathBuf,
+    },
+
+    /// Copy stores from one backend to the other in the same data directory, verified; the source is never modified
+    Migrate {
+        #[arg(long)]
+        from: StorageBackend,
+
+        #[arg(long)]
+        to: StorageBackend,
+
+        /// User id, or `all` for every user plus the shared stores
+        #[arg(long, default_value = "all")]
+        user: String,
+
+        /// Report per-unit record counts on both backends and write nothing
+        #[arg(long)]
+        dry_run: bool,
+
+        /// Write records no decoder accepts, byte for byte, to this directory instead of
+        /// refusing. They are NOT migrated and are reported as quarantined.
+        #[arg(long = "quarantine-undecodable")]
+        quarantine: Option<PathBuf>,
+
+        /// Data directory
+        #[arg(long = "storage", env = "VELD_MEMORY_PATH", default_value_os_t = veld::config::default_storage_path())]
+        storage_path: PathBuf,
+    },
+}
+
+/// What opens the keyring for a `veld keys` command: the passphrase by default.
+#[derive(clap::Args, Clone, Default)]
+struct UnlockArgs {
+    /// Unlock with a recovery code (VELD_RECOVERY_CODE, or asked for)
+    #[arg(long, conflicts_with_all = ["with_touch_id", "with_passkey"])]
+    with_recovery_code: bool,
+    /// Unlock with Touch ID: the id of an enrolled Secure Enclave factor (see `status`)
+    #[arg(long, value_name = "ID", conflicts_with = "with_passkey")]
+    with_touch_id: Option<String>,
+    /// Unlock with an enrolled passkey, in the browser
+    #[arg(long)]
+    with_passkey: bool,
+}
+
+/// Secrets come from the named environment variable, or are prompted for on a terminal.
+#[derive(Subcommand)]
+enum KeysAction {
+    /// Show the keyring and every keystore it manages, with their factors (nothing is unsealed)
+    Status,
+    /// Create the keyring under VELD_MASTER_PASSPHRASE, enrol every keystore in it and issue a recovery code
+    Init {
+        /// Write the recovery kit to this file (created 0600; never overwritten) instead of printing the code
+        #[arg(long)]
+        kit: Option<PathBuf>,
+        #[arg(long)]
+        label: Option<String>,
+    },
+    /// Issue another recovery code; earlier codes stay valid until revoked
+    AddRecoveryCode {
+        #[arg(long)]
+        kit: Option<PathBuf>,
+        #[arg(long)]
+        label: Option<String>,
+        #[command(flatten)]
+        unlock: UnlockArgs,
+    },
+    /// Enrol Touch ID on this Mac through the veld-enclave helper
+    EnrolTouchId {
+        #[arg(long)]
+        label: Option<String>,
+        /// `biometry` (current fingerprints only) or `presence` (Touch ID or the login password)
+        #[arg(long, default_value = "biometry")]
+        policy: String,
+        #[command(flatten)]
+        unlock: UnlockArgs,
+    },
+    /// Enrol a passkey (Touch ID, Face ID, a security key) through the browser
+    EnrolPasskey {
+        #[arg(long)]
+        label: Option<String>,
+        #[command(flatten)]
+        unlock: UnlockArgs,
+    },
+    /// Revoke a recovery code or device factor by id (see `status`)
+    Revoke {
+        id: String,
+        #[command(flatten)]
+        unlock: UnlockArgs,
+    },
+    /// Re-wrap the keyring and every keystore under VELD_NEW_MASTER_PASSPHRASE
+    RotatePassphrase,
+    /// Start a new data-key epoch in every keystore; earlier records stay readable
+    RotateDataKeys {
+        #[command(flatten)]
+        unlock: UnlockArgs,
+    },
+    /// Replace every master key; recovery codes and device factors are dropped and a new code issued
+    RotateMasterKeys {
+        #[arg(long)]
+        kit: Option<PathBuf>,
+        #[arg(long)]
+        label: Option<String>,
+    },
+    /// Lost passphrase: open the keyring with a recovery code, Touch ID or a passkey and re-seal everything under VELD_NEW_MASTER_PASSPHRASE
+    Recover {
+        /// Where to write the replacement recovery kit when a recovery code was used
+        #[arg(long)]
+        kit: Option<PathBuf>,
+        /// Recover with Touch ID: the id of an enrolled Secure Enclave factor
+        #[arg(long, value_name = "ID", conflicts_with = "passkey")]
+        touch_id: Option<String>,
+        /// Recover with an enrolled passkey, in the browser
+        #[arg(long)]
+        passkey: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum SpacesAction {
+    /// The spaces the corpus holds, the maps between them, and any migration
+    List,
+    /// Fit and install the map from one space into another
+    Align {
+        /// The space queries arrive in, `<model>@<dimension>`
+        from: String,
+        /// The space they are searched in
+        to: String,
+    },
+    /// Drop a space's kept vectors, index and maps; refused while any memory has only that space
+    Retire {
+        /// The space to retire, `<model>@<dimension>`
+        space: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -196,6 +462,7 @@ enum HookType {
         #[arg(
             long,
             env = "VELD_API_KEY",
+            hide_env_values = true,
             default_value = "sk-veld-dev-local-testing-key"
         )]
         api_key: String,
@@ -222,6 +489,7 @@ enum HookType {
         #[arg(
             long,
             env = "VELD_API_KEY",
+            hide_env_values = true,
             default_value = "sk-veld-dev-local-testing-key"
         )]
         api_key: String,
@@ -241,6 +509,7 @@ enum HookType {
         #[arg(
             long,
             env = "VELD_API_KEY",
+            hide_env_values = true,
             default_value = "sk-veld-dev-local-testing-key"
         )]
         api_key: String,
@@ -278,6 +547,11 @@ async fn main() -> Result<()> {
             production,
             rate_limit,
             max_concurrent,
+            tls_cert,
+            tls_key,
+            tls_port,
+            tls_host,
+            tls_client_ca,
         } => {
             // server::run() builds its own tokio runtime, so we need to exit
             // the current one first. Drop the async context and call synchronously.
@@ -292,6 +566,13 @@ async fn main() -> Result<()> {
                     production,
                     rate_limit,
                     max_concurrent,
+                    tls: veld::config::TlsSettings {
+                        cert: tls_cert.map(PathBuf::from),
+                        key: tls_key.map(PathBuf::from),
+                        port: tls_port,
+                        host: tls_host,
+                        client_ca: tls_client_ca.map(PathBuf::from),
+                    },
                 })
             })
             .await?;
@@ -316,9 +597,7 @@ async fn main() -> Result<()> {
         } => {
             if !mcp_enabled {
                 eprintln!("Veld MCP component is disabled — not starting `veld serve`.");
-                eprintln!(
-                    "  Enable it with `mcp = true` in config.toml or VELD_MCP_ENABLED=true."
-                );
+                eprintln!("  Enable it with `mcp = true` in config.toml or VELD_MCP_ENABLED=true.");
                 return Ok(());
             }
 
@@ -345,6 +624,19 @@ async fn main() -> Result<()> {
             handle_status(&api_url, &api_key)?;
         }
 
+        // The blocking client builds its own runtime, which must not be dropped inside this
+        // async context, so the request runs on its own thread (as the hooks do).
+        Commands::Spaces {
+            action,
+            api_url,
+            api_key,
+            user_id,
+        } => {
+            std::thread::spawn(move || handle_spaces(action, &api_url, &api_key, &user_id))
+                .join()
+                .map_err(|_| anyhow::anyhow!("the spaces request panicked"))??;
+        }
+
         // =====================================================================
         // NEW: veld doctor — diagnostics
         // =====================================================================
@@ -353,8 +645,25 @@ async fn main() -> Result<()> {
         }
 
         // =====================================================================
+        // NEW: veld stop — stop a running server by port
+        // =====================================================================
+        Commands::Stop { port } => {
+            handle_stop(port)?;
+        }
+
+        // =====================================================================
+        // NEW: veld restart — stop a server and bring it back as the monitor does
+        // =====================================================================
+        Commands::Restart { port } => {
+            handle_restart(port).await?;
+        }
+
+        // =====================================================================
         // EXISTING: veld hook — Claude Code hooks
         // =====================================================================
+        // The hook handlers use reqwest::blocking, which builds its own runtime. Dropping that
+        // runtime inside this #[tokio::main] context panics with "Cannot drop a runtime in a
+        // context where blocking is not allowed", so each handler runs on its own thread.
         Commands::Hook { hook_type } => match hook_type {
             HookType::SessionStart {
                 api_url,
@@ -362,7 +671,9 @@ async fn main() -> Result<()> {
                 user_id,
                 project_dir,
             } => {
-                handle_session_start(&api_url, &api_key, &user_id, project_dir.as_deref());
+                run_off_runtime(move || {
+                    handle_session_start(&api_url, &api_key, &user_id, project_dir.as_deref())
+                });
             }
 
             HookType::Prompt {
@@ -371,7 +682,9 @@ async fn main() -> Result<()> {
                 api_key,
                 user_id,
             } => {
-                handle_prompt_submit(&api_url, &api_key, &user_id, &message);
+                run_off_runtime(move || {
+                    handle_prompt_submit(&api_url, &api_key, &user_id, &message)
+                });
             }
 
             HookType::Commit {
@@ -379,7 +692,7 @@ async fn main() -> Result<()> {
                 api_key,
                 user_id,
             } => {
-                handle_commit(&api_url, &api_key, &user_id);
+                run_off_runtime(move || handle_commit(&api_url, &api_key, &user_id));
             }
         },
 
@@ -396,9 +709,124 @@ async fn main() -> Result<()> {
         Commands::Version => {
             handle_version();
         }
+
+        Commands::Export {
+            user,
+            out,
+            backend,
+            quarantine,
+            storage_path,
+        } => {
+            let scope = veld::storage::migrate::Scope::parse(&user)?;
+            let reports = tokio::task::spawn_blocking(move || {
+                veld::keyring::install(&storage_path)?;
+                veld::storage::migrate::export(
+                    &storage_path,
+                    backend,
+                    &scope,
+                    &out,
+                    quarantine.as_deref(),
+                )
+            })
+            .await??;
+            println!("{}", serde_json::to_string_pretty(&reports)?);
+            for r in reports.iter().filter_map(|r| r.quarantine.as_ref()) {
+                warn_quarantined(r);
+            }
+        }
+
+        Commands::Import {
+            input,
+            backend,
+            storage_path,
+        } => {
+            let reports = tokio::task::spawn_blocking(move || {
+                veld::keyring::install(&storage_path)?;
+                veld::storage::migrate::import(&storage_path, backend, &input)
+            })
+            .await??;
+            println!("{}", serde_json::to_string_pretty(&reports)?);
+        }
+
+        Commands::Keys {
+            action,
+            storage_path,
+        } => {
+            let report = tokio::task::spawn_blocking(move || keys(&storage_path, action)).await??;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        }
+
+        Commands::ResealJournal {
+            backend,
+            user,
+            dry_run,
+            storage_path,
+        } => {
+            let reports = tokio::task::spawn_blocking(move || {
+                veld::keyring::install(&storage_path)?;
+                reseal_journals(&storage_path, backend, &user, dry_run)
+            })
+            .await??;
+            println!("{}", serde_json::to_string_pretty(&reports)?);
+        }
+
+        Commands::Migrate {
+            from,
+            to,
+            user,
+            dry_run,
+            quarantine,
+            storage_path,
+        } => {
+            let scope = veld::storage::migrate::Scope::parse(&user)?;
+            let report = tokio::task::spawn_blocking(move || {
+                veld::keyring::install(&storage_path)?;
+                veld::storage::migrate::migrate(
+                    &storage_path,
+                    from,
+                    to,
+                    &scope,
+                    dry_run,
+                    quarantine.as_deref(),
+                )
+            })
+            .await??;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+            for r in &report.quarantined {
+                warn_quarantined(r);
+            }
+            if dry_run && report.quarantine_requested {
+                for u in &report.units {
+                    if let Some(n) = u
+                        .source
+                        .as_ref()
+                        .map(|s| s.decode_failures)
+                        .filter(|n| *n > 0)
+                    {
+                        eprintln!("WARNING: {}: {n} undecodable record(s) would be QUARANTINED, not migrated", u.unit);
+                    }
+                }
+            }
+            if report.blocked() {
+                anyhow::bail!(
+                    "dry run: at least one unit is blocked; a real migration would refuse"
+                );
+            }
+        }
     }
 
     Ok(())
+}
+
+fn warn_quarantined(r: &veld::storage::migrate::QuarantineReport) {
+    eprintln!(
+        "WARNING: {}: {} undecodable record(s) QUARANTINED, not exported: {} (raw bytes in {}, sha256 listing in {})",
+        r.unit,
+        r.records,
+        r.ids.join(", "),
+        r.dump.display(),
+        r.listing.display()
+    );
 }
 
 // =============================================================================
@@ -494,13 +922,21 @@ fn handle_init() -> Result<()> {
              host = \"127.0.0.1\"\n\
              port = 3030\n\
              # storage = \"{}\"  # Uncomment to override default\n\
+             # storage_backend = \"rocksdb\"  # or \"redb\"; the backend the next start serves\n\
              # mcp = true  # Set to false to disable the Veld MCP component (`veld serve`)\n",
             storage.display()
         );
         std::fs::write(&config_path, config_content)?;
         restrict_config_permissions(&config_path);
         eprintln!("  ✓ Config created: {}", config_path.display());
-        eprintln!("  ✓ API key generated: {}", api_key);
+        // The full key was just written to the config file with restricted permissions — that is
+        // where the user retrieves it. Printing it here lands it in every captured stderr, shell
+        // transcript and CI log this command runs under, so only a recognisable prefix is shown.
+        eprintln!(
+            "  ✓ API key generated: {}… (full key stored in {})",
+            &api_key[..api_key.len().min(8)],
+            config_path.display()
+        );
     }
 
     // 3. Pre-download ONNX runtime + embedding model
@@ -527,9 +963,45 @@ fn handle_init() -> Result<()> {
     eprintln!();
     eprintln!("    claude mcp add veld -- npx -y @veld/memory-mcp");
     eprintln!();
-    eprintln!("  Documentation: https://www.veld.com/docs");
+    eprintln!("  Documentation: https://github.com/Portll/veld");
     eprintln!();
 
+    Ok(())
+}
+
+fn handle_spaces(action: SpacesAction, api_url: &str, api_key: &str, user_id: &str) -> Result<()> {
+    let client = reqwest::blocking::Client::builder()
+        .timeout(std::time::Duration::from_secs(600))
+        .build()?;
+    let response = match &action {
+        SpacesAction::List => client
+            .get(format!("{api_url}/api/spaces"))
+            .query(&[("user_id", user_id)])
+            .header("X-API-Key", api_key)
+            .send()?,
+        SpacesAction::Align { from, to } => client
+            .post(format!("{api_url}/api/spaces/align"))
+            .header("X-API-Key", api_key)
+            .json(&serde_json::json!({"user_id": user_id, "from": from, "to": to}))
+            .send()?,
+        SpacesAction::Retire { space } => client
+            .post(format!("{api_url}/api/spaces/retire"))
+            .header("X-API-Key", api_key)
+            .json(&serde_json::json!({"user_id": user_id, "space": space}))
+            .send()?,
+    };
+    let status = response.status();
+    let body: serde_json::Value = response.json().unwrap_or(serde_json::Value::Null);
+    if !status.is_success() {
+        anyhow::bail!(
+            "{status}: {}",
+            body.get("error")
+                .and_then(|e| e.get("message").or(Some(e)))
+                .map(|e| e.to_string())
+                .unwrap_or_else(|| body.to_string())
+        );
+    }
+    println!("{}", serde_json::to_string_pretty(&body)?);
     Ok(())
 }
 
@@ -607,6 +1079,216 @@ fn handle_status(api_url: &str, api_key: &str) -> Result<()> {
     Ok(())
 }
 
+/// Stop a running veld server listening on `port`.
+///
+/// Resolves the pid from the instance registry first (and removes that registry
+/// file), falling back to an OS port→pid lookup for servers that predate the
+/// registry. Termination is graceful on Unix (SIGTERM → the server's shutdown
+/// handler deregisters cleanly) and forced on Windows.
+fn handle_stop(port: u16) -> Result<()> {
+    use std::process::Command;
+
+    // 1) Registry lookup — also lets us clean up the stale registry file.
+    let mut pid: Option<u32> = None;
+    let dir = veld::instance_registry::instances_dir();
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+            if let Ok(text) = std::fs::read_to_string(&path) {
+                if let Ok(info) =
+                    serde_json::from_str::<veld::instance_registry::InstanceInfo>(&text)
+                {
+                    if info.port == port {
+                        pid = Some(info.pid);
+                        let _ = std::fs::remove_file(&path); // best-effort cleanup
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    // 2) Fallback: ask the OS which pid is listening on the port (covers servers
+    //    that predate the registry, e.g. an older :3030 build).
+    if pid.is_none() {
+        pid = pid_listening_on_port(port);
+    }
+
+    let Some(pid) = pid else {
+        anyhow::bail!("no veld server found on port {port} (not in the registry, and nothing is listening there)");
+    };
+
+    println!("Stopping veld server on port {port} (pid {pid})…");
+    let stopped = if cfg!(windows) {
+        Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    } else {
+        Command::new("kill")
+            .arg(pid.to_string())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    };
+
+    if stopped {
+        println!("✓ stopped veld on port {port} (pid {pid})");
+        Ok(())
+    } else {
+        anyhow::bail!(
+            "failed to terminate pid {pid} (port {port}) — it may need elevated permissions"
+        )
+    }
+}
+
+/// Best-effort: find the pid of the process listening on `127.0.0.1:port`.
+#[cfg(windows)]
+fn pid_listening_on_port(port: u16) -> Option<u32> {
+    let out = std::process::Command::new("netstat")
+        .args(["-ano", "-p", "tcp"])
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let needle = format!(":{port}");
+    for line in text.lines() {
+        if !line.contains("LISTENING") {
+            continue;
+        }
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        // PROTO  Local-Address  Foreign-Address  State  PID
+        if cols.len() >= 5 && cols[1].ends_with(&needle) {
+            if let Ok(pid) = cols[cols.len() - 1].parse::<u32>() {
+                return Some(pid);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(not(windows))]
+fn pid_listening_on_port(port: u16) -> Option<u32> {
+    let out = std::process::Command::new("lsof")
+        .args(["-ti", &format!("tcp:{port}"), "-sTCP:LISTEN"])
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    text.lines()
+        .next()
+        .and_then(|l| l.trim().parse::<u32>().ok())
+}
+
+/// Restart the server on `port` through status-core's `restart_instance`, with the
+/// saved launch recipes, `server.env` layer and log path the monitor's Restart uses.
+async fn handle_restart(port: u16) -> Result<()> {
+    use anyhow::Context as _;
+
+    let instance = veld_status_core::discover_instances()
+        .into_iter()
+        .find(|i| i.port == port);
+    let recipes = veld_status_core::load_launch_recipes()?;
+    let base_url = restart_base_url(port, instance.as_ref(), &recipes);
+    let mut request = veld_status_core::restart_request(&base_url, instance, &recipes, Vec::new());
+    // The new process inherits this one's environment, which now holds config.toml's
+    // values: carried over, they would beat the file at every later start.
+    if let Some(at_start) = veld::config::veld_env_names_at_start() {
+        request.env_remove = bridged_from_config(
+            std::env::vars_os().filter_map(|(k, _)| k.into_string().ok()),
+            at_start,
+        );
+    }
+
+    match (&request.instance, &request.recipe) {
+        (Some(inst), _) => eprintln!(
+            "Stopping veld on port {port} (pid {}) and waiting for it to come back…",
+            inst.pid
+        ),
+        (None, Some(_)) => eprintln!(
+            "No veld is registered on port {port}; starting it from the launch recipe saved for {base_url}…"
+        ),
+        (None, None) => {}
+    }
+
+    let outcome = veld_status_core::restart_instance(request)
+        .await
+        .with_context(|| format!("could not restart veld on port {port}"))?;
+    println!("{}", describe_restart(port, &outcome));
+    Ok(())
+}
+
+/// The base URL a restart of the server on `port` probes: the registry's when one
+/// is registered there, else the one a launch recipe for that port was saved under,
+/// else loopback.
+fn restart_base_url(
+    port: u16,
+    instance: Option<&veld_status_core::DiscoveredInstance>,
+    recipes: &std::collections::BTreeMap<String, veld_status_core::LaunchSpec>,
+) -> String {
+    if let Some(inst) = instance {
+        return inst.base_url.trim_end_matches('/').to_string();
+    }
+    let loopback = format!("http://127.0.0.1:{port}");
+    if recipes.contains_key(&loopback) {
+        return loopback;
+    }
+    let suffix = format!(":{port}");
+    recipes
+        .keys()
+        .find(|k| k.ends_with(&suffix))
+        .cloned()
+        .unwrap_or(loopback)
+}
+
+/// The `VELD_*` names in `current` that the `config.toml` bridge set, i.e. that
+/// the process was not started with.
+fn bridged_from_config(
+    current: impl IntoIterator<Item = String>,
+    at_start: &[String],
+) -> Vec<String> {
+    current
+        .into_iter()
+        .filter(|k| k.starts_with("VELD_") && !at_start.contains(k))
+        .collect()
+}
+
+/// One paragraph on how a restart went: what brought the server back, where its
+/// output goes, and which of the old process's variables the new one lacks.
+fn describe_restart(port: u16, outcome: &veld_status_core::RestartOutcome) -> String {
+    let mut text = match (outcome.supervisor.as_deref(), outcome.pid) {
+        (Some(job), _) => format!(
+            "veld on port {port} is back: launchd started its job {job} again after the graceful stop, with the environment and log its plist sets."
+        ),
+        (None, None) => format!(
+            "veld on port {port} is back: its supervisor (Veld Desktop or another process manager) started it again after the graceful stop, with its own environment and log."
+        ),
+        (None, Some(pid)) => {
+            let recipe = if outcome.recipe_source == "recipe" {
+                "the launch recipe saved in the monitor"
+            } else {
+                "the launch recipe in the instance registry"
+            };
+            let log = outcome
+                .log_path
+                .as_deref()
+                .map(|p| format!("; its output is appended to {p}"))
+                .unwrap_or_default();
+            format!("veld on port {port} is back as pid {pid}, relaunched from {recipe}{log}.")
+        }
+    };
+    if !outcome.missing_env.is_empty() {
+        text.push_str(&format!(
+            " Not carried, so the new process runs without them: {}. Add them to {} to keep them across restarts.",
+            outcome.missing_env.join(", "),
+            veld_status_core::server_env_path().display()
+        ));
+    }
+    text
+}
+
 fn handle_doctor() -> Result<()> {
     eprintln!();
     eprintln!("  Veld Doctor");
@@ -643,6 +1325,11 @@ fn handle_doctor() -> Result<()> {
         config.requested_storage_backend, config.effective_storage_backend
     );
 
+    // 1b. Per-tenant storage sizes
+    if storage.is_dir() {
+        all_ok &= report_tenant_storage(&storage);
+    }
+
     // 2. Config
     let config_dir = config_directory();
     let config_path = config_dir.join("config.toml");
@@ -674,7 +1361,12 @@ fn handle_doctor() -> Result<()> {
         }
     }
 
-    // 5. Server health (if running)
+    // 5. Embedding spaces, from each tenant's registry: the store is not opened to ask.
+    if !doctor_embedding_spaces(&storage) {
+        all_ok = false;
+    }
+
+    // 6. Server health (if running)
     let client = reqwest::blocking::Client::builder()
         .timeout(std::time::Duration::from_secs(2))
         .build()?;
@@ -709,13 +1401,188 @@ fn handle_doctor() -> Result<()> {
     Ok(())
 }
 
+/// One line per tenant whose corpus holds a vector no index here can serve: stored in a space an
+/// index refused, or waiting in the backlog. False when any tenant's registry does not parse.
+fn doctor_embedding_spaces(storage: &std::path::Path) -> bool {
+    use veld::embeddings::space::SpaceRegistry;
+    let Ok(entries) = std::fs::read_dir(storage) else {
+        return true;
+    };
+    let mut tenants = 0usize;
+    let mut ok = true;
+    let mut dirs: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_dir())
+        .collect();
+    dirs.sort();
+    for dir in dirs {
+        let tenant = dir
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        match SpaceRegistry::read(&dir) {
+            Ok(Some(registry)) => {
+                tenants += 1;
+                let waiting: usize = registry.spaces.iter().map(|s| s.backlog).sum();
+                let stranded: Vec<String> = registry
+                    .spaces
+                    .iter()
+                    .filter(|s| s.stranded > 0)
+                    .map(|s| format!("{} in {}", s.stranded, s.id))
+                    .collect();
+                if waiting > 0 || !stranded.is_empty() {
+                    eprintln!(
+                        "  ⚠ {tenant}: index {} — {waiting} waiting for a vector{}",
+                        registry.index_space,
+                        if stranded.is_empty() {
+                            String::new()
+                        } else {
+                            format!("; stored in a refused space: {}", stranded.join(", "))
+                        }
+                    );
+                }
+            }
+            Ok(None) => {}
+            Err(e) => {
+                eprintln!("  ✗ {tenant}: {e}");
+                ok = false;
+            }
+        }
+    }
+    if tenants > 0 {
+        eprintln!("  ✓ Embedding space registries read for {tenants} tenant(s)");
+    }
+    ok
+}
+
+/// Tenant entries `veld doctor` sizes, in report order.
+const TENANT_DOCTOR_ENTRIES: [&str; 6] = [
+    "projection_checkpoints.bin.sidedata",
+    "intent.log",
+    "slow_store.db-wal",
+    "graph",
+    "storage",
+    "slow_store.db",
+];
+
+/// Remedy line when `entry` at `bytes` is past its warning threshold.
+fn tenant_size_warning(entry: &str, bytes: u64) -> Option<&'static str> {
+    const MIB: u64 = 1024 * 1024;
+    match entry {
+        "projection_checkpoints.bin.sidedata" if bytes > 256 * MIB => {
+            Some("restart the server so the new side-data compaction runs")
+        }
+        "slow_store.db-wal" if bytes > 128 * MIB => {
+            Some("a passive checkpoint runs after the next slow-store mirror rebuild")
+        }
+        "intent.log" if bytes > 1024 * MIB => Some(
+            "the head should seal into segments at VELD_INTENT_LOG_SEGMENT_MB (256 MiB unless set); \
+             check it is not 0, and restart so a build that rotates opens the log",
+        ),
+        _ => None,
+    }
+}
+
+fn format_bytes(bytes: u64) -> String {
+    const UNITS: [&str; 4] = ["B", "KiB", "MiB", "GiB"];
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1024.0 && unit < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{bytes} B")
+    } else {
+        format!("{value:.1} {}", UNITS[unit])
+    }
+}
+
+/// Size of a file, or of a directory tree. Symlinks are not followed and
+/// unreadable entries count as zero: this is a diagnostic, not an audit.
+fn path_size_bytes(path: &std::path::Path) -> Option<u64> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if meta.is_file() {
+        return Some(meta.len());
+    }
+    if !meta.is_dir() {
+        return Some(0);
+    }
+    let mut total = 0;
+    for entry in std::fs::read_dir(path).ok()?.flatten() {
+        total += path_size_bytes(&entry.path()).unwrap_or(0);
+    }
+    Some(total)
+}
+
+/// Print per-tenant store sizes. Returns false when any threshold is exceeded.
+fn report_tenant_storage(storage: &std::path::Path) -> bool {
+    let Ok(read_dir) = std::fs::read_dir(storage) else {
+        return true;
+    };
+    let mut tenants: Vec<std::path::PathBuf> = read_dir
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.is_dir())
+        .collect();
+    tenants.sort();
+
+    let mut ok = true;
+    for tenant in tenants {
+        let sizes: Vec<(&str, u64)> = TENANT_DOCTOR_ENTRIES
+            .iter()
+            .filter_map(|name| path_size_bytes(&tenant.join(name)).map(|b| (*name, b)))
+            .collect();
+        if sizes.is_empty() {
+            continue;
+        }
+        let label = tenant
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        eprintln!("  … Tenant {label}");
+        for (name, bytes) in sizes {
+            match tenant_size_warning(name, bytes) {
+                Some(remedy) => {
+                    eprintln!("    ⚠ {name}: {} — {remedy}", format_bytes(bytes));
+                    ok = false;
+                }
+                None => eprintln!("    ✓ {name}: {}", format_bytes(bytes)),
+            }
+        }
+        if let Ok(segments) = veld::intent_log::sealed_segments(&tenant.join("intent.log")) {
+            if !segments.is_empty() {
+                let bytes: u64 = segments
+                    .iter()
+                    .filter_map(|s| std::fs::metadata(&s.path).ok())
+                    .map(|m| m.len())
+                    .sum();
+                eprintln!(
+                    "    ✓ intent.log sealed segments: {} ({})",
+                    segments.len(),
+                    format_bytes(bytes)
+                );
+            }
+        }
+    }
+    ok
+}
+
 fn handle_version() {
     eprintln!("veld {}", env!("VELD_VERSION_FULL"));
     eprintln!("  Platform: {}", std::env::consts::OS);
     eprintln!("  Arch:     {}", std::env::consts::ARCH);
-    eprintln!("  Target backend: {}", veld::config::default_requested_storage_backend());
-    eprintln!("  Runtime backend: {}", veld::config::effective_storage_backend_for_current_build(veld::config::default_requested_storage_backend()));
-    eprintln!("  License:  BUSL-1.1");
+    eprintln!(
+        "  Target backend: {}",
+        veld::config::default_requested_storage_backend()
+    );
+    eprintln!(
+        "  Runtime backend: {}",
+        veld::config::effective_storage_backend_for_current_build(
+            veld::config::default_requested_storage_backend()
+        )
+    );
+    eprintln!("  License:  Veld Evaluation Licence (see LICENSING.md)");
     eprintln!("  Repo:     https://github.com/Portll/veld");
 }
 
@@ -880,12 +1747,17 @@ struct ProactiveContextResponse {
     memories: Vec<SurfacedMemory>,
 }
 
+// /api/proactive_context names the score `score`; the old `relevance_score` mirror failed to
+// deserialise, and the session-start hook discards the error, so it restored no memories at all.
 #[derive(Deserialize)]
 struct SurfacedMemory {
     id: String,
+    #[serde(default)]
     content: String,
+    #[serde(default)]
     memory_type: String,
-    relevance_score: f32,
+    #[serde(default, alias = "relevance_score")]
+    score: f32,
 }
 
 #[derive(Serialize)]
@@ -910,11 +1782,15 @@ struct Todo {
     project: Option<String>,
 }
 
+// The server fills absent fields from serde defaults but rejects an explicit null for a
+// non-Option field (RecallRequest.mode and limit, RememberRequest.tags), so None is omitted.
 #[derive(Serialize)]
 struct RememberRequest {
     user_id: String,
     content: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
     memory_type: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     tags: Option<Vec<String>>,
 }
 
@@ -927,7 +1803,9 @@ struct RememberResponse {
 struct RecallRequest {
     user_id: String,
     query: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
     limit: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     mode: Option<String>,
 }
 
@@ -936,12 +1814,23 @@ struct RecallResponse {
     memories: Vec<RecalledMemory>,
 }
 
+// /api/recall nests the experience and names the score `score`; a flat {content, memory_type,
+// similarity} mirror deserialised nothing and the tool reported "error decoding response body".
 #[derive(Deserialize)]
 struct RecalledMemory {
     id: String,
+    experience: RecalledExperience,
+    #[serde(default)]
+    score: f32,
+}
+
+#[derive(Deserialize)]
+struct RecalledExperience {
+    #[serde(default)]
     content: String,
+    #[serde(default)]
     memory_type: String,
-    similarity: f32,
+    #[serde(default)]
     #[allow(dead_code)]
     tags: Vec<String>,
 }
@@ -962,6 +1851,14 @@ struct HookSpecificOutput {
     hook_event_name: String,
     #[serde(rename = "additionalContext")]
     additional_context: String,
+}
+
+/// Run a blocking hook handler on its own thread, off the tokio runtime.
+fn run_off_runtime<F: FnOnce() + Send + 'static>(f: F) {
+    match std::thread::spawn(f).join() {
+        Ok(()) => {}
+        Err(e) => std::panic::resume_unwind(e),
+    }
 }
 
 fn output_hook(event_name: &str, context: &str) {
@@ -1081,7 +1978,7 @@ fn handle_prompt_submit(api_url: &str, api_key: &str, user_id: &str, message: &s
         if !ctx.memories.is_empty() {
             context_parts.push("## Relevant Memories (auto-surfaced)\n".to_string());
             for mem in ctx.memories.iter() {
-                let relevance = (mem.relevance_score * 100.0) as u32;
+                let relevance = (mem.score * 100.0) as u32;
                 context_parts.push(format!(
                     "- [{}%] **{}**: {}",
                     relevance,
@@ -1173,12 +2070,7 @@ fn handle_commit(api_url: &str, api_key: &str, user_id: &str) {
     };
     let content = format!(
         "Git commit {} on branch {} of {} by {}\n\n{}{}",
-        commit.short_hash,
-        commit.branch,
-        commit.repo,
-        commit.author,
-        commit.message,
-        files_section
+        commit.short_hash, commit.branch, commit.repo, commit.author, commit.message, files_section
     );
 
     let client = BlockingApiClient::with_timeout(
@@ -1412,7 +2304,7 @@ impl VeldMcpServer {
             .await;
 
         match result {
-            Ok(resp) => Ok(CallToolResult::success(vec![Content::text(format!(
+            Ok(resp) => Ok(CallToolResult::success(vec![ContentBlock::text(format!(
                 "Stored memory: {}",
                 resp.id
             ))])),
@@ -1450,13 +2342,13 @@ impl VeldMcpServer {
                 for mem in resp.memories {
                     output.push_str(&format!(
                         "**[{}]** {} (similarity: {:.0}%)\n{}\n\n",
-                        mem.memory_type,
+                        mem.experience.memory_type,
                         &mem.id[..8.min(mem.id.len())],
-                        mem.similarity * 100.0,
-                        mem.content
+                        mem.score * 100.0,
+                        mem.experience.content
                     ));
                 }
-                Ok(CallToolResult::success(vec![Content::text(output)]))
+                Ok(CallToolResult::success(vec![ContentBlock::text(output)]))
             }
             Err(e) => Err(McpError {
                 code: ErrorCode::INTERNAL_ERROR,
@@ -1492,12 +2384,12 @@ impl VeldMcpServer {
                 for mem in resp.memories {
                     output.push_str(&format!(
                         "- [{}%] **{}**: {}\n",
-                        (mem.relevance_score * 100.0) as u32,
+                        (mem.score * 100.0) as u32,
                         mem.memory_type,
                         mem.content.chars().take(200).collect::<String>()
                     ));
                 }
-                Ok(CallToolResult::success(vec![Content::text(output)]))
+                Ok(CallToolResult::success(vec![ContentBlock::text(output)]))
             }
             Err(e) => Err(McpError {
                 code: ErrorCode::INTERNAL_ERROR,
@@ -1562,7 +2454,7 @@ impl VeldMcpServer {
                     output.push_str(&format!("\n**Path:** {}\n", resp.path.join(" → ")));
                 }
 
-                Ok(CallToolResult::success(vec![Content::text(output)]))
+                Ok(CallToolResult::success(vec![ContentBlock::text(output)]))
             }
             Err(e) => Err(McpError {
                 code: ErrorCode::INTERNAL_ERROR,
@@ -1591,7 +2483,7 @@ impl VeldMcpServer {
             .await;
 
         match result {
-            Ok(resp) => Ok(CallToolResult::success(vec![Content::text(format!(
+            Ok(resp) => Ok(CallToolResult::success(vec![ContentBlock::text(format!(
                 "✓ Confirmed edge: {} - {}",
                 resp.edge_id, resp.message
             ))])),
@@ -1622,7 +2514,7 @@ impl VeldMcpServer {
             .await;
 
         match result {
-            Ok(resp) => Ok(CallToolResult::success(vec![Content::text(format!(
+            Ok(resp) => Ok(CallToolResult::success(vec![ContentBlock::text(format!(
                 "✗ Rejected edge: {}",
                 resp.message
             ))])),
@@ -1655,7 +2547,7 @@ impl VeldMcpServer {
             .await;
 
         match result {
-            Ok(resp) => Ok(CallToolResult::success(vec![Content::text(format!(
+            Ok(resp) => Ok(CallToolResult::success(vec![ContentBlock::text(format!(
                 "⚡ Created link: {} - {}",
                 resp.edge_id, resp.message
             ))])),
@@ -1709,7 +2601,7 @@ impl VeldMcpServer {
                     }
                 }
 
-                Ok(CallToolResult::success(vec![Content::text(output)]))
+                Ok(CallToolResult::success(vec![ContentBlock::text(output)]))
             }
             Err(e) => Err(McpError {
                 code: ErrorCode::INTERNAL_ERROR,
@@ -1720,24 +2612,24 @@ impl VeldMcpServer {
     }
 }
 
-#[tool_handler]
+#[tool_handler(router = self.tool_router)]
 impl ServerHandler for VeldMcpServer {
     fn get_info(&self) -> ServerInfo {
-        ServerInfo {
-            protocol_version: ProtocolVersion::V_2024_11_05,
-            capabilities: ServerCapabilities::builder().enable_tools().build(),
-            server_info: Implementation::from_build_env(),
-            instructions: Some(
-                "Veld Memory - persistent cognitive memory with causal reasoning. \
-                 Use proactive_context at session start to surface relevant memories. \
-                 Use remember to store decisions, learnings, errors. \
-                 Use recall to search memories. \
-                 Use lineage_trace to understand 'why' - trace causal chains backward/forward. \
-                 Use lineage_link to explicitly connect cause→effect memories. \
-                 Use lineage_confirm/reject to improve inference accuracy."
-                    .to_string(),
-            ),
-        }
+        let mut info = ServerInfo::default();
+        info.protocol_version = ProtocolVersion::V_2024_11_05;
+        info.capabilities = ServerCapabilities::builder().enable_tools().build();
+        info.server_info = Implementation::from_build_env();
+        info.instructions = Some(
+            "Veld Memory - persistent cognitive memory with causal reasoning. \
+             Use proactive_context at session start to surface relevant memories. \
+             Use remember to store decisions, learnings, errors. \
+             Use recall to search memories. \
+             Use lineage_trace to understand 'why' - trace causal chains backward/forward. \
+             Use lineage_link to explicitly connect cause→effect memories. \
+             Use lineage_confirm/reject to improve inference accuracy."
+                .to_string(),
+        );
+        info
     }
 }
 
@@ -1848,6 +2740,32 @@ async fn handle_claude_launch(port: u16, args: Vec<String>) -> Result<()> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn tenant_size_warning_thresholds() {
+        const MIB: u64 = 1024 * 1024;
+        let side = "projection_checkpoints.bin.sidedata";
+        assert!(tenant_size_warning(side, 256 * MIB).is_none());
+        assert!(tenant_size_warning(side, 256 * MIB + 1).is_some());
+        assert!(tenant_size_warning("slow_store.db-wal", 128 * MIB).is_none());
+        assert!(tenant_size_warning("slow_store.db-wal", 128 * MIB + 1).is_some());
+        assert!(tenant_size_warning("intent.log", 1024 * MIB).is_none());
+        assert!(tenant_size_warning("intent.log", 1024 * MIB + 1).is_some());
+        // Directories and the main db have no threshold, however large.
+        assert!(tenant_size_warning("graph", u64::MAX).is_none());
+        assert!(tenant_size_warning("storage", u64::MAX).is_none());
+    }
+
+    #[test]
+    fn path_size_bytes_sums_trees_and_skips_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a"), [0u8; 10]).unwrap();
+        std::fs::create_dir(dir.path().join("d")).unwrap();
+        std::fs::write(dir.path().join("d").join("b"), [0u8; 5]).unwrap();
+        assert_eq!(path_size_bytes(dir.path()), Some(15));
+        assert_eq!(path_size_bytes(&dir.path().join("missing")), None);
+        assert_eq!(format_bytes(1536 * 1024), "1.5 MiB");
+    }
+
     /// Regression: the server's `/api/remember` response shape is `{id, success}`
     /// (see `handlers::remember::RememberResponse`). An earlier CLI mirror
     /// required `message` instead of `success`, which made the post-commit hook
@@ -1862,10 +2780,564 @@ mod tests {
     }
 
     #[test]
+    fn requests_with_no_optional_fields_deserialize_as_the_server_types() {
+        let recall = serde_json::to_value(RecallRequest {
+            user_id: "u".into(),
+            query: "q".into(),
+            limit: None,
+            mode: None,
+        })
+        .unwrap();
+        let parsed: veld::handlers::types::RecallRequest = serde_json::from_value(recall)
+            .expect("server must accept a recall with no limit or mode");
+        assert_eq!(parsed.query, "q");
+
+        let remember = serde_json::to_value(RememberRequest {
+            user_id: "u".into(),
+            content: "c".into(),
+            memory_type: None,
+            tags: None,
+        })
+        .unwrap();
+        let parsed: veld::handlers::types::RememberRequest =
+            serde_json::from_value(remember).expect("server must accept a remember with no tags");
+        assert!(parsed.tags.is_empty());
+    }
+
+    /// Regression: `/api/recall` nests the experience and names the score `score`.
+    /// Keep this body in lockstep with `handlers::recall`'s response.
+    #[test]
+    fn recall_response_deserializes_server_shape() {
+        let body = r#"{"memories":[{"id":"mem-1","experience":{"content":"hello","memory_type":"Context","tags":["a"]},"importance":0.5,"created_at":"2026-09-16T00:00:00Z","score":0.94,"tier":"hot","writer":"portll"}],"count":1,"tokens_estimated":12,"metacognition":null}"#;
+        let resp: RecallResponse = serde_json::from_str(body).expect("must deserialize");
+        assert_eq!(resp.memories.len(), 1);
+        assert_eq!(resp.memories[0].experience.content, "hello");
+        assert_eq!(resp.memories[0].experience.memory_type, "Context");
+        assert!((resp.memories[0].score - 0.94).abs() < f32::EPSILON);
+    }
+
+    /// Regression: `/api/proactive_context` names the score `score`. The session-start hook
+    /// discards a decode error, so a mismatch here restores no memories and says nothing.
+    #[test]
+    fn proactive_context_response_deserializes_server_shape() {
+        let body = r#"{"memories":[{"id":"mem-1","content":"hello","memory_type":"Context","score":0.81,"importance":0.5,"created_at":"2026-09-16T00:00:00Z","tags":["a"],"tier":"hot","relevance_reason":"entity match","hours_since_created":1.0,"access_count":2,"activation_level":0.3,"retrieval_trigger":"entity","intrusion_score":0.0}],"memory_count":1,"reminder_count":0,"todo_count":0,"latency_ms":3}"#;
+        let resp: ProactiveContextResponse = serde_json::from_str(body).expect("must deserialize");
+        assert_eq!(resp.memories.len(), 1);
+        assert_eq!(resp.memories[0].content, "hello");
+        assert!((resp.memories[0].score - 0.81).abs() < f32::EPSILON);
+    }
+
+    #[test]
     fn remember_response_tolerates_extra_fields() {
         // Future server additions must not break the hook.
         let body = r#"{"id":"mem-xyz","success":true,"message":"ok","latency_ms":42}"#;
         let resp: RememberResponse = serde_json::from_str(body).expect("must deserialize");
         assert_eq!(resp.id, "mem-xyz");
     }
+
+    fn registered(base_url: &str, port: u16) -> veld_status_core::DiscoveredInstance {
+        veld_status_core::DiscoveredInstance {
+            base_url: base_url.into(),
+            label: String::new(),
+            pid: 4242,
+            host: "127.0.0.1".into(),
+            port,
+            version: String::new(),
+            data_path: String::new(),
+            started_at: None,
+            last_heartbeat: chrono::Utc::now(),
+            launch: None,
+            tls_url: None,
+        }
+    }
+
+    #[test]
+    fn server_takes_blank_and_padded_tls_values_as_text() {
+        for given in ["", " 3443 "] {
+            let cli = Cli::try_parse_from(["veld", "server", "--tls-port", given])
+                .unwrap_or_else(|e| panic!("--tls-port {given:?}: {e}"));
+            assert!(
+                matches!(&cli.command, Commands::Server { tls_port: Some(p), .. } if p == given),
+                "{given:?}"
+            );
+        }
+        let cli = Cli::try_parse_from(["veld", "server", "--tls-cert", "", "--tls-key", " "])
+            .expect("a blank path is left to TlsSettings, which reads it as unset");
+        assert!(matches!(
+            &cli.command,
+            Commands::Server { tls_cert: Some(c), tls_key: Some(k), .. } if c.is_empty() && k == " "
+        ));
+    }
+
+    #[test]
+    fn restart_takes_a_port_and_defaults_to_the_configured_one() {
+        let cli = Cli::try_parse_from(["veld", "restart", "--port", "3031"]).unwrap();
+        assert!(matches!(cli.command, Commands::Restart { port: 3031 }));
+
+        let configured = std::env::var("VELD_PORT")
+            .ok()
+            .and_then(|p| p.parse::<u16>().ok())
+            .unwrap_or(3030);
+        let cli = Cli::try_parse_from(["veld", "restart"]).unwrap();
+        assert!(matches!(cli.command, Commands::Restart { port } if port == configured));
+
+        assert!(Cli::try_parse_from(["veld", "restart", "--port", "0"]).is_err());
+        assert!(Cli::try_parse_from(["veld", "restart", "--port", "65536"]).is_err());
+        assert!(Cli::try_parse_from(["veld", "restart", "3031"]).is_err());
+    }
+
+    #[test]
+    fn restart_base_url_prefers_the_registry_then_a_recipe_for_the_port() {
+        let mut recipes = std::collections::BTreeMap::new();
+        assert_eq!(
+            restart_base_url(3031, None, &recipes),
+            "http://127.0.0.1:3031"
+        );
+
+        recipes.insert(
+            "http://localhost:13031".to_string(),
+            veld_status_core::LaunchSpec::default(),
+        );
+        assert_eq!(
+            restart_base_url(3031, None, &recipes),
+            "http://127.0.0.1:3031"
+        );
+
+        recipes.insert(
+            "http://localhost:3031".to_string(),
+            veld_status_core::LaunchSpec::default(),
+        );
+        assert_eq!(
+            restart_base_url(3031, None, &recipes),
+            "http://localhost:3031"
+        );
+
+        recipes.insert(
+            "http://127.0.0.1:3031".to_string(),
+            veld_status_core::LaunchSpec::default(),
+        );
+        assert_eq!(
+            restart_base_url(3031, None, &recipes),
+            "http://127.0.0.1:3031"
+        );
+
+        let inst = registered("http://10.0.0.5:3031/", 3031);
+        assert_eq!(
+            restart_base_url(3031, Some(&inst), &recipes),
+            "http://10.0.0.5:3031"
+        );
+    }
+
+    #[test]
+    fn restart_request_matches_the_monitors() {
+        let saved = veld_status_core::LaunchSpec {
+            exe: "/usr/local/bin/veld".into(),
+            args: vec!["server".into()],
+            ..Default::default()
+        };
+        let mut recipes = std::collections::BTreeMap::new();
+        recipes.insert("http://127.0.0.1:3031".to_string(), saved.clone());
+        let inst = registered("http://127.0.0.1:3031", 3031);
+
+        let base_url = restart_base_url(3031, Some(&inst), &recipes);
+        let req = veld_status_core::restart_request(&base_url, Some(inst), &recipes, Vec::new());
+
+        assert_eq!(req.base_url, "http://127.0.0.1:3031");
+        assert_eq!(req.instance.as_ref().map(|i| i.pid), Some(4242));
+        assert_eq!(req.recipe, Some(saved));
+        assert_eq!(req.log_path, veld_status_core::server_log_path(3031));
+        let server_env = veld_status_core::server_env_path();
+        let expected_files = if server_env.is_file() {
+            vec![server_env]
+        } else {
+            Vec::new()
+        };
+        assert_eq!(req.env_files, expected_files);
+        assert!(req.env_overrides.is_empty());
+    }
+
+    #[test]
+    fn only_variables_config_toml_set_are_withheld_from_the_new_server() {
+        let at_start = vec!["VELD_EMBEDDER".to_string(), "VELD_PORT".to_string()];
+        let current = [
+            "VELD_EMBEDDER",
+            "VELD_API_KEY",
+            "VELD_PORT",
+            "VELD_STORAGE_BACKEND",
+            "PATH",
+        ]
+        .map(String::from);
+        assert_eq!(
+            bridged_from_config(current, &at_start),
+            vec![
+                "VELD_API_KEY".to_string(),
+                "VELD_STORAGE_BACKEND".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn restart_outcome_names_who_brought_the_server_back() {
+        let outcome = |pid: Option<u32>, supervisor: Option<&str>, source: &str| {
+            veld_status_core::RestartOutcome {
+                base_url: "http://127.0.0.1:3030".into(),
+                pid,
+                supervised: pid.is_none(),
+                log_path: pid.map(|_| "/cfg/veld/logs/veld-3030.log".to_string()),
+                missing_env: Vec::new(),
+                carried_env: Vec::new(),
+                recipe_source: source.into(),
+                supervisor: supervisor.map(str::to_string),
+            }
+        };
+
+        let launchd = describe_restart(
+            3030,
+            &outcome(None, Some("gui/501/net.portll.veld"), "launchd"),
+        );
+        assert!(
+            launchd.contains("launchd started its job gui/501/net.portll.veld"),
+            "{launchd}"
+        );
+
+        let supervised = describe_restart(3030, &outcome(None, None, "supervisor"));
+        assert!(supervised.contains("its supervisor"), "{supervised}");
+        assert!(!supervised.contains("Not carried"), "{supervised}");
+
+        let mut relaunched = outcome(Some(777), None, "registry");
+        relaunched.missing_env = vec!["VELD_EMBEDDER".into(), "VELD_EMBEDDING_API_URL".into()];
+        let text = describe_restart(3030, &relaunched);
+        assert!(text.contains("back as pid 777"), "{text}");
+        assert!(text.contains("instance registry"), "{text}");
+        assert!(text.contains("/cfg/veld/logs/veld-3030.log"), "{text}");
+        assert!(
+            text.contains("VELD_EMBEDDER, VELD_EMBEDDING_API_URL"),
+            "{text}"
+        );
+        assert!(!text.contains('\n'), "one paragraph");
+
+        let saved = describe_restart(3031, &outcome(Some(778), None, "recipe"));
+        assert!(saved.contains("saved in the monitor"), "{saved}");
+    }
+}
+
+fn secret(env: &str, prompt: &str) -> anyhow::Result<zeroize::Zeroizing<String>> {
+    if let Ok(v) = std::env::var(env) {
+        if !v.is_empty() {
+            return Ok(zeroize::Zeroizing::new(v));
+        }
+    }
+    use std::io::IsTerminal;
+    if !std::io::stdin().is_terminal() {
+        anyhow::bail!("{env} is not set and there is no terminal to ask on");
+    }
+    eprint!("{prompt}: ");
+    #[cfg(unix)]
+    let echo_off = std::process::Command::new("stty")
+        .arg("-echo")
+        .stdin(std::process::Stdio::inherit())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    let mut line = zeroize::Zeroizing::new(String::new());
+    let read = std::io::stdin().read_line(&mut line);
+    #[cfg(unix)]
+    if echo_off {
+        let _ = std::process::Command::new("stty")
+            .arg("echo")
+            .stdin(std::process::Stdio::inherit())
+            .status();
+        eprintln!();
+    }
+    read?;
+    let value = zeroize::Zeroizing::new(line.trim_end_matches(['\r', '\n']).to_string());
+    if value.is_empty() {
+        anyhow::bail!("{prompt}: nothing entered");
+    }
+    Ok(value)
+}
+
+/// Write a recovery kit to `path` (0600, refusing to overwrite), or leave it in the
+/// report to print.
+fn deliver_kit(
+    issued: veld::keyring::IssuedCode,
+    path: Option<&std::path::Path>,
+) -> anyhow::Result<serde_json::Value> {
+    use anyhow::Context as _;
+    let Some(path) = path else {
+        return Ok(serde_json::to_value(issued)?);
+    };
+    use std::io::Write;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut file = options
+        .open(path)
+        .with_context(|| format!("create {path:?} (an existing kit is never overwritten)"))?;
+    file.write_all(issued.kit.as_bytes())?;
+    file.sync_all()?;
+    Ok(serde_json::json!({ "id": issued.id, "label": issued.label, "kit": path }))
+}
+
+/// An unlock factor with the secret it carries, zeroized on drop.
+enum Unlocker {
+    Passphrase(zeroize::Zeroizing<String>),
+    RecoveryCode(zeroize::Zeroizing<String>),
+    Device {
+        provider: &'static str,
+        id: String,
+        secret: zeroize::Zeroizing<Vec<u8>>,
+    },
+}
+
+impl Unlocker {
+    fn factor(&self) -> veld::keystore::Factor<'_> {
+        use veld::keystore::Factor;
+        match self {
+            Unlocker::Passphrase(p) => Factor::Passphrase(p),
+            Unlocker::RecoveryCode(c) => Factor::RecoveryCode(c),
+            Unlocker::Device {
+                provider,
+                id,
+                secret,
+            } => Factor::Secret {
+                provider,
+                id,
+                secret,
+            },
+        }
+    }
+}
+
+const PASSKEY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+
+fn touch_id(id: &str) -> anyhow::Result<Unlocker> {
+    let released = veld::keyring::enclave::unlock(id, "unlock the veld keyring")?;
+    Ok(Unlocker::Device {
+        provider: veld::keystore::PROVIDER_SECURE_ENCLAVE,
+        id: released.id,
+        secret: released.secret,
+    })
+}
+
+fn passkey(storage: &std::path::Path) -> anyhow::Result<Unlocker> {
+    let factors: Vec<String> = veld::keyring::status(storage)?
+        .keyring
+        .map(|k| k.factors)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|f| f.provider == veld::keystore::PROVIDER_PASSKEY)
+        .map(|f| f.id)
+        .collect();
+    if factors.is_empty() {
+        anyhow::bail!("no passkey is enrolled on the keyring");
+    }
+    let released =
+        tokio::runtime::Handle::current().block_on(veld::keyring::passkey::run_on_loopback(
+            veld::keyring::passkey::Ceremony::Unlock { factors },
+            PASSKEY_TIMEOUT,
+        ))?;
+    Ok(Unlocker::Device {
+        provider: veld::keystore::PROVIDER_PASSKEY,
+        id: released.id,
+        secret: released.secret,
+    })
+}
+
+fn unlocker(storage: &std::path::Path, args: &UnlockArgs) -> anyhow::Result<Unlocker> {
+    if args.with_recovery_code {
+        Ok(Unlocker::RecoveryCode(secret(
+            "VELD_RECOVERY_CODE",
+            "Recovery code",
+        )?))
+    } else if let Some(id) = &args.with_touch_id {
+        touch_id(id)
+    } else if args.with_passkey {
+        passkey(storage)
+    } else {
+        Ok(Unlocker::Passphrase(secret(
+            "VELD_MASTER_PASSPHRASE",
+            "Passphrase",
+        )?))
+    }
+}
+
+fn keys(storage: &std::path::Path, action: KeysAction) -> anyhow::Result<serde_json::Value> {
+    use veld::keyring;
+    const PASS: &str = "VELD_MASTER_PASSPHRASE";
+    const NEW_PASS: &str = "VELD_NEW_MASTER_PASSPHRASE";
+    Ok(match action {
+        KeysAction::Status => serde_json::to_value(keyring::status(storage)?)?,
+        KeysAction::Init { kit, label } => {
+            let pass = secret(PASS, "Passphrase")?;
+            let report = keyring::init(storage, &pass, label.as_deref())?;
+            let mut value = serde_json::to_value(&report)?;
+            value["recovery"] = deliver_kit(report.recovery, kit.as_deref())?;
+            value
+        }
+        KeysAction::AddRecoveryCode { kit, label, unlock } => {
+            let unlock = unlocker(storage, &unlock)?;
+            let issued = keyring::add_recovery_code(storage, &unlock.factor(), label.as_deref())?;
+            deliver_kit(issued, kit.as_deref())?
+        }
+        KeysAction::EnrolTouchId {
+            label,
+            policy,
+            unlock,
+        } => {
+            let unlock = unlocker(storage, &unlock)?;
+            let enrolled = keyring::enclave::enrol(label.as_deref(), &policy)?;
+            serde_json::to_value(keyring::enrol_secret(
+                storage,
+                &unlock.factor(),
+                veld::keystore::PROVIDER_SECURE_ENCLAVE,
+                &enrolled.id,
+                enrolled.label.as_deref().or(label.as_deref()),
+                &enrolled.secret,
+            )?)?
+        }
+        KeysAction::EnrolPasskey { label, unlock } => {
+            let unlock = unlocker(storage, &unlock)?;
+            let label = label.unwrap_or_else(|| "passkey (localhost)".to_string());
+            let created =
+                tokio::runtime::Handle::current().block_on(keyring::passkey::run_on_loopback(
+                    keyring::passkey::Ceremony::Enrol {
+                        label: label.clone(),
+                    },
+                    PASSKEY_TIMEOUT,
+                ))?;
+            serde_json::to_value(keyring::enrol_secret(
+                storage,
+                &unlock.factor(),
+                veld::keystore::PROVIDER_PASSKEY,
+                &created.id,
+                Some(&label),
+                &created.secret,
+            )?)?
+        }
+        KeysAction::Revoke { id, unlock } => {
+            let unlock = unlocker(storage, &unlock)?;
+            serde_json::to_value(keyring::revoke(storage, &unlock.factor(), &id)?)?
+        }
+        KeysAction::RotatePassphrase => {
+            let old = secret(PASS, "Current passphrase")?;
+            let new = secret(NEW_PASS, "New passphrase")?;
+            serde_json::to_value(keyring::rotate_passphrase(storage, &old, &new)?)?
+        }
+        KeysAction::RotateDataKeys { unlock } => {
+            let unlock = unlocker(storage, &unlock)?;
+            serde_json::to_value(keyring::rotate_data_keys(storage, &unlock.factor())?)?
+        }
+        KeysAction::RotateMasterKeys { kit, label } => {
+            let pass = secret(PASS, "Passphrase")?;
+            let report = keyring::rotate_master_keys(storage, &pass, label.as_deref())?;
+            let mut value = serde_json::to_value(&report)?;
+            value["recovery"] = deliver_kit(report.recovery, kit.as_deref())?;
+            value
+        }
+        KeysAction::Recover {
+            kit,
+            touch_id: enclave_id,
+            passkey: with_passkey,
+        } => {
+            let unlock = match (&enclave_id, with_passkey) {
+                (Some(id), _) => touch_id(id)?,
+                (None, true) => passkey(storage)?,
+                (None, false) => {
+                    Unlocker::RecoveryCode(secret("VELD_RECOVERY_CODE", "Recovery code")?)
+                }
+            };
+            let new = secret(NEW_PASS, "New passphrase")?;
+            let report = keyring::recover(storage, &unlock.factor(), &new)?;
+            let mut value = serde_json::to_value(&report)?;
+            if let Some(issued) = report.reissued {
+                value["reissued"] = deliver_kit(issued, kit.as_deref())?;
+            }
+            value
+        }
+    })
+}
+
+/// Each tenant's journal is resealed under the key the server would use for it: the
+/// global keystore when VELD_KEYSTORE_PATH is set, otherwise the tenant's store
+/// keystore. A tenant with neither keeps a plaintext journal by configuration and is
+/// reported as skipped; no keystore is created here.
+fn reseal_journals(
+    storage: &std::path::Path,
+    backend: StorageBackend,
+    user: &str,
+    dry_run: bool,
+) -> anyhow::Result<Vec<serde_json::Value>> {
+    let global = veld::keystore::SecretCryptor::from_env("journal")?;
+    let tenants: Vec<std::path::PathBuf> = if user == "all" {
+        let mut dirs: Vec<_> = std::fs::read_dir(storage)?
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.join("intent.log").is_file())
+            .collect();
+        dirs.sort();
+        dirs
+    } else {
+        vec![storage.join(veld::path_guard::sanitize_component(user, "user id")?)]
+    };
+    let mut reports = Vec::new();
+    for tenant in tenants {
+        let log = tenant.join("intent.log");
+        if !log.is_file() {
+            anyhow::bail!("{log:?} does not exist");
+        }
+        let store_keystore = veld::keystore::store_keystore_path(&tenant, backend);
+        let cryptor = match &global {
+            Some(c) => Some(c.clone()),
+            None if store_keystore.exists() => {
+                veld::keystore::SecretCryptor::from_record_keystore(&store_keystore, "journal")?
+            }
+            None => None,
+        };
+        let slow_store = tenant.join("slow_store.db");
+        let slow_cryptor = match &cryptor {
+            Some(_) if slow_store.is_file() => {
+                match veld::keystore::SecretCryptor::from_env("slow-store")? {
+                    Some(c) => Some(c),
+                    None => veld::keystore::SecretCryptor::from_record_keystore(
+                        &store_keystore,
+                        "slow-store",
+                    )?,
+                }
+            }
+            _ => None,
+        };
+        match cryptor {
+            Some(c) => {
+                // Every file of the journal: its sealed segments, then the head.
+                let mut files = Vec::new();
+                for file in veld::intent_log::log_files(&log)? {
+                    files.push(veld::intent_log::reseal::reseal_plaintext_frames(
+                        &file, &c, dry_run,
+                    )?);
+                }
+                let head = files.pop().expect("the head exists, checked above");
+                let mut report = serde_json::to_value(head)?;
+                if !files.is_empty() {
+                    report["segments"] = serde_json::to_value(&files)?;
+                }
+                if let Some(sc) = slow_cryptor {
+                    let (rows, plaintext) = veld::memory::slow_store::reseal_plaintext_payloads(
+                        &slow_store,
+                        sc,
+                        dry_run,
+                    )?;
+                    report["slow_store"] = serde_json::json!({
+                        "path": slow_store, "rows": rows, "plaintext_rows": plaintext, "sealed": !dry_run,
+                    });
+                }
+                reports.push(report);
+            }
+            None => reports.push(serde_json::json!({
+                "path": log,
+                "skipped": "no keystore for this tenant: its journal is plaintext by configuration",
+            })),
+        }
+    }
+    Ok(reports)
 }

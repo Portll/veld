@@ -17,8 +17,12 @@
 - [Intent log](architecture/intent-log.md)
 - [Knowledge graph](architecture/knowledge-graph.md)
 - [Alignment](architecture/alignment.md)
+- [Embedding spaces](architecture/embedding-spaces.md)
 - [Wiki render](architecture/wiki-render.md)
 - [Epistemic hygiene](architecture/epistemic-hygiene.md)
+- [Cognitive dials](architecture/dials.md)
+- [Instance registry](architecture/instance-registry.md)
+- [Live replication](architecture/replication.md)
 - [Module index](architecture/module-index.md)
 
 ---
@@ -26,6 +30,7 @@
 # Reference
 
 - [HTTP API](reference/http-api.md)
+- [HTTP API schemas](reference/schemas.md)
 - [MCP tools](reference/mcp-tools.md)
 - [Configuration](reference/config.md)
 - [CLI](reference/cli.md)
@@ -40,6 +45,8 @@
 - [VS Code Copilot](guides/vscode-copilot.md)
 - [Cursor integration](guides/cursor-integration.md)
 - [Deploying](guides/deploying.md)
+- [Network access](guides/network-access.md)
+- [Relational backends](guides/relational-backends.md)
 - [Tuning retrieval](guides/tuning-retrieval.md)
 - [Multi-tenant](guides/multi-tenant.md)
 - [Zenoh / robotics](guides/zenoh-robotics.md)
@@ -65,6 +72,11 @@
 - [0002 — LLM wiki dual-pathway](decisions/0002-llm-wiki-dual-pathway.md)
 - [0003 — Epistemic hygiene location](decisions/0003-epistemic-hygiene-location.md)
 - [0004 — Docs sidecar stack](decisions/0004-docs-sidecar-stack.md)
+- [0005 — Facts purge and narratives](decisions/0005-facts-purge-and-narratives.md)
+- [0006 — Backend parity and on-demand migration](decisions/0006-backend-parity-and-on-demand-migration.md)
+- [0007 — RocksDB default engine](decisions/0007-rocksdb-default-engine.md)
+  - [0007 — redb live soak log](decisions/0007-redb-soak-log.md)
+- [0008 — Local IPC transport](decisions/0008-local-ipc-transport.md)
 
 ---
 

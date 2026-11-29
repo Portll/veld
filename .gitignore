@@ -1,6 +1,9 @@
 # Rust
 /target/
 **/target/
+# Isolated bench build target (CARGO_TARGET_DIR=target-bench) — build output, never source
+/target-bench/
+**/target-bench/
 **/*.rs.bk
 *.pdb
 
@@ -34,6 +37,8 @@ wheels/
 
 # Memory data
 veld_data/
+shodh-internal/
+shodh_memory_data/
 *.db
 *.rocksdb/
 
@@ -53,8 +58,10 @@ veld_config.json
 .env
 !.env.example
 
-# Claude settings
+# Claude settings. .claude/ stays ignored; the few tracked files under it were added with -f.
+# settings.json is per-machine (permissions, local ports): copy .claude/settings.json.example to start.
 .claude/
+.claude/settings.json
 
 # Internal documentation (keep local only)
 COGNITIVE_ARCHITECTURE.md
@@ -67,6 +74,20 @@ paper/
 
 # Local-only legacy collateral
 /veld-internal/
+/bhashini-authorization-letter.html
+/bhashini_letter.pdf
+/veld_IITD.odt
+/veld_IITD.pdf
+/seeds/overlook-*.json
+
+# Third-party binaries, CI logs and one-off patch artefacts
+/mcp-publisher.exe
+/mcp-publisher.tar.gz
+/job_log.txt
+/full_log.txt
+/macos_log.txt
+/apply_layers.py
+*.rs.patch
 
 # ONNX Runtime binaries (downloaded per-platform during CI wheel builds)
 python/veld/lib/*.dll
@@ -86,6 +107,8 @@ node_modules/
 bun.lock
 package-lock.json
 yarn.lock
+# The Vercel AI SDK package pins its dev and test toolchain.
+!integrations/vercel-ai/package-lock.json
 
 # Coverage
 coverage/
@@ -128,7 +151,24 @@ benchmarks/debug_*.json
 bench_data_locomo/
 locomo_results.json
 
+# Canonical bench/scratch OUTPUT dir — all bench data, stores, and result files
+# are disposable and must land here (or under target/), never in the repo root.
+# Convention: builds → CARGO_TARGET_DIR=target-bench; data/results → bench-output/.
+bench-output/
+**/bench-output/
+# Scratch / demo server stores (e.g. the monitor multi-instance demo)
+**/*-scratch-store/
+**/demo-*-store/
+bench_data_*/
+
 # Evaluations directory — eval result snapshots + corpus data are derived,
 # not source. Includes alignment TOMLs/scripts; re-add with `git add -f` if
 # you need to track any specific file.
 evaluations/
+
+# Swift build output of the Touch ID helper
+/packaging/macos/veld-enclave/.build
+
+# Generated terminal captures; regenerate with scripts/screenshots/shoot.mjs
+scripts/screenshots/out/
+scripts/screenshots/*.log

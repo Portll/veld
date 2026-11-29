@@ -42,11 +42,52 @@ Usage:
 import argparse
 import json
 import os
+import sys
 import time
 from abc import ABC, abstractmethod
 from collections import defaultdict
 from dataclasses import dataclass
 from typing import Optional
+
+import glob
+
+# --- OOTB judge/dataset config (cross-platform: mac / windows / linux) ----------
+# Reasoning judges (Qwen3, QwQ, DeepSeek-R1, ...) emit a long chain-of-thought
+# before the answer; a small token cap truncates them to empty output and the
+# parser then silently defaults to option 0. Keep this generous; override via env.
+JUDGE_MAX_TOKENS = int(os.environ.get("LOCOMO_JUDGE_MAX_TOKENS", "16384"))
+
+
+def _extract_answer_text(message) -> str:
+    """Answer text from an OpenAI-style message, tolerating reasoning models that
+    place chain-of-thought in `reasoning_content` and may leave `content` empty."""
+    text = getattr(message, "content", None) or ""
+    text = text.strip() if hasattr(text, "strip") else ""
+    if not text:
+        rc = getattr(message, "reasoning_content", None) or ""
+        text = rc.strip() if hasattr(rc, "strip") else ""
+    return text
+
+
+def find_mc10_dataset():
+    """Locate LoCoMo-MC10 dataset independent of the HF snapshot hash, cross-platform.
+    Order: LOCOMO_MC10_PATH, HF cache under HOME, HF_HOME, HUGGINGFACE_HUB_CACHE."""
+    override = os.environ.get("LOCOMO_MC10_PATH")
+    if override and os.path.exists(override):
+        return override
+    roots = [os.path.join(os.path.expanduser("~"), ".cache", "huggingface", "hub")]
+    if os.environ.get("HF_HOME"):
+        roots.append(os.path.join(os.environ["HF_HOME"], "hub"))
+    if os.environ.get("HUGGINGFACE_HUB_CACHE"):
+        roots.append(os.environ["HUGGINGFACE_HUB_CACHE"])
+    for root in roots:
+        pattern = os.path.join(root, "datasets--Percena--locomo-mc10",
+                               "snapshots", "*", "data", "locomo_mc10.json")
+        hits = sorted(glob.glob(pattern))
+        if hits:
+            return hits[-1]
+    return None
+# --------------------------------------------------------------------------------
 
 # Dataset loaded from local cache (no need for datasets library)
 
@@ -112,10 +153,10 @@ class OpenAIProvider(LLMProvider):
         response = self.client.chat.completions.create(
             model=self.model,
             messages=[{"role": "user", "content": prompt}],
-            max_tokens=10,
+            max_tokens=JUDGE_MAX_TOKENS,
             temperature=0
         )
-        return response.choices[0].message.content.strip()
+        return _extract_answer_text(response.choices[0].message)
 
 
 class OpenAICompatibleProvider(LLMProvider):
@@ -133,10 +174,10 @@ class OpenAICompatibleProvider(LLMProvider):
         response = self.client.chat.completions.create(
             model=self.model,
             messages=[{"role": "user", "content": prompt}],
-            max_tokens=10,
+            max_tokens=JUDGE_MAX_TOKENS,
             temperature=0
         )
-        return response.choices[0].message.content.strip()
+        return _extract_answer_text(response.choices[0].message)
 
 
 class AnthropicProvider(LLMProvider):
@@ -150,10 +191,10 @@ class AnthropicProvider(LLMProvider):
     def complete(self, prompt: str) -> str:
         response = self.client.messages.create(
             model=self.model,
-            max_tokens=10,
+            max_tokens=JUDGE_MAX_TOKENS,
             messages=[{"role": "user", "content": prompt}]
         )
-        return response.content[0].text.strip()
+        return (response.content[0].text or "").strip() if response.content else ""
 
 
 class OllamaProvider(LLMProvider):
@@ -174,9 +215,9 @@ class OllamaProvider(LLMProvider):
         response = ollama.chat(
             model=self.model,
             messages=[{"role": "user", "content": prompt}],
-            options={"temperature": 0, "num_predict": 10}
+            options={"temperature": 0, "num_predict": JUDGE_MAX_TOKENS}
         )
-        return response["message"]["content"].strip()
+        return (response["message"]["content"] or "").strip()
 
 
 class BasetenProvider(LLMProvider):
@@ -200,7 +241,7 @@ class BasetenProvider(LLMProvider):
             headers={"Authorization": f"Api-Key {self.api_key}"},
             json={
                 "messages": [{"role": "user", "content": prompt}],
-                "max_tokens": 10,
+                "max_tokens": JUDGE_MAX_TOKENS,
                 "temperature": 0
             }
         )
@@ -243,8 +284,11 @@ class EvalResult:
     question_id: str
     question_type: str
     correct: bool
-    predicted_idx: int
+    predicted_idx: Optional[int]
     correct_idx: int
+    # False when the judge gave no usable answer (an API error, an empty or unparseable reply).
+    # Accuracy counts judged items only.
+    judged: bool
     latency_store_ms: float
     latency_recall_ms: float
     num_memories_stored: int
@@ -360,8 +404,12 @@ def select_answer_with_llm(
     question: str,
     choices: list[str],
     context: str
-) -> int:
-    """Use LLM to select the best answer given retrieved context."""
+) -> Optional[int]:
+    """The option index the LLM picks from the retrieved context, or None when it gave none.
+
+    None is an abstention and callers must not turn it into an index: a defaulted answer looks
+    like a prediction, so every arm would score how often the gold sits at that index.
+    """
 
     choices_text = "\n".join([f"{i}. {choice}" for i, choice in enumerate(choices)])
 
@@ -385,17 +433,23 @@ Your answer (single digit 0-9):"""
 
     try:
         answer_text = provider.complete(prompt)
-        # Extract digit from response
+        if not answer_text:
+            print(
+                "LLM Empty: no completion body; raise LOCOMO_JUDGE_MAX_TOKENS "
+                f"(currently {JUDGE_MAX_TOKENS})"
+            )
+            return None
         for char in answer_text:
             if char.isdigit():
                 idx = int(char)
                 if 0 <= idx <= 9:
                     return idx
-        return 0  # Default to first option if parsing fails
+        print(f"LLM Unparseable: no option digit in {answer_text!r:.200}")
+        return None
 
     except Exception as e:
         print(f"LLM Error: {e}")
-        return 0
+        return None
 
 
 def evaluate_single_item(
@@ -426,7 +480,8 @@ def evaluate_single_item(
     )
 
     correct_idx = item["correct_choice_index"]
-    is_correct = predicted_idx == correct_idx
+    judged = predicted_idx is not None
+    is_correct = judged and predicted_idx == correct_idx
 
     return EvalResult(
         question_id=item["question_id"],
@@ -434,13 +489,14 @@ def evaluate_single_item(
         correct=is_correct,
         predicted_idx=predicted_idx,
         correct_idx=correct_idx,
+        judged=judged,
         latency_store_ms=store_latency,
         latency_recall_ms=recall_latency,
         num_memories_stored=num_stored,
         question_text=item["question"],
         retrieved_context=context,
         correct_answer=item["choices"][correct_idx],
-        predicted_answer=item["choices"][predicted_idx],
+        predicted_answer=item["choices"][predicted_idx] if judged else "<no judgement>",
         all_choices=item["choices"]
     )
 
@@ -482,11 +538,11 @@ def run_evaluation(
 
     # Load dataset from local cache
     print("Loading LoCoMo-MC10 dataset...")
-    mc10_path = os.path.expanduser('~/.cache/huggingface/hub/datasets--Percena--locomo-mc10/snapshots/7d59a0463d83f97b042684310c0b3d17553004cd/data/locomo_mc10.json')
-
-    if not os.path.exists(mc10_path):
-        print(f"Dataset not found at {mc10_path}")
-        print("Please download: from datasets import load_dataset; load_dataset('Percena/locomo-mc10')")
+    mc10_path = find_mc10_dataset()
+    if not mc10_path:
+        print("LoCoMo-MC10 dataset not found in the HuggingFace cache.")
+        print("Download it with: python -c \"from datasets import load_dataset; load_dataset('Percena/locomo-mc10')\"")
+        print("Or point LOCOMO_MC10_PATH at a local locomo_mc10.json file.")
         exit(1)
 
     with open(mc10_path, 'r', encoding='utf-8') as f:
@@ -518,15 +574,35 @@ def run_evaluation(
     print("RESULTS")
     print("=" * 60)
 
-    # Overall accuracy
-    total_correct = sum(1 for r in results if r.correct)
-    overall_accuracy = total_correct / len(results) * 100
+    # Accuracy over judged items only: scoring an unanswered item as wrong turns a judge outage
+    # into a quality number.
+    judged_results = [r for r in results if r.judged]
+    unjudged = len(results) - len(judged_results)
+    if not judged_results:
+        print(
+            f"\nFATAL: the judge returned no usable answer for any of {len(results)} items. "
+            "No accuracy exists for this run; check the LLM provider (credits, key, rate limits) "
+            "and re-run."
+        )
+        sys.exit(2)
+    if unjudged:
+        print(
+            f"\nWARNING: {unjudged}/{len(results)} items unjudged "
+            f"({unjudged / len(results) * 100:.1f}%); accuracy below is over the "
+            f"{len(judged_results)} judged items only."
+        )
 
-    print(f"\nOverall Accuracy: {overall_accuracy:.2f}% ({total_correct}/{len(results)})")
+    total_correct = sum(1 for r in judged_results if r.correct)
+    overall_accuracy = total_correct / len(judged_results) * 100
+
+    print(
+        f"\nOverall Accuracy: {overall_accuracy:.2f}% "
+        f"({total_correct}/{len(judged_results)} judged, {unjudged} unjudged)"
+    )
 
     # Per-category accuracy
     by_type = defaultdict(list)
-    for r in results:
+    for r in judged_results:
         by_type[r.question_type].append(r.correct)
 
     print("\nAccuracy by Question Type:")
@@ -550,6 +626,8 @@ def run_evaluation(
         "provider": provider_name,
         "model": model,
         "total_items": len(results),
+        "judged_items": len(judged_results),
+        "unjudged_items": unjudged,
         "overall_accuracy": overall_accuracy,
         "accuracy_by_type": {
             qtype: sum(correct_list) / len(correct_list) * 100
@@ -562,6 +640,7 @@ def run_evaluation(
                 "question_id": r.question_id,
                 "question_type": r.question_type,
                 "correct": r.correct,
+                "judged": r.judged,
                 "predicted_idx": r.predicted_idx,
                 "correct_idx": r.correct_idx,
                 "latency_store_ms": r.latency_store_ms,

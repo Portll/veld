@@ -25,12 +25,17 @@ use async_trait::async_trait;
 
 use crate::datasets::link::{LinkKind, RowLink, RowPk};
 use crate::datasets::store::{DatasetError, DatasetRef};
-use crate::storage::relational::{Param, RelationalStore};
+use crate::storage::relational::{Param, RelationalBackend, RelationalStore};
 
 /// Table name for the link store.
 pub const LINK_TABLE: &str = "__veld_dataset_row_links";
 
-/// DDL applied idempotently when the store is constructed.
+/// DDL applied idempotently when the store is constructed (SQLite + Postgres).
+///
+/// The composite primary key gives idempotency for free: a re-link of the
+/// same `(table, row, kind, target)` tuple is a no-op insert. `TEXT` columns
+/// carry no length limit on either engine, so `row_pk_json` (an arbitrary
+/// JSON-encoded key tuple) can participate in the key directly.
 const LINK_DDL: &str = "CREATE TABLE IF NOT EXISTS __veld_dataset_row_links (\n    \
      dataset_table TEXT NOT NULL,\n    \
      row_pk_json TEXT NOT NULL,\n    \
@@ -39,6 +44,31 @@ const LINK_DDL: &str = "CREATE TABLE IF NOT EXISTS __veld_dataset_row_links (\n 
      PRIMARY KEY (dataset_table, row_pk_json, kind, target_id)\n\
      );";
 
+/// Link DDL for SQL Server.
+///
+/// `row_pk_json` is an *unbounded* JSON-encoded key tuple, so it cannot join
+/// a SQL Server primary key or index (which cap at 900 bytes and forbid
+/// `NVARCHAR(MAX)` key columns). The MSSQL link table is therefore a plain
+/// heap with no key constraint; idempotency is enforced instead by the
+/// `IF NOT EXISTS` guard in [`RelationalLinkStore::insert`]. Link volumes per
+/// dataset are small, so the reverse-lookup `SELECT` scanning the heap is
+/// acceptable — this is the secondary backend, not the hot retrieval path.
+const LINK_DDL_MSSQL: &str = "IF OBJECT_ID(N'__veld_dataset_row_links', N'U') IS NULL\n\
+     CREATE TABLE __veld_dataset_row_links (\n    \
+     dataset_table NVARCHAR(450) NOT NULL,\n    \
+     row_pk_json NVARCHAR(MAX) NOT NULL,\n    \
+     kind NVARCHAR(32) NOT NULL,\n    \
+     target_id NVARCHAR(450) NOT NULL\n\
+     );";
+
+/// Select the link DDL for the backend's SQL dialect.
+fn link_ddl(backend: RelationalBackend) -> &'static str {
+    match backend {
+        RelationalBackend::Mssql => LINK_DDL_MSSQL,
+        _ => LINK_DDL,
+    }
+}
+
 fn kind_to_str(kind: LinkKind) -> &'static str {
     match kind {
         LinkKind::Entity => "entity",
@@ -46,6 +76,7 @@ fn kind_to_str(kind: LinkKind) -> &'static str {
     }
 }
 
+#[allow(dead_code)] // W7 datasets: link-kind parser, wired as link ingestion lands
 fn kind_from_str(s: &str) -> Result<LinkKind, DatasetError> {
     match s {
         "entity" => Ok(LinkKind::Entity),
@@ -131,7 +162,7 @@ impl RelationalLinkStore {
         store: Arc<dyn RelationalStore<Error = crate::storage::relational::BoxError>>,
     ) -> Result<Self, DatasetError> {
         store
-            .execute(LINK_DDL, &[])
+            .execute(link_ddl(store.backend()), &[])
             .await
             .map_err(|e| DatasetError::Internal(format!("link DDL failed: {e}")))?;
         Ok(Self {
@@ -153,25 +184,76 @@ impl RelationalLinkStore {
         target_id: &str,
     ) -> Result<(), DatasetError> {
         let pk_json = encode_row_pk(row_pk)?;
-        // `INSERT OR IGNORE` so re-linking the same row to the same target
-        // is idempotent — convenient for downstream callers that may retry.
-        let sql = format!(
-            "INSERT OR IGNORE INTO {} (dataset_table, row_pk_json, kind, target_id) \
-             VALUES (?, ?, ?, ?)",
-            self.link_table
-        );
-        self.store
-            .execute(
-                &sql,
-                &[
-                    Param::Text(&dataset.table),
-                    Param::Text(&pk_json),
-                    Param::Text(kind_to_str(kind)),
-                    Param::Text(target_id),
-                ],
-            )
-            .await
-            .map_err(|e| DatasetError::Internal(format!("link insert failed: {e}")))?;
+        let kind_str = kind_to_str(kind);
+        let t = self.link_table;
+        // Idempotent insert — re-linking the same row to the same target is a
+        // no-op — but the "ignore the duplicate" syntax is dialect-specific.
+        // SQLite has `INSERT OR IGNORE`; Postgres uses `ON CONFLICT DO
+        // NOTHING` against the composite primary key; SQL Server has neither,
+        // so it guards the insert with `IF NOT EXISTS` (its link table is a
+        // keyless heap — see [`LINK_DDL_MSSQL`]).
+        let result = match self.store.backend() {
+            RelationalBackend::Postgres | RelationalBackend::Supabase => {
+                let sql = format!(
+                    "INSERT INTO {t} (dataset_table, row_pk_json, kind, target_id) \
+                     VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING"
+                );
+                self.store
+                    .execute(
+                        &sql,
+                        &[
+                            Param::Text(&dataset.table),
+                            Param::Text(&pk_json),
+                            Param::Text(kind_str),
+                            Param::Text(target_id),
+                        ],
+                    )
+                    .await
+            }
+            RelationalBackend::Mssql => {
+                let sql = format!(
+                    "IF NOT EXISTS (SELECT 1 FROM {t} \
+                     WHERE dataset_table = ? AND row_pk_json = ? AND kind = ? AND target_id = ?) \
+                     INSERT INTO {t} (dataset_table, row_pk_json, kind, target_id) \
+                     VALUES (?, ?, ?, ?)"
+                );
+                self.store
+                    .execute(
+                        &sql,
+                        &[
+                            // EXISTS probe …
+                            Param::Text(&dataset.table),
+                            Param::Text(&pk_json),
+                            Param::Text(kind_str),
+                            Param::Text(target_id),
+                            // … then the INSERT values (same order).
+                            Param::Text(&dataset.table),
+                            Param::Text(&pk_json),
+                            Param::Text(kind_str),
+                            Param::Text(target_id),
+                        ],
+                    )
+                    .await
+            }
+            _ => {
+                let sql = format!(
+                    "INSERT OR IGNORE INTO {t} (dataset_table, row_pk_json, kind, target_id) \
+                     VALUES (?, ?, ?, ?)"
+                );
+                self.store
+                    .execute(
+                        &sql,
+                        &[
+                            Param::Text(&dataset.table),
+                            Param::Text(&pk_json),
+                            Param::Text(kind_str),
+                            Param::Text(target_id),
+                        ],
+                    )
+                    .await
+            }
+        };
+        result.map_err(|e| DatasetError::Internal(format!("link insert failed: {e}")))?;
         Ok(())
     }
 
@@ -225,7 +307,8 @@ impl LinkStore for RelationalLinkStore {
         row_pk: &RowPk,
         entity_id: &str,
     ) -> Result<(), DatasetError> {
-        self.insert(dataset, row_pk, LinkKind::Entity, entity_id).await
+        self.insert(dataset, row_pk, LinkKind::Entity, entity_id)
+            .await
     }
 
     async fn link_row_to_memory(
@@ -234,7 +317,8 @@ impl LinkStore for RelationalLinkStore {
         row_pk: &RowPk,
         memory_id: &str,
     ) -> Result<(), DatasetError> {
-        self.insert(dataset, row_pk, LinkKind::Memory, memory_id).await
+        self.insert(dataset, row_pk, LinkKind::Memory, memory_id)
+            .await
     }
 
     async fn rows_for_entity(
@@ -242,7 +326,8 @@ impl LinkStore for RelationalLinkStore {
         dataset: &DatasetRef,
         entity_id: &str,
     ) -> Result<Vec<RowLink>, DatasetError> {
-        self.select_links(dataset, LinkKind::Entity, entity_id).await
+        self.select_links(dataset, LinkKind::Entity, entity_id)
+            .await
     }
 
     async fn rows_for_memory(
@@ -250,7 +335,8 @@ impl LinkStore for RelationalLinkStore {
         dataset: &DatasetRef,
         memory_id: &str,
     ) -> Result<Vec<RowLink>, DatasetError> {
-        self.select_links(dataset, LinkKind::Memory, memory_id).await
+        self.select_links(dataset, LinkKind::Memory, memory_id)
+            .await
     }
 }
 
@@ -266,16 +352,10 @@ mod tests {
     impl RelationalStore for BoxErrorSqlite {
         type Error = BoxError;
         async fn execute(&self, sql: &str, params: &[Param<'_>]) -> Result<u64, BoxError> {
-            self.0
-                .execute(sql, params)
-                .await
-                .map_err(BoxError::new)
+            self.0.execute(sql, params).await.map_err(BoxError::new)
         }
         async fn query(&self, sql: &str, params: &[Param<'_>]) -> Result<Vec<Row>, BoxError> {
-            self.0
-                .query(sql, params)
-                .await
-                .map_err(BoxError::new)
+            self.0.query(sql, params).await.map_err(BoxError::new)
         }
         fn backend(&self) -> RelationalBackend {
             self.0.backend()
@@ -286,9 +366,10 @@ mod tests {
         let sqlite = SqliteRelationalStore::in_memory()
             .await
             .expect("open sqlite");
-        let store: Arc<dyn RelationalStore<Error = BoxError>> =
-            Arc::new(BoxErrorSqlite(sqlite));
-        RelationalLinkStore::new(store).await.expect("init link store")
+        let store: Arc<dyn RelationalStore<Error = BoxError>> = Arc::new(BoxErrorSqlite(sqlite));
+        RelationalLinkStore::new(store)
+            .await
+            .expect("init link store")
     }
 
     fn dref(table: &str) -> DatasetRef {
@@ -311,11 +392,20 @@ mod tests {
         let d = dref("alice__dataset__events");
         let entity = "550e8400-e29b-41d4-a716-446655440000";
 
-        ls.link_row_to_entity(&d, &pk(1), entity).await.expect("link 1");
-        ls.link_row_to_entity(&d, &pk(2), entity).await.expect("link 2");
-        ls.link_row_to_entity(&d, &pk(3), entity).await.expect("link 3");
+        ls.link_row_to_entity(&d, &pk(1), entity)
+            .await
+            .expect("link 1");
+        ls.link_row_to_entity(&d, &pk(2), entity)
+            .await
+            .expect("link 2");
+        ls.link_row_to_entity(&d, &pk(3), entity)
+            .await
+            .expect("link 3");
 
-        let rows = ls.rows_for_entity(&d, entity).await.expect("rows_for_entity");
+        let rows = ls
+            .rows_for_entity(&d, entity)
+            .await
+            .expect("rows_for_entity");
         assert_eq!(rows.len(), 3);
         let ids: Vec<i64> = rows
             .iter()
@@ -339,8 +429,12 @@ mod tests {
         let memory = "mem-1";
         let entity = "ent-1";
 
-        ls.link_row_to_memory(&d, &pk(1), memory).await.expect("mem link");
-        ls.link_row_to_entity(&d, &pk(2), entity).await.expect("ent link");
+        ls.link_row_to_memory(&d, &pk(1), memory)
+            .await
+            .expect("mem link");
+        ls.link_row_to_entity(&d, &pk(2), entity)
+            .await
+            .expect("ent link");
 
         let mem_rows = ls.rows_for_memory(&d, memory).await.expect("mem query");
         assert_eq!(mem_rows.len(), 1);
@@ -360,10 +454,18 @@ mod tests {
         let d = dref("alice__dataset__events");
         let entity = "ent-1";
 
-        ls.link_row_to_entity(&d, &pk(1), entity).await.expect("first");
-        ls.link_row_to_entity(&d, &pk(1), entity).await.expect("second");
+        ls.link_row_to_entity(&d, &pk(1), entity)
+            .await
+            .expect("first");
+        ls.link_row_to_entity(&d, &pk(1), entity)
+            .await
+            .expect("second");
 
         let rows = ls.rows_for_entity(&d, entity).await.expect("query");
-        assert_eq!(rows.len(), 1, "duplicate link should not produce duplicates");
+        assert_eq!(
+            rows.len(),
+            1,
+            "duplicate link should not produce duplicates"
+        );
     }
 }

@@ -100,13 +100,111 @@ pub static MEMORY_STORE_DURATION: LazyLock<Histogram> = LazyLock::new(|| {
     .expect("MEMORY_STORE_DURATION metric must be valid at compile time")
 });
 
+/// Per-stage duration of the write endpoints (remember, upsert, batch_remember).
+/// Buckets span 1 ms to 60 s because the request timeout is 60 s and the
+/// incident this exists for sat in the 10-60 s range.
+pub static WRITE_STAGE_DURATION: LazyLock<HistogramVec> = LazyLock::new(|| {
+    HistogramVec::new(
+        HistogramOpts::new(
+            "veld_write_stage_duration_seconds",
+            "Duration of each stage of the memory write path",
+        )
+        .buckets(vec![
+            0.001, 0.003, 0.01, 0.03, 0.1, 0.3, 1.0, 3.0, 10.0, 20.0, 30.0, 45.0, 60.0,
+        ]),
+        &["endpoint", "stage"],
+    )
+    .expect("WRITE_STAGE_DURATION metric must be valid at compile time")
+});
+
+/// Write-path stages that ran longer than [`WRITE_STAGE_TIMEOUT_THRESHOLD`].
+pub static WRITE_STAGE_TIMEOUTS_TOTAL: LazyLock<IntCounterVec> = LazyLock::new(|| {
+    IntCounterVec::new(
+        Opts::new(
+            "veld_write_stage_timeouts_total",
+            "Write-path stages that exceeded 30 seconds",
+        ),
+        &["endpoint", "stage"],
+    )
+    .expect("WRITE_STAGE_TIMEOUTS_TOTAL metric must be valid at compile time")
+});
+
+/// A single stage this slow is counted as a timeout (the request timeout is 60 s).
+pub const WRITE_STAGE_TIMEOUT_THRESHOLD: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Total write time above which one warning with every stage timing is logged.
+pub const WRITE_SLOW_TOTAL_THRESHOLD: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Observe one write-path stage into the histogram and, past the threshold,
+/// the timeout counter. For stages that run detached from the request.
+pub fn observe_write_stage(endpoint: &str, stage: &str, elapsed: std::time::Duration) {
+    WRITE_STAGE_DURATION
+        .with_label_values(&[endpoint, stage])
+        .observe(elapsed.as_secs_f64());
+    if elapsed > WRITE_STAGE_TIMEOUT_THRESHOLD {
+        WRITE_STAGE_TIMEOUTS_TOTAL
+            .with_label_values(&[endpoint, stage])
+            .inc();
+    }
+}
+
+/// Collects stage timings for one write request. Dropping it emits the single
+/// slow-request warning, so early returns and `?` exits are still reported.
+pub struct WriteStageTimer {
+    endpoint: &'static str,
+    started: std::time::Instant,
+    stages: Vec<(&'static str, std::time::Duration)>,
+}
+
+impl WriteStageTimer {
+    pub fn new(endpoint: &'static str) -> Self {
+        Self {
+            endpoint,
+            started: std::time::Instant::now(),
+            stages: Vec::with_capacity(5),
+        }
+    }
+
+    /// Record a stage that began at `since`. Repeated stages accumulate.
+    pub fn record(&mut self, stage: &'static str, since: std::time::Instant) {
+        let elapsed = since.elapsed();
+        observe_write_stage(self.endpoint, stage, elapsed);
+        match self.stages.iter_mut().find(|(name, _)| *name == stage) {
+            Some((_, total)) => *total += elapsed,
+            None => self.stages.push((stage, elapsed)),
+        }
+    }
+
+    fn stage_ms(&self, stage: &str) -> u64 {
+        self.stages
+            .iter()
+            .find(|(name, _)| *name == stage)
+            .map_or(0, |(_, d)| d.as_millis() as u64)
+    }
+}
+
+impl Drop for WriteStageTimer {
+    fn drop(&mut self) {
+        let total = self.started.elapsed();
+        if total > WRITE_SLOW_TOTAL_THRESHOLD {
+            tracing::warn!(
+                endpoint = self.endpoint,
+                total_ms = total.as_millis() as u64,
+                extract_ms = self.stage_ms("extract"),
+                store_ms = self.stage_ms("store"),
+                tag_sources_ms = self.stage_ms("tag_sources"),
+                journal_ms = self.stage_ms("journal"),
+                graph_ms = self.stage_ms("graph"),
+                "slow write request"
+            );
+        }
+    }
+}
+
 /// Memory retrieve operations
 pub static MEMORY_RETRIEVE_TOTAL: LazyLock<IntCounterVec> = LazyLock::new(|| {
     IntCounterVec::new(
-        Opts::new(
-            "veld_retrieve_total",
-            "Total memory retrieve operations",
-        ),
+        Opts::new("veld_retrieve_total", "Total memory retrieve operations"),
         &["retrieval_mode", "result"],
     )
     .expect("MEMORY_RETRIEVE_TOTAL metric must be valid at compile time")
@@ -175,6 +273,50 @@ pub static ONTOLOGICAL_FALLBACK_TOTAL: LazyLock<IntCounter> = LazyLock::new(|| {
     .expect("ONTOLOGICAL_FALLBACK_TOTAL metric must be valid at compile time")
 });
 
+/// Queries that named a calendar day or month-year and ran the date window candidate leg
+pub static RECALL_DATE_WINDOW_QUERIES_TOTAL: LazyLock<IntCounter> = LazyLock::new(|| {
+    IntCounter::new(
+        "veld_recall_date_window_queries_total",
+        "Queries that named a calendar day or month-year and ran the date window candidate leg",
+    )
+    .expect("RECALL_DATE_WINDOW_QUERIES_TOTAL metric must be valid at compile time")
+});
+
+/// Candidates the date window leg handed to RRF fusion
+pub static RECALL_DATE_WINDOW_CANDIDATES_TOTAL: LazyLock<IntCounter> = LazyLock::new(|| {
+    IntCounter::new(
+        "veld_recall_date_window_candidates_total",
+        "Candidates the date window leg handed to RRF fusion",
+    )
+    .expect("RECALL_DATE_WINDOW_CANDIDATES_TOTAL metric must be valid at compile time")
+});
+
+/// Cross-encoder (query, document) pairs by where their score came from: `model` for a
+/// forward pass, `cache` for a repeat of a pair already scored by the same reranker.
+pub static CROSS_ENCODER_PAIRS_TOTAL: LazyLock<IntCounterVec> = LazyLock::new(|| {
+    IntCounterVec::new(
+        Opts::new(
+            "veld_cross_encoder_pairs_total",
+            "Cross-encoder pairs scored, by source (model or cache)",
+        ),
+        &["source"],
+    )
+    .expect("CROSS_ENCODER_PAIRS_TOTAL metric must be valid at compile time")
+});
+
+/// ONNX sessions a cross-encoder has open. A second one opens only when two recalls
+/// reranked at once, and each holds its own copy of the model's weights.
+pub static CROSS_ENCODER_SESSIONS: LazyLock<IntGaugeVec> = LazyLock::new(|| {
+    IntGaugeVec::new(
+        Opts::new(
+            "veld_cross_encoder_sessions",
+            "Open ONNX sessions per cross-encoder model",
+        ),
+        &["model"],
+    )
+    .expect("CROSS_ENCODER_SESSIONS metric must be valid at compile time")
+});
+
 /// Queries where ontological filtering was disabled due to high graph density
 pub static ONTOLOGICAL_DENSITY_SKIP_TOTAL: LazyLock<IntCounter> = LazyLock::new(|| {
     IntCounter::new(
@@ -182,6 +324,45 @@ pub static ONTOLOGICAL_DENSITY_SKIP_TOTAL: LazyLock<IntCounter> = LazyLock::new(
         "Queries where ontological filtering was disabled due to high graph density",
     )
     .expect("ONTOLOGICAL_DENSITY_SKIP_TOTAL metric must be valid at compile time")
+});
+
+/// Conversation turns neighbour expansion handed to the pre-rerank pool, by direction:
+/// `successor` (the turn that followed a ranked turn) or `predecessor` (the turn it
+/// followed). Counts turns inserted and turns already in the pool that were lifted.
+pub static RECALL_NEIGHBOUR_CANDIDATES_TOTAL: LazyLock<IntCounterVec> = LazyLock::new(|| {
+    IntCounterVec::new(
+        Opts::new(
+            "veld_recall_neighbour_candidates_total",
+            "Conversation turns neighbour expansion handed to the pre-rerank pool, by direction",
+        ),
+        &["direction"],
+    )
+    .expect("RECALL_NEIGHBOUR_CANDIDATES_TOTAL metric must be valid at compile time")
+});
+
+// ============================================================================
+// LTR Trace Metrics (R2: shadow feature/label capture)
+// ============================================================================
+
+/// Pending retrieval-trace rows evicted (TTL or reservoir bound) BEFORE their
+/// feedback label arrived — i.e. a lost (features, label) join. Never a silent
+/// drop: every eviction of an un-labeled row increments this counter (B9/J3).
+pub static LTR_TRACE_LABEL_JOIN_MISS: LazyLock<IntCounter> = LazyLock::new(|| {
+    IntCounter::new(
+        "veld_ltr_trace_label_join_miss_total",
+        "Pending LTR trace rows evicted before a feedback label arrived (lost join)",
+    )
+    .expect("LTR_TRACE_LABEL_JOIN_MISS metric must be valid at compile time")
+});
+
+/// Pending trace rows that successfully joined a feedback label and graduated to
+/// the TRAINING stage.
+pub static LTR_TRACE_GRADUATED_TOTAL: LazyLock<IntCounter> = LazyLock::new(|| {
+    IntCounter::new(
+        "veld_ltr_trace_graduated_total",
+        "LTR trace rows graduated from PENDING to TRAINING after a feedback join",
+    )
+    .expect("LTR_TRACE_GRADUATED_TOTAL metric must be valid at compile time")
 });
 
 // ============================================================================
@@ -267,6 +448,36 @@ pub static MEMORIES_BY_TIER: LazyLock<IntGaugeVec> = LazyLock::new(|| {
     .expect("MEMORIES_BY_TIER metric must be valid at compile time")
 });
 
+/// Memories still without a vector, per user (set by the backlog drainer each tick)
+pub static EMBEDDING_BACKLOG_PENDING: LazyLock<IntGaugeVec> = LazyLock::new(|| {
+    IntGaugeVec::new(
+        Opts::new(
+            "veld_embedding_backlog_pending",
+            "Memories stored without a vector, awaiting the embedder",
+        ),
+        &["user"],
+    )
+    .expect("EMBEDDING_BACKLOG_PENDING metric must be valid at compile time")
+});
+
+/// Memories the backlog drainer embedded and indexed
+pub static EMBEDDING_BACKLOG_DRAINED_TOTAL: LazyLock<IntCounter> = LazyLock::new(|| {
+    IntCounter::new(
+        "veld_embedding_backlog_drained_total",
+        "Backlogged memories given a vector by the drainer",
+    )
+    .expect("EMBEDDING_BACKLOG_DRAINED_TOTAL metric must be valid at compile time")
+});
+
+/// Embedding requests answered by the fallback host after the primary failed
+pub static EMBEDDING_FALLBACK_TOTAL: LazyLock<IntCounter> = LazyLock::new(|| {
+    IntCounter::new(
+        "veld_embedding_fallback_total",
+        "Embedding requests served by VELD_EMBEDDING_API_FALLBACK_URL",
+    )
+    .expect("EMBEDDING_FALLBACK_TOTAL metric must be valid at compile time")
+});
+
 /// Total memory system heap usage (estimated, aggregate)
 pub static MEMORY_HEAP_BYTES_TOTAL: LazyLock<IntGauge> = LazyLock::new(|| {
     IntGauge::new(
@@ -292,10 +503,7 @@ pub static VECTOR_INDEX_SIZE_TOTAL: LazyLock<IntGauge> = LazyLock::new(|| {
 /// Vector search operations
 pub static VECTOR_SEARCH_TOTAL: LazyLock<IntCounterVec> = LazyLock::new(|| {
     IntCounterVec::new(
-        Opts::new(
-            "veld_vector_search_total",
-            "Total vector search operations",
-        ),
+        Opts::new("veld_vector_search_total", "Total vector search operations"),
         &["result"],
     )
     .expect("VECTOR_SEARCH_TOTAL metric must be valid at compile time")
@@ -365,12 +573,15 @@ pub static INTENT_LOG_APPEND_TOTAL: LazyLock<IntCounterVec> = LazyLock::new(|| {
 
 /// Intent log append duration
 pub static INTENT_LOG_APPEND_DURATION: LazyLock<Histogram> = LazyLock::new(|| {
-    Histogram::with_opts(HistogramOpts::new(
-        "veld_intent_log_append_duration_seconds",
-        "Intent log append duration",
-    ).buckets(vec![
-        0.0001, 0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0,
-    ]))
+    Histogram::with_opts(
+        HistogramOpts::new(
+            "veld_intent_log_append_duration_seconds",
+            "Intent log append duration",
+        )
+        .buckets(vec![
+            0.0001, 0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0,
+        ]),
+    )
     .expect("INTENT_LOG_APPEND_DURATION metric must be valid at compile time")
 });
 
@@ -388,12 +599,15 @@ pub static INTENT_LOG_SYNC_TOTAL: LazyLock<IntCounterVec> = LazyLock::new(|| {
 
 /// Intent log sync duration
 pub static INTENT_LOG_SYNC_DURATION: LazyLock<Histogram> = LazyLock::new(|| {
-    Histogram::with_opts(HistogramOpts::new(
-        "veld_intent_log_sync_duration_seconds",
-        "Intent log sync (fsync) duration",
-    ).buckets(vec![
-        0.0001, 0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0,
-    ]))
+    Histogram::with_opts(
+        HistogramOpts::new(
+            "veld_intent_log_sync_duration_seconds",
+            "Intent log sync (fsync) duration",
+        )
+        .buckets(vec![
+            0.0001, 0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0,
+        ]),
+    )
     .expect("INTENT_LOG_SYNC_DURATION metric must be valid at compile time")
 });
 
@@ -559,6 +773,19 @@ pub static HEBBIAN_REINFORCE_TOTAL: LazyLock<IntCounterVec> = LazyLock::new(|| {
     .expect("HEBBIAN_REINFORCE_TOTAL metric must be valid at compile time")
 });
 
+/// Synapse strengthening events by evidential outcome.
+/// `evidence`: "new_source" (strength moved) or "repeat_source" (recorded, strength held).
+pub static HEBBIAN_STRENGTHEN_EVENTS_TOTAL: LazyLock<IntCounterVec> = LazyLock::new(|| {
+    IntCounterVec::new(
+        Opts::new(
+            "veld_hebbian_strengthen_events_total",
+            "Synapse strengthening events by evidential outcome",
+        ),
+        &["evidence"],
+    )
+    .expect("HEBBIAN_STRENGTHEN_EVENTS_TOTAL metric must be valid at compile time")
+});
+
 /// Hebbian reinforcement duration
 pub static HEBBIAN_REINFORCE_DURATION: LazyLock<HistogramVec> = LazyLock::new(|| {
     HistogramVec::new(
@@ -634,13 +861,72 @@ pub static BATCH_STORE_SIZE: LazyLock<Histogram> = LazyLock::new(|| {
 // Write Gate Metrics (Predictive Coding)
 // ============================================================================
 
-/// Memories absorbed by the write gate (redundant content detected)
+/// Memories the write gate absorbed because their text exactly repeats another's once
+/// whitespace is collapsed. The only duplicates it removes.
 pub static WRITE_GATE_ABSORBED: LazyLock<IntCounter> = LazyLock::new(|| {
     IntCounter::new(
         "veld_write_gate_absorbed_total",
-        "Memories absorbed by write gate due to semantic redundancy",
+        "Memories absorbed by the write gate because their text exactly repeats another",
     )
     .expect("WRITE_GATE_ABSORBED metric must be valid at compile time")
+});
+
+/// Memories the write gate kept but tagged as repeating another, by kind.
+pub static WRITE_GATE_DUPLICATES: LazyLock<IntCounterVec> = LazyLock::new(|| {
+    IntCounterVec::new(
+        Opts::new(
+            "veld_write_gate_duplicates_total",
+            "Memories kept and tagged as duplicates by the write gate, by kind",
+        ),
+        &["kind"],
+    )
+    .expect("WRITE_GATE_DUPLICATES metric must be valid at compile time")
+});
+
+/// Comparisons against each similarity bar (see `crate::similarity::bars`).
+pub static SIMILARITY_BAR_EVALUATED_TOTAL: LazyLock<IntCounterVec> = LazyLock::new(|| {
+    IntCounterVec::new(
+        Opts::new(
+            "veld_similarity_bar_evaluated_total",
+            "Mapped-cosine comparisons against each similarity bar",
+        ),
+        &["bar"],
+    )
+    .expect("SIMILARITY_BAR_EVALUATED_TOTAL metric must be valid at compile time")
+});
+
+/// Comparisons that crossed each similarity bar.
+pub static SIMILARITY_BAR_FIRED_TOTAL: LazyLock<IntCounterVec> = LazyLock::new(|| {
+    IntCounterVec::new(
+        Opts::new(
+            "veld_similarity_bar_fired_total",
+            "Mapped-cosine comparisons that crossed each similarity bar",
+        ),
+        &["bar"],
+    )
+    .expect("SIMILARITY_BAR_FIRED_TOTAL metric must be valid at compile time")
+});
+
+// ============================================================================
+// Graph Degree Metrics
+// ============================================================================
+
+/// Edges deleted by the insert-time degree cap (`MAX_ENTITY_DEGREE`)
+pub static GRAPH_DEGREE_CAP_PRUNED_EDGES: LazyLock<IntCounter> = LazyLock::new(|| {
+    IntCounter::new(
+        "veld_graph_degree_cap_pruned_edges_total",
+        "Graph edges deleted by the insert-time per-entity degree cap",
+    )
+    .expect("GRAPH_DEGREE_CAP_PRUNED_EDGES metric must be valid at compile time")
+});
+
+/// Co-occurrence edges not created because a derived endpoint was already at the degree cap
+pub static GRAPH_HUB_EDGES_SKIPPED: LazyLock<IntCounter> = LazyLock::new(|| {
+    IntCounter::new(
+        "veld_graph_hub_edges_skipped_total",
+        "Co-occurrence edges skipped because a derived entity was already at the degree cap",
+    )
+    .expect("GRAPH_HUB_EDGES_SKIPPED metric must be valid at compile time")
 });
 
 // ============================================================================
@@ -695,6 +981,20 @@ pub static EMBEDDING_CACHE_QUERY: LazyLock<IntCounterVec> = LazyLock::new(|| {
 });
 
 /// Embedding cache operations (content cache)
+/// Conversation turns contextualised at ingest, by where the prior turn came from:
+/// `preceding_id` (the writer threaded the episode), `conversation_key` (resolved
+/// from the latest turn sharing the conversation), `none` (no prior turn found).
+pub static TURN_CONTEXT_TOTAL: LazyLock<IntCounterVec> = LazyLock::new(|| {
+    IntCounterVec::new(
+        Opts::new(
+            "veld_turn_context_total",
+            "Conversation turns contextualised at ingest, by prior-turn source",
+        ),
+        &["source"],
+    )
+    .expect("TURN_CONTEXT_TOTAL metric must be valid at compile time")
+});
+
 pub static EMBEDDING_CACHE_CONTENT: LazyLock<IntCounterVec> = LazyLock::new(|| {
     IntCounterVec::new(
         Opts::new(
@@ -805,10 +1105,18 @@ fn do_register_metrics() -> Result<(), MetricsError> {
     // Request metrics
     register!(HTTP_REQUEST_DURATION, "HTTP_REQUEST_DURATION");
     register!(HTTP_REQUESTS_TOTAL, "HTTP_REQUESTS_TOTAL");
+    register!(EMBEDDING_BACKLOG_PENDING, "EMBEDDING_BACKLOG_PENDING");
+    register!(
+        EMBEDDING_BACKLOG_DRAINED_TOTAL,
+        "EMBEDDING_BACKLOG_DRAINED_TOTAL"
+    );
+    register!(EMBEDDING_FALLBACK_TOTAL, "EMBEDDING_FALLBACK_TOTAL");
 
     // Memory operation metrics
     register!(MEMORY_STORE_TOTAL, "MEMORY_STORE_TOTAL");
     register!(MEMORY_STORE_DURATION, "MEMORY_STORE_DURATION");
+    register!(WRITE_STAGE_DURATION, "WRITE_STAGE_DURATION");
+    register!(WRITE_STAGE_TIMEOUTS_TOTAL, "WRITE_STAGE_TIMEOUTS_TOTAL");
     register!(MEMORY_RETRIEVE_TOTAL, "MEMORY_RETRIEVE_TOTAL");
     register!(MEMORY_RETRIEVE_DURATION, "MEMORY_RETRIEVE_DURATION");
     register!(MEMORY_RETRIEVE_RESULTS, "MEMORY_RETRIEVE_RESULTS");
@@ -823,6 +1131,18 @@ fn do_register_metrics() -> Result<(), MetricsError> {
         "ONTOLOGICAL_RERANK_BOOST_APPLIED"
     );
     register!(ONTOLOGICAL_FALLBACK_TOTAL, "ONTOLOGICAL_FALLBACK_TOTAL");
+    register!(
+        RECALL_DATE_WINDOW_QUERIES_TOTAL,
+        "RECALL_DATE_WINDOW_QUERIES_TOTAL"
+    );
+    register!(
+        RECALL_DATE_WINDOW_CANDIDATES_TOTAL,
+        "RECALL_DATE_WINDOW_CANDIDATES_TOTAL"
+    );
+    register!(CROSS_ENCODER_PAIRS_TOTAL, "CROSS_ENCODER_PAIRS_TOTAL");
+    register!(CROSS_ENCODER_SESSIONS, "CROSS_ENCODER_SESSIONS");
+    register!(LTR_TRACE_LABEL_JOIN_MISS, "LTR_TRACE_LABEL_JOIN_MISS");
+    register!(LTR_TRACE_GRADUATED_TOTAL, "LTR_TRACE_GRADUATED_TOTAL");
     register!(
         ONTOLOGICAL_DENSITY_SKIP_TOTAL,
         "ONTOLOGICAL_DENSITY_SKIP_TOTAL"
@@ -885,6 +1205,10 @@ fn do_register_metrics() -> Result<(), MetricsError> {
     // Hebbian learning metrics
     register!(HEBBIAN_REINFORCE_TOTAL, "HEBBIAN_REINFORCE_TOTAL");
     register!(HEBBIAN_REINFORCE_DURATION, "HEBBIAN_REINFORCE_DURATION");
+    register!(
+        HEBBIAN_STRENGTHEN_EVENTS_TOTAL,
+        "HEBBIAN_STRENGTHEN_EVENTS_TOTAL"
+    );
 
     // Consolidation metrics
     register!(CONSOLIDATE_TOTAL, "CONSOLIDATE_TOTAL");
@@ -896,6 +1220,20 @@ fn do_register_metrics() -> Result<(), MetricsError> {
 
     // Write gate metrics
     register!(WRITE_GATE_ABSORBED, "WRITE_GATE_ABSORBED");
+    register!(WRITE_GATE_DUPLICATES, "WRITE_GATE_DUPLICATES");
+    register!(
+        SIMILARITY_BAR_EVALUATED_TOTAL,
+        "SIMILARITY_BAR_EVALUATED_TOTAL"
+    );
+    register!(SIMILARITY_BAR_FIRED_TOTAL, "SIMILARITY_BAR_FIRED_TOTAL");
+    crate::similarity::bars::touch_all();
+
+    // Graph degree metrics
+    register!(
+        GRAPH_DEGREE_CAP_PRUNED_EDGES,
+        "GRAPH_DEGREE_CAP_PRUNED_EDGES"
+    );
+    register!(GRAPH_HUB_EDGES_SKIPPED, "GRAPH_HUB_EDGES_SKIPPED");
 
     // Dream replay metrics
     register!(DREAM_REPLAY_EDGES_CREATED, "DREAM_REPLAY_EDGES_CREATED");
@@ -907,6 +1245,11 @@ fn do_register_metrics() -> Result<(), MetricsError> {
     // Embedding cache metrics (SHO-68)
     register!(EMBEDDING_CACHE_QUERY, "EMBEDDING_CACHE_QUERY");
     register!(EMBEDDING_CACHE_CONTENT, "EMBEDDING_CACHE_CONTENT");
+    register!(TURN_CONTEXT_TOTAL, "TURN_CONTEXT_TOTAL");
+    register!(
+        RECALL_NEIGHBOUR_CANDIDATES_TOTAL,
+        "RECALL_NEIGHBOUR_CANDIDATES_TOTAL"
+    );
     register!(EMBEDDING_CACHE_QUERY_SIZE, "EMBEDDING_CACHE_QUERY_SIZE");
     register!(EMBEDDING_CACHE_CONTENT_SIZE, "EMBEDDING_CACHE_CONTENT_SIZE");
     register!(RETRIEVAL_VARIANCE_SEMANTIC, "RETRIEVAL_VARIANCE_SEMANTIC");
@@ -985,5 +1328,39 @@ mod tests {
         assert_eq!(metric.get_histogram().get_sample_count(), 1);
         // Duration should be at least 10ms
         assert!(metric.get_histogram().get_sample_sum() >= 0.01);
+    }
+
+    #[test]
+    fn test_write_stage_metrics_register_and_accept_labels() {
+        let _ = register_metrics();
+        for endpoint in ["remember", "upsert", "batch_remember"] {
+            let mut timer = WriteStageTimer::new(endpoint);
+            for stage in ["extract", "store", "tag_sources", "journal", "graph"] {
+                timer.record(stage, std::time::Instant::now());
+            }
+        }
+        // Vec metrics only appear in gather() once a child exists.
+        assert!(METRICS_REGISTRY
+            .gather()
+            .iter()
+            .any(|f| f.name() == "veld_write_stage_duration_seconds"));
+        let timeouts = WRITE_STAGE_TIMEOUTS_TOTAL.with_label_values(&["remember", "journal"]);
+        timeouts.inc();
+        assert!(timeouts.get() >= 1);
+        assert!(
+            WRITE_STAGE_DURATION
+                .with_label_values(&["upsert", "graph"])
+                .get_sample_count()
+                >= 1
+        );
+    }
+
+    #[test]
+    fn test_write_stage_timer_accumulates_repeated_stage() {
+        let mut timer = WriteStageTimer::new("batch_remember");
+        let t0 = std::time::Instant::now();
+        timer.record("store", t0);
+        timer.record("store", t0);
+        assert_eq!(timer.stages.len(), 1);
     }
 }

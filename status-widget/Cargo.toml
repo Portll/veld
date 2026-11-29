@@ -4,10 +4,10 @@ version = "0.1.0"
 edition = "2021"
 authors = ["Portll <john@portll.net>"]
 description = "Ratatui rendering primitives for Veld status surfaces"
-license = "BUSL-1.1"
+license = "LicenseRef-Veld-Evaluation-1.0"
 
 [dependencies]
-ratatui = "0.28"
+ratatui = "0.30"
 chrono = { version = "0.4", features = ["serde"] }
 veld-status-core = { path = "../status-core" }
 

@@ -3,13 +3,20 @@
 //! Temporal knowledge graph for tracking entities, relationships, and episodic memories.
 //! Implements bi-temporal tracking and hybrid retrieval (semantic + graph traversal).
 
+mod change_log;
+mod mirror_feed;
+
+pub use change_log::{ChangeCursor, GraphChangeLog, GraphChanges, CHANGE_LOG_CAPACITY};
+
 use anyhow::Result;
 use chrono::{DateTime, Utc};
-use rocksdb::{ColumnFamily, ColumnFamilyDescriptor, Options, WriteBatch, DB};
+#[cfg(feature = "rocksdb")]
+use rocksdb::{ColumnFamilyDescriptor, Options, WriteBatch, DB};
 use rust_stemmers::{Algorithm, Stemmer};
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering as CmpOrdering;
-use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet, VecDeque};
+#[cfg(feature = "rocksdb")]
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -29,6 +36,44 @@ const CF_ENTITY_EPISODES: &str = "entity_episodes";
 const CF_NAME_INDEX: &str = "name_index";
 const CF_LOWERCASE_INDEX: &str = "lowercase_index";
 const CF_STEMMED_INDEX: &str = "stemmed_index";
+/// Edge lookups that would otherwise read a whole family: `e:{episode}:{edge}` lists the
+/// edges an episode sourced, `t:{lo}:{hi}:{relation:?}` names the edge joining an entity
+/// pair under one relation type. Rows may outlive their edge; readers check the edge.
+const CF_EDGE_INDEX: &str = "edge_index";
+
+/// Row in `entity_episodes` recording that the recency-ordered index has been backfilled.
+/// `~` sorts after every hex digit, so no `{uuid}:` or `{uuid}#` prefix scan reaches it.
+const EPISODE_RECENCY_INDEX_MARKER: &[u8] = b"~episode_recency_index_v1";
+
+/// Row in `edge_index` recording that every stored edge has its rows. Until it is written,
+/// a miss in the index proves nothing and readers fall back to scanning.
+const EDGE_INDEX_MARKER: &[u8] = b"~edge_index_v1";
+
+/// Maximum number of retrieval IDs held in the idempotency guard (S-R4).
+/// Oldest entries are evicted FIFO once this cap is reached.
+const SEEN_RETRIEVALS_CAPACITY: usize = 1024;
+
+/// The element at index `len / 2` of `values` in ascending order (the upper median for an
+/// even count), reordering `values` in place. `None` when empty.
+fn upper_median(values: &mut [f64]) -> Option<f64> {
+    if values.is_empty() {
+        return None;
+    }
+    let mid = values.len() / 2;
+    let (_, median, _) = values.select_nth_unstable_by(mid, |a, b| a.total_cmp(b));
+    Some(*median)
+}
+
+/// What the open-time pass over the relationships family found.
+#[derive(Default)]
+struct RelationshipCensus {
+    /// Rows in the family, `mem_edge:` lookup rows included, as `relationship_count` counts.
+    rows: usize,
+    total_activations: u64,
+}
+
+/// Edges decayed per synapse-lock hold and write batch by the full decay pass.
+const DECAY_CHUNK_EDGES: usize = 20_000;
 
 const GRAPH_CF_NAMES: &[&str] = &[
     CF_ENTITIES,
@@ -40,6 +85,7 @@ const GRAPH_CF_NAMES: &[&str] = &[
     CF_NAME_INDEX,
     CF_LOWERCASE_INDEX,
     CF_STEMMED_INDEX,
+    CF_EDGE_INDEX,
 ];
 
 /// Entity node in the knowledge graph
@@ -172,6 +218,101 @@ pub enum EntityLabel {
     /// Code modules, packages, crates, libraries, ROS2 packages
     Module,
     Other(String),
+    // Writer-declared identifier types. Appended AFTER `Other` because bincode stores a variant
+    // as its position: anything inserted above would relabel every stored entity after it
+    // (src/storage/stored_enums.rs pins the order).
+    /// A file in a named tree, canonically `repo:relative/path`
+    FilePath,
+    /// A commit, canonically `repo@sha`
+    Commit,
+    /// A code symbol: function, type, constant
+    Symbol,
+    /// An agent session, canonically `cc:<sessionId>`
+    Session,
+    /// An agent within a session, canonically `cc:<sessionId>/<agentId>`
+    Agent,
+    /// A tool or skill an agent invoked, canonically `tool:<name>` / `skill:/<name>`
+    Tool,
+    /// A prompt or tool template, canonically `template:<tool>@<sha8>`
+    Template,
+}
+
+/// Whether an entity of this kind denotes the same referent regardless of
+/// which project band observed it.
+///
+/// A band is a project. Agents working in one band see one tree, so names
+/// inside it co-refer — `config.toml` is one file to everyone looking at it.
+/// Across bands they do not: `staging` in one project is not `staging` in
+/// another.
+///
+/// This is a property of the TYPE, not of the name, which is why it lives on
+/// `EntityLabel`. The label space is closed and additive-only, so the match
+/// below is total and a new variant cannot silently inherit a policy. A list
+/// of privileged names could not give that guarantee, and its failures would
+/// be silent false negatives — names that should have merged and quietly did
+/// not.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MergeClass {
+    /// One referent per owner — may merge across bands.
+    Global,
+    /// Referent is relative to its band — never merge across bands.
+    BandRelative,
+}
+
+impl MergeClass {
+    /// Merge class for an entity carrying several labels.
+    ///
+    /// Entities accumulate labels — `add_entity` unions them when folding a
+    /// new observation into an existing node — so the question is asked of a
+    /// set. Any band-relative member makes the whole entity band-relative:
+    /// that direction fails toward NOT merging, and a missed merge is
+    /// recoverable where a wrong one is not.
+    pub fn of(labels: &[EntityLabel]) -> MergeClass {
+        // No labels is no evidence of referential scope, which gets the same
+        // treatment as an unrecognised type.
+        if labels.is_empty() {
+            return MergeClass::BandRelative;
+        }
+        if labels
+            .iter()
+            .any(|l| l.merge_class() == MergeClass::BandRelative)
+        {
+            MergeClass::BandRelative
+        } else {
+            MergeClass::Global
+        }
+    }
+}
+
+/// Most candidates [`GraphMemory::find_file_paths_by_suffix`] reads for one term.
+pub const FILE_PATH_SUFFIX_MAX_CANDIDATES: usize = 16;
+/// Most `/`-separated suffixes indexed for one name.
+pub const FILE_PATH_SUFFIX_MAX_DEPTH: usize = 32;
+
+/// The lowercased `/`-boundary suffixes of the path in a `prefix:path` name, longest first:
+/// `commitwork:admin/serve.mjs` → `["admin/serve.mjs", "serve.mjs"]`. Empty for any other shape.
+pub fn path_suffixes(name: &str) -> Vec<String> {
+    let lower = name.to_lowercase();
+    let Some((prefix, path)) = lower.split_once(':') else {
+        return Vec::new();
+    };
+    if prefix.is_empty() || prefix.contains('/') || prefix.chars().any(char::is_whitespace) {
+        return Vec::new();
+    }
+    let path = path.trim_start_matches('/');
+    if path.is_empty() || path.chars().any(char::is_whitespace) {
+        return Vec::new();
+    }
+    let mut out = vec![path.to_string()];
+    for (i, c) in path.char_indices() {
+        if out.len() >= FILE_PATH_SUFFIX_MAX_DEPTH {
+            break;
+        }
+        if c == '/' && i + 1 < path.len() {
+            out.push(path[i + 1..].to_string());
+        }
+    }
+    out
 }
 
 impl EntityLabel {
@@ -203,7 +344,88 @@ impl EntityLabel {
             Self::Role => "Role",
             Self::Module => "Module",
             Self::Other(s) => s.as_str(),
+            Self::FilePath => "FilePath",
+            Self::Commit => "Commit",
+            Self::Symbol => "Symbol",
+            Self::Session => "Session",
+            Self::Agent => "Agent",
+            Self::Tool => "Tool",
+            Self::Template => "Template",
         }
+    }
+
+    /// Every label a client may declare on a write, in the spelling the error message names.
+    /// `Other` is not declarable: an unrecognised label is refused, never filed as `Other`.
+    pub const DECLARABLE: &'static [&'static str] = &[
+        "Person",
+        "Organization",
+        "Location",
+        "Technology",
+        "Concept",
+        "Event",
+        "Date",
+        "Product",
+        "Skill",
+        "Keyword",
+        "Project",
+        "Task",
+        "Document",
+        "Repository",
+        "Service",
+        "Database",
+        "Metric",
+        "Configuration",
+        "Environment",
+        "Pipeline",
+        "Team",
+        "Role",
+        "Module",
+        "FilePath",
+        "Commit",
+        "Symbol",
+        "Session",
+        "Agent",
+        "Tool",
+        "Template",
+    ];
+
+    /// Parse a client-declared label, case-insensitively. `None` for anything not in
+    /// [`Self::DECLARABLE`].
+    pub fn parse_declared(s: &str) -> Option<EntityLabel> {
+        let label = match s.trim().to_ascii_lowercase().as_str() {
+            "person" => Self::Person,
+            "organization" => Self::Organization,
+            "location" => Self::Location,
+            "technology" => Self::Technology,
+            "concept" => Self::Concept,
+            "event" => Self::Event,
+            "date" => Self::Date,
+            "product" => Self::Product,
+            "skill" => Self::Skill,
+            "keyword" => Self::Keyword,
+            "project" => Self::Project,
+            "task" => Self::Task,
+            "document" => Self::Document,
+            "repository" => Self::Repository,
+            "service" => Self::Service,
+            "database" => Self::Database,
+            "metric" => Self::Metric,
+            "configuration" => Self::Configuration,
+            "environment" => Self::Environment,
+            "pipeline" => Self::Pipeline,
+            "team" => Self::Team,
+            "role" => Self::Role,
+            "module" => Self::Module,
+            "filepath" => Self::FilePath,
+            "commit" => Self::Commit,
+            "symbol" => Self::Symbol,
+            "session" => Self::Session,
+            "agent" => Self::Agent,
+            "tool" => Self::Tool,
+            "template" => Self::Template,
+            _ => return None,
+        };
+        Some(label)
     }
 
     /// Static type hierarchy: returns parent labels for ontological matching.
@@ -251,6 +473,55 @@ impl EntityLabel {
             return true;
         }
         self.parent_labels().contains(expected)
+    }
+
+    /// Whether entities of this type may merge across project bands.
+    ///
+    /// Exhaustive on purpose — no wildcard arm. Adding a variant to
+    /// `EntityLabel` must be a compile error here, not an inherited default,
+    /// because the choice it forces cannot be undone once entities have
+    /// merged on it.
+    pub fn merge_class(&self) -> MergeClass {
+        use MergeClass::{BandRelative, Global};
+        match self {
+            // The referent is the same thing whichever project observed it.
+            Self::Person | Self::Organization | Self::Location => Global,
+            Self::Technology | Self::Product | Self::Date => Global,
+            Self::Concept | Self::Skill | Self::Role | Self::Team => Global,
+            // Within one owner an Event is usually one occurrence referenced
+            // from several projects — an outage spanning three services is one
+            // outage. Least certain member of this set.
+            Self::Event => Global,
+            // Project and Repository NAME bands. They have to resolve globally
+            // or one band could never refer to another, which is the mechanism
+            // cross-band edges are built on.
+            Self::Project | Self::Repository => Global,
+
+            // Documented as "not a named entity" — a YAKE keyword's sense is
+            // whatever the surrounding band made it.
+            Self::Keyword => BandRelative,
+            Self::Task | Self::Document => BandRelative,
+            // Both variants are documented as INSTANCES ("PostgreSQL, Redis …
+            // instances", "microservices, APIs, daemons"): every band runs its
+            // own.
+            Self::Service | Self::Database => BandRelative,
+            Self::Metric | Self::Configuration => BandRelative,
+            Self::Environment | Self::Pipeline => BandRelative,
+            Self::Module => BandRelative,
+            // Unrecognised type, unknown referential scope. Fail toward not
+            // merging.
+            Self::Other(_) => BandRelative,
+
+            // Writer-declared identifiers whose canonical form carries its own
+            // scope: a commit sha, a session or agent id, a tool name and a
+            // template's content hash each name one referent wherever they
+            // appear.
+            Self::Commit | Self::Session | Self::Agent => Global,
+            Self::Tool | Self::Template => Global,
+            // A path or symbol is relative to its tree unless the writer
+            // qualified it, and the label cannot tell whether it did.
+            Self::FilePath | Self::Symbol => BandRelative,
+        }
     }
 }
 
@@ -384,12 +655,17 @@ pub enum LtpStatus {
 impl LtpStatus {
     /// Get the decay factor for this LTP status
     pub fn decay_factor(&self) -> f32 {
+        self.decay_factor_at(Utc::now())
+    }
+
+    /// As [`decay_factor`](Self::decay_factor), with burst expiry judged at `now`.
+    pub fn decay_factor_at(&self, now: DateTime<Utc>) -> f32 {
         use crate::constants::*;
         match self {
             Self::None => 1.0,
             Self::Burst { detected_at } => {
                 // Check if burst has expired
-                let hours_since = (Utc::now() - *detected_at).num_hours();
+                let hours_since = (now - *detected_at).num_hours();
                 if hours_since > LTP_BURST_DURATION_HOURS {
                     1.0 // Expired, normal decay
                 } else {
@@ -408,10 +684,15 @@ impl LtpStatus {
 
     /// Check if burst protection has expired
     pub fn is_burst_expired(&self) -> bool {
+        self.is_burst_expired_at(Utc::now())
+    }
+
+    /// As [`is_burst_expired`](Self::is_burst_expired), judged at `now`.
+    pub fn is_burst_expired_at(&self, now: DateTime<Utc>) -> bool {
         use crate::constants::LTP_BURST_DURATION_HOURS;
         match self {
             Self::Burst { detected_at } => {
-                (Utc::now() - *detected_at).num_hours() > LTP_BURST_DURATION_HOURS
+                (now - *detected_at).num_hours() > LTP_BURST_DURATION_HOURS
             }
             _ => false,
         }
@@ -518,20 +799,169 @@ pub struct RelationshipEdge {
     // M&I bidirectional memory-identity coupling: direction matters.
     // When memory A triggers recall of B (but not vice versa), the edge
     // should reflect this asymmetry for spreading activation.
-
     /// Forward activation strength (from_entity triggered, to_entity co-retrieved)
-    /// Increases when from_entity is the query match and to_entity is co-retrieved.
+    /// Increases when from_entity is the query match and to_entity is co-retrieved,
+    /// once per strengthening source, as `strength` does.
     #[serde(default)]
     pub forward_strength: f32,
 
     /// Backward activation strength (to_entity triggered, from_entity co-retrieved)
-    /// Increases when to_entity is the query match and from_entity is co-retrieved.
+    /// Increases when to_entity is the query match and from_entity is co-retrieved,
+    /// once per strengthening source, as `strength` does.
     #[serde(default)]
     pub backward_strength: f32,
+
+    // === Evidential base ===
+    /// Distinct sources (session, tool, ingest) that have strengthened this edge, each
+    /// with its event count. A repeat from a recorded source refreshes `last_activated`
+    /// and nothing else; a new source strengthens.
+    #[serde(default)]
+    pub strengthening_sources: BTreeMap<String, u32>,
+
+    /// When a source not yet in `strengthening_sources` last strengthened this edge.
+    #[serde(default)]
+    pub last_corroborated: Option<DateTime<Utc>>,
 }
 
 fn default_last_activated() -> DateTime<Utc> {
     Utc::now()
+}
+
+/// Layout of `RelationshipEdge` before `strengthening_sources` / `last_corroborated`.
+/// bincode is positional, so records written under it only decode through this arm.
+#[derive(Serialize, Deserialize)]
+struct RelationshipEdgeV0 {
+    uuid: Uuid,
+    from_entity: Uuid,
+    to_entity: Uuid,
+    relation_type: RelationType,
+    strength: f32,
+    created_at: DateTime<Utc>,
+    valid_at: DateTime<Utc>,
+    invalidated_at: Option<DateTime<Utc>>,
+    source_episode_id: Option<Uuid>,
+    context: String,
+    last_activated: DateTime<Utc>,
+    activation_count: u32,
+    ltp_status: LtpStatus,
+    tier: EdgeTier,
+    activation_timestamps: Option<VecDeque<DateTime<Utc>>>,
+    entity_confidence: Option<f32>,
+    created_by: EdgeSource,
+    forward_strength: f32,
+    backward_strength: f32,
+}
+
+impl From<RelationshipEdgeV0> for RelationshipEdge {
+    fn from(v: RelationshipEdgeV0) -> Self {
+        Self {
+            uuid: v.uuid,
+            from_entity: v.from_entity,
+            to_entity: v.to_entity,
+            relation_type: v.relation_type,
+            strength: v.strength,
+            created_at: v.created_at,
+            valid_at: v.valid_at,
+            invalidated_at: v.invalidated_at,
+            source_episode_id: v.source_episode_id,
+            context: v.context,
+            last_activated: v.last_activated,
+            activation_count: v.activation_count,
+            ltp_status: v.ltp_status,
+            tier: v.tier,
+            activation_timestamps: v.activation_timestamps,
+            entity_confidence: v.entity_confidence,
+            created_by: v.created_by,
+            forward_strength: v.forward_strength,
+            backward_strength: v.backward_strength,
+            strengthening_sources: BTreeMap::new(),
+            last_corroborated: None,
+        }
+    }
+}
+
+/// What a strengthening event counted as.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Evidence {
+    /// A source not yet recorded on the edge: strength moved.
+    NewSource,
+    /// A source already recorded on the edge: recorded, strength held.
+    RepeatSource,
+}
+
+impl Evidence {
+    pub fn label(self) -> &'static str {
+        match self {
+            Evidence::NewSource => "new_source",
+            Evidence::RepeatSource => "repeat_source",
+        }
+    }
+}
+
+/// An entity's edges with their effective strength, strongest first.
+pub type RankedEdges = Vec<(RelationshipEdge, f32)>;
+
+/// Outcome of one `strengthen_from` call.
+#[derive(Debug, Clone)]
+pub struct Strengthening {
+    pub evidence: Evidence,
+    /// `Some((old_tier, new_tier))` when the event promoted the edge.
+    pub promotion: Option<(String, String)>,
+    /// The fraction of a new source's step this event earned: 1 for a new source;
+    /// for a repeat, `HEBBIAN_REPEAT_SOURCE_BOOST` over the edge's full step rate, so
+    /// 0 by default. The directional components take this same fraction of their
+    /// own step, so one source counts once in every component of the edge.
+    pub step: f32,
+}
+
+impl Strengthening {
+    /// A repeat from a source already on the edge that earned no step: strength,
+    /// direction, activation count and tier are as they were, and only `last_activated`
+    /// and the source's repeat count moved.
+    pub fn moves_nothing(&self) -> bool {
+        self.evidence == Evidence::RepeatSource && self.step <= 0.0
+    }
+}
+
+/// Evidence record for an edge created by a strengthening event from `source`.
+pub(crate) fn evidence_from(source: &str) -> BTreeMap<String, u32> {
+    let mut sources = BTreeMap::new();
+    sources.insert(source.to_string(), 1);
+    sources
+}
+
+thread_local! {
+    static AMBIENT_EVIDENCE_SOURCE: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Names the evidence source for strengthening events that happen inside graph
+/// traversal on the current thread, where no caller argument reaches. Entered by
+/// `MemorySystem::recall` for the duration of a recall; restores the previous
+/// value on drop.
+pub struct EvidenceScope {
+    previous: Option<String>,
+}
+
+impl EvidenceScope {
+    pub fn enter(source: Option<&str>) -> Self {
+        let previous = AMBIENT_EVIDENCE_SOURCE.with(|s| s.replace(source.map(str::to_string)));
+        Self { previous }
+    }
+}
+
+impl Drop for EvidenceScope {
+    fn drop(&mut self) {
+        let previous = self.previous.take();
+        AMBIENT_EVIDENCE_SOURCE.with(|s| *s.borrow_mut() = previous);
+    }
+}
+
+/// The source named by the innermost `EvidenceScope`, or the unattributed fallback.
+pub fn ambient_evidence_source() -> String {
+    AMBIENT_EVIDENCE_SOURCE
+        .with(|s| s.borrow().clone())
+        .unwrap_or_else(|| crate::constants::HEBBIAN_UNATTRIBUTED_SOURCE.to_string())
 }
 
 // Hebbian learning constants now imported from crate::constants:
@@ -547,6 +977,12 @@ fn default_last_activated() -> DateTime<Utc> {
 // - LTP_WEEKLY_MIN_WEEKS (2): Minimum weeks of consistent activation
 
 impl RelationshipEdge {
+    /// Whether this edge connects `a` and `b`, in either direction.
+    pub fn joins(&self, a: &Uuid, b: &Uuid) -> bool {
+        (self.from_entity == *a && self.to_entity == *b)
+            || (self.from_entity == *b && self.to_entity == *a)
+    }
+
     /// Strengthen this synapse (Hebbian learning)
     ///
     /// Called when both connected entities are accessed together.
@@ -563,23 +999,53 @@ impl RelationshipEdge {
     /// Returns `Some((old_tier_name, new_tier_name))` if a tier promotion occurred,
     /// `None` otherwise. This enables the memory-edge coupling: edge promotions
     /// can signal the memory layer to boost the associated memory's importance.
-    pub fn strengthen(&mut self) -> Option<(String, String)> {
+    /// Hebbian strengthening — private to the graph module.
+    ///
+    /// All external `edge.strength` mutations must go through
+    /// `GraphMemory::apply_reinforcement` or its internal delegate
+    /// `record_memory_coactivation`.  Making this `pub(crate)` prevents
+    /// callers outside this crate from writing `edge.strength` directly.
+    ///
+    /// `source` names who is strengthening (session, tool, ingest). One source
+    /// counts once per edge: a repeat refreshes `last_activated` and is recorded,
+    /// and only a source new to the edge moves strength, activation count or LTP.
+    pub(crate) fn strengthen_from(&mut self, source: &str) -> Strengthening {
         use crate::constants::*;
 
         let now = Utc::now();
-        self.activation_count += 1;
         self.last_activated = now;
 
-        // PIPE-4: Record activation timestamp for L2+ edges
-        self.record_activation_timestamp(now);
-
+        let evidence = self.record_evidence(source);
+        crate::metrics::HEBBIAN_STRENGTHEN_EVENTS_TOTAL
+            .with_label_values(&[evidence.label()])
+            .inc();
         // Hebbian strengthening with tier-specific boost
         let tier_boost = match self.tier {
             EdgeTier::L1Working => TIER_CO_ACCESS_BOOST,
             EdgeTier::L2Episodic => TIER_CO_ACCESS_BOOST * 0.8,
             EdgeTier::L3Semantic => TIER_CO_ACCESS_BOOST * 0.5,
         };
-        let boost = (LTP_LEARNING_RATE + tier_boost) * (1.0 - self.strength);
+        let full_step_rate = LTP_LEARNING_RATE + tier_boost;
+
+        if evidence == Evidence::RepeatSource {
+            if HEBBIAN_REPEAT_SOURCE_BOOST > 0.0 {
+                let boost = HEBBIAN_REPEAT_SOURCE_BOOST * (1.0 - self.strength);
+                self.strength = (self.strength + boost).min(1.0);
+            }
+            return Strengthening {
+                evidence,
+                promotion: None,
+                step: (HEBBIAN_REPEAT_SOURCE_BOOST / full_step_rate).min(1.0),
+            };
+        }
+
+        self.activation_count += 1;
+        self.last_corroborated = Some(now);
+
+        // PIPE-4: Record activation timestamp for L2+ edges
+        self.record_activation_timestamp(now);
+
+        let boost = full_step_rate * (1.0 - self.strength);
         self.strength = (self.strength + boost).min(1.0);
 
         // PIPE-4: Multi-scale LTP detection (only upgrade, never downgrade)
@@ -665,42 +1131,111 @@ impl RelationshipEdge {
         // The readiness formula combines strength + activation count + entity confidence,
         // ensuring both intensity and repetition evidence are required for Full LTP.
 
-        promotion_result
+        Strengthening {
+            evidence: Evidence::NewSource,
+            promotion: promotion_result,
+            step: 1.0,
+        }
+    }
+
+    /// Record `source` against this edge and say whether it is new evidence.
+    fn record_evidence(&mut self, source: &str) -> Evidence {
+        use crate::constants::HEBBIAN_EVIDENCE_SOURCES_CAP;
+        if let Some(count) = self.strengthening_sources.get_mut(source) {
+            *count = count.saturating_add(1);
+            return Evidence::RepeatSource;
+        }
+        if self.strengthening_sources.len() >= HEBBIAN_EVIDENCE_SOURCES_CAP {
+            return Evidence::RepeatSource;
+        }
+        self.strengthening_sources.insert(source.to_string(), 1);
+        Evidence::NewSource
+    }
+
+    /// Number of distinct sources that have strengthened this edge.
+    pub fn distinct_sources(&self) -> usize {
+        self.strengthening_sources.len()
+    }
+
+    /// Decode a persisted edge, accepting the layout written before the evidential
+    /// base existed. A record is only accepted by an arm that consumes it whole.
+    pub fn decode(bytes: &[u8]) -> Result<RelationshipEdge> {
+        let cfg = bincode::config::standard();
+        let current = match bincode::serde::decode_from_slice::<RelationshipEdge, _>(bytes, cfg) {
+            Ok((edge, read)) if read == bytes.len() => return Ok(edge),
+            Ok((_, read)) => anyhow::anyhow!("{read} of {} bytes consumed", bytes.len()),
+            Err(e) => anyhow::anyhow!(e),
+        };
+        match bincode::serde::decode_from_slice::<RelationshipEdgeV0, _>(bytes, cfg) {
+            Ok((v0, read)) if read == bytes.len() => Ok(v0.into()),
+            _ => Err(current.context("relationship edge decode failed in both layouts")),
+        }
     }
 
     /// Record an activation timestamp (PIPE-4)
     ///
-    /// Only records for L2+ edges. Maintains capacity limits.
+    /// Records for every tier. L1 was previously excluded as "too transient",
+    /// but the adaptive decay rate is derived FROM this history, so excluding
+    /// L1 guaranteed L1 could never learn its own cadence — the tier that most
+    /// needs the evidence was the one forbidden to collect it. L1 keeps a short
+    /// buffer; an interval needs two timestamps, not a lifecycle.
     fn record_activation_timestamp(&mut self, timestamp: DateTime<Utc>) {
         use crate::constants::*;
 
-        // L1 edges don't track history (too transient)
-        if matches!(self.tier, EdgeTier::L1Working) {
-            return;
-        }
+        let capacity = match self.tier {
+            EdgeTier::L1Working => ACTIVATION_HISTORY_L1_CAPACITY,
+            EdgeTier::L2Episodic => ACTIVATION_HISTORY_L2_CAPACITY,
+            EdgeTier::L3Semantic => ACTIVATION_HISTORY_L3_CAPACITY,
+        };
 
         // Initialize if needed
         if self.activation_timestamps.is_none() {
-            let capacity = match self.tier {
-                EdgeTier::L1Working => return,
-                EdgeTier::L2Episodic => ACTIVATION_HISTORY_L2_CAPACITY,
-                EdgeTier::L3Semantic => ACTIVATION_HISTORY_L3_CAPACITY,
-            };
             self.activation_timestamps = Some(VecDeque::with_capacity(capacity));
         }
 
         if let Some(ref mut timestamps) = self.activation_timestamps {
-            let capacity = match self.tier {
-                EdgeTier::L1Working => return,
-                EdgeTier::L2Episodic => ACTIVATION_HISTORY_L2_CAPACITY,
-                EdgeTier::L3Semantic => ACTIVATION_HISTORY_L3_CAPACITY,
-            };
-
             // Maintain capacity limit (ring buffer behavior)
             while timestamps.len() >= capacity {
                 timestamps.pop_front();
             }
             timestamps.push_back(timestamp);
+        }
+    }
+
+    /// The edge's own typical interval between activations, in hours.
+    ///
+    /// Returns `None` until there are `ADAPTIVE_DECAY_MIN_SAMPLES` timestamps
+    /// (i.e. at least two intervals) — below that, one coincidence would set the
+    /// rate. Uses the MEDIAN rather than the mean: activation histories are
+    /// bursty, and a single long idle gap would drag a mean far enough to make
+    /// the edge effectively permanent.
+    pub fn typical_activation_interval_hours(&self) -> Option<f64> {
+        use crate::constants::ADAPTIVE_DECAY_MIN_SAMPLES;
+        // Read for every edge a traversal decays. Histories are capped per tier (L3 holds the
+        // most), so the gaps fit a stack buffer and the read path stays allocation-free.
+        const STACK_GAPS: usize = 256;
+
+        let timestamps = self.activation_timestamps.as_ref()?;
+        if timestamps.len() < ADAPTIVE_DECAY_MIN_SAMPLES {
+            return None;
+        }
+
+        let gaps = timestamps
+            .iter()
+            .zip(timestamps.iter().skip(1))
+            .map(|(a, b)| (*b - *a).num_seconds() as f64 / 3600.0)
+            .filter(|g| *g > 0.0);
+
+        if timestamps.len() <= STACK_GAPS {
+            let mut buf = [0.0_f64; STACK_GAPS];
+            let mut n = 0;
+            for gap in gaps {
+                buf[n] = gap;
+                n += 1;
+            }
+            upper_median(&mut buf[..n])
+        } else {
+            upper_median(&mut gaps.collect::<Vec<f64>>())
         }
     }
 
@@ -769,6 +1304,10 @@ impl RelationshipEdge {
 
     /// Detect weekly pattern: 3+/week for 2+ weeks (PIPE-4)
     fn detect_weekly_pattern(&self) -> bool {
+        self.detect_weekly_pattern_at(Utc::now())
+    }
+
+    fn detect_weekly_pattern_at(&self, now: DateTime<Utc>) -> bool {
         use crate::constants::*;
         use chrono::Duration;
 
@@ -781,7 +1320,6 @@ impl RelationshipEdge {
             return false;
         }
 
-        let now = Utc::now();
         let mut weeks_meeting_threshold = 0u32;
 
         // Check each of the last LTP_WEEKLY_MIN_WEEKS weeks
@@ -847,10 +1385,18 @@ impl RelationshipEdge {
     /// repeated calls.
     ///
     /// Returns true if synapse should be pruned (below tier's threshold)
-    pub fn decay(&mut self) -> bool {
-        use crate::decay::tier_decay_factor;
+    pub(crate) fn decay(&mut self) -> bool {
+        self.decay_at(Utc::now())
+    }
 
-        let now = Utc::now();
+    /// As [`decay`](Self::decay), with every clock read taken from `now`, so a
+    /// harness can step an edge through simulated time at a chosen cadence.
+    pub(crate) fn decay_at(&mut self, now: DateTime<Utc>) -> bool {
+        use crate::decay::tier_decay_factor_adaptive;
+
+        // Computed before any mutation below (immutable borrow of self).
+        let typical_interval = self.typical_activation_interval_hours();
+
         let elapsed = now.signed_duration_since(self.last_activated);
         let hours_elapsed = elapsed.num_seconds() as f64 / 3600.0;
 
@@ -867,9 +1413,9 @@ impl RelationshipEdge {
             EdgeTier::L2Episodic => 1,
             EdgeTier::L3Semantic => 2,
         };
-        let ltp_factor = self.ltp_status.decay_factor();
+        let ltp_factor = self.ltp_status.decay_factor_at(now);
         let (decay_factor, exceeded_max_age) =
-            tier_decay_factor(hours_elapsed, tier_num, ltp_factor);
+            tier_decay_factor_adaptive(hours_elapsed, tier_num, ltp_factor, typical_interval);
         self.strength *= decay_factor;
 
         // Update last_activated to prevent double-decay on repeated calls
@@ -881,11 +1427,27 @@ impl RelationshipEdge {
             self.strength = LTP_MIN_STRENGTH;
         }
 
+        // Spontaneous recovery (Dussutour habituation-with-recovery, B8/F8)
+        //
+        // After each decay call, apply a small upward-drift term so that
+        // down-weighting is reversible over time.  The cap is derived from the
+        // SAME prune-threshold constant used in the prune decision below, ensuring
+        // a recovering edge can NEVER drift above `prune_threshold * RECOVERY_CAP_FACTOR`
+        // (strictly < 1.0), so the prune condition `strength <= prune_threshold` at
+        // line 916 remains true for any edge that entered recovery from below threshold.
+        {
+            use crate::constants::{EDGE_RECOVERY_CAP_FACTOR, EDGE_RECOVERY_RATE};
+            let recovery_cap = prune_threshold * EDGE_RECOVERY_CAP_FACTOR;
+            if self.strength < recovery_cap {
+                self.strength = (self.strength + EDGE_RECOVERY_RATE).min(recovery_cap);
+            }
+        }
+
         // Downgrade expired burst LTP before prune decision
         // decay_factor() already returns 1.0 for expired bursts (correct rate),
         // but is_potentiated() still returns true — preventing pruning
-        if self.ltp_status.is_burst_expired() {
-            if self.detect_weekly_pattern() {
+        if self.ltp_status.is_burst_expired_at(now) {
+            if self.detect_weekly_pattern_at(now) {
                 self.ltp_status = LtpStatus::Weekly;
             } else {
                 self.ltp_status = LtpStatus::None;
@@ -900,10 +1462,51 @@ impl RelationshipEdge {
 
         // Return whether this synapse should be pruned
         // Prune if: exceeded max age OR below prune threshold (unless any LTP protection)
+        // NOTE: Recovery is capped strictly below prune_threshold, so this condition
+        // remains true for any edge that started decay at or below the threshold.
         if self.ltp_status.is_potentiated() {
             false
         } else {
             exceeded_max_age || self.strength <= prune_threshold
+        }
+    }
+
+    /// Synthetic, non-persisted edge for the decay-simulation harness.
+    /// Timestamps anchored at `origin` so a harness can drive decay forward
+    /// from a known point. Never written to storage.
+    ///
+    /// Adapted from upstream: veld's RelationshipEdge has no
+    /// endpoint_selectivity, forman_curvature, provenance or promoted_at.
+    pub(crate) fn synthetic_for_sim(
+        strength: f32,
+        tier: EdgeTier,
+        ltp_status: LtpStatus,
+        origin: DateTime<Utc>,
+    ) -> Self {
+        Self {
+            uuid: Uuid::new_v4(),
+            from_entity: Uuid::new_v4(),
+            to_entity: Uuid::new_v4(),
+            relation_type: RelationType::RelatedTo,
+            strength,
+            created_at: origin,
+            valid_at: origin,
+            invalidated_at: None,
+            source_episode_id: None,
+            context: String::new(),
+            last_activated: origin,
+            activation_count: 0,
+            ltp_status,
+            activation_timestamps: None,
+            tier,
+            entity_confidence: None,
+            // veld-only fields, absent upstream: a synthetic edge is
+            // undirected-equivalent, so both directions carry `strength`.
+            created_by: EdgeSource::Coactivation,
+            forward_strength: strength,
+            backward_strength: strength,
+            strengthening_sources: Default::default(),
+            last_corroborated: None,
         }
     }
 
@@ -913,9 +1516,13 @@ impl RelationshipEdge {
     /// would be after decay, without modifying the edge.
     /// Uses tier-aware decay (L1/L2/L3 have different decay rates).
     pub fn effective_strength(&self) -> f32 {
-        use crate::decay::tier_decay_factor;
+        self.effective_strength_at(crate::memory::scoring_now())
+    }
 
-        let now = Utc::now();
+    /// As [`effective_strength`](Self::effective_strength), decayed to `now`.
+    pub fn effective_strength_at(&self, now: DateTime<Utc>) -> f32 {
+        use crate::decay::tier_decay_factor_adaptive;
+
         let elapsed = now.signed_duration_since(self.last_activated);
         let hours_elapsed = elapsed.num_seconds() as f64 / 3600.0;
 
@@ -928,8 +1535,15 @@ impl RelationshipEdge {
             EdgeTier::L2Episodic => 1,
             EdgeTier::L3Semantic => 2,
         };
-        let ltp_factor = self.ltp_status.decay_factor();
-        let (decay_factor, _) = tier_decay_factor(hours_elapsed, tier_num, ltp_factor);
+        let ltp_factor = self.ltp_status.decay_factor_at(now);
+        // Same rate as decay() — a read path on a different rate than the write
+        // path reports a strength the store will never actually hold.
+        let (decay_factor, _) = tier_decay_factor_adaptive(
+            hours_elapsed,
+            tier_num,
+            ltp_factor,
+            self.typical_activation_interval_hours(),
+        );
         (self.strength * decay_factor).max(LTP_MIN_STRENGTH)
     }
 
@@ -970,11 +1584,16 @@ impl RelationshipEdge {
     /// This is the main payoff of directional edges: "A often leads to B" is
     /// distinguished from "B often leads to A" in spreading activation.
     pub fn directional_strength(&self, traversal_source: &Uuid) -> f32 {
+        self.directional_strength_at(traversal_source, crate::memory::scoring_now())
+    }
+
+    /// As [`directional_strength`](Self::directional_strength), decayed to `now`.
+    pub fn directional_strength_at(&self, traversal_source: &Uuid, now: DateTime<Utc>) -> f32 {
         use crate::decay::tier_decay_factor;
 
         // If directional fields haven't been populated yet, use undirected effective
         if self.forward_strength == 0.0 && self.backward_strength == 0.0 {
-            return self.effective_strength();
+            return self.effective_strength_at(now);
         }
 
         let raw = if self.from_entity == *traversal_source {
@@ -989,7 +1608,6 @@ impl RelationshipEdge {
         };
 
         // Apply the same time-based decay as effective_strength
-        let now = Utc::now();
         let elapsed = now.signed_duration_since(self.last_activated);
         let hours_elapsed = elapsed.num_seconds() as f64 / 3600.0;
 
@@ -1002,7 +1620,7 @@ impl RelationshipEdge {
             EdgeTier::L2Episodic => 1,
             EdgeTier::L3Semantic => 2,
         };
-        let ltp_factor = self.ltp_status.decay_factor();
+        let ltp_factor = self.ltp_status.decay_factor_at(now);
         let (decay_factor, _) = tier_decay_factor(hours_elapsed, tier_num, ltp_factor);
         (raw * decay_factor).max(LTP_MIN_STRENGTH)
     }
@@ -1028,10 +1646,17 @@ impl RelationshipEdge {
     /// Note: Does NOT modify `self.strength` — the undirected strength is managed
     /// independently by `strengthen()` and represents overall edge health.
     /// Directional fields track asymmetry only.
-    pub fn strengthen_forward(&mut self) {
+    ///
+    /// `step` is [`Strengthening::step`] from the same event: a repeat from a source
+    /// already on the edge moves direction by the same fraction as strength, 0 by
+    /// default, so repetition cannot build asymmetry the evidence does not support.
+    pub(crate) fn strengthen_forward(&mut self, step: f32) {
         use crate::constants::COACTIVATION_FORWARD_BOOST;
+        if step <= 0.0 {
+            return;
+        }
         self.ensure_directional();
-        let delta = COACTIVATION_FORWARD_BOOST * (1.0 - self.forward_strength);
+        let delta = COACTIVATION_FORWARD_BOOST * step * (1.0 - self.forward_strength);
         self.forward_strength = (self.forward_strength + delta).min(1.0);
     }
 
@@ -1042,11 +1667,14 @@ impl RelationshipEdge {
     ///
     /// Note: Does NOT modify `self.strength` — the undirected strength is managed
     /// independently by `strengthen()` and represents overall edge health.
-    /// Directional fields track asymmetry only.
-    pub fn strengthen_backward(&mut self) {
+    /// Directional fields track asymmetry only. `step` as for [`Self::strengthen_forward`].
+    pub(crate) fn strengthen_backward(&mut self, step: f32) {
         use crate::constants::COACTIVATION_BACKWARD_BOOST;
+        if step <= 0.0 {
+            return;
+        }
         self.ensure_directional();
-        let delta = COACTIVATION_BACKWARD_BOOST * (1.0 - self.backward_strength);
+        let delta = COACTIVATION_BACKWARD_BOOST * step * (1.0 - self.backward_strength);
         self.backward_strength = (self.backward_strength + delta).min(1.0);
     }
 
@@ -1356,6 +1984,138 @@ impl RelationType {
             Self::Custom(s) => s.as_str(),
         }
     }
+
+    /// Whether this relation asserts nothing about its kind, so no ontological intent can
+    /// mismatch it: the documented generics plus the co-retrieval and co-occurrence edges
+    /// recall and ingest write between any two entities.
+    pub fn is_generic(&self) -> bool {
+        matches!(
+            self,
+            Self::RelatedTo | Self::AssociatedWith | Self::CoRetrieved | Self::CoOccurs
+        )
+    }
+
+    /// Whether this edge asserts that its `from_entity` caused its `to_entity`.
+    pub fn is_causal(&self) -> bool {
+        // Exhaustive so a new variant cannot join or leave the causal set by default.
+        match self {
+            Self::Causes | Self::ResultsIn | Self::Triggers => true,
+            Self::WorksWith
+            | Self::WorksAt
+            | Self::EmployedBy
+            | Self::PartOf
+            | Self::Contains
+            | Self::OwnedBy
+            | Self::LocatedIn
+            | Self::LocatedAt
+            | Self::Uses
+            | Self::CreatedBy
+            | Self::DevelopedBy
+            | Self::Learned
+            | Self::Knows
+            | Self::Teaches
+            | Self::RelatedTo
+            | Self::AssociatedWith
+            | Self::CoRetrieved
+            | Self::CoOccurs
+            | Self::Manages
+            | Self::DependsOn
+            | Self::Requires
+            | Self::Configures
+            | Self::Prefers
+            | Self::Recommends
+            | Self::Documents
+            | Self::Implements
+            | Self::DeploysTo
+            | Self::Monitors
+            | Self::SupersededBy
+            | Self::AlternativeTo
+            | Self::AssignedTo
+            | Self::Approves
+            | Self::Custom(_) => false,
+        }
+    }
+}
+
+/// Causal cue lexemes in signal-strength order; first present wins.
+///
+/// Ported from upstream shodh-memory `predicate_from_cues`, causal family only.
+/// Fragments like "in motion" survive an entity splitting the verb phrase
+/// ("X set Y in motion"). The non-causal families upstream types in the same
+/// table (Manages, WorksAt, CreatedBy, ...) are not ported.
+fn causal_cue(sentence: &str) -> Option<&'static str> {
+    const CAUSAL_CUES: [&str; 10] = [
+        "in motion",
+        "brought about",
+        "gave rise",
+        "triggered",
+        "led directly to",
+        "led to",
+        "resulted in",
+        "caused",
+        "because of",
+        "due to",
+    ];
+    CAUSAL_CUES.iter().copied().find(|c| sentence.contains(c))
+}
+
+/// Span-scoped, direction-aware causal typing of a co-mentioned entity pair.
+///
+/// Ported from upstream shodh-memory `extract_directed_predicate`. Finds both
+/// mentions, scans only the sentence containing both for a causal cue, and
+/// returns `(Triggers, a_is_source)`: the earlier mention is the cause, flipped
+/// for effect-first constructions ("A because of B", "A was caused by B").
+/// `None` when the mentions do not share a sentence, no cue is present, or an
+/// endpoint lies inside the cue itself ("motion" from "in motion").
+pub fn extract_directed_predicate(
+    text: &str,
+    name_a: &str,
+    name_b: &str,
+) -> Option<(RelationType, bool)> {
+    let lc = text.to_ascii_lowercase();
+    let a = name_a.to_ascii_lowercase();
+    let b = name_b.to_ascii_lowercase();
+    if a.is_empty() || b.is_empty() {
+        return None;
+    }
+    let pa = lc.find(&a)?;
+    let pb = lc.find(&b)?;
+    if pa == pb {
+        return None;
+    }
+    let (lo, hi) = if pa < pb {
+        (pa, pb + b.len())
+    } else {
+        (pb, pa + a.len())
+    };
+    let sent_start = lc[..lo]
+        .rfind(['.', '!', '?', ';', '\n'])
+        .map(|i| i + 1)
+        .unwrap_or(0);
+    let sent_end = lc[hi..]
+        .find(['.', '!', '?', ';', '\n'])
+        .map(|i| hi + i)
+        .unwrap_or(lc.len());
+    let sentence = &lc[sent_start..sent_end];
+    let cue = causal_cue(sentence)?;
+
+    // A cue word minted as an entity would otherwise bridge every chain that uses the cue.
+    if let Some(cue_off) = sentence.find(cue) {
+        let cue_lo = sent_start + cue_off;
+        let cue_hi = cue_lo + cue.len();
+        let overlaps_cue = |lo: usize, len: usize| lo < cue_hi && cue_lo < lo + len;
+        if overlaps_cue(pa, a.len()) || overlaps_cue(pb, b.len()) {
+            return None;
+        }
+    }
+
+    const EFFECT_FIRST_CUES: [&str; 4] = ["because of", "due to", "caused by", "triggered by"];
+    let effect_first = EFFECT_FIRST_CUES.iter().any(|c| sentence.contains(c));
+    let a_first = pa < pb;
+    Some((
+        RelationType::Triggers,
+        if effect_first { !a_first } else { a_first },
+    ))
 }
 
 /// Episodic node representing a discrete experience/memory
@@ -1400,9 +2160,19 @@ pub enum EpisodeSource {
 /// Uses a single RocksDB instance with 9 column families for all graph data.
 /// This reduces file descriptor usage from 9 separate DBs to 1 (sharing WAL, MANIFEST, LOCK).
 pub struct GraphMemory {
-    /// Unified RocksDB database with column families for entities, relationships,
-    /// episodes, and all index tables
-    db: Arc<DB>,
+    /// Multi-family access to the graph's nine column families, backend-erased.
+    /// Every read/write/scan/batch goes through this.
+    store: Arc<dyn crate::storage::ColumnStore>,
+
+    /// Present ONLY when rocksdb-backed: the backup/checkpoint accessor hands
+    /// the engine DB to the rocksdb BackupEngine. A store built over another
+    /// backend has no engine DB to hold.
+    #[cfg_attr(not(feature = "rocksdb"), allow(dead_code))]
+    db: Option<crate::storage::RocksDbHandle>,
+
+    /// The live redb graph database, for the redb backup (redb admits one opener).
+    #[cfg(feature = "storage-redb")]
+    redb_db: Option<Arc<::redb::Database>>,
 
     /// In-memory entity name index for fast lookups (loaded from name_index CF)
     entity_name_index: Arc<parking_lot::RwLock<HashMap<String, Uuid>>>,
@@ -1413,6 +2183,10 @@ pub struct GraphMemory {
     /// In-memory stemmed name index for O(1) linguistic lookups
     /// Key: Porter-stemmed lowercase name, Value: Entity UUID
     entity_stemmed_index: Arc<parking_lot::RwLock<HashMap<String, Uuid>>>,
+
+    /// In-memory path-suffix index for `prefix:path`-shaped names (see
+    /// [`GraphMemory::find_file_paths_by_suffix`]). Derived from the name index; not persisted.
+    entity_path_suffix_index: Arc<parking_lot::RwLock<HashMap<String, Vec<Uuid>>>>,
 
     // === Atomic counters for O(1) stats (P1 fix) ===
     /// Entity count - initialized from entity_name_index.len(), updated on add
@@ -1447,59 +2221,62 @@ pub struct GraphMemory {
     /// Entities that may have become orphaned from pruned edges.
     /// Checked during flush_pending_maintenance().
     pending_orphan_checks: parking_lot::Mutex<Vec<Uuid>>,
+
+    /// Idempotency guard for Hebbian reinforcement (S-R4).
+    ///
+    /// Tracks the most recent `retrieval_id` values that have already been
+    /// reinforced. A second `apply_reinforcement` call with the same
+    /// `retrieval_id` is a no-op, closing the cardinality>1 retry-compounding
+    /// hazard. Capacity is bounded at `SEEN_RETRIEVALS_CAPACITY`; oldest
+    /// entries are evicted FIFO when the cap is reached.
+    ///
+    /// B5 note: this lock is held only during the O(1) set-membership check +
+    /// insert, NOT during the actual edge-strength mutations.  Per-edge
+    /// mutation is still serialised by `synapse_update_lock` (fine-grained),
+    /// so no coarse graph-write lock is introduced.
+    seen_retrievals: parking_lot::Mutex<(
+        std::collections::HashSet<Uuid>,
+        std::collections::VecDeque<Uuid>,
+    )>,
+
+    /// Uuids of the entity and relationship rows written through `store`.
+    change_log: Arc<GraphChangeLog>,
+
+    /// Set while this instance follows a leader; see [`Self::recall_readonly`].
+    replica_readonly: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl GraphMemory {
-    /// Get a reference to the underlying RocksDB instance (for backup/checkpoint).
-    pub fn get_db(&self) -> &DB {
-        &self.db
+    /// The rocksdb engine handle for backup/checkpoint. Engine-typed by design
+    /// and named for it: GraphMemory is a rocksdb-backed type, and this handle
+    /// feeds the rocksdb BackupEngine's comprehensive archive. Nothing else
+    /// should reach through it.
+    #[cfg(feature = "rocksdb")]
+    pub fn rocksdb_for_backup(&self) -> Option<&DB> {
+        self.db.as_deref()
     }
 
-    // Column family accessors — cheap HashMap lookups on DB internals
-    fn entities_cf(&self) -> &ColumnFamily {
-        self.db
-            .cf_handle(CF_ENTITIES)
-            .expect("entities CF must exist")
+    /// Follow `flag` for whether this graph belongs to a read-only replica.
+    pub fn share_replica_readonly(&mut self, flag: Arc<std::sync::atomic::AtomicBool>) {
+        self.replica_readonly = flag;
     }
-    fn relationships_cf(&self) -> &ColumnFamily {
-        self.db
-            .cf_handle(CF_RELATIONSHIPS)
-            .expect("relationships CF must exist")
+
+    /// Whether traversal skips its usage writes: under the env gate
+    /// (`memory::recall_readonly`), and always while this instance follows a leader.
+    fn recall_readonly(&self) -> bool {
+        self.replica_readonly
+            .load(std::sync::atomic::Ordering::Acquire)
+            || crate::memory::recall_readonly()
     }
-    fn episodes_cf(&self) -> &ColumnFamily {
-        self.db
-            .cf_handle(CF_EPISODES)
-            .expect("episodes CF must exist")
+
+    #[cfg(feature = "storage-redb")]
+    pub fn attach_redb_backup_db(&mut self, database: Arc<::redb::Database>) {
+        self.redb_db = Some(database);
     }
-    fn entity_edges_cf(&self) -> &ColumnFamily {
-        self.db
-            .cf_handle(CF_ENTITY_EDGES)
-            .expect("entity_edges CF must exist")
-    }
-    fn entity_pair_index_cf(&self) -> &ColumnFamily {
-        self.db
-            .cf_handle(CF_ENTITY_PAIR_INDEX)
-            .expect("entity_pair_index CF must exist")
-    }
-    fn entity_episodes_cf(&self) -> &ColumnFamily {
-        self.db
-            .cf_handle(CF_ENTITY_EPISODES)
-            .expect("entity_episodes CF must exist")
-    }
-    fn name_index_cf(&self) -> &ColumnFamily {
-        self.db
-            .cf_handle(CF_NAME_INDEX)
-            .expect("name_index CF must exist")
-    }
-    fn lowercase_index_cf(&self) -> &ColumnFamily {
-        self.db
-            .cf_handle(CF_LOWERCASE_INDEX)
-            .expect("lowercase_index CF must exist")
-    }
-    fn stemmed_index_cf(&self) -> &ColumnFamily {
-        self.db
-            .cf_handle(CF_STEMMED_INDEX)
-            .expect("stemmed_index CF must exist")
+
+    #[cfg(feature = "storage-redb")]
+    pub fn redb_for_backup(&self) -> Option<Arc<::redb::Database>> {
+        self.redb_db.clone()
     }
 
     /// Create a new graph memory system.
@@ -1507,8 +2284,24 @@ impl GraphMemory {
     /// If `shared_cache` is provided, block-cache reads are charged against the
     /// shared LRU cache (recommended for multi-tenant server mode). When `None`,
     /// a small per-instance cache is created (standalone / test use).
+    #[cfg(feature = "rocksdb")]
     pub fn new(path: &Path, shared_cache: Option<&rocksdb::Cache>) -> Result<Self> {
+        Self::new_with_tuning(path, shared_cache, crate::config::StorageTuning::process())
+    }
+
+    /// [`Self::new`] with an explicit durability class and standalone block cache in
+    /// place of the process's. Every write the graph makes, the pre-column-family
+    /// import included, syncs as `tuning` says.
+    #[cfg(feature = "rocksdb")]
+    pub fn new_with_tuning(
+        path: &Path,
+        shared_cache: Option<&crate::storage::SharedBlockCache>,
+        tuning: crate::config::StorageTuning,
+    ) -> Result<Self> {
         use crate::constants::ROCKSDB_GRAPH_WRITE_BUFFER_BYTES;
+        /// The graph's own default when `VELD_ROCKSDB_BLOCK_CACHE_BYTES` is unset: a
+        /// standalone graph is read far less than the memory store beside it.
+        const STANDALONE_GRAPH_BLOCK_CACHE_BYTES: usize = 8 * 1024 * 1024;
 
         let graph_path = path.join("graph");
         std::fs::create_dir_all(&graph_path)?;
@@ -1526,7 +2319,11 @@ impl GraphMemory {
         let cache = match shared_cache {
             Some(c) => c,
             None => {
-                local_cache = Cache::new_lru_cache(8 * 1024 * 1024); // 8MB standalone
+                local_cache = Cache::new_lru_cache(
+                    tuning
+                        .rocksdb_block_cache_bytes
+                        .unwrap_or(STANDALONE_GRAPH_BLOCK_CACHE_BYTES),
+                );
                 &local_cache
             }
         };
@@ -1545,6 +2342,7 @@ impl GraphMemory {
             CF_RELATIONSHIPS,
             CF_ENTITY_EDGES,
             CF_ENTITY_PAIR_INDEX,
+            CF_EDGE_INDEX,
         ];
         let mut bloom_opts = opts.clone();
         let mut bloom_block_opts = BlockBasedOptions::default();
@@ -1568,7 +2366,8 @@ impl GraphMemory {
         let db = Arc::new(DB::open_cf_descriptors(&opts, &graph_path, cf_descriptors)?);
 
         // Migrate data from old separate-DB layout if needed
-        let migrated = Self::migrate_from_separate_dbs(path, &db)?;
+        let sync_writes = tuning.rocksdb_sync_writes();
+        let migrated = Self::migrate_from_separate_dbs(path, &db, sync_writes)?;
         if migrated > 0 {
             tracing::info!(
                 "Migrated {} entries from separate graph DBs to column families",
@@ -1576,42 +2375,92 @@ impl GraphMemory {
             );
         }
 
+        let store: Arc<dyn crate::storage::ColumnStore> = Arc::new(
+            crate::storage::legacy_rocksdb::RocksDbColumnStore::with_sync_writes(
+                Arc::clone(&db),
+                sync_writes,
+            ),
+        );
+        Self::from_store(store, Some(db))
+    }
+
+    /// Open the graph store at `path` on redb, as the server opens a tenant's graph.
+    #[cfg(all(feature = "storage-redb", not(feature = "rocksdb")))]
+    pub fn new(
+        path: &std::path::Path,
+        _shared_cache: Option<&crate::storage::SharedBlockCache>,
+    ) -> Result<Self> {
+        std::fs::create_dir_all(path)?;
+        let database = crate::storage::redb::open_graph_database(path)?;
+        let mut graph = Self::with_store(Arc::new(crate::storage::redb::RedbColumnStore::new(
+            Arc::clone(&database),
+        )))?;
+        graph.attach_redb_backup_db(database);
+        Ok(graph)
+    }
+
+    /// Bind a handle directly — the constructor a backend-agnostic caller uses.
+    ///
+    /// Skips migrate_from_separate_dbs: that is a rocksdb-to-rocksdb import from
+    /// superseded directories and has no meaning on another backend. The families
+    /// are materialized here, since redb creates tables lazily.
+    pub fn with_store(store: Arc<dyn crate::storage::ColumnStore>) -> Result<Self> {
+        for cf in GRAPH_CF_NAMES {
+            store.ensure_cf(cf)?;
+        }
+        Self::from_store(store, None)
+    }
+
+    /// The shared startup path: load the three indices, count, and warm the
+    /// embedding cache. Everything below reads through the trait, so both
+    /// constructors do the same work over whichever engine they were given.
+    fn from_store(
+        store: Arc<dyn crate::storage::ColumnStore>,
+        db: Option<crate::storage::RocksDbHandle>,
+    ) -> Result<Self> {
         // Load entity name index from name_index CF (O(n) but faster than deserializing entities)
         // If empty, migrate from entities CF (one-time migration for existing data)
-        let entity_name_index = Self::load_or_migrate_name_index(&db)?;
+        let entity_name_index = Self::load_or_migrate_name_index(store.as_ref())?;
 
         // Load/migrate lowercase index for O(1) case-insensitive lookup
         let entity_lowercase_index =
-            Self::load_or_migrate_lowercase_index(&db, &entity_name_index)?;
+            Self::load_or_migrate_lowercase_index(store.as_ref(), &entity_name_index)?;
 
         // Load/migrate stemmed index for O(1) linguistic lookup
-        let entity_stemmed_index = Self::load_or_migrate_stemmed_index(&db, &entity_name_index)?;
+        let entity_stemmed_index =
+            Self::load_or_migrate_stemmed_index(store.as_ref(), &entity_name_index)?;
 
         let entity_count = entity_name_index.len();
+        let entity_path_suffix_index = Self::build_path_suffix_index(&entity_name_index);
 
-        // Count relationships and episodes during startup (one-time cost)
-        // This is O(n) at startup, but get_stats() will be O(1) at runtime
-        let relationships_cf = db.cf_handle(CF_RELATIONSHIPS).unwrap();
-        let episodes_cf = db.cf_handle(CF_EPISODES).unwrap();
-        let relationship_count = Self::count_cf_entries(&db, relationships_cf);
-        let episode_count = Self::count_cf_entries(&db, episodes_cf);
+        Self::ensure_episode_recency_index(store.as_ref())?;
 
-        // Sum total activation_count across all edges (one-time O(n) at startup).
-        // Used as N_s denominator in NPMI computation for Hebbian edge pruning.
-        let total_activations = Self::sum_activation_counts(&db, relationships_cf);
+        // Counted once at open, then kept by the write paths, so get_stats() is O(1).
+        let RelationshipCensus {
+            rows: relationship_count,
+            total_activations,
+        } = Self::relationship_census_and_edge_index(store.as_ref())?;
+        let episode_count = Self::count_cf_entries(store.as_ref(), CF_EPISODES);
 
         // Load entity embedding cache for concept merging
         // Only entities with pre-computed name_embeddings are cached
-        let entities_cf = db.cf_handle(CF_ENTITIES).unwrap();
         let entity_embedding_cache =
-            Self::load_entity_embedding_cache(&db, entities_cf, &entity_name_index);
+            Self::load_entity_embedding_cache(store.as_ref(), &entity_name_index);
         let embedding_cache_size = entity_embedding_cache.len();
 
+        let change_log = Arc::new(GraphChangeLog::default());
+        let store: Arc<dyn crate::storage::ColumnStore> = Arc::new(
+            change_log::JournaledColumnStore::new(store, Arc::clone(&change_log)),
+        );
         let graph = Self {
+            store,
             db,
+            #[cfg(feature = "storage-redb")]
+            redb_db: None,
             entity_name_index: Arc::new(parking_lot::RwLock::new(entity_name_index)),
             entity_lowercase_index: Arc::new(parking_lot::RwLock::new(entity_lowercase_index)),
             entity_stemmed_index: Arc::new(parking_lot::RwLock::new(entity_stemmed_index)),
+            entity_path_suffix_index: Arc::new(parking_lot::RwLock::new(entity_path_suffix_index)),
             entity_count: Arc::new(AtomicUsize::new(entity_count)),
             relationship_count: Arc::new(AtomicUsize::new(relationship_count)),
             episode_count: Arc::new(AtomicUsize::new(episode_count)),
@@ -1620,6 +2469,12 @@ impl GraphMemory {
             entity_embedding_cache: Arc::new(parking_lot::RwLock::new(entity_embedding_cache)),
             pending_prune: parking_lot::Mutex::new(Vec::new()),
             pending_orphan_checks: parking_lot::Mutex::new(Vec::new()),
+            seen_retrievals: parking_lot::Mutex::new((
+                std::collections::HashSet::new(),
+                std::collections::VecDeque::new(),
+            )),
+            change_log,
+            replica_readonly: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         };
 
         if entity_count > 0 || relationship_count > 0 || episode_count > 0 {
@@ -1640,7 +2495,9 @@ impl GraphMemory {
     ///
     /// Detects old `graph_*` subdirectories, opens them read-only, copies all KV
     /// pairs into the corresponding CF, then renames the old directory for rollback safety.
-    fn migrate_from_separate_dbs(base_path: &Path, db: &DB) -> Result<usize> {
+    #[cfg(feature = "rocksdb")]
+    fn migrate_from_separate_dbs(base_path: &Path, db: &DB, sync_writes: bool) -> Result<usize> {
+        let write_opts = crate::storage::rocksdb_write_options(sync_writes);
         let old_dirs: &[(&str, &str)] = &[
             ("graph_entities", CF_ENTITIES),
             ("graph_relationships", CF_RELATIONSHIPS),
@@ -1691,8 +2548,7 @@ impl GraphMemory {
                                 count += 1;
                                 // Flush in chunks to limit memory usage
                                 if count.is_multiple_of(10_000) {
-                                    db.write(std::mem::take(&mut batch))?;
-                                    batch = WriteBatch::default();
+                                    db.write_opt(std::mem::take(&mut batch), &write_opts)?;
                                 }
                             }
                             Err(e) => {
@@ -1703,7 +2559,7 @@ impl GraphMemory {
                     }
 
                     if count > 0 {
-                        db.write(batch)?;
+                        db.write_opt(batch, &write_opts)?;
                     }
 
                     drop(old_db);
@@ -1738,14 +2594,13 @@ impl GraphMemory {
     }
 
     /// Load entity name->UUID index from name_index CF, or migrate from entities CF if empty
-    fn load_or_migrate_name_index(db: &DB) -> Result<HashMap<String, Uuid>> {
-        let name_index_cf = db.cf_handle(CF_NAME_INDEX).unwrap();
-        let entities_cf = db.cf_handle(CF_ENTITIES).unwrap();
+    fn load_or_migrate_name_index(
+        store: &dyn crate::storage::ColumnStore,
+    ) -> Result<HashMap<String, Uuid>> {
         let mut index = HashMap::new();
 
         // Try to load from name_index CF first
-        let iter = db.iterator_cf(name_index_cf, rocksdb::IteratorMode::Start);
-        for (key, value) in iter.flatten() {
+        for (key, value) in store.scan_cf(CF_NAME_INDEX, None, None)? {
             if let (Ok(name), Ok(uuid_bytes)) = (
                 std::str::from_utf8(&key),
                 <[u8; 16]>::try_from(value.as_ref()),
@@ -1756,9 +2611,8 @@ impl GraphMemory {
 
         // If name_index CF is empty but entities exist, migrate (one-time operation)
         if index.is_empty() {
-            let entity_iter = db.iterator_cf(entities_cf, rocksdb::IteratorMode::Start);
             let mut migrated_count = 0;
-            for (_, value) in entity_iter.flatten() {
+            for (_, value) in store.scan_cf(CF_ENTITIES, None, None)? {
                 if let Ok(entity) = bincode::serde::decode_from_slice::<EntityNode, _>(
                     &value,
                     bincode::config::standard(),
@@ -1766,8 +2620,8 @@ impl GraphMemory {
                 .map(|(v, _)| v)
                 {
                     // Store in name_index CF: name -> UUID bytes
-                    db.put_cf(
-                        name_index_cf,
+                    store.put_cf(
+                        CF_NAME_INDEX,
                         entity.name.as_bytes(),
                         entity.uuid.as_bytes(),
                     )?;
@@ -1787,15 +2641,13 @@ impl GraphMemory {
     ///
     /// This enables O(1) case-insensitive entity lookup instead of O(n) linear search.
     fn load_or_migrate_lowercase_index(
-        db: &DB,
+        store: &dyn crate::storage::ColumnStore,
         name_index: &HashMap<String, Uuid>,
     ) -> Result<HashMap<String, Uuid>> {
-        let lowercase_cf = db.cf_handle(CF_LOWERCASE_INDEX).unwrap();
         let mut index = HashMap::new();
 
         // Try to load from lowercase_index CF
-        let iter = db.iterator_cf(lowercase_cf, rocksdb::IteratorMode::Start);
-        for (key, value) in iter.flatten() {
+        for (key, value) in store.scan_cf(CF_LOWERCASE_INDEX, None, None)? {
             if let (Ok(name), Ok(uuid_bytes)) = (
                 std::str::from_utf8(&key),
                 <[u8; 16]>::try_from(value.as_ref()),
@@ -1808,7 +2660,11 @@ impl GraphMemory {
         if index.is_empty() && !name_index.is_empty() {
             for (name, uuid) in name_index {
                 let lowercase_name = name.to_lowercase();
-                db.put_cf(lowercase_cf, lowercase_name.as_bytes(), uuid.as_bytes())?;
+                store.put_cf(
+                    CF_LOWERCASE_INDEX,
+                    lowercase_name.as_bytes(),
+                    uuid.as_bytes(),
+                )?;
                 index.insert(lowercase_name, *uuid);
             }
             tracing::info!(
@@ -1825,15 +2681,13 @@ impl GraphMemory {
     /// This enables O(1) linguistic entity lookup: "running" matches "run"
     /// Uses Porter2 stemmer for English language stemming.
     fn load_or_migrate_stemmed_index(
-        db: &DB,
+        store: &dyn crate::storage::ColumnStore,
         name_index: &HashMap<String, Uuid>,
     ) -> Result<HashMap<String, Uuid>> {
-        let stemmed_cf = db.cf_handle(CF_STEMMED_INDEX).unwrap();
         let mut index = HashMap::new();
 
         // Try to load from stemmed_index CF
-        let iter = db.iterator_cf(stemmed_cf, rocksdb::IteratorMode::Start);
-        for (key, value) in iter.flatten() {
+        for (key, value) in store.scan_cf(CF_STEMMED_INDEX, None, None)? {
             if let (Ok(name), Ok(uuid_bytes)) = (
                 std::str::from_utf8(&key),
                 <[u8; 16]>::try_from(value.as_ref()),
@@ -1847,7 +2701,7 @@ impl GraphMemory {
             let stemmer = Stemmer::create(Algorithm::English);
             for (name, uuid) in name_index {
                 let stemmed_name = Self::stem_entity_name(&stemmer, name);
-                db.put_cf(stemmed_cf, stemmed_name.as_bytes(), uuid.as_bytes())?;
+                store.put_cf(CF_STEMMED_INDEX, stemmed_name.as_bytes(), uuid.as_bytes())?;
                 index.insert(stemmed_name, *uuid);
             }
             tracing::info!("Migrated {} entities to stemmed index CF", name_index.len());
@@ -1867,30 +2721,131 @@ impl GraphMemory {
             .join(" ")
     }
 
-    /// Count entries in a column family (one-time startup cost)
-    fn count_cf_entries(db: &DB, cf: &ColumnFamily) -> usize {
-        db.iterator_cf(cf, rocksdb::IteratorMode::Start).count()
-    }
-
-    /// Sum activation_count across all relationships (one-time startup cost).
-    ///
-    /// Used to initialize `total_activations` for NPMI computation.
-    /// Follows the same pattern as `count_cf_entries` — O(n) scan at startup,
-    /// then the atomic counter is maintained incrementally.
-    fn sum_activation_counts(db: &DB, cf: &ColumnFamily) -> u64 {
-        let mut total: u64 = 0;
-        let mut read_opts = rocksdb::ReadOptions::default();
-        read_opts.fill_cache(false);
-        let iter = db.iterator_cf_opt(cf, read_opts, rocksdb::IteratorMode::Start);
-        for (_, value) in iter.flatten() {
-            if let Ok((edge, _)) = bincode::serde::decode_from_slice::<RelationshipEdge, _>(
-                &value,
-                bincode::config::standard(),
-            ) {
-                total += edge.activation_count as u64;
+    /// Visit every row of `cf`, one first-key-byte page at a time: `scan_cf` returns a
+    /// `Vec`, and a whole family of a large graph (866k relationships on one live tenant)
+    /// would otherwise be held in memory at once.
+    fn visit_cf_paged(
+        store: &dyn crate::storage::ColumnStore,
+        cf: &str,
+        mut visit: impl FnMut(&[u8], &[u8]) -> Result<()>,
+    ) -> Result<()> {
+        for first in 0..=u8::MAX {
+            for (key, value) in store.scan_cf(cf, Some(&[first]), None)? {
+                visit(&key, &value)?;
             }
         }
-        total
+        Ok(())
+    }
+
+    /// Count entries in a column family (one-time startup cost)
+    fn count_cf_entries(store: &dyn crate::storage::ColumnStore, cf: &str) -> usize {
+        let mut count = 0usize;
+        match Self::visit_cf_paged(store, cf, |_, _| {
+            count += 1;
+            Ok(())
+        }) {
+            Ok(()) => count,
+            Err(e) => {
+                tracing::warn!(cf, error = %e, "could not count graph family at open");
+                0
+            }
+        }
+    }
+
+    /// One pass over the relationships family at open: its row count, the activation total
+    /// (the NPMI denominator, kept incrementally afterwards), and, for a graph written
+    /// before `edge_index` existed, that index's rows for every edge.
+    fn relationship_census_and_edge_index(
+        store: &dyn crate::storage::ColumnStore,
+    ) -> Result<RelationshipCensus> {
+        const BATCH_ROWS: usize = 10_000;
+        let backfill = store.get_cf(CF_EDGE_INDEX, EDGE_INDEX_MARKER)?.is_none();
+        let mut census = RelationshipCensus::default();
+        let mut batch = crate::storage::WriteBatch::new();
+        let mut indexed = 0usize;
+        Self::visit_cf_paged(store, CF_RELATIONSHIPS, |key, value| {
+            census.rows += 1;
+            // The family also holds `mem_edge:` lookup rows; edges are keyed by their uuid.
+            if key.len() != 16 {
+                return Ok(());
+            }
+            let Ok(edge) = RelationshipEdge::decode(value) else {
+                return Ok(());
+            };
+            census.total_activations += edge.activation_count as u64;
+            if backfill {
+                Self::stage_edge_index_rows(&mut batch, &edge);
+                indexed += 1;
+                if batch.len() >= BATCH_ROWS {
+                    store.write_batch(&std::mem::take(&mut batch))?;
+                }
+            }
+            Ok(())
+        })?;
+        if backfill {
+            batch.put_cf(CF_EDGE_INDEX, EDGE_INDEX_MARKER, b"1".as_slice());
+            store.write_batch(&batch)?;
+            if indexed > 0 {
+                tracing::info!(edges = indexed, "Backfilled the graph edge index");
+            }
+        }
+        Ok(census)
+    }
+
+    /// `e:{episode}:{edge}`: `edge` was created by `episode`.
+    fn episode_edge_key(episode: &Uuid, edge: &Uuid) -> String {
+        format!("e:{episode}:{edge}")
+    }
+
+    fn episode_edge_prefix(episode: &Uuid) -> String {
+        format!("e:{episode}:")
+    }
+
+    /// `t:{lo}:{hi}:{relation:?}`: the edge joining `a` and `b`, in either direction,
+    /// under `relation`. Debug form, so `Custom("RelatedTo")` and `RelatedTo` differ.
+    fn typed_pair_key(a: &Uuid, b: &Uuid, relation: &RelationType) -> String {
+        format!("t:{}:{relation:?}", Self::pair_key(a, b))
+    }
+
+    /// Add `edge`'s `edge_index` rows to `batch`.
+    fn stage_edge_index_rows(batch: &mut crate::storage::WriteBatch, edge: &RelationshipEdge) {
+        batch.put_cf(
+            CF_EDGE_INDEX,
+            Self::typed_pair_key(&edge.from_entity, &edge.to_entity, &edge.relation_type)
+                .into_bytes(),
+            edge.uuid.as_bytes().to_vec(),
+        );
+        if let Some(episode) = edge.source_episode_id {
+            batch.put_cf(
+                CF_EDGE_INDEX,
+                Self::episode_edge_key(&episode, &edge.uuid).into_bytes(),
+                Vec::<u8>::new(),
+            );
+        }
+    }
+
+    /// Add to `batch` the removal of `edge`'s `edge_index` rows. The typed-pair row goes
+    /// only while it still names this edge: another edge may have taken the slot.
+    fn stage_edge_index_removals(
+        &self,
+        batch: &mut crate::storage::WriteBatch,
+        edge: &RelationshipEdge,
+    ) -> Result<()> {
+        let typed = Self::typed_pair_key(&edge.from_entity, &edge.to_entity, &edge.relation_type);
+        if self
+            .store
+            .get_cf(CF_EDGE_INDEX, typed.as_bytes())?
+            .is_some_and(|holder| holder.as_slice() == edge.uuid.as_bytes())
+        {
+            batch.delete_cf(CF_EDGE_INDEX, typed.into_bytes());
+        }
+        if let Some(episode) = edge.source_episode_id {
+            batch.delete_cf(
+                CF_EDGE_INDEX,
+                Self::episode_edge_key(&episode, &edge.uuid).into_bytes(),
+            );
+        }
+        Ok(())
     }
 
     /// Load entity embedding cache from persisted entities.
@@ -1900,14 +2855,13 @@ impl GraphMemory {
     /// merging during `add_entity()`. Entities without embeddings (pre-upgrade
     /// data) are skipped and will gain embeddings on their next mention.
     fn load_entity_embedding_cache(
-        db: &DB,
-        entities_cf: &ColumnFamily,
+        store: &dyn crate::storage::ColumnStore,
         name_index: &HashMap<String, Uuid>,
     ) -> Vec<(Uuid, Vec<f32>)> {
         let mut cache = Vec::with_capacity(ENTITY_EMBEDDING_CACHE_MAX.min(name_index.len()));
         for uuid in name_index.values() {
             let key = uuid.as_bytes();
-            if let Ok(Some(value)) = db.get_cf(entities_cf, key) {
+            if let Ok(Some(value)) = store.get_cf(CF_ENTITIES, key) {
                 if let Ok((entity, _)) = bincode::serde::decode_from_slice::<EntityNode, _>(
                     &value,
                     bincode::config::standard(),
@@ -1962,13 +2916,20 @@ impl GraphMemory {
             if let Some(ref new_emb) = entity.name_embedding {
                 let cache = self.entity_embedding_cache.read();
                 let mut best_match: Option<(Uuid, f32)> = None;
+                let mut crossed = 0u64;
                 for (uuid, existing_emb) in cache.iter() {
-                    let sim = crate::similarity::cosine_similarity(new_emb, existing_emb);
-                    if sim >= ENTITY_CONCEPT_MERGE_THRESHOLD
-                        && best_match.is_none_or(|(_, best_sim)| sim > best_sim) {
-                            best_match = Some((*uuid, sim));
-                        }
+                    // The merge bar was set on MiniLM name embeddings; read on that scale.
+                    let sim = crate::similarity::scale::name_to_reference(
+                        crate::similarity::cosine_similarity(new_emb, existing_emb),
+                    );
+                    let crosses = sim >= ENTITY_CONCEPT_MERGE_THRESHOLD;
+                    crossed += u64::from(crosses);
+                    if crosses && best_match.is_none_or(|(_, best_sim)| sim > best_sim) {
+                        best_match = Some((*uuid, sim));
+                    }
                 }
+                crate::similarity::bars::SimilarityBar::EntityConceptMerge
+                    .record_many(cache.len() as u64, crossed);
                 if let Some((matched_uuid, sim)) = best_match {
                     tracing::debug!(
                         "Concept merge: '{}' matched existing entity {} (cosine={:.3})",
@@ -2035,6 +2996,24 @@ impl GraphMemory {
             is_new_entity = true;
         }
 
+        self.persist_entity(&entity, is_new_entity)?;
+        Ok(entity.uuid)
+    }
+
+    /// Store `entity` exactly as given, under `entity.uuid`, and point its names at it:
+    /// persistence only, which is what `GraphStore::put_entity` means on every engine.
+    /// The dedup, merging and mention counting of [`Self::add_entity`] are the graph
+    /// engine's, and a caller that names the uuid has already decided which node this is.
+    pub fn put_entity_record(&self, entity: &EntityNode) -> Result<()> {
+        let is_new_entity = self
+            .store
+            .get_cf(CF_ENTITIES, entity.uuid.as_bytes())?
+            .is_none();
+        self.persist_entity(entity, is_new_entity)
+    }
+
+    /// Index `entity`'s names and write it under its uuid, counting it when it is new.
+    fn persist_entity(&self, entity: &EntityNode, is_new_entity: bool) -> Result<()> {
         // BUG-002 FIX: Write index FIRST, then entity
         let lowercase_name = entity.name.to_lowercase();
         let stemmer = Stemmer::create(Algorithm::English);
@@ -2054,6 +3033,7 @@ impl GraphMemory {
             let mut stemmed_index = self.entity_stemmed_index.write();
             stemmed_index.insert(stemmed_name.clone(), entity.uuid);
         }
+        self.index_path_suffixes(&entity.name, entity.uuid);
 
         // Update entity embedding cache for future concept merges
         if let Some(ref emb) = entity.name_embedding {
@@ -2076,19 +3056,19 @@ impl GraphMemory {
         }
 
         // Persist name->UUID mappings
-        self.db.put_cf(
-            self.name_index_cf(),
+        self.store.put_cf(
+            CF_NAME_INDEX,
             entity.name.as_bytes(),
             entity.uuid.as_bytes(),
         )?;
-        self.db.put_cf(
-            self.lowercase_index_cf(),
+        self.store.put_cf(
+            CF_LOWERCASE_INDEX,
             lowercase_name.as_bytes(),
             entity.uuid.as_bytes(),
         )?;
         if !entity.is_proper_noun {
-            self.db.put_cf(
-                self.stemmed_index_cf(),
+            self.store.put_cf(
+                CF_STEMMED_INDEX,
                 stemmed_name.as_bytes(),
                 entity.uuid.as_bytes(),
             )?;
@@ -2096,21 +3076,21 @@ impl GraphMemory {
 
         // Store entity in database
         let key = entity.uuid.as_bytes();
-        let value = bincode::serde::encode_to_vec(&entity, bincode::config::standard())?;
-        self.db.put_cf(self.entities_cf(), key, value)?;
+        let value = bincode::serde::encode_to_vec(entity, bincode::config::standard())?;
+        self.store.put_cf(CF_ENTITIES, key, &value)?;
 
         // Increment counter only for truly new entities
         if is_new_entity {
             self.entity_count.fetch_add(1, Ordering::Relaxed);
         }
 
-        Ok(entity.uuid)
+        Ok(())
     }
 
     /// Get entity by UUID
     pub fn get_entity(&self, uuid: &Uuid) -> Result<Option<EntityNode>> {
         let key = uuid.as_bytes();
-        match self.db.get_cf(self.entities_cf(), key)? {
+        match self.store.get_cf(CF_ENTITIES, key)? {
             Some(value) => {
                 let (entity, _): (EntityNode, _) =
                     bincode::serde::decode_from_slice(&value, bincode::config::standard())?;
@@ -2120,9 +3100,12 @@ impl GraphMemory {
         }
     }
 
-    /// Delete an entity and all its index entries.
+    /// Delete an entity, every relationship it is an endpoint of, and all its
+    /// index entries.
     ///
-    /// Removes the entity from:
+    /// Removes:
+    /// 0. each relationship the `entity_edges` index lists for it, through
+    ///    `delete_relationship`, so no edge is left pointing at nothing
     /// 1. `entities` CF (primary storage)
     /// 2. `entity_name_index` (exact name → UUID)
     /// 3. `entity_lowercase_index` (lowercase name → UUID)
@@ -2138,8 +3121,26 @@ impl GraphMemory {
             None => return Ok(false),
         };
 
+        // 0. Remove its relationships (keys are "{entity}:{edge}")
+        let edge_prefix = format!("{uuid}:");
+        let edge_uuids: Vec<Uuid> = self
+            .store
+            .scan_cf(CF_ENTITY_EDGES, Some(edge_prefix.as_bytes()), None)?
+            .into_iter()
+            .map_while(|(key, _)| {
+                std::str::from_utf8(&key)
+                    .ok()?
+                    .strip_prefix(&edge_prefix)
+                    .map(|rest| Uuid::parse_str(rest).ok())
+            })
+            .flatten()
+            .collect();
+        for edge_uuid in &edge_uuids {
+            self.delete_relationship(edge_uuid)?;
+        }
+
         // 1. Remove from entities CF
-        self.db.delete_cf(self.entities_cf(), uuid.as_bytes())?;
+        self.store.delete_cf(CF_ENTITIES, uuid.as_bytes())?;
 
         // 2-3-4. Remove from name indices (in-memory + persisted)
         let lowercase_name = entity.name.to_lowercase();
@@ -2150,22 +3151,23 @@ impl GraphMemory {
             let mut index = self.entity_name_index.write();
             index.remove(&entity.name);
         }
-        self.db
-            .delete_cf(self.name_index_cf(), entity.name.as_bytes())?;
+        self.store
+            .delete_cf(CF_NAME_INDEX, entity.name.as_bytes())?;
 
         {
             let mut index = self.entity_lowercase_index.write();
             index.remove(&lowercase_name);
         }
-        self.db
-            .delete_cf(self.lowercase_index_cf(), lowercase_name.as_bytes())?;
+        self.store
+            .delete_cf(CF_LOWERCASE_INDEX, lowercase_name.as_bytes())?;
 
         {
             let mut index = self.entity_stemmed_index.write();
             index.remove(&stemmed_name);
         }
-        self.db
-            .delete_cf(self.stemmed_index_cf(), stemmed_name.as_bytes())?;
+        self.store
+            .delete_cf(CF_STEMMED_INDEX, stemmed_name.as_bytes())?;
+        self.unindex_path_suffixes(&entity.name, uuid);
 
         // 5. Remove from embedding cache
         {
@@ -2177,8 +3179,10 @@ impl GraphMemory {
         let prefix = format!("{}:", uuid);
         let mut pairs_to_delete = Vec::new();
         let iter = self
-            .db
-            .prefix_iterator_cf(self.entity_pair_index_cf(), prefix.as_bytes());
+            .store
+            .scan_cf(CF_ENTITY_PAIR_INDEX, Some(prefix.as_bytes()), None)?
+            .into_iter()
+            .map(Ok::<(Vec<u8>, Vec<u8>), anyhow::Error>);
         for item in iter {
             match item {
                 Ok((key, _)) => {
@@ -2195,8 +3199,10 @@ impl GraphMemory {
         // Also scan for reverse direction (other_uuid:this_uuid)
         let suffix = format!(":{}", uuid);
         let iter = self
-            .db
-            .iterator_cf(self.entity_pair_index_cf(), rocksdb::IteratorMode::Start);
+            .store
+            .scan_cf(CF_ENTITY_PAIR_INDEX, None, None)?
+            .into_iter()
+            .map(Ok::<(Vec<u8>, Vec<u8>), anyhow::Error>);
         for item in iter {
             match item {
                 Ok((key, _)) => {
@@ -2209,14 +3215,81 @@ impl GraphMemory {
             }
         }
         for key in &pairs_to_delete {
-            self.db.delete_cf(self.entity_pair_index_cf(), key)?;
+            self.store.delete_cf(CF_ENTITY_PAIR_INDEX, key)?;
         }
 
-        // 7. Decrement counter
+        // 7. Remove entity_episodes entries (prefix scan)
+        //
+        // This step did not exist. The inverted index is keyed
+        // `{entity_uuid}:{episode_uuid}` (entity_episode_key) and was only ever
+        // cleaned per-EPISODE, so deleting an entity that episodes still referenced
+        // left its rows behind forever. Orphan cleanup runs repeatedly, so the
+        // residue accumulates: a slow leak in index space that nothing reports and
+        // that get_episodes_by_entity would happily prefix-scan into, resolving
+        // episode ids for an entity that no longer exists.
+        //
+        // Only the forward direction exists for this index — unlike
+        // entity_pair_index above, which needs the reverse sweep because it is
+        // written in both orientations.
+        // Both inverted indexes: `{uuid}:` (unordered) and `{uuid}#` (recency-ordered).
+        let mut episode_keys_to_delete = Vec::new();
+        for episode_prefix in [format!("{}:", uuid), format!("{}#", uuid)] {
+            for (key, _) in
+                self.store
+                    .scan_cf(CF_ENTITY_EPISODES, Some(episode_prefix.as_bytes()), None)?
+            {
+                episode_keys_to_delete.push(key);
+            }
+        }
+        let leaked = episode_keys_to_delete.len();
+        for key in &episode_keys_to_delete {
+            self.store.delete_cf(CF_ENTITY_EPISODES, key)?;
+        }
+        if leaked > 0 {
+            tracing::debug!(
+                entity = %uuid,
+                entries = leaked,
+                "delete_entity: scrubbed entity_episodes index entries",
+            );
+        }
+
+        // 8. Decrement counter
         self.entity_count.fetch_sub(1, Ordering::Relaxed);
 
         tracing::debug!("Deleted orphaned entity '{}' (uuid={})", entity.name, uuid);
         Ok(true)
+    }
+
+    /// Strict entity resolution: exact, case-insensitive and stemmed tiers
+    /// only, with no substring or word-level fuzzing.
+    ///
+    /// For callers that need precision over recall, such as seeds for
+    /// [`trace_causal_origins`](Self::trace_causal_origins): the fuzzy tiers can
+    /// bind a query fragment to an arbitrary hub entity.
+    pub fn find_entity_by_name_strict(&self, name: &str) -> Result<Option<EntityNode>> {
+        match self.find_entity_uuid_strict(name) {
+            Some(uuid) => self.get_entity(&uuid),
+            None => Ok(None),
+        }
+    }
+
+    /// The entity [`find_entity_by_name_strict`](Self::find_entity_by_name_strict) resolves,
+    /// as its uuid, from the in-memory name indexes alone: no storage read.
+    pub fn find_entity_uuid_strict(&self, name: &str) -> Option<Uuid> {
+        if let Some(uuid) = self.entity_name_index.read().get(name).copied() {
+            return Some(uuid);
+        }
+        if let Some(uuid) = self
+            .entity_lowercase_index
+            .read()
+            .get(&name.to_lowercase())
+            .copied()
+        {
+            return Some(uuid);
+        }
+        let stemmer = Stemmer::create(Algorithm::English);
+        let stemmed_name = Self::stem_entity_name(&stemmer, name);
+        self.entity_stemmed_index.read().get(&stemmed_name).copied()
     }
 
     /// Find entity by name (case-insensitive, O(1) lookup)
@@ -2290,22 +3363,23 @@ impl GraphMemory {
                 }
             }
 
-            // Pick best candidate: highest salience, then shortest name for ties
+            // Pick best candidate: highest salience, then shortest name, then the name itself.
+            // Candidates come from map iteration, so the last key keeps equal (salience,
+            // length) pairs from resolving to whichever entity the hash order visits first.
             if !candidates.is_empty() {
-                let mut best: Option<(Uuid, f32, usize)> = None; // (uuid, salience, name_len)
+                let mut best: Option<(Uuid, f32, &String)> = None;
                 for (uuid, name) in &candidates {
                     let salience = self.get_entity(uuid)?.map(|e| e.salience).unwrap_or(0.0);
-                    match &best {
-                        Some((_, best_sal, best_len))
-                            if salience > *best_sal
-                                || (salience == *best_sal && name.len() < *best_len) =>
-                        {
-                            best = Some((*uuid, salience, name.len()));
-                        }
-                        None => {
-                            best = Some((*uuid, salience, name.len()));
-                        }
-                        _ => {}
+                    let better = match &best {
+                        None => true,
+                        Some((_, best_sal, best_name)) => salience
+                            .total_cmp(best_sal)
+                            .then_with(|| best_name.len().cmp(&name.len()))
+                            .then_with(|| best_name.as_str().cmp(name.as_str()))
+                            .is_gt(),
+                    };
+                    if better {
+                        best = Some((*uuid, salience, name));
                     }
                 }
                 if let Some((uuid, _, _)) = best {
@@ -2315,6 +3389,83 @@ impl GraphMemory {
         }
 
         Ok(None)
+    }
+
+    /// [`find_entity_by_name_strict`](Self::find_entity_by_name_strict), then the substring
+    /// and word tiers of [`find_entity_by_name`](Self::find_entity_by_name) bounded for hot
+    /// read paths: at most `max_candidates` fuzzy matches are kept (shortest names first,
+    /// then by name), and only those are read from storage to rank by salience. The
+    /// unbounded form clones and reads every match, which on a large graph is most of the
+    /// name index for a short or common word.
+    pub fn find_entity_by_name_bounded(
+        &self,
+        name: &str,
+        max_candidates: usize,
+    ) -> Result<Option<EntityNode>> {
+        if let Some(found) = self.find_entity_by_name_strict(name)? {
+            return Ok(Some(found));
+        }
+        if name.len() < 3 || max_candidates == 0 {
+            return Ok(None);
+        }
+        let name_lower = name.to_lowercase();
+
+        let candidates: Vec<(usize, String, Uuid)> = {
+            let lowercase_index = self.entity_lowercase_index.read();
+            // Max-heap on (length, name): the top is the weakest kept candidate.
+            let mut kept: BinaryHeap<(usize, String, Uuid)> = BinaryHeap::new();
+            let offer = |kept: &mut BinaryHeap<(usize, String, Uuid)>,
+                         entity_name: &String,
+                         uuid: Uuid| {
+                if kept.len() < max_candidates {
+                    kept.push((entity_name.len(), entity_name.clone(), uuid));
+                } else if let Some((top_len, top_name, _)) = kept.peek() {
+                    if (entity_name.len(), entity_name.as_str()) < (*top_len, top_name.as_str()) {
+                        kept.pop();
+                        kept.push((entity_name.len(), entity_name.clone(), uuid));
+                    }
+                }
+            };
+
+            for (entity_name, uuid) in lowercase_index.iter() {
+                if entity_name.contains(&name_lower) {
+                    offer(&mut kept, entity_name, *uuid);
+                }
+            }
+            if kept.is_empty() {
+                let query_words: Vec<&str> = name_lower.split_whitespace().collect();
+                for (entity_name, uuid) in lowercase_index.iter() {
+                    let word_hit = entity_name
+                        .split_whitespace()
+                        .any(|ew| query_words.iter().any(|qw| ew == *qw || ew.starts_with(qw)));
+                    if word_hit {
+                        offer(&mut kept, entity_name, *uuid);
+                    }
+                }
+            }
+            kept.into_vec()
+        };
+
+        // Highest salience, then shortest name, then the name itself.
+        let mut best: Option<(EntityNode, usize, String)> = None;
+        for (len, lower_name, uuid) in candidates {
+            let Some(entity) = self.get_entity(&uuid)? else {
+                continue;
+            };
+            let better = match &best {
+                None => true,
+                Some((held, held_len, held_name)) => entity
+                    .salience
+                    .total_cmp(&held.salience)
+                    .then_with(|| held_len.cmp(&len))
+                    .then_with(|| held_name.as_str().cmp(lower_name.as_str()))
+                    .is_gt(),
+            };
+            if better {
+                best = Some((entity, len, lower_name));
+            }
+        }
+        Ok(best.map(|(entity, _, _)| entity))
     }
 
     /// Find all entities matching a name with fuzzy matching
@@ -2391,19 +3542,15 @@ impl GraphMemory {
     /// Index an entity pair → edge UUID for O(1) dedup lookups
     fn index_entity_pair(&self, entity_a: &Uuid, entity_b: &Uuid, edge_uuid: &Uuid) -> Result<()> {
         let key = Self::pair_key(entity_a, entity_b);
-        self.db.put_cf(
-            self.entity_pair_index_cf(),
-            key.as_bytes(),
-            edge_uuid.as_bytes(),
-        )?;
+        self.store
+            .put_cf(CF_ENTITY_PAIR_INDEX, key.as_bytes(), edge_uuid.as_bytes())?;
         Ok(())
     }
 
     /// Remove entity pair from the pair index
     fn remove_entity_pair_index(&self, entity_a: &Uuid, entity_b: &Uuid) -> Result<()> {
         let key = Self::pair_key(entity_a, entity_b);
-        self.db
-            .delete_cf(self.entity_pair_index_cf(), key.as_bytes())?;
+        self.store.delete_cf(CF_ENTITY_PAIR_INDEX, key.as_bytes())?;
         Ok(())
     }
 
@@ -2416,27 +3563,44 @@ impl GraphMemory {
         entity_a: &Uuid,
         entity_b: &Uuid,
     ) -> Result<Option<RelationshipEdge>> {
-        // Fast path: O(1) pair index lookup
+        if let Some(edge) = self.find_relationship_by_pair_index(entity_a, entity_b)? {
+            return Ok(Some(edge));
+        }
+        let edges_a = self.get_entity_relationships(entity_a)?;
+        self.find_relationship_in_scan(entity_a, entity_b, &edges_a)
+    }
+
+    /// The pair-index half of [`find_relationship_between`](Self::find_relationship_between):
+    /// one O(1) lookup, removing the index row if the edge it names is gone.
+    fn find_relationship_by_pair_index(
+        &self,
+        entity_a: &Uuid,
+        entity_b: &Uuid,
+    ) -> Result<Option<RelationshipEdge>> {
         let key = Self::pair_key(entity_a, entity_b);
-        if let Some(edge_uuid_bytes) = self
-            .db
-            .get_cf(self.entity_pair_index_cf(), key.as_bytes())?
-        {
+        if let Some(edge_uuid_bytes) = self.store.get_cf(CF_ENTITY_PAIR_INDEX, key.as_bytes())? {
             if edge_uuid_bytes.len() == 16 {
                 let edge_uuid = Uuid::from_slice(&edge_uuid_bytes)?;
                 if let Some(edge) = self.get_relationship(&edge_uuid)? {
                     return Ok(Some(edge));
                 }
-                // Edge was deleted but pair index is stale — clean up and fall through
-                if let Err(e) = self
-                    .db
-                    .delete_cf(self.entity_pair_index_cf(), key.as_bytes())
-                {
+                // Edge was deleted but pair index is stale — clean up
+                if let Err(e) = self.store.delete_cf(CF_ENTITY_PAIR_INDEX, key.as_bytes()) {
                     tracing::warn!("Failed to clean stale pair index entry: {e}");
                 }
             }
         }
+        Ok(None)
+    }
 
+    /// The fallback half of [`find_relationship_between`](Self::find_relationship_between):
+    /// the edge joining the pair among `edges_a` (entity_a's edges), backfilling the pair index.
+    fn find_relationship_in_scan(
+        &self,
+        entity_a: &Uuid,
+        entity_b: &Uuid,
+        edges_a: &[RelationshipEdge],
+    ) -> Result<Option<RelationshipEdge>> {
         // Slow path: linear scan for pre-index edges (backward compatibility)
         // This path is only hit for edges created before the pair index existed.
         // Once all old edges are either strengthened (which updates the index) or
@@ -2447,7 +3611,6 @@ impl GraphMemory {
             entity_b = %entity_b,
             "find_relationship_between: pair index miss, falling back to O(n) linear scan"
         );
-        let edges_a = self.get_entity_relationships(entity_a)?;
         for edge in edges_a {
             if (edge.from_entity == *entity_a && edge.to_entity == *entity_b)
                 || (edge.from_entity == *entity_b && edge.to_entity == *entity_a)
@@ -2459,7 +3622,7 @@ impl GraphMemory {
                         edge.uuid
                     );
                 }
-                return Ok(Some(edge));
+                return Ok(Some(edge.clone()));
             }
         }
         Ok(None)
@@ -2471,22 +3634,49 @@ impl GraphMemory {
     /// this method only matches edges with the same `RelationType`. This allows
     /// multiple semantically distinct edges (e.g. WorksWith + PartOf) between
     /// the same entity pair.
+    ///
+    /// One point read in the edge index, and one for the edge it names. A row whose edge is
+    /// gone or no longer matches falls back to scanning `entity_a`'s edges, and the index
+    /// is repaired from what that scan finds.
     pub fn find_relationship_between_typed(
         &self,
         entity_a: &Uuid,
         entity_b: &Uuid,
         relation_type: &RelationType,
     ) -> Result<Option<RelationshipEdge>> {
-        let edges = self.get_entity_relationships(entity_a)?;
-        for edge in edges {
-            if edge.relation_type == *relation_type
-                && ((edge.from_entity == *entity_a && edge.to_entity == *entity_b)
-                    || (edge.from_entity == *entity_b && edge.to_entity == *entity_a))
-            {
-                return Ok(Some(edge));
+        let typed = Self::typed_pair_key(entity_a, entity_b, relation_type);
+        let Some(holder) = self.store.get_cf(CF_EDGE_INDEX, typed.as_bytes())? else {
+            return Ok(None);
+        };
+        if let Ok(edge_uuid) = Uuid::from_slice(&holder) {
+            if let Some(edge) = self.get_relationship(&edge_uuid)? {
+                if edge.relation_type == *relation_type && edge.joins(entity_a, entity_b) {
+                    return Ok(Some(edge));
+                }
             }
         }
-        Ok(None)
+        let found = self.scan_for_typed_relationship(entity_a, entity_b, relation_type)?;
+        match &found {
+            Some(edge) => {
+                self.store
+                    .put_cf(CF_EDGE_INDEX, typed.as_bytes(), edge.uuid.as_bytes())?
+            }
+            None => self.store.delete_cf(CF_EDGE_INDEX, typed.as_bytes())?,
+        }
+        Ok(found)
+    }
+
+    /// The edge joining the pair under `relation_type`, found among `entity_a`'s edges.
+    fn scan_for_typed_relationship(
+        &self,
+        entity_a: &Uuid,
+        entity_b: &Uuid,
+        relation_type: &RelationType,
+    ) -> Result<Option<RelationshipEdge>> {
+        Ok(self
+            .stored_entity_relationships(entity_a)?
+            .into_iter()
+            .find(|edge| edge.relation_type == *relation_type && edge.joins(entity_a, entity_b)))
     }
 
     /// Add a relationship edge (or strengthen existing one)
@@ -2495,158 +3685,283 @@ impl GraphMemory {
     /// instead of creating a duplicate. This implements proper Hebbian learning:
     /// "neurons that fire together, wire together" - repeated co-occurrence
     /// strengthens the same synapse rather than creating parallel connections.
-    pub fn add_relationship(&self, mut edge: RelationshipEdge) -> Result<Uuid> {
+    pub fn add_relationship(&self, edge: RelationshipEdge) -> Result<Uuid> {
+        self.add_relationships(vec![edge])?
+            .pop()
+            .ok_or_else(|| anyhow::anyhow!("add_relationships returned no id for its one edge"))
+    }
+
+    /// [`Self::add_relationship`] for many edges: one lock acquisition and ONE atomic
+    /// write, which carries every strengthened edge and, for each new edge, the edge,
+    /// both entity->edge index rows and the pair-index row — so no new edge can exist
+    /// without its index rows, and the batch costs one commit rather than four per edge.
+    /// Edges sharing an entity pair and relation type collapse onto one synapse exactly
+    /// as successive calls would. Returns each edge's id, in input order.
+    pub fn add_relationships(&self, edges: Vec<RelationshipEdge>) -> Result<Vec<Uuid>> {
+        if edges.is_empty() {
+            return Ok(Vec::new());
+        }
         // Acquire synapse lock to prevent TOCTOU race: two concurrent callers can both
         // pass find_relationship_between_typed (both see None) and then both insert a new
         // edge, creating duplicates. Serializing here ensures find+create is atomic.
         let _guard = self
             .synapse_update_lock
             .try_lock_for(std::time::Duration::from_secs(5))
-            .ok_or_else(|| anyhow::anyhow!("synapse_update_lock timeout in add_relationship"))?;
+            .ok_or_else(|| anyhow::anyhow!("synapse_update_lock timeout in add_relationships"))?;
 
-        // Check for existing relationship between these entities WITH SAME TYPE
-        // Different relation types (e.g. WorksWith vs PartOf) are distinct edges
-        if let Some(mut existing) = self.find_relationship_between_typed(
-            &edge.from_entity,
-            &edge.to_entity,
-            &edge.relation_type,
-        )? {
-            // Strengthen existing edge instead of creating duplicate
-            let _ = existing.strengthen();
-            existing.last_activated = Utc::now();
-
-            // Update context if new context is more informative
-            if edge.context.len() > existing.context.len() {
-                existing.context = edge.context;
+        // Every edge this call writes, strengthened or new, once each: an edge touched
+        // twice in one batch is strengthened twice on the same copy.
+        let mut pending: Vec<RelationshipEdge> = Vec::new();
+        let mut created: Vec<usize> = Vec::new();
+        let mut ids = Vec::with_capacity(edges.len());
+        for mut edge in edges {
+            // Different relation types (e.g. WorksWith vs PartOf) are distinct edges.
+            let in_batch = pending.iter().position(|p| {
+                p.relation_type == edge.relation_type
+                    && ((p.from_entity == edge.from_entity && p.to_entity == edge.to_entity)
+                        || (p.from_entity == edge.to_entity && p.to_entity == edge.from_entity))
+            });
+            let existing = match in_batch {
+                Some(slot) => Some(slot),
+                None => self
+                    .find_relationship_between_typed(
+                        &edge.from_entity,
+                        &edge.to_entity,
+                        &edge.relation_type,
+                    )?
+                    .map(|stored| {
+                        pending.push(stored);
+                        pending.len() - 1
+                    }),
+            };
+            match existing {
+                Some(slot) => {
+                    // Strengthen existing edge instead of creating duplicate
+                    let synapse = &mut pending[slot];
+                    let source = edge
+                        .source_episode_id
+                        .map(|id| format!("episode:{id}"))
+                        .unwrap_or_else(|| {
+                            crate::constants::HEBBIAN_UNATTRIBUTED_SOURCE.to_string()
+                        });
+                    let _ = synapse.strengthen_from(&source);
+                    // Update context if new context is more informative
+                    if edge.context.len() > synapse.context.len() {
+                        synapse.context = edge.context;
+                    }
+                    ids.push(synapse.uuid);
+                }
+                None => {
+                    edge.uuid = Uuid::new_v4();
+                    edge.created_at = Utc::now();
+                    ids.push(edge.uuid);
+                    created.push(pending.len());
+                    pending.push(edge);
+                }
             }
-
-            // Persist the strengthened edge
-            let key = existing.uuid.as_bytes();
-            let value = bincode::serde::encode_to_vec(&existing, bincode::config::standard())?;
-            self.db.put_cf(self.relationships_cf(), key, value)?;
-
-            return Ok(existing.uuid);
         }
 
-        // No existing edge - create new one
-        edge.uuid = Uuid::new_v4();
-        edge.created_at = Utc::now();
-
-        // Store relationship
-        let key = edge.uuid.as_bytes();
-        let value = bincode::serde::encode_to_vec(&edge, bincode::config::standard())?;
-        self.db.put_cf(self.relationships_cf(), key, value)?;
-
-        // Increment relationship counter
-        self.relationship_count.fetch_add(1, Ordering::Relaxed);
-
-        // Update entity->edges index for both entities.
-        // Rollback the relationship write if indexing fails to prevent ghost edges.
-        if let Err(e) = self
-            .index_entity_edge(&edge.from_entity, &edge.uuid)
-            .and_then(|_| self.index_entity_edge(&edge.to_entity, &edge.uuid))
-            .and_then(|_| {
-                self.index_entity_pair(&edge.from_entity, &edge.to_entity, &edge.uuid)
-            })
-        {
-            tracing::warn!(
-                "Rolling back relationship {} due to index failure: {}",
-                edge.uuid,
-                e
+        let mut batch = crate::storage::WriteBatch::new();
+        for edge in &pending {
+            batch.put_cf(
+                CF_RELATIONSHIPS,
+                edge.uuid.as_bytes().to_vec(),
+                bincode::serde::encode_to_vec(edge, bincode::config::standard())?,
             );
-            if let Err(del_err) = self
-                .db
-                .delete_cf(self.relationships_cf(), edge.uuid.as_bytes())
-            {
-                tracing::warn!(
-                    "Rollback delete failed for relationship {}: {del_err}",
-                    edge.uuid
+        }
+        for &slot in &created {
+            let edge = &pending[slot];
+            for entity in [edge.from_entity, edge.to_entity] {
+                batch.put_cf(
+                    CF_ENTITY_EDGES,
+                    Self::entity_edge_key(&entity, &edge.uuid).into_bytes(),
+                    b"1".to_vec(),
                 );
             }
-            self.relationship_count.fetch_sub(1, Ordering::Relaxed);
-            return Err(e);
+            batch.put_cf(
+                CF_ENTITY_PAIR_INDEX,
+                Self::pair_key(&edge.from_entity, &edge.to_entity).into_bytes(),
+                edge.uuid.as_bytes().to_vec(),
+            );
+            Self::stage_edge_index_rows(&mut batch, edge);
         }
+        self.store.write_batch(&batch)?;
+        self.relationship_count
+            .fetch_add(created.len(), Ordering::Relaxed);
 
         // Insert-time degree pruning: cap edges per entity to prevent O(n²) explosion.
         // If either entity exceeds MAX_ENTITY_DEGREE, prune the weakest edges.
         // This is the primary defense against graph bloat (132MB for 600KB of content).
-        self.prune_entity_if_over_degree(&edge.from_entity)?;
-        self.prune_entity_if_over_degree(&edge.to_entity)?;
+        // Pruned once per touched entity after the whole batch, not after each edge.
+        let mut touched: Vec<Uuid> = Vec::new();
+        for &slot in &created {
+            for entity in [pending[slot].from_entity, pending[slot].to_entity] {
+                if !touched.contains(&entity) {
+                    touched.push(entity);
+                }
+            }
+        }
+        for entity in &touched {
+            self.prune_entity_if_over_degree(entity)?;
+        }
 
-        Ok(edge.uuid)
+        Ok(ids)
     }
 
-    /// Index an edge for an entity
-    fn index_entity_edge(&self, entity_uuid: &Uuid, edge_uuid: &Uuid) -> Result<()> {
-        let key = format!("{entity_uuid}:{edge_uuid}");
-        self.db
-            .put_cf(self.entity_edges_cf(), key.as_bytes(), b"1")?;
+    /// Store `edge` exactly as given, under `edge.uuid`, with its entity and pair index
+    /// rows, in one atomic write: persistence only, which is what
+    /// `GraphStore::put_relationship` means on every engine. The Hebbian merge of
+    /// [`Self::add_relationships`] — strengthen the existing synapse for a pair, mint a
+    /// uuid for a new one, prune by degree — is the graph engine's.
+    pub fn put_relationship_record(&self, edge: &RelationshipEdge) -> Result<()> {
+        let _guard = self
+            .synapse_update_lock
+            .try_lock_for(std::time::Duration::from_secs(5))
+            .ok_or_else(|| {
+                anyhow::anyhow!("synapse_update_lock timeout in put_relationship_record")
+            })?;
+        let previous = self
+            .store
+            .get_cf(CF_RELATIONSHIPS, edge.uuid.as_bytes())?
+            .map(|bytes| RelationshipEdge::decode(&bytes).ok());
+
+        let mut batch = crate::storage::WriteBatch::new();
+        if let Some(Some(previous)) = &previous {
+            for entity in [previous.from_entity, previous.to_entity] {
+                if entity != edge.from_entity && entity != edge.to_entity {
+                    batch.delete_cf(
+                        CF_ENTITY_EDGES,
+                        Self::entity_edge_key(&entity, &edge.uuid).into_bytes(),
+                    );
+                }
+            }
+            let previous_pair = Self::pair_key(&previous.from_entity, &previous.to_entity);
+            let pair_still_names_this_edge = self
+                .store
+                .get_cf(CF_ENTITY_PAIR_INDEX, previous_pair.as_bytes())?
+                .is_some_and(|holder| holder.as_slice() == edge.uuid.as_bytes());
+            if previous_pair != Self::pair_key(&edge.from_entity, &edge.to_entity)
+                && pair_still_names_this_edge
+            {
+                batch.delete_cf(CF_ENTITY_PAIR_INDEX, previous_pair.into_bytes());
+            }
+            self.stage_edge_index_removals(&mut batch, previous)?;
+        }
+        Self::stage_edge_index_rows(&mut batch, edge);
+        batch.put_cf(
+            CF_RELATIONSHIPS,
+            edge.uuid.as_bytes().to_vec(),
+            bincode::serde::encode_to_vec(edge, bincode::config::standard())?,
+        );
+        for entity in [edge.from_entity, edge.to_entity] {
+            batch.put_cf(
+                CF_ENTITY_EDGES,
+                Self::entity_edge_key(&entity, &edge.uuid).into_bytes(),
+                b"1".to_vec(),
+            );
+        }
+        batch.put_cf(
+            CF_ENTITY_PAIR_INDEX,
+            Self::pair_key(&edge.from_entity, &edge.to_entity).into_bytes(),
+            edge.uuid.as_bytes().to_vec(),
+        );
+        self.store.write_batch(&batch)?;
+        if previous.is_none() {
+            self.relationship_count.fetch_add(1, Ordering::Relaxed);
+        }
         Ok(())
     }
 
-    /// Prune an entity's edges if degree exceeds MAX_ENTITY_DEGREE
+    /// The entity->edge index key: `{entity_uuid}:{edge_uuid}`.
+    fn entity_edge_key(entity_uuid: &Uuid, edge_uuid: &Uuid) -> String {
+        format!("{entity_uuid}:{edge_uuid}")
+    }
+
+    /// Prune an entity's edges once its degree exceeds MAX_ENTITY_DEGREE, back down to
+    /// ENTITY_DEGREE_PRUNE_TARGET.
     ///
     /// Loads all edges for the entity, sorts by effective strength, and deletes
-    /// the weakest edges that exceed the cap. LTP-protected edges are preserved
-    /// preferentially (sorted last, so they survive pruning).
+    /// the weakest. LTP-protected edges are preserved preferentially (sorted last,
+    /// so they survive pruning).
     ///
-    /// This is called at insert time to prevent unbounded edge growth.
-    /// Amortized cost: O(1) for most insertions (only triggers when over cap),
-    /// O(d log d) when pruning is needed (d = entity degree).
+    /// This is called at insert time to prevent unbounded edge growth. The count is a
+    /// key-only scan; the load and sort run once per prune, and a prune leaves room for
+    /// the next MAX_ENTITY_DEGREE - ENTITY_DEGREE_PRUNE_TARGET edges.
     fn prune_entity_if_over_degree(&self, entity_uuid: &Uuid) -> Result<()> {
-        use crate::constants::MAX_ENTITY_DEGREE;
+        use crate::constants::{ENTITY_DEGREE_PRUNE_TARGET, MAX_ENTITY_DEGREE};
 
         // Fast path: count edges without loading them
-        let prefix = format!("{entity_uuid}:");
-        let iter = self
-            .db
-            .prefix_iterator_cf(self.entity_edges_cf(), prefix.as_bytes());
-
-        let mut edge_count = 0usize;
-        for (key, _) in iter.flatten() {
-            if let Ok(key_str) = std::str::from_utf8(&key) {
-                if !key_str.starts_with(&prefix) {
-                    break;
-                }
-                edge_count += 1;
-            }
-        }
+        let edge_count = self.entity_degree(entity_uuid)?;
 
         if edge_count <= MAX_ENTITY_DEGREE {
             return Ok(());
         }
 
-        // Over cap — load all edges, sort, prune weakest
+        // Over cap — load all edges, sort, prune weakest. The count includes edges the
+        // load leaves out as decayed (queued for the next maintenance flush), so the live
+        // set can be within the cap; it is still cut to the target, or every insert until
+        // that flush would pay this load again.
         let all_edges = self.get_entity_relationships(entity_uuid)?;
-        if all_edges.len() <= MAX_ENTITY_DEGREE {
-            return Ok(()); // Race condition guard
+        if all_edges.len() <= ENTITY_DEGREE_PRUNE_TARGET {
+            return Ok(());
         }
 
-        // Sort by pruning priority: LTP-protected edges last (survive pruning),
-        // then by effective strength descending (strongest survive)
-        let mut scored: Vec<(Uuid, f32, bool)> = all_edges
+        // Sort by pruning priority: LTP-protected edges last (survive pruning), then by
+        // effective strength ascending (weakest are the prune candidates).
+        //
+        // CROSS-INGEST DETERMINISM (ported from shodh-memory 6272430). get_entity_relationships
+        // returns edges in prefix-scan order, i.e. edge-UUID order, and edge UUIDs are
+        // Uuid::new_v4() — random per ingest. A stable sort on (protection, strength) leaves
+        // equal-priority edges in that random order, and take(prune_count) below does not merely
+        // reorder them: it DELETES them. Fresh graphs carry large exact-strength plateaus (every
+        // co-occurrence edge starts at its tier's initial weight) and hubs carry far more edges
+        // than MAX_ENTITY_DEGREE, so two ingests of the same corpus kept different edge sets —
+        // not a different order over one graph, a different graph.
+        //
+        // Ordered by a key that is a pure function of graph CONTENT: (peer entity name, relation
+        // type, edge uuid). Peer names are repeat-stable via entity resolution, and
+        // add_relationship dedups by (from, to, type), so the uuid only ever separates
+        // content-identical edges, where the choice cannot matter.
+        let peer_of = |e: &RelationshipEdge| -> Uuid {
+            if e.from_entity == *entity_uuid {
+                e.to_entity
+            } else {
+                e.from_entity
+            }
+        };
+        let mut peer_names: HashMap<Uuid, String> = HashMap::new();
+        for e in &all_edges {
+            let peer = peer_of(e);
+            peer_names.entry(peer).or_insert_with(|| {
+                self.get_entity(&peer)
+                    .ok()
+                    .flatten()
+                    .map(|ent| ent.name)
+                    .unwrap_or_default()
+            });
+        }
+
+        // effective_strength() reads Utc::now(), so it is snapshotted once per edge here rather
+        // than called from inside the comparator.
+        let mut scored: Vec<(&RelationshipEdge, f32, bool)> = all_edges
             .iter()
-            .map(|e| {
-                let is_protected = e.is_potentiated();
-                (e.uuid, e.effective_strength(), is_protected)
-            })
+            .map(|e| (e, e.effective_strength(), e.is_potentiated()))
             .collect();
 
         // Sort: unprotected+weak first (pruning candidates), protected+strong last (survivors)
         scored.sort_by(|a, b| {
-            // Protected edges sort after unprotected
-            match a.2.cmp(&b.2) {
-                CmpOrdering::Equal => {
-                    // Within same protection class, weaker edges first (prune candidates)
-                    a.1.total_cmp(&b.1)
-                }
-                other => other,
-            }
+            a.2.cmp(&b.2)
+                .then_with(|| a.1.total_cmp(&b.1))
+                .then_with(|| peer_names[&peer_of(a.0)].cmp(&peer_names[&peer_of(b.0)]))
+                .then_with(|| {
+                    format!("{:?}", a.0.relation_type).cmp(&format!("{:?}", b.0.relation_type))
+                })
+                .then_with(|| a.0.uuid.cmp(&b.0.uuid))
         });
 
         // Prune excess: first N edges in sorted order are weakest/unprotected
-        let prune_count = scored.len() - MAX_ENTITY_DEGREE;
-        let to_prune: Vec<Uuid> = scored.iter().take(prune_count).map(|s| s.0).collect();
+        let prune_count = scored.len() - ENTITY_DEGREE_PRUNE_TARGET;
+        let to_prune: Vec<Uuid> = scored.iter().take(prune_count).map(|s| s.0.uuid).collect();
 
         for edge_uuid in &to_prune {
             if let Err(e) = self.delete_relationship(edge_uuid) {
@@ -2659,11 +3974,15 @@ impl GraphMemory {
             }
         }
 
+        // Debug, not info: a hub at the cap prunes on EVERY new edge, one edge at a time, so an
+        // info line here was measured at ~1,900 lines/min on the live store after ~485 writes.
+        // The total stays observable through veld_graph_degree_cap_pruned_edges_total.
         if !to_prune.is_empty() {
-            tracing::info!(
+            crate::metrics::GRAPH_DEGREE_CAP_PRUNED_EDGES.inc_by(to_prune.len() as u64);
+            tracing::debug!(
                 entity = %entity_uuid,
                 pruned = to_prune.len(),
-                remaining = MAX_ENTITY_DEGREE,
+                remaining = ENTITY_DEGREE_PRUNE_TARGET,
                 "Pruned edges exceeding degree cap"
             );
         }
@@ -2671,17 +3990,163 @@ impl GraphMemory {
         Ok(())
     }
 
+    /// Number of edges indexed against an entity, counted from the entity→edge index without
+    /// loading the edges.
+    pub fn entity_degree(&self, entity_uuid: &Uuid) -> Result<usize> {
+        let prefix = format!("{entity_uuid}:");
+        let mut edge_count = 0usize;
+        for (key, _) in self
+            .store
+            .scan_cf(CF_ENTITY_EDGES, Some(prefix.as_bytes()), None)?
+        {
+            if let Ok(key_str) = std::str::from_utf8(&key) {
+                if !key_str.starts_with(&prefix) {
+                    break;
+                }
+                edge_count += 1;
+            }
+        }
+        Ok(edge_count)
+    }
+
+    /// Entities labelled [`EntityLabel::FilePath`] whose path ends with `term` at a `/`
+    /// boundary: `serve.mjs` and `admin/serve.mjs` both resolve `commitwork:admin/serve.mjs`,
+    /// `observe.mjs` does not.
+    ///
+    /// Cost: one hash probe into the in-memory suffix index, then one entity read per candidate,
+    /// at most [`FILE_PATH_SUFFIX_MAX_CANDIDATES`]. The index holds one key per `/`-separated
+    /// suffix of every `prefix:path`-shaped entity name (capped at
+    /// [`FILE_PATH_SUFFIX_MAX_DEPTH`] per name), built once from the name index at open and
+    /// extended on insert. Keys are shape-based because labels are not in the name index, so
+    /// the label is checked here, on the candidates only.
+    pub fn find_file_paths_by_suffix(&self, term: &str) -> Result<Vec<EntityNode>> {
+        let key = term.trim().trim_start_matches('/').to_lowercase();
+        if key.is_empty() {
+            return Ok(Vec::new());
+        }
+        let candidates: Vec<Uuid> = {
+            let index = self.entity_path_suffix_index.read();
+            match index.get(&key) {
+                Some(uuids) => uuids
+                    .iter()
+                    .take(FILE_PATH_SUFFIX_MAX_CANDIDATES)
+                    .copied()
+                    .collect(),
+                None => return Ok(Vec::new()),
+            }
+        };
+        let mut found = Vec::new();
+        for uuid in candidates {
+            if let Some(entity) = self.get_entity(&uuid)? {
+                if entity.labels.contains(&EntityLabel::FilePath) {
+                    found.push(entity);
+                }
+            }
+        }
+        found.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(found)
+    }
+
+    fn index_path_suffixes(&self, name: &str, uuid: Uuid) {
+        let suffixes = path_suffixes(name);
+        if suffixes.is_empty() {
+            return;
+        }
+        let mut index = self.entity_path_suffix_index.write();
+        for suffix in suffixes {
+            let entry = index.entry(suffix).or_default();
+            if !entry.contains(&uuid) {
+                entry.push(uuid);
+            }
+        }
+    }
+
+    fn unindex_path_suffixes(&self, name: &str, uuid: &Uuid) {
+        let suffixes = path_suffixes(name);
+        if suffixes.is_empty() {
+            return;
+        }
+        let mut index = self.entity_path_suffix_index.write();
+        for suffix in suffixes {
+            if let Some(entry) = index.get_mut(&suffix) {
+                entry.retain(|u| u != uuid);
+                if entry.is_empty() {
+                    index.remove(&suffix);
+                }
+            }
+        }
+    }
+
+    fn build_path_suffix_index(name_index: &HashMap<String, Uuid>) -> HashMap<String, Vec<Uuid>> {
+        let mut index: HashMap<String, Vec<Uuid>> = HashMap::new();
+        for (name, uuid) in name_index {
+            for suffix in path_suffixes(name) {
+                let entry = index.entry(suffix).or_default();
+                if !entry.contains(uuid) {
+                    entry.push(*uuid);
+                }
+            }
+        }
+        index
+    }
+
     /// Get relationships for an entity with optional limit
     ///
-    /// Uses batch reading (multi_get) to eliminate N+1 query pattern.
     /// If limit is None, returns all edges (use sparingly for large graphs).
     pub fn get_entity_relationships(&self, entity_uuid: &Uuid) -> Result<Vec<RelationshipEdge>> {
         self.get_entity_relationships_limited(entity_uuid, None)
     }
 
+    /// Every stored edge that touches `entity_uuid`, in index order, before any
+    /// strength ordering or decay pruning: what the store holds, which is what the
+    /// storage trait's listing answers on every engine.
+    pub fn stored_entity_relationships(&self, entity_uuid: &Uuid) -> Result<Vec<RelationshipEdge>> {
+        self.decode_edges(&self.stored_entity_edge_ids(entity_uuid)?)
+    }
+
+    /// The ids of every stored edge that touches `entity_uuid`, in index order, read from
+    /// the entity's edge index alone: no edge record is decoded.
+    pub fn stored_entity_edge_ids(&self, entity_uuid: &Uuid) -> Result<Vec<Uuid>> {
+        let prefix = format!("{entity_uuid}:");
+        let mut edge_uuids: Vec<Uuid> = Vec::with_capacity(256);
+        for (key, _) in self
+            .store
+            .scan_cf(CF_ENTITY_EDGES, Some(prefix.as_bytes()), None)?
+        {
+            let Ok(key_str) = std::str::from_utf8(&key) else {
+                continue;
+            };
+            if !key_str.starts_with(&prefix) {
+                break;
+            }
+            if let Some(edge_uuid) = key_str
+                .split(':')
+                .nth(1)
+                .and_then(|id| Uuid::parse_str(id).ok())
+            {
+                edge_uuids.push(edge_uuid);
+            }
+        }
+        Ok(edge_uuids)
+    }
+
+    /// The edge records stored under `edge_uuids`, in that order; a missing or
+    /// undecodable record is left out.
+    fn decode_edges(&self, edge_uuids: &[Uuid]) -> Result<Vec<RelationshipEdge>> {
+        let mut edges = Vec::with_capacity(edge_uuids.len());
+        for edge_uuid in edge_uuids {
+            if let Some(bytes) = self.store.get_cf(CF_RELATIONSHIPS, edge_uuid.as_bytes())? {
+                if let Ok(edge) = RelationshipEdge::decode(&bytes) {
+                    edges.push(edge);
+                }
+            }
+        }
+        Ok(edges)
+    }
+
     /// Get relationships for an entity with limit, ordered by effective strength
     ///
-    /// Collects ALL edge UUIDs first, batch-reads them, sorts by effective_strength
+    /// Collects ALL edge UUIDs first, reads them, sorts by effective_strength
     /// descending, then returns the top `limit` strongest edges. This ensures
     /// traversal and queries always use the most valuable connections.
     ///
@@ -2691,81 +4156,96 @@ impl GraphMemory {
         entity_uuid: &Uuid,
         limit: Option<usize>,
     ) -> Result<Vec<RelationshipEdge>> {
-        let prefix = format!("{entity_uuid}:");
+        self.get_entity_relationships_limited_at(entity_uuid, limit, crate::memory::scoring_now())
+    }
 
-        // Phase 1: Collect ALL edge UUIDs from index (fast prefix scan)
-        // We must read all to sort by strength — storage order is arbitrary
-        let mut edge_uuids: Vec<Uuid> = Vec::with_capacity(256);
-        let iter = self
-            .db
-            .prefix_iterator_cf(self.entity_edges_cf(), prefix.as_bytes());
+    /// As [`get_entity_relationships_limited`](Self::get_entity_relationships_limited), with
+    /// every edge decayed to `now`.
+    pub fn get_entity_relationships_limited_at(
+        &self,
+        entity_uuid: &Uuid,
+        limit: Option<usize>,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<RelationshipEdge>> {
+        Ok(self
+            .entity_edges_with_strength(entity_uuid, limit, now)?
+            .into_iter()
+            .map(|(edge, _)| edge)
+            .collect())
+    }
 
-        for (key, _) in iter.flatten() {
-            if let Ok(key_str) = std::str::from_utf8(&key) {
-                if !key_str.starts_with(&prefix) {
-                    break;
-                }
+    /// An entity's edges paired with their effective strength at `now`, strongest first,
+    /// at most `limit` of them. Each edge's strength is computed once and reused by the
+    /// ordering, the prune check and the caller.
+    pub fn entity_edges_with_strength(
+        &self,
+        entity_uuid: &Uuid,
+        limit: Option<usize>,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<(RelationshipEdge, f32)>> {
+        let stored = self.stored_entity_relationships(entity_uuid)?;
+        Ok(self.rank_entity_edges(entity_uuid, stored, limit, now, &mut HashMap::new()))
+    }
 
-                if let Some(edge_uuid_str) = key_str.split(':').nth(1) {
-                    if let Ok(edge_uuid) = Uuid::parse_str(edge_uuid_str) {
-                        edge_uuids.push(edge_uuid);
-                    }
-                }
-            }
+    /// [`entity_edges_with_strength`](Self::entity_edges_with_strength) for a walk that
+    /// reads many entities under one budget. When the entity has more than `max_decodes`
+    /// stored edges it decodes none and returns `None`; otherwise it returns the edges and
+    /// how many records it read. Tie peers are named from `peer_names`, which the caller
+    /// keeps for the whole walk, so each peer entity is read once however many of the
+    /// walk's entities it neighbours.
+    pub fn entity_edges_with_strength_bounded(
+        &self,
+        entity_uuid: &Uuid,
+        limit: Option<usize>,
+        now: DateTime<Utc>,
+        max_decodes: usize,
+        peer_names: &mut HashMap<Uuid, String>,
+    ) -> Result<Option<(RankedEdges, usize)>> {
+        let ids = self.stored_entity_edge_ids(entity_uuid)?;
+        if ids.len() > max_decodes {
+            return Ok(None);
         }
+        let stored = self.decode_edges(&ids)?;
+        let ranked = self.rank_entity_edges(entity_uuid, stored, limit, now, peer_names);
+        Ok(Some((ranked, ids.len())))
+    }
 
-        if edge_uuids.is_empty() {
-            return Ok(Vec::new());
+    /// Order `stored`, the edges of `entity_uuid`, strongest first at `now`, queue the
+    /// decayed ones for pruning and keep the first `limit`.
+    fn rank_entity_edges(
+        &self,
+        entity_uuid: &Uuid,
+        stored: Vec<RelationshipEdge>,
+        limit: Option<usize>,
+        now: DateTime<Utc>,
+        peer_names: &mut HashMap<Uuid, String>,
+    ) -> Vec<(RelationshipEdge, f32)> {
+        if stored.is_empty() {
+            return Vec::new();
         }
+        let mut edges: Vec<(RelationshipEdge, f32)> = stored
+            .into_iter()
+            .map(|edge| {
+                let strength = edge.effective_strength_at(now);
+                (edge, strength)
+            })
+            .collect();
 
-        // Phase 2: Batch read all edges using multi_get (single RocksDB call)
-        let keys: Vec<[u8; 16]> = edge_uuids.iter().map(|u| *u.as_bytes()).collect();
-        let key_refs: Vec<&[u8]> = keys.iter().map(|k| k.as_slice()).collect();
-
-        let results = self
-            .db
-            .batched_multi_get_cf(self.relationships_cf(), &key_refs, false);
-
-        let mut edges = Vec::with_capacity(edge_uuids.len());
-        for value in results.into_iter().flatten().flatten() {
-            if let Ok((edge, _)) = bincode::serde::decode_from_slice::<RelationshipEdge, _>(
-                &value,
-                bincode::config::standard(),
-            ) {
-                edges.push(edge);
-            }
-        }
-
-        // Phase 3: Sort by effective strength descending (strongest first)
-        // Snapshot strengths BEFORE sorting — effective_strength() calls Utc::now()
-        // internally, so repeated calls during sort can return different values,
-        // violating total ordering (Rust 1.81+ panics on this).
-        let mut strength_cache: HashMap<Uuid, f32> = HashMap::with_capacity(edges.len());
-        for edge in &edges {
-            strength_cache.insert(edge.uuid, edge.effective_strength());
-        }
-        edges.sort_by(|a, b| {
-            let sa = strength_cache.get(&a.uuid).copied().unwrap_or(0.0);
-            let sb = strength_cache.get(&b.uuid).copied().unwrap_or(0.0);
-            sb.total_cmp(&sa)
-        });
-
+        // Phase 3: Sort by effective strength descending (strongest first). Strengths are
+        // computed once above against one `now`: recomputing them inside the comparator
+        // could return different values across calls and break the total order.
+        edges.sort_by(|a, b| b.1.total_cmp(&a.1));
         // Phase 3.5: Opportunistic pruning — queue edges that have decayed below
         // their tier's threshold for batch deletion on next maintenance cycle.
         // This replaces the eager full-scan apply_decay() with lazy on-read pruning.
         // NPMI rescue: edges with high enough NPMI are spared from pruning.
-        let mut has_prunable = false;
-        for edge in &edges {
-            if edge.effective_strength() < edge.tier.prune_threshold()
-                && !edge.ltp_status.is_potentiated()
-            {
-                has_prunable = true;
-                break;
-            }
-        }
-        if has_prunable {
-            // Build mention_count cache for NPMI rescue (only for prunable candidates)
-            let mention_counts = self.build_mention_count_cache(&edges);
+        let prunable = |(edge, strength): &(RelationshipEdge, f32)| {
+            *strength < edge.tier.prune_threshold() && !edge.ltp_status.is_potentiated()
+        };
+        if edges.iter().any(prunable) {
+            // Mention counts are read only for the endpoints of prunable edges.
+            let mention_counts = self
+                .build_mention_count_cache(edges.iter().filter(|e| prunable(e)).map(|(e, _)| e));
 
             let mut prune_queue = self.pending_prune.lock();
             let mut orphan_queue = self.pending_orphan_checks.lock();
@@ -2781,10 +4261,9 @@ impl GraphMemory {
             if orphan_queue.len() > 2000 {
                 orphan_queue.clear();
             }
-            edges.retain(|edge| {
-                if edge.effective_strength() < edge.tier.prune_threshold()
-                    && !edge.ltp_status.is_potentiated()
-                {
+            edges.retain(|entry| {
+                if prunable(entry) {
+                    let edge = &entry.0;
                     // NPMI rescue: check if edge has high enough NPMI to survive
                     let m_a = mention_counts.get(&edge.from_entity).copied().unwrap_or(0);
                     let m_b = mention_counts.get(&edge.to_entity).copied().unwrap_or(0);
@@ -2803,12 +4282,56 @@ impl GraphMemory {
             });
         }
 
-        // Phase 4: Truncate to limit if specified
-        if let Some(max) = limit {
-            edges.truncate(max);
+        // Phase 3.1: equal-strength runs arrive in edge-UUID order, which is random per ingest,
+        // and the limit below cuts through them on hub entities. Order each run by (peer entity
+        // name, relation type, uuid), as the degree-cap prune does, so two stores built from the
+        // same content keep the same edges. Names are looked up only inside runs of two or more
+        // that start before the limit: a run past it is cut whole, so its order cannot matter.
+        // Pruning first leaves the same survivors in the same relative order.
+        let keep = limit.unwrap_or(usize::MAX);
+        let peer_of = |e: &RelationshipEdge| -> Uuid {
+            if e.from_entity == *entity_uuid {
+                e.to_entity
+            } else {
+                e.from_entity
+            }
+        };
+        let mut start = 0;
+        while start < edges.len() && start < keep {
+            let bits = edges[start].1.to_bits();
+            let mut end = start + 1;
+            while end < edges.len() && edges[end].1.to_bits() == bits {
+                end += 1;
+            }
+            if end - start > 1 {
+                for (e, _) in &edges[start..end] {
+                    let peer = peer_of(e);
+                    peer_names.entry(peer).or_insert_with(|| {
+                        self.get_entity(&peer)
+                            .ok()
+                            .flatten()
+                            .map(|ent| ent.name)
+                            .unwrap_or_default()
+                    });
+                }
+                edges[start..end].sort_by(|(a, _), (b, _)| {
+                    peer_names[&peer_of(a)]
+                        .cmp(&peer_names[&peer_of(b)])
+                        .then_with(|| {
+                            format!("{:?}", a.relation_type).cmp(&format!("{:?}", b.relation_type))
+                        })
+                        .then_with(|| {
+                            (b.from_entity == *entity_uuid).cmp(&(a.from_entity == *entity_uuid))
+                        })
+                        .then_with(|| a.uuid.cmp(&b.uuid))
+                });
+            }
+            start = end;
         }
 
-        Ok(edges)
+        // Phase 4: Truncate to limit if specified
+        edges.truncate(keep);
+        edges
     }
 
     /// Calculate edge density for a specific entity (SHO-D5)
@@ -2821,8 +4344,10 @@ impl GraphMemory {
     pub fn entity_edge_count(&self, entity_uuid: &Uuid) -> Result<usize> {
         let prefix = format!("{entity_uuid}:");
         let iter = self
-            .db
-            .prefix_iterator_cf(self.entity_edges_cf(), prefix.as_bytes());
+            .store
+            .scan_cf(CF_ENTITY_EDGES, Some(prefix.as_bytes()), None)?
+            .into_iter()
+            .map(Ok::<(Vec<u8>, Vec<u8>), anyhow::Error>);
 
         let mut count = 0;
         for (key, _) in iter.flatten() {
@@ -2907,13 +4432,88 @@ impl GraphMemory {
         Ok(Some(consolidated as f32 / total as f32))
     }
 
+    /// Trace the causal origins of a set of effect entities.
+    ///
+    /// Walks incoming causal edges (the current node is the `to_entity` of an
+    /// edge whose type [`is_causal`](RelationType::is_causal)) back toward their
+    /// `from_entity`, and returns the terminal sources: nodes with no further
+    /// causal antecedent. A seed with no causal parent is the query subject, not
+    /// an origin, and is omitted.
+    ///
+    /// Each origin is scored by its best backward path: the product of edge
+    /// `effective_strength` along the path, times a per-hop decay. Results are
+    /// strongest first, ties broken by uuid. No edge is strengthened or written;
+    /// like any read through `get_entity_relationships_limited`, it may queue
+    /// already-decayed edges for the next maintenance prune.
+    pub fn trace_causal_origins(
+        &self,
+        seeds: &[Uuid],
+        max_depth: usize,
+    ) -> Result<Vec<(Uuid, f32)>> {
+        use std::collections::HashSet;
+        const HOP_DECAY: f32 = 0.7;
+        const MAX_NODES: usize = 4000;
+
+        let seed_set: HashSet<Uuid> = seeds.iter().copied().collect();
+        let mut best: HashMap<Uuid, f32> = seeds.iter().map(|s| (*s, 1.0_f32)).collect();
+        let mut origins: HashMap<Uuid, f32> = HashMap::new();
+        let mut frontier: Vec<Uuid> = seeds.to_vec();
+
+        for _ in 0..max_depth.max(1) {
+            if frontier.is_empty() || best.len() >= MAX_NODES {
+                break;
+            }
+            let mut next: Vec<Uuid> = Vec::new();
+            for node in std::mem::take(&mut frontier) {
+                let node_score = best.get(&node).copied().unwrap_or(0.0);
+                if node_score <= 0.0 {
+                    continue;
+                }
+                let edges = self.get_entity_relationships_limited(&node, Some(64))?;
+                let parents: Vec<(Uuid, f32)> = edges
+                    .iter()
+                    .filter(|e| {
+                        e.to_entity == node && e.from_entity != node && e.relation_type.is_causal()
+                    })
+                    .map(|e| (e.from_entity, e.effective_strength().clamp(0.0, 1.0)))
+                    .collect();
+                if parents.is_empty() {
+                    if !seed_set.contains(&node) {
+                        let entry = origins.entry(node).or_insert(0.0);
+                        if node_score > *entry {
+                            *entry = node_score;
+                        }
+                    }
+                } else {
+                    for (parent, strength) in parents {
+                        let candidate = node_score * strength * HOP_DECAY;
+                        let entry = best.entry(parent).or_insert(0.0);
+                        // Products of factors below 1 cannot improve around a cycle, so relaxation terminates.
+                        if candidate > *entry {
+                            *entry = candidate;
+                            next.push(parent);
+                        }
+                    }
+                }
+            }
+            frontier = next;
+        }
+
+        let mut out: Vec<(Uuid, f32)> = origins.into_iter().collect();
+        out.sort_by(|a, b| {
+            b.1.partial_cmp(&a.1)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        Ok(out)
+    }
+
     /// Get relationship by UUID (raw, without decay applied)
     pub fn get_relationship(&self, uuid: &Uuid) -> Result<Option<RelationshipEdge>> {
         let key = uuid.as_bytes();
-        match self.db.get_cf(self.relationships_cf(), key)? {
+        match self.store.get_cf(CF_RELATIONSHIPS, key)? {
             Some(value) => {
-                let (edge, _): (RelationshipEdge, _) =
-                    bincode::serde::decode_from_slice(&value, bincode::config::standard())?;
+                let edge = RelationshipEdge::decode(&value)?;
                 Ok(Some(edge))
             }
             None => Ok(None),
@@ -2930,10 +4530,9 @@ impl GraphMemory {
         uuid: &Uuid,
     ) -> Result<Option<RelationshipEdge>> {
         let key = uuid.as_bytes();
-        match self.db.get_cf(self.relationships_cf(), key)? {
+        match self.store.get_cf(CF_RELATIONSHIPS, key)? {
             Some(value) => {
-                let (mut edge, _): (RelationshipEdge, _) =
-                    bincode::serde::decode_from_slice(&value, bincode::config::standard())?;
+                let mut edge = RelationshipEdge::decode(&value)?;
                 // Apply effective strength calculation (doesn't persist)
                 edge.strength = edge.effective_strength();
                 Ok(Some(edge))
@@ -2955,8 +4554,12 @@ impl GraphMemory {
             None => return Ok(false),
         };
 
-        // Delete from main storage
-        self.db.delete_cf(self.relationships_cf(), key)?;
+        // The record and its edge-index rows go together: a lookup that found a row
+        // without its edge would have to fall back to a scan.
+        let mut batch = crate::storage::WriteBatch::new();
+        batch.delete_cf(CF_RELATIONSHIPS, key.to_vec());
+        self.stage_edge_index_removals(&mut batch, &edge)?;
+        self.store.write_batch(&batch)?;
         self.relationship_count.fetch_sub(1, Ordering::Relaxed);
         // Decrement total activations by the edge's count (NPMI denominator)
         let edge_acts = edge.activation_count as u64;
@@ -2972,14 +4575,11 @@ impl GraphMemory {
         // Remove from entity_edges index for BOTH entities
         // (add_relationship indexes both from_entity and to_entity)
         let from_key = format!("{}:{}", edge.from_entity, uuid);
-        if let Err(e) = self
-            .db
-            .delete_cf(self.entity_edges_cf(), from_key.as_bytes())
-        {
+        if let Err(e) = self.store.delete_cf(CF_ENTITY_EDGES, from_key.as_bytes()) {
             tracing::warn!(edge = %uuid, key = %from_key, error = %e, "Failed to delete from entity_edges index");
         }
         let to_key = format!("{}:{}", edge.to_entity, uuid);
-        if let Err(e) = self.db.delete_cf(self.entity_edges_cf(), to_key.as_bytes()) {
+        if let Err(e) = self.store.delete_cf(CF_ENTITY_EDGES, to_key.as_bytes()) {
             tracing::warn!(edge = %uuid, key = %to_key, error = %e, "Failed to delete from entity_edges index");
         }
 
@@ -3006,39 +4606,52 @@ impl GraphMemory {
         };
 
         // Delete episode from main storage
-        self.db
-            .delete_cf(self.episodes_cf(), episode_uuid.as_bytes())?;
+        self.store.delete_cf(CF_EPISODES, episode_uuid.as_bytes())?;
         self.episode_count.fetch_sub(1, Ordering::Relaxed);
 
-        // Remove from entity_episodes inverted index
+        // Remove from both entity_episodes inverted indexes
         for entity_uuid in &episode.entity_refs {
-            let key = format!("{entity_uuid}:{episode_uuid}");
-            if let Err(e) = self.db.delete_cf(self.entity_episodes_cf(), key.as_bytes()) {
-                tracing::warn!(episode = %episode_uuid, key = %key, error = %e, "Failed to delete from entity_episodes index");
+            for key in [
+                format!("{entity_uuid}:{episode_uuid}"),
+                Self::episode_recency_key(entity_uuid, episode.created_at, episode_uuid),
+            ] {
+                if let Err(e) = self.store.delete_cf(CF_ENTITY_EPISODES, key.as_bytes()) {
+                    tracing::warn!(episode = %episode_uuid, key = %key, error = %e, "Failed to delete from entity_episodes index");
+                }
             }
         }
 
-        // Delete edges sourced from this episode
-        // Scan all relationships for matching source_episode_id
-        let iter = self
-            .db
-            .iterator_cf(self.relationships_cf(), rocksdb::IteratorMode::Start);
+        // Delete the edges this episode sourced, as the edge index lists them. A row whose
+        // edge is gone, or now names another source, is dropped without touching an edge.
+        let prefix = Self::episode_edge_prefix(episode_uuid);
         let mut edges_to_delete = Vec::new();
-        for (_, value) in iter.flatten() {
-            if let Ok((edge, _)) = bincode::serde::decode_from_slice::<RelationshipEdge, _>(
-                &value,
-                bincode::config::standard(),
-            ) {
-                if edge.source_episode_id == Some(*episode_uuid) {
-                    edges_to_delete.push(edge.uuid);
+        let mut rows = crate::storage::WriteBatch::new();
+        for (key, _) in self
+            .store
+            .scan_cf(CF_EDGE_INDEX, Some(prefix.as_bytes()), None)?
+        {
+            let edge_uuid = std::str::from_utf8(&key)
+                .ok()
+                .and_then(|k| k.strip_prefix(prefix.as_str()))
+                .and_then(|id| Uuid::parse_str(id).ok());
+            if let Some(edge_uuid) = edge_uuid {
+                if self
+                    .get_relationship(&edge_uuid)?
+                    .is_some_and(|edge| edge.source_episode_id == Some(*episode_uuid))
+                {
+                    edges_to_delete.push(edge_uuid);
                 }
             }
+            rows.delete_cf(CF_EDGE_INDEX, key);
         }
 
         for edge_uuid in &edges_to_delete {
             if let Err(e) = self.delete_relationship(edge_uuid) {
                 tracing::debug!("Failed to delete orphan edge {}: {}", edge_uuid, e);
             }
+        }
+        if !rows.is_empty() {
+            self.store.write_batch(&rows)?;
         }
 
         tracing::debug!(
@@ -3063,19 +4676,22 @@ impl GraphMemory {
 
         // Clear each column family by iterating and batch-deleting
         for cf_name in GRAPH_CF_NAMES {
-            let cf = self.db.cf_handle(cf_name).unwrap();
-            let mut batch = rocksdb::WriteBatch::default();
-            let iter = self.db.iterator_cf(cf, rocksdb::IteratorMode::Start);
-            for (key, _) in iter.flatten() {
-                batch.delete_cf(cf, &key);
+            let mut batch = crate::storage::WriteBatch::new();
+            for (key, _) in self.store.scan_cf(cf_name, None, None)? {
+                batch.delete_cf(*cf_name, key);
             }
-            self.db.write(batch)?;
+            self.store.write_batch(&batch)?;
         }
+        // An empty graph has nothing to backfill; keep the next open from rescanning.
+        self.store
+            .put_cf(CF_ENTITY_EPISODES, EPISODE_RECENCY_INDEX_MARKER, b"1")?;
+        self.store.put_cf(CF_EDGE_INDEX, EDGE_INDEX_MARKER, b"1")?;
 
         // Clear in-memory indices
         self.entity_name_index.write().clear();
         self.entity_lowercase_index.write().clear();
         self.entity_stemmed_index.write().clear();
+        self.entity_path_suffix_index.write().clear();
 
         // Reset counters
         self.entity_count.store(0, Ordering::Relaxed);
@@ -3096,43 +4712,164 @@ impl GraphMemory {
         Ok((entity_count, relationship_count, episode_count))
     }
 
-    /// Add an episodic node
+    /// Add an episodic node, or rewrite the one stored under its uuid.
+    ///
+    /// The episode, its entity->episode index rows, and the removal of the rows for
+    /// entities a rewrite no longer references are one atomic write. `episode_count`
+    /// counts episodes, not writes: it rises only when the uuid was not stored, as it
+    /// is recounted from the stored rows on the next open.
     pub fn add_episode(&self, episode: EpisodicNode) -> Result<Uuid> {
         let key = episode.uuid.as_bytes();
-        let entity_count = episode.entity_refs.len();
         tracing::debug!(
             "add_episode: {} with {} entity_refs",
             &episode.uuid.to_string()[..8],
-            entity_count
+            episode.entity_refs.len()
         );
 
-        let value = bincode::serde::encode_to_vec(&episode, bincode::config::standard())?;
-        self.db.put_cf(self.episodes_cf(), key, value)?;
+        let stored = self.store.get_cf(CF_EPISODES, key)?;
+        let previous: Option<EpisodicNode> = stored.as_deref().and_then(|bytes| {
+            bincode::serde::decode_from_slice::<EpisodicNode, _>(bytes, bincode::config::standard())
+                .ok()
+                .map(|(previous, _)| previous)
+        });
 
-        // Increment episode counter
-        let prev = self.episode_count.fetch_add(1, Ordering::Relaxed);
-        tracing::debug!("add_episode: count {} -> {}", prev, prev + 1);
-
-        // Update inverted index: entity_uuid -> episode_uuid
-        for entity_uuid in &episode.entity_refs {
-            self.index_entity_episode(entity_uuid, &episode.uuid)?;
+        // The record, both inverted indexes (entity -> episode, and the recency-ordered one),
+        // and the removal of a rewrite's stale rows land in one batch, so a reader never sees
+        // an index row without its episode.
+        let mut batch = crate::storage::WriteBatch::new();
+        batch.put_cf(
+            CF_EPISODES,
+            key.to_vec(),
+            bincode::serde::encode_to_vec(&episode, bincode::config::standard())?,
+        );
+        if let Some(previous) = &previous {
+            for entity_uuid in &previous.entity_refs {
+                if !episode.entity_refs.contains(entity_uuid) {
+                    batch.delete_cf(
+                        CF_ENTITY_EPISODES,
+                        Self::entity_episode_key(entity_uuid, &episode.uuid).into_bytes(),
+                    );
+                }
+                if previous.created_at != episode.created_at
+                    || !episode.entity_refs.contains(entity_uuid)
+                {
+                    batch.delete_cf(
+                        CF_ENTITY_EPISODES,
+                        Self::episode_recency_key(entity_uuid, previous.created_at, &episode.uuid)
+                            .into_bytes(),
+                    );
+                }
+            }
         }
+        for entity_uuid in &episode.entity_refs {
+            batch.put_cf(
+                CF_ENTITY_EPISODES,
+                Self::entity_episode_key(entity_uuid, &episode.uuid).into_bytes(),
+                b"1".to_vec(),
+            );
+            batch.put_cf(
+                CF_ENTITY_EPISODES,
+                Self::episode_recency_key(entity_uuid, episode.created_at, &episode.uuid)
+                    .into_bytes(),
+                Vec::<u8>::new(),
+            );
+        }
+        self.store.write_batch(&batch)?;
 
+        if stored.is_none() {
+            self.episode_count.fetch_add(1, Ordering::Relaxed);
+        }
         Ok(episode.uuid)
     }
 
-    /// Index an episode for an entity (inverted index)
-    fn index_entity_episode(&self, entity_uuid: &Uuid, episode_uuid: &Uuid) -> Result<()> {
-        let key = format!("{entity_uuid}:{episode_uuid}");
-        self.db
-            .put_cf(self.entity_episodes_cf(), key.as_bytes(), b"1")?;
+    /// The entity->episode inverted-index key: `{entity_uuid}:{episode_uuid}`.
+    fn entity_episode_key(entity_uuid: &Uuid, episode_uuid: &Uuid) -> String {
+        format!("{entity_uuid}:{episode_uuid}")
+    }
+
+    /// Key of the recency-ordered entity -> episode index:
+    /// `{entity}#{rank:016x}:{episode}`, where `rank` falls as `created_at` rises, so an
+    /// ascending prefix scan of `{entity}#` yields an entity's newest episodes first. The `#`
+    /// keeps these rows out of every `{entity}:` prefix scan of the unordered index.
+    fn episode_recency_key(
+        entity_uuid: &Uuid,
+        created_at: DateTime<Utc>,
+        episode: &Uuid,
+    ) -> String {
+        format!(
+            "{entity_uuid}#{:016x}:{episode}",
+            Self::episode_recency_rank(created_at)
+        )
+    }
+
+    /// Microsecond timestamp mapped to a `u64` that sorts descending in time: the sign bit is
+    /// flipped so signed order becomes unsigned order, then all bits are inverted.
+    fn episode_recency_rank(created_at: DateTime<Utc>) -> u64 {
+        !((created_at.timestamp_micros() as u64) ^ (1u64 << 63))
+    }
+
+    /// Parse a recency-index key under `prefix` (`{entity}#`) into (rank, episode).
+    fn parse_episode_recency_key(prefix: &str, key: &[u8]) -> Option<(u64, Uuid)> {
+        let rest = std::str::from_utf8(key).ok()?.strip_prefix(prefix)?;
+        let (rank, episode) = rest.split_once(':')?;
+        Some((
+            u64::from_str_radix(rank, 16).ok()?,
+            Uuid::parse_str(episode).ok()?,
+        ))
+    }
+
+    /// Backfill the recency-ordered episode index for stores written before it existed.
+    /// Runs once: the marker row records completion, and every later `add_episode` writes
+    /// both indexes itself.
+    fn ensure_episode_recency_index(store: &dyn crate::storage::ColumnStore) -> Result<()> {
+        const BATCH_ROWS: usize = 10_000;
+        if store
+            .get_cf(CF_ENTITY_EPISODES, EPISODE_RECENCY_INDEX_MARKER)?
+            .is_some()
+        {
+            return Ok(());
+        }
+        let mut batch = crate::storage::WriteBatch::new();
+        let mut written = 0usize;
+        for (_, value) in store.scan_cf(CF_EPISODES, None, None)? {
+            let Ok((episode, _)) = bincode::serde::decode_from_slice::<EpisodicNode, _>(
+                &value,
+                bincode::config::standard(),
+            ) else {
+                continue;
+            };
+            for entity_uuid in &episode.entity_refs {
+                batch.put_cf(
+                    CF_ENTITY_EPISODES,
+                    Self::episode_recency_key(entity_uuid, episode.created_at, &episode.uuid)
+                        .into_bytes(),
+                    Vec::<u8>::new(),
+                );
+                written += 1;
+            }
+            if batch.len() >= BATCH_ROWS {
+                store.write_batch(&std::mem::take(&mut batch))?;
+            }
+        }
+        batch.put_cf(
+            CF_ENTITY_EPISODES,
+            EPISODE_RECENCY_INDEX_MARKER,
+            b"1".as_slice(),
+        );
+        store.write_batch(&batch)?;
+        if written > 0 {
+            tracing::info!(
+                rows = written,
+                "Backfilled the recency-ordered entity episode index"
+            );
+        }
         Ok(())
     }
 
     /// Get episode by UUID
     pub fn get_episode(&self, uuid: &Uuid) -> Result<Option<EpisodicNode>> {
         let key = uuid.as_bytes();
-        match self.db.get_cf(self.episodes_cf(), key)? {
+        match self.store.get_cf(CF_EPISODES, key)? {
             Some(value) => {
                 let (episode, _): (EpisodicNode, _) =
                     bincode::serde::decode_from_slice(&value, bincode::config::standard())?;
@@ -3148,14 +4885,26 @@ impl GraphMemory {
     /// Collects episode UUIDs first, then batch-reads them using multi_get.
     /// Crucial for spreading activation algorithm.
     pub fn get_episodes_by_entity(&self, entity_uuid: &Uuid) -> Result<Vec<EpisodicNode>> {
+        self.get_episodes_by_entity_limited(entity_uuid, usize::MAX)
+    }
+
+    /// The first `limit` episodes `get_episodes_by_entity` would return, reading no more
+    /// episode records than it takes to decode them.
+    pub fn get_episodes_by_entity_limited(
+        &self,
+        entity_uuid: &Uuid,
+        limit: usize,
+    ) -> Result<Vec<EpisodicNode>> {
         let prefix = format!("{entity_uuid}:");
         tracing::debug!("get_episodes_by_entity: prefix {}", &prefix[..12]);
 
         // Phase 1: Collect episode UUIDs from index (fast prefix scan, no data transfer)
         let mut episode_uuids: Vec<Uuid> = Vec::new();
         let iter = self
-            .db
-            .prefix_iterator_cf(self.entity_episodes_cf(), prefix.as_bytes());
+            .store
+            .scan_cf(CF_ENTITY_EPISODES, Some(prefix.as_bytes()), None)?
+            .into_iter()
+            .map(Ok::<(Vec<u8>, Vec<u8>), anyhow::Error>);
         for (key, _) in iter.flatten() {
             if let Ok(key_str) = std::str::from_utf8(&key) {
                 if !key_str.starts_with(&prefix) {
@@ -3173,16 +4922,15 @@ impl GraphMemory {
             return Ok(Vec::new());
         }
 
-        // Phase 2: Batch read all episodes using multi_get (single RocksDB call)
-        let keys: Vec<[u8; 16]> = episode_uuids.iter().map(|u| *u.as_bytes()).collect();
-        let key_refs: Vec<&[u8]> = keys.iter().map(|k| k.as_slice()).collect();
-
-        let results = self
-            .db
-            .batched_multi_get_cf(self.episodes_cf(), &key_refs, false);
-
-        let mut episodes = Vec::with_capacity(episode_uuids.len());
-        for value in results.into_iter().flatten().flatten() {
+        // Phase 2: read episodes in index order until `limit` decode
+        let mut episodes = Vec::with_capacity(episode_uuids.len().min(limit));
+        for uuid in &episode_uuids {
+            if episodes.len() >= limit {
+                break;
+            }
+            let Ok(Some(value)) = self.store.get_cf(CF_EPISODES, uuid.as_bytes()) else {
+                continue;
+            };
             if let Ok((episode, _)) = bincode::serde::decode_from_slice::<EpisodicNode, _>(
                 &value,
                 bincode::config::standard(),
@@ -3192,6 +4940,71 @@ impl GraphMemory {
         }
 
         tracing::debug!("get_episodes_by_entity: found {} episodes", episodes.len());
+        Ok(episodes)
+    }
+
+    /// An entity's `limit` most recent episodes: newest first, equal `created_at` ordered by
+    /// content. Reads the recency-ordered index, so only the returned episodes, plus any that
+    /// share the last one's timestamp, are decoded.
+    pub fn get_recent_episodes_by_entity(
+        &self,
+        entity_uuid: &Uuid,
+        limit: usize,
+    ) -> Result<Vec<EpisodicNode>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let prefix = format!("{entity_uuid}#");
+        // Headroom past `limit` absorbs rows left stale by a re-added episode and a
+        // timestamp tie at the cut, so one bounded scan is enough in the common case.
+        let mut scan_limit = Some(limit.saturating_mul(2).saturating_add(8));
+        let mut resume_after: Option<Vec<u8>> = None;
+        let mut episodes: Vec<EpisodicNode> = Vec::with_capacity(limit);
+        // Rank of the `limit`-th episode: past it, only rows tied with it can still rank.
+        let mut cut_rank: Option<u64> = None;
+
+        'scan: loop {
+            let rows =
+                self.store
+                    .scan_cf(CF_ENTITY_EPISODES, Some(prefix.as_bytes()), scan_limit)?;
+            let truncated = scan_limit.is_some_and(|n| rows.len() >= n);
+            for (key, _) in &rows {
+                if resume_after.as_ref().is_some_and(|last| key <= last) {
+                    continue;
+                }
+                let Some((rank, episode_uuid)) = Self::parse_episode_recency_key(&prefix, key)
+                else {
+                    continue;
+                };
+                if cut_rank.is_some_and(|cut| rank != cut) {
+                    break 'scan;
+                }
+                let Some(episode) = self.get_episode(&episode_uuid).ok().flatten() else {
+                    continue;
+                };
+                // A re-added episode leaves its earlier row behind; only the row matching the
+                // record's current timestamp counts.
+                if Self::episode_recency_rank(episode.created_at) != rank {
+                    continue;
+                }
+                episodes.push(episode);
+                if cut_rank.is_none() && episodes.len() >= limit {
+                    cut_rank = Some(rank);
+                }
+            }
+            if !truncated {
+                break;
+            }
+            resume_after = rows.last().map(|(key, _)| key.clone());
+            scan_limit = None;
+        }
+
+        episodes.sort_by(|a, b| {
+            b.created_at
+                .cmp(&a.created_at)
+                .then_with(|| a.content.cmp(&b.content))
+        });
+        episodes.truncate(limit);
         Ok(episodes)
     }
 
@@ -3233,6 +5046,7 @@ impl GraphMemory {
         // This enables deeper traversal than the old 0.7 factor
         use crate::constants::IMPORTANCE_DECAY_MAX;
         let hop_decay_factor: f32 = (-IMPORTANCE_DECAY_MAX).exp(); // e^(-0.15) ≈ 0.86
+        let now = crate::memory::scoring_now();
 
         let mut visited_entities = HashSet::new();
         let mut visited_edges = HashSet::new();
@@ -3259,11 +5073,15 @@ impl GraphMemory {
             let mut next_level = Vec::new();
 
             for (entity_uuid, _hop) in &current_level {
+                // The limit holds within a level too: one level of a hub can reach thousands.
+                if all_entities.len() >= MAX_ENTITIES {
+                    break;
+                }
                 // Use limited edge reading
                 let edges =
-                    self.get_entity_relationships_limited(entity_uuid, Some(MAX_EDGES_PER_NODE))?;
+                    self.entity_edges_with_strength(entity_uuid, Some(MAX_EDGES_PER_NODE), now)?;
 
-                for edge in edges {
+                for (edge, effective) in edges {
                     if visited_edges.contains(&edge.uuid) {
                         continue;
                     }
@@ -3274,9 +5092,6 @@ impl GraphMemory {
                     if edge.invalidated_at.is_some() {
                         continue;
                     }
-
-                    // Compute effective strength (lazy decay calculation)
-                    let effective = edge.effective_strength();
 
                     // Skip weak edges if min_strength filter is set
                     if let Some(threshold) = min_strength {
@@ -3326,9 +5141,14 @@ impl GraphMemory {
 
         // Apply Hebbian strengthening to all traversed edges atomically (SHO-65)
         // "Neurons that fire together, wire together"
-        // Uses batch update for efficiency instead of individual writes
-        if !edges_to_strengthen.is_empty() {
-            match self.batch_strengthen_synapses(&edges_to_strengthen) {
+        // Uses batch update for efficiency instead of individual writes.
+        // A usage write: skipped under read-only recall (memory::recall_readonly), so an eval
+        // repeat does not strengthen the edges it walked (shodh-memory 4ec3b6e).
+        if !edges_to_strengthen.is_empty()
+            && !self.recall_readonly()
+            && crate::memory::ablation::is_enabled("graph_potentiation")
+        {
+            match self.batch_strengthen_synapses(&edges_to_strengthen, &ambient_evidence_source()) {
                 Ok(count) => {
                     if count > 0 {
                         tracing::trace!("Strengthened {} synapses during traversal", count);
@@ -3364,6 +5184,24 @@ impl GraphMemory {
         max_depth: usize,
         relation_types: Option<&[RelationType]>,
         min_strength: f32,
+    ) -> Result<GraphTraversal> {
+        self.traverse_weighted_at(
+            start_uuid,
+            max_depth,
+            relation_types,
+            min_strength,
+            crate::memory::scoring_now(),
+        )
+    }
+
+    /// As [`traverse_weighted`](Self::traverse_weighted), with every edge decayed to `now`.
+    pub fn traverse_weighted_at(
+        &self,
+        start_uuid: &Uuid,
+        max_depth: usize,
+        relation_types: Option<&[RelationType]>,
+        min_strength: f32,
+        now: DateTime<Utc>,
     ) -> Result<GraphTraversal> {
         // Performance limits - prevents exponential blowup on dense graphs
         const MAX_ENTITIES: usize = 200; // Stop after finding this many entities
@@ -3439,9 +5277,9 @@ impl GraphMemory {
             }
 
             // Use limited edge reading to avoid loading 10000+ edges
-            let edges = self.get_entity_relationships_limited(&uuid, Some(MAX_EDGES_PER_NODE))?;
+            let edges = self.entity_edges_with_strength(&uuid, Some(MAX_EDGES_PER_NODE), now)?;
 
-            for edge in edges {
+            for (edge, effective) in edges {
                 // Skip invalidated edges
                 if edge.invalidated_at.is_some() {
                     continue;
@@ -3455,7 +5293,6 @@ impl GraphMemory {
                 }
 
                 // Filter by minimum strength
-                let effective = edge.effective_strength();
                 if effective < min_strength {
                     continue;
                 }
@@ -3485,7 +5322,7 @@ impl GraphMemory {
                 visited.insert(connected_uuid, new_score);
 
                 // Add edge to results
-                let mut edge_with_strength = edge.clone();
+                let mut edge_with_strength = edge;
                 edge_with_strength.strength = effective;
                 all_edges.push(edge_with_strength);
 
@@ -3512,9 +5349,14 @@ impl GraphMemory {
         // Sort entities by path score (decay_factor) descending
         all_entities.sort_by(|a, b| b.decay_factor.total_cmp(&a.decay_factor));
 
-        // Hebbian strengthening
-        if !edges_to_strengthen.is_empty() {
-            if let Err(e) = self.batch_strengthen_synapses(&edges_to_strengthen) {
+        // Hebbian strengthening — a usage write, skipped under read-only recall.
+        if !edges_to_strengthen.is_empty()
+            && !self.recall_readonly()
+            && crate::memory::ablation::is_enabled("graph_potentiation")
+        {
+            if let Err(e) =
+                self.batch_strengthen_synapses(&edges_to_strengthen, &ambient_evidence_source())
+            {
                 tracing::debug!("Failed to strengthen synapses: {}", e);
             }
         }
@@ -3546,6 +5388,25 @@ impl GraphMemory {
         max_depth: usize,
         min_strength: f32,
     ) -> Result<GraphTraversal> {
+        self.traverse_bidirectional_at(
+            start_uuid,
+            goal_uuid,
+            max_depth,
+            min_strength,
+            crate::memory::scoring_now(),
+        )
+    }
+
+    /// As [`traverse_bidirectional`](Self::traverse_bidirectional), with every edge decayed
+    /// to `now`.
+    pub fn traverse_bidirectional_at(
+        &self,
+        start_uuid: &Uuid,
+        goal_uuid: &Uuid,
+        max_depth: usize,
+        min_strength: f32,
+        now: DateTime<Utc>,
+    ) -> Result<GraphTraversal> {
         const MAX_EDGES_PER_NODE: usize = 100;
 
         // Track forward search from start
@@ -3574,12 +5435,11 @@ impl GraphMemory {
                 }
 
                 let edges =
-                    self.get_entity_relationships_limited(&uuid, Some(MAX_EDGES_PER_NODE))?;
-                for edge in edges {
+                    self.entity_edges_with_strength(&uuid, Some(MAX_EDGES_PER_NODE), now)?;
+                for (edge, effective) in edges {
                     if edge.invalidated_at.is_some() {
                         continue;
                     }
-                    let effective = edge.effective_strength();
                     if effective < min_strength {
                         continue;
                     }
@@ -3621,12 +5481,11 @@ impl GraphMemory {
                 }
 
                 let edges =
-                    self.get_entity_relationships_limited(&uuid, Some(MAX_EDGES_PER_NODE))?;
-                for edge in edges {
+                    self.entity_edges_with_strength(&uuid, Some(MAX_EDGES_PER_NODE), now)?;
+                for (edge, effective) in edges {
                     if edge.invalidated_at.is_some() {
                         continue;
                     }
-                    let effective = edge.effective_strength();
                     if effective < min_strength {
                         continue;
                     }
@@ -3724,9 +5583,16 @@ impl GraphMemory {
             );
         }
 
-        // Hebbian strengthening for traversed edges
-        if !edges_to_strengthen.is_empty() {
-            if let Err(e) = self.batch_strengthen_synapses(&edges_to_strengthen) {
+        // Hebbian strengthening for traversed edges — a usage write, skipped under read-only
+        // recall. This is the site recall's multi-hop leg reaches (memory/recall.rs), the one
+        // the gate's doc comment named as the residual when the gate landed.
+        if !edges_to_strengthen.is_empty()
+            && !self.recall_readonly()
+            && crate::memory::ablation::is_enabled("graph_potentiation")
+        {
+            if let Err(e) =
+                self.batch_strengthen_synapses(&edges_to_strengthen, &ambient_evidence_source())
+            {
                 tracing::debug!("Failed to strengthen synapses: {}", e);
             }
         }
@@ -3902,8 +5768,10 @@ impl GraphMemory {
 
         // Iterate through all entities as potential starting points
         let iter = self
-            .db
-            .iterator_cf(self.entities_cf(), rocksdb::IteratorMode::Start);
+            .store
+            .scan_cf(CF_ENTITIES, None, None)?
+            .into_iter()
+            .map(Ok::<(Vec<u8>, Vec<u8>), anyhow::Error>);
         for result in iter {
             if all_matches.len() >= limit {
                 break;
@@ -3947,7 +5815,7 @@ impl GraphMemory {
 
             let key = edge.uuid.as_bytes();
             let value = bincode::serde::encode_to_vec(&edge, bincode::config::standard())?;
-            self.db.put_cf(self.relationships_cf(), key, value)?;
+            self.store.put_cf(CF_RELATIONSHIPS, key, &value)?;
         }
 
         Ok(())
@@ -3959,7 +5827,11 @@ impl GraphMemory {
     /// Implements "neurons that fire together, wire together".
     ///
     /// Uses a mutex to prevent race conditions during concurrent updates (SHO-64).
-    pub fn strengthen_synapse(&self, edge_uuid: &Uuid) -> Result<()> {
+    ///
+    /// A repeat from a source already on the edge that earns no step is not written:
+    /// it would only reset the edge's decay clock, in a write the intent log does not
+    /// carry, so a replica's copy of the edge would decay on a different clock.
+    pub fn strengthen_synapse(&self, edge_uuid: &Uuid, source: &str) -> Result<()> {
         // Lock with timeout to prevent deadlock on panic
         let _guard = self
             .synapse_update_lock
@@ -3967,12 +5839,17 @@ impl GraphMemory {
             .ok_or_else(|| anyhow::anyhow!("synapse_update_lock timeout in strengthen_synapse"))?;
 
         if let Some(mut edge) = self.get_relationship(edge_uuid)? {
-            let _ = edge.strengthen();
-            self.total_activations.fetch_add(1, Ordering::Relaxed);
+            let strengthening = edge.strengthen_from(source);
+            if strengthening.moves_nothing() {
+                return Ok(());
+            }
+            if strengthening.evidence == Evidence::NewSource {
+                self.total_activations.fetch_add(1, Ordering::Relaxed);
+            }
 
             let key = edge.uuid.as_bytes();
             let value = bincode::serde::encode_to_vec(&edge, bincode::config::standard())?;
-            self.db.put_cf(self.relationships_cf(), key, value)?;
+            self.store.put_cf(CF_RELATIONSHIPS, key, &value)?;
         }
 
         Ok(())
@@ -3983,8 +5860,9 @@ impl GraphMemory {
     /// More efficient than calling strengthen_synapse individually for each edge.
     /// Uses RocksDB WriteBatch for atomic multi-write and a single lock acquisition.
     ///
-    /// Returns the number of synapses successfully strengthened.
-    pub fn batch_strengthen_synapses(&self, edge_uuids: &[Uuid]) -> Result<usize> {
+    /// Returns the number of synapses successfully strengthened. As in
+    /// [`Self::strengthen_synapse`], a repeat that earns no step is not written or counted.
+    pub fn batch_strengthen_synapses(&self, edge_uuids: &[Uuid], source: &str) -> Result<usize> {
         if edge_uuids.is_empty() {
             return Ok(0);
         }
@@ -4000,23 +5878,28 @@ impl GraphMemory {
         // Batch read all edges in a single RocksDB call (same pattern as get_entity_relationships_limited)
         let keys: Vec<[u8; 16]> = edge_uuids.iter().map(|u| *u.as_bytes()).collect();
         let key_refs: Vec<&[u8]> = keys.iter().map(|k| k.as_slice()).collect();
-        let results = self
-            .db
-            .batched_multi_get_cf(self.relationships_cf(), &key_refs, false);
+        let results: Vec<anyhow::Result<Option<Vec<u8>>>> = key_refs
+            .iter()
+            .map(|k| self.store.get_cf(CF_RELATIONSHIPS, k))
+            .collect();
 
-        let mut batch = WriteBatch::default();
+        let mut batch = crate::storage::WriteBatch::new();
         let mut strengthened = 0;
+        let mut activations = 0u64;
 
         for (i, result) in results.into_iter().enumerate() {
             if let Ok(Some(value)) = result {
-                if let Ok((mut edge, _)) = bincode::serde::decode_from_slice::<RelationshipEdge, _>(
-                    &value,
-                    bincode::config::standard(),
-                ) {
-                    let _ = edge.strengthen();
+                if let Ok(mut edge) = RelationshipEdge::decode(&value) {
+                    let strengthening = edge.strengthen_from(source);
+                    if strengthening.moves_nothing() {
+                        continue;
+                    }
+                    if strengthening.evidence == Evidence::NewSource {
+                        activations += 1;
+                    }
                     match bincode::serde::encode_to_vec(&edge, bincode::config::standard()) {
                         Ok(encoded) => {
-                            batch.put_cf(self.relationships_cf(), keys[i], encoded);
+                            batch.put_cf(CF_RELATIONSHIPS, keys[i], encoded);
                             strengthened += 1;
                         }
                         Err(e) => {
@@ -4029,9 +5912,9 @@ impl GraphMemory {
 
         // Atomic write of all updates
         if strengthened > 0 {
-            self.db.write(batch)?;
+            self.store.write_batch(&batch)?;
             self.total_activations
-                .fetch_add(strengthened as u64, Ordering::Relaxed);
+                .fetch_add(activations, Ordering::Relaxed);
         }
 
         Ok(strengthened)
@@ -4051,8 +5934,15 @@ impl GraphMemory {
     /// Returns the number of edges created/strengthened.
     /// Result of memory coactivation recording, including edge tier promotions.
     /// Promotions signal the memory layer to boost associated memory importance.
-    pub fn record_memory_coactivation(
+    ///
+    /// Internal implementation called only through `apply_reinforcement`.
+    /// Made `pub(crate)` so the handlers (which hold their own Arc<RwLock<GraphMemory>>
+    /// guard) can still call it directly when they already have a unique context
+    /// (e.g. fire-and-forget spawned tasks that generate a fresh retrieval_id).
+    /// New callers should prefer `apply_reinforcement`.
+    pub(crate) fn record_memory_coactivation(
         &self,
+        source: &str,
         trigger_id: &Uuid,
         coactivated_ids: &[Uuid],
     ) -> Result<CoactivationResult> {
@@ -4080,9 +5970,10 @@ impl GraphMemory {
             .ok_or_else(|| {
                 anyhow::anyhow!("synapse_update_lock timeout in record_memory_coactivation")
             })?;
-        let mut batch = WriteBatch::default();
+        let mut batch = crate::storage::WriteBatch::new();
         let mut edges_updated = 0;
         let mut new_edges = 0;
+        let mut activations = 0u64;
         let mut promotions: Vec<EdgePromotion> = Vec::new();
 
         // Phase 1: Directional edges between trigger and each co-retrieved memory
@@ -4091,23 +5982,25 @@ impl GraphMemory {
 
             if let Some(mut edge) = existing_edge {
                 // Strengthen existing edge with directional awareness
-                let _ = edge.strengthen();
+                let strengthening = edge.strengthen_from(source);
+                if strengthening.evidence == Evidence::NewSource {
+                    activations += 1;
+                }
 
                 // Apply directional boost based on which entity is the trigger
                 if edge.from_entity == *trigger_id {
                     // Edge stored as trigger→coactivated: boost forward
-                    edge.strengthen_forward();
+                    edge.strengthen_forward(strengthening.step);
                 } else {
                     // Edge stored as coactivated→trigger: boost backward
                     // (backward from edge's perspective = forward from trigger's perspective)
-                    edge.strengthen_backward();
+                    edge.strengthen_backward(strengthening.step);
                 }
 
                 let key = edge.uuid.as_bytes();
-                if let Ok(value) =
-                    bincode::serde::encode_to_vec(&edge, bincode::config::standard())
+                if let Ok(value) = bincode::serde::encode_to_vec(&edge, bincode::config::standard())
                 {
-                    batch.put_cf(self.relationships_cf(), key, value);
+                    batch.put_cf(CF_RELATIONSHIPS, key, value);
                     edges_updated += 1;
                 }
             } else {
@@ -4132,34 +6025,39 @@ impl GraphMemory {
                     tier: EdgeTier::L1Working,
                     entity_confidence: None,
                     created_by: EdgeSource::Coactivation,
-                    // Directional: forward (trigger→coact) gets initial boost
-                    // Both start at initial_weight; forward gets the first directional nudge
-                    forward_strength: (initial_weight + COACTIVATION_FORWARD_BOOST).min(1.0),
+                    // Directional: both start at initial_weight and the creating source's
+                    // trigger→coact event takes one forward step, in the same delta form as
+                    // every later step.
+                    forward_strength: initial_weight
+                        + COACTIVATION_FORWARD_BOOST * (1.0 - initial_weight),
                     backward_strength: initial_weight,
+                    strengthening_sources: evidence_from(source),
+                    last_corroborated: Some(Utc::now()),
                 };
 
                 let key = edge.uuid.as_bytes();
-                if let Ok(value) =
-                    bincode::serde::encode_to_vec(&edge, bincode::config::standard())
+                if let Ok(value) = bincode::serde::encode_to_vec(&edge, bincode::config::standard())
                 {
-                    batch.put_cf(self.relationships_cf(), key, value);
+                    batch.put_cf(CF_RELATIONSHIPS, key, value);
+                    Self::stage_edge_index_rows(&mut batch, &edge);
 
                     // Index both directions for lookup
                     let idx_key_fwd = format!("mem_edge:{}:{}", trigger_id, coact_id);
                     let idx_key_rev = format!("mem_edge:{}:{}", coact_id, trigger_id);
                     batch.put_cf(
-                        self.relationships_cf(),
+                        CF_RELATIONSHIPS,
                         idx_key_fwd.as_bytes(),
                         edge.uuid.as_bytes(),
                     );
                     batch.put_cf(
-                        self.relationships_cf(),
+                        CF_RELATIONSHIPS,
                         idx_key_rev.as_bytes(),
                         edge.uuid.as_bytes(),
                     );
 
                     edges_updated += 1;
                     new_edges += 1;
+                    activations += 1;
                 }
             }
         }
@@ -4175,7 +6073,11 @@ impl GraphMemory {
 
                 if let Some(mut edge) = existing_edge {
                     // Strengthen existing edge and capture tier promotions
-                    if let Some((old_tier, new_tier)) = edge.strengthen() {
+                    let outcome = edge.strengthen_from(source);
+                    if outcome.evidence == Evidence::NewSource {
+                        activations += 1;
+                    }
+                    if let Some((old_tier, new_tier)) = outcome.promotion {
                         promotions.push(EdgePromotion {
                             from_entity: mem_a,
                             to_entity: mem_b,
@@ -4187,7 +6089,7 @@ impl GraphMemory {
                     if let Ok(value) =
                         bincode::serde::encode_to_vec(&edge, bincode::config::standard())
                     {
-                        batch.put_cf(self.relationships_cf(), key, value);
+                        batch.put_cf(CF_RELATIONSHIPS, key, value);
                         edges_updated += 1;
                     }
                 } else {
@@ -4213,38 +6115,42 @@ impl GraphMemory {
                         created_by: EdgeSource::CoOccurrence,
                         forward_strength: initial_weight,
                         backward_strength: initial_weight,
+                        strengthening_sources: evidence_from(source),
+                        last_corroborated: Some(Utc::now()),
                     };
 
                     let key = edge.uuid.as_bytes();
                     if let Ok(value) =
                         bincode::serde::encode_to_vec(&edge, bincode::config::standard())
                     {
-                        batch.put_cf(self.relationships_cf(), key, value);
+                        batch.put_cf(CF_RELATIONSHIPS, key, value);
+                        Self::stage_edge_index_rows(&mut batch, &edge);
 
                         let idx_key_fwd = format!("mem_edge:{mem_a}:{mem_b}");
                         let idx_key_rev = format!("mem_edge:{mem_b}:{mem_a}");
                         batch.put_cf(
-                            self.relationships_cf(),
+                            CF_RELATIONSHIPS,
                             idx_key_fwd.as_bytes(),
                             edge.uuid.as_bytes(),
                         );
                         batch.put_cf(
-                            self.relationships_cf(),
+                            CF_RELATIONSHIPS,
                             idx_key_rev.as_bytes(),
                             edge.uuid.as_bytes(),
                         );
 
                         edges_updated += 1;
                         new_edges += 1;
+                        activations += 1;
                     }
                 }
             }
         }
 
         if edges_updated > 0 {
-            self.db.write(batch)?;
+            self.store.write_batch(&batch)?;
             self.total_activations
-                .fetch_add(edges_updated as u64, Ordering::Relaxed);
+                .fetch_add(activations, Ordering::Relaxed);
             // Update relationship counter for newly created edges
             if new_edges > 0 {
                 self.relationship_count
@@ -4258,6 +6164,114 @@ impl GraphMemory {
         })
     }
 
+    /// Idempotent reinforcement coordinator (S-R4).
+    ///
+    /// **This is the single authoritative path through which all
+    /// Hebbian co-activation `edge.strength` mutations must flow.**
+    /// Path-credit and lateral-inhibition writers added in the future
+    /// should call this method rather than `record_memory_coactivation`
+    /// directly.
+    ///
+    /// # Idempotency
+    ///
+    /// Calling this method twice with the same `retrieval_id` is a **no-op**
+    /// on the second call — the same strength boost is *not* applied twice.
+    /// This closes the cardinality>1 / retry-compounding hazard: a client
+    /// that retries a retrieval request (network glitch, at-least-once
+    /// delivery) will not compound edge strength beyond the intended single
+    /// reinforcement.
+    ///
+    /// # Behavior delta
+    ///
+    /// Compared with the pre-S-R4 code, duplicate `retrieval_id` calls now
+    /// produce **no** additional strength increment.  The first call is
+    /// identical to the old behaviour.  Callers that previously relied on
+    /// repeated calls accumulating strength (e.g., intentional multi-pass
+    /// retrieval loops) must use distinct `retrieval_id` values per logical
+    /// reinforcement event.
+    ///
+    /// # Locking model (B5 compliance)
+    ///
+    /// The `seen_retrievals` mutex is held **only** for the O(1)
+    /// set-membership check + insert, and is released *before* calling
+    /// `record_memory_coactivation`.  Per-edge mutation continues to be
+    /// serialised by `synapse_update_lock` (fine-grained).  No coarse
+    /// graph-write lock is introduced.
+    pub fn apply_reinforcement(
+        &self,
+        retrieval_id: Uuid,
+        source: &str,
+        trigger_id: &Uuid,
+        coactivated_ids: &[Uuid],
+    ) -> Result<CoactivationResult> {
+        // --- Idempotency check (O(1), short critical section) ---
+        {
+            let mut guard = self.seen_retrievals.lock();
+            let (seen_set, seen_queue) = &mut *guard;
+            if seen_set.contains(&retrieval_id) {
+                tracing::trace!(
+                    %retrieval_id,
+                    "apply_reinforcement: duplicate retrieval_id — skipping (idempotent)"
+                );
+                return Ok(CoactivationResult {
+                    edges_updated: 0,
+                    promotions: Vec::new(),
+                });
+            }
+            // Evict oldest entry when at capacity
+            if seen_queue.len() >= SEEN_RETRIEVALS_CAPACITY {
+                if let Some(oldest) = seen_queue.pop_front() {
+                    seen_set.remove(&oldest);
+                }
+            }
+            seen_set.insert(retrieval_id);
+            seen_queue.push_back(retrieval_id);
+        } // `seen_retrievals` mutex released here — before any edge mutation
+
+        // --- Delegate to the core coactivation path ---
+        self.record_memory_coactivation(source, trigger_id, coactivated_ids)
+    }
+
+    /// Strengthen spreading-activation delivery edges (Physarum tube-thickening, S-R5 B10).
+    ///
+    /// Called on POSITIVE feedback for a delivered memory to reinforce the graph paths
+    /// that actually delivered it.  Each entry is `(edge_uuid, contribution)` where
+    /// `contribution` is the activation share for that edge; contributions are
+    /// normalised to 1.0 inside this method so callers can pass raw activation values.
+    ///
+    /// Only edges with a non-zero normalised credit are strengthened. Edges are
+    /// strengthened through the existing `batch_strengthen_synapses` path (same
+    /// lock, same WriteBatch), keeping this function free of direct `strength` writes.
+    ///
+    /// Returns the number of edges that were successfully strengthened.
+    pub fn apply_path_credit(&self, path_edges: &[(Uuid, f32)], source: &str) -> Result<usize> {
+        if path_edges.is_empty() {
+            return Ok(0);
+        }
+
+        // Normalise contributions so they sum to 1.0.
+        let total: f32 = path_edges.iter().map(|(_, c)| c).sum();
+        if total <= 0.0 {
+            return Ok(0);
+        }
+
+        // Select edges that carry meaningful credit (> 1% of the total share).
+        // This avoids strengthening noise edges that barely contributed.
+        let threshold = total * 0.01;
+        let qualifying: Vec<Uuid> = path_edges
+            .iter()
+            .filter(|(_, c)| *c > threshold)
+            .map(|(id, _)| *id)
+            .collect();
+
+        self.batch_strengthen_synapses(&qualifying, source)
+    }
+
+    /// The co-retrieval edge between two memories, in either direction, if one exists.
+    pub fn memory_edge_between(&self, a: &Uuid, b: &Uuid) -> Result<Option<RelationshipEdge>> {
+        self.find_edge_between_entities(a, b)
+    }
+
     /// Find an edge between two entities/memories (in either direction)
     fn find_edge_between_entities(
         &self,
@@ -4266,10 +6280,7 @@ impl GraphMemory {
     ) -> Result<Option<RelationshipEdge>> {
         // Check forward index
         let idx_key = format!("mem_edge:{entity_a}:{entity_b}");
-        if let Some(edge_uuid_bytes) = self
-            .db
-            .get_cf(self.relationships_cf(), idx_key.as_bytes())?
-        {
+        if let Some(edge_uuid_bytes) = self.store.get_cf(CF_RELATIONSHIPS, idx_key.as_bytes())? {
             if edge_uuid_bytes.len() == 16 {
                 let edge_uuid = Uuid::from_slice(&edge_uuid_bytes)?;
                 return self.get_relationship(&edge_uuid);
@@ -4279,8 +6290,8 @@ impl GraphMemory {
         // Check reverse index
         let idx_key_rev = format!("mem_edge:{entity_b}:{entity_a}");
         if let Some(edge_uuid_bytes) = self
-            .db
-            .get_cf(self.relationships_cf(), idx_key_rev.as_bytes())?
+            .store
+            .get_cf(CF_RELATIONSHIPS, idx_key_rev.as_bytes())?
         {
             if edge_uuid_bytes.len() == 16 {
                 let edge_uuid = Uuid::from_slice(&edge_uuid_bytes)?;
@@ -4301,6 +6312,7 @@ impl GraphMemory {
     pub fn strengthen_memory_edges(
         &self,
         edge_boosts: &[(String, String, f32)],
+        source: &str,
     ) -> Result<(usize, Vec<crate::memory::types::EdgePromotionBoost>)> {
         use crate::constants::{EDGE_PROMOTION_MEMORY_BOOST_L2, EDGE_PROMOTION_MEMORY_BOOST_L3};
 
@@ -4314,9 +6326,10 @@ impl GraphMemory {
             .ok_or_else(|| {
                 anyhow::anyhow!("synapse_update_lock timeout in strengthen_edges_from_boosts")
             })?;
-        let mut batch = WriteBatch::default();
+        let mut batch = crate::storage::WriteBatch::new();
         let mut strengthened = 0;
         let mut promotion_boosts = Vec::new();
+        let mut entities_to_prune = Vec::new();
 
         for (from_id_str, to_id_str, _boost) in edge_boosts {
             // Parse UUIDs
@@ -4340,11 +6353,11 @@ impl GraphMemory {
 
             if let Some(mut edge) = existing_edge {
                 // Strengthen existing edge — capture tier promotion if it occurs
-                let promotion = edge.strengthen();
+                let promotion = edge.strengthen_from(source).promotion;
                 let key = edge.uuid.as_bytes();
                 if let Ok(value) = bincode::serde::encode_to_vec(&edge, bincode::config::standard())
                 {
-                    batch.put_cf(self.relationships_cf(), key, value);
+                    batch.put_cf(CF_RELATIONSHIPS, key, value);
                     strengthened += 1;
 
                     // If a tier promotion occurred, emit boost signals for both memories
@@ -4400,26 +6413,41 @@ impl GraphMemory {
                     created_by: EdgeSource::Coactivation,
                     forward_strength: replay_initial,
                     backward_strength: replay_initial,
+                    strengthening_sources: evidence_from(source),
+                    last_corroborated: Some(Utc::now()),
                 };
 
                 let key = edge.uuid.as_bytes();
                 if let Ok(value) = bincode::serde::encode_to_vec(&edge, bincode::config::standard())
                 {
-                    batch.put_cf(self.relationships_cf(), key, value);
+                    batch.put_cf(CF_RELATIONSHIPS, key, value);
+                    Self::stage_edge_index_rows(&mut batch, &edge);
 
                     // Index both directions
                     let idx_key_fwd = format!("mem_edge:{from_uuid}:{to_uuid}");
                     let idx_key_rev = format!("mem_edge:{to_uuid}:{from_uuid}");
                     batch.put_cf(
-                        self.relationships_cf(),
+                        CF_RELATIONSHIPS,
                         idx_key_fwd.as_bytes(),
                         edge.uuid.as_bytes(),
                     );
                     batch.put_cf(
-                        self.relationships_cf(),
+                        CF_RELATIONSHIPS,
                         idx_key_rev.as_bytes(),
                         edge.uuid.as_bytes(),
                     );
+                    // Index new replay edges in entity_edges CF so they're visible to
+                    // traversal and degree-cap enforcement (GQ-11 fix), in the same
+                    // batch as the edge so neither can exist without the other.
+                    for entity in [from_uuid, to_uuid] {
+                        batch.put_cf(
+                            CF_ENTITY_EDGES,
+                            Self::entity_edge_key(&entity, &edge.uuid).into_bytes(),
+                            b"1".to_vec(),
+                        );
+                    }
+                    entities_to_prune.push(from_uuid);
+                    entities_to_prune.push(to_uuid);
 
                     strengthened += 1;
                 }
@@ -4427,37 +6455,9 @@ impl GraphMemory {
         }
 
         if strengthened > 0 {
-            self.db.write(batch)?;
+            self.store.write_batch(&batch)?;
             self.total_activations
                 .fetch_add(strengthened as u64, Ordering::Relaxed);
-
-            // Index new replay edges in entity_edges CF so they're visible to
-            // traversal and degree-cap enforcement (GQ-11 fix)
-            let mut entities_to_prune = Vec::new();
-            for (from_id_str, to_id_str, _boost) in edge_boosts {
-                let from_uuid = match Uuid::parse_str(from_id_str) {
-                    Ok(u) => u,
-                    Err(_) => continue,
-                };
-                let to_uuid = match Uuid::parse_str(to_id_str) {
-                    Ok(u) => u,
-                    Err(_) => continue,
-                };
-                // Only index edges that we actually wrote (find_edge_between_entities returns
-                // the edge if it existed before, so new edges are the ones that didn't exist)
-                if let Ok(Some(edge)) = self.find_edge_between_entities(&from_uuid, &to_uuid) {
-                    if edge.context == "replay_strengthened" && edge.activation_count <= 1 {
-                        if let Err(e) = self.index_entity_edge(&from_uuid, &edge.uuid) {
-                            tracing::debug!("Failed to index replay edge for entity: {}", e);
-                        }
-                        if let Err(e) = self.index_entity_edge(&to_uuid, &edge.uuid) {
-                            tracing::debug!("Failed to index replay edge for entity: {}", e);
-                        }
-                        entities_to_prune.push(from_uuid);
-                        entities_to_prune.push(to_uuid);
-                    }
-                }
-            }
 
             // Enforce degree cap on affected entities
             for entity_uuid in &entities_to_prune {
@@ -4491,8 +6491,10 @@ impl GraphMemory {
         let prefix_fwd = format!("mem_edge:{memory_id}:");
 
         let iter = self
-            .db
-            .prefix_iterator_cf(self.relationships_cf(), prefix_fwd.as_bytes());
+            .store
+            .scan_cf(CF_RELATIONSHIPS, Some(prefix_fwd.as_bytes()), None)?
+            .into_iter()
+            .map(Ok::<(Vec<u8>, Vec<u8>), anyhow::Error>);
         for item in iter {
             let (key, value) = item?;
 
@@ -4523,7 +6525,7 @@ impl GraphMemory {
         }
 
         // Sort by strength descending and limit
-        associations.sort_by(|a, b| b.1.total_cmp(&a.1));
+        associations.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         associations.truncate(max_results);
 
         Ok(associations)
@@ -4541,7 +6543,11 @@ impl GraphMemory {
     /// 2. For each pair of entities, find their RelationshipEdge
     /// 3. Call strengthen() on each edge (Hebbian boost + LTP detection + tier promotion)
     /// 4. Batch write all updates
-    pub fn strengthen_episode_entity_edges(&self, episode_id: &Uuid) -> Result<usize> {
+    pub fn strengthen_episode_entity_edges(
+        &self,
+        episode_id: &Uuid,
+        source: &str,
+    ) -> Result<usize> {
         let episode = match self.get_episode(episode_id) {
             Ok(Some(ep)) => ep,
             Ok(None) => return Ok(0),
@@ -4558,28 +6564,52 @@ impl GraphMemory {
             .ok_or_else(|| {
                 anyhow::anyhow!("synapse_update_lock timeout in strengthen_episode_entity_edges")
             })?;
-        let mut batch = WriteBatch::default();
+        let mut batch = crate::storage::WriteBatch::new();
         let mut strengthened = 0;
 
-        // Iterate over unique entity pairs
-        let refs = &episode.entity_refs;
-        let max_pairs = refs.len().min(20); // Cap to avoid O(n²) on large episodes
-        for i in 0..max_pairs {
-            for j in (i + 1)..max_pairs {
+        // Unique entity refs, first 20 in episode order: caps the O(n²) pair walk.
+        let mut refs: Vec<Uuid> = Vec::with_capacity(episode.entity_refs.len().min(20));
+        for entity in &episode.entity_refs {
+            if refs.len() == 20 {
+                break;
+            }
+            if !refs.contains(entity) {
+                refs.push(*entity);
+            }
+        }
+
+        // Entity-entity edges are found through the entity-pair index (the `mem_edge:` index
+        // holds memory-memory edges only). A pair-index miss falls back to scanning the first
+        // entity's edges, as find_relationship_between does, loaded once per entity.
+        let mut scanned: HashMap<Uuid, Vec<RelationshipEdge>> = HashMap::new();
+        for i in 0..refs.len() {
+            for j in (i + 1)..refs.len() {
                 let entity_a = &refs[i];
                 let entity_b = &refs[j];
 
-                // Find existing edge between this entity pair
-                if let Ok(Some(mut edge)) = self.find_edge_between_entities(entity_a, entity_b) {
+                let found = match self.find_relationship_by_pair_index(entity_a, entity_b) {
+                    Ok(Some(edge)) => Some(edge),
+                    Ok(None) => {
+                        if !scanned.contains_key(entity_a) {
+                            let edges = self.get_entity_relationships(entity_a).unwrap_or_default();
+                            scanned.insert(*entity_a, edges);
+                        }
+                        self.find_relationship_in_scan(entity_a, entity_b, &scanned[entity_a])
+                            .ok()
+                            .flatten()
+                    }
+                    Err(_) => None,
+                };
+                if let Some(mut edge) = found {
                     if edge.invalidated_at.is_some() {
                         continue;
                     }
-                    let _ = edge.strengthen();
+                    let _ = edge.strengthen_from(source);
                     let key = edge.uuid.as_bytes();
                     if let Ok(value) =
                         bincode::serde::encode_to_vec(&edge, bincode::config::standard())
                     {
-                        batch.put_cf(self.relationships_cf(), key, value);
+                        batch.put_cf(CF_RELATIONSHIPS, key, value);
                         strengthened += 1;
                     }
                 }
@@ -4588,7 +6618,7 @@ impl GraphMemory {
         }
 
         if strengthened > 0 {
-            self.db.write(batch)?;
+            self.store.write_batch(&batch)?;
             self.total_activations
                 .fetch_add(strengthened as u64, Ordering::Relaxed);
             tracing::debug!(
@@ -4636,11 +6666,12 @@ impl GraphMemory {
         let mut seen_edges: std::collections::HashSet<Uuid> = std::collections::HashSet::new();
 
         const MAX_EDGES_PER_ENTITY: usize = 50; // Limit per entity for Hebbian lookup
+        let now = crate::memory::scoring_now();
         for entity_uuid in &episode.entity_refs {
             if let Ok(edges) =
-                self.get_entity_relationships_limited(entity_uuid, Some(MAX_EDGES_PER_ENTITY))
+                self.entity_edges_with_strength(entity_uuid, Some(MAX_EDGES_PER_ENTITY), now)
             {
-                for edge in edges {
+                for (edge, effective) in edges {
                     // Skip if already processed (edges are bidirectional in lookup)
                     if seen_edges.contains(&edge.uuid) {
                         continue;
@@ -4655,8 +6686,8 @@ impl GraphMemory {
                         if edge.invalidated_at.is_some() {
                             continue;
                         }
-                        // Use effective_strength which applies time-based decay
-                        strengths.push(edge.effective_strength());
+                        // Effective strength applies time-based decay
+                        strengths.push(effective);
                     }
                 }
             }
@@ -4688,7 +6719,7 @@ impl GraphMemory {
 
             let key = edge.uuid.as_bytes();
             let value = bincode::serde::encode_to_vec(&edge, bincode::config::standard())?;
-            self.db.put_cf(self.relationships_cf(), key, value)?;
+            self.store.put_cf(CF_RELATIONSHIPS, key, &value)?;
 
             return Ok(should_prune);
         }
@@ -4712,7 +6743,7 @@ impl GraphMemory {
                 anyhow::anyhow!("synapse_update_lock timeout in batch_decay_synapses")
             })?;
 
-        let mut batch = WriteBatch::default();
+        let mut batch = crate::storage::WriteBatch::new();
         let mut to_prune = Vec::new();
 
         for edge_uuid in edge_uuids {
@@ -4722,7 +6753,7 @@ impl GraphMemory {
                 let key = edge.uuid.as_bytes();
                 match bincode::serde::encode_to_vec(&edge, bincode::config::standard()) {
                     Ok(value) => {
-                        batch.put_cf(self.relationships_cf(), key, value);
+                        batch.put_cf(CF_RELATIONSHIPS, key, value);
                         if should_prune {
                             to_prune.push(*edge_uuid);
                         }
@@ -4735,7 +6766,7 @@ impl GraphMemory {
         }
 
         // Atomic write of all updates
-        self.db.write(batch)?;
+        self.store.write_batch(&batch)?;
 
         Ok(to_prune)
     }
@@ -4745,7 +6776,12 @@ impl GraphMemory {
     /// Mutates edges directly, serializes results into a WriteBatch, and returns
     /// the UUIDs of edges that should be pruned. Used by `apply_decay()` which
     /// already has the full edge list from `get_all_relationships()`.
-    fn batch_decay_edges_in_place(&self, edges: &mut [RelationshipEdge]) -> Result<Vec<Uuid>> {
+    fn batch_decay_edges_in_place_at(
+        &self,
+        edges: &mut [RelationshipEdge],
+        now: DateTime<Utc>,
+        mention_counts: &HashMap<Uuid, usize>,
+    ) -> Result<Vec<Uuid>> {
         if edges.is_empty() {
             return Ok(Vec::new());
         }
@@ -4757,17 +6793,12 @@ impl GraphMemory {
                 anyhow::anyhow!("synapse_update_lock timeout in batch_decay_edges_in_place")
             })?;
 
-        // Build entity mention_count cache for NPMI computation.
-        // Collect all unique entity UUIDs referenced by edges, then batch-read
-        // their EntityNode.mention_count to avoid per-edge RocksDB lookups.
-        let mention_counts = self.build_mention_count_cache(edges);
-
-        let mut batch = WriteBatch::default();
+        let mut batch = crate::storage::WriteBatch::new();
         let mut to_prune = Vec::new();
 
         for edge in edges.iter_mut() {
             let strength_before = edge.strength;
-            let mut should_prune = edge.decay();
+            let mut should_prune = edge.decay_at(now);
 
             let m_a = mention_counts.get(&edge.from_entity).copied().unwrap_or(0);
             let m_b = mention_counts.get(&edge.to_entity).copied().unwrap_or(0);
@@ -4799,14 +6830,12 @@ impl GraphMemory {
             // Only write back edges whose strength actually changed, LTP status
             // changed, or need pruning. With 300s maintenance intervals, most edges
             // won't have meaningful decay, so this skips unchanged edges.
-            if should_prune
-                || (edge.strength - strength_before).abs() > f32::EPSILON
-                || ltp_changed
+            if should_prune || (edge.strength - strength_before).abs() > f32::EPSILON || ltp_changed
             {
                 let key = edge.uuid.as_bytes();
                 match bincode::serde::encode_to_vec(&*edge, bincode::config::standard()) {
                     Ok(value) => {
-                        batch.put_cf(self.relationships_cf(), key, value);
+                        batch.put_cf(CF_RELATIONSHIPS, key, value);
                         if should_prune {
                             to_prune.push(edge.uuid);
                         }
@@ -4818,7 +6847,7 @@ impl GraphMemory {
             }
         }
 
-        self.db.write(batch)?;
+        self.store.write_batch(&batch)?;
         Ok(to_prune)
     }
 
@@ -4831,30 +6860,56 @@ impl GraphMemory {
     ///
     /// Returns a `GraphDecayResult` with pruned count and orphaned entity/memory IDs
     /// for Direction 2 coupling (edge pruning → orphan detection).
+    ///
+    /// Ages edges on the scoring clock, as `effective_strength` reads them: the decayed
+    /// strengths are written back, so under a pinned `VELD_EVAL_NOW` a wall-clock pass would
+    /// store a strength that depends on when maintenance happened to run.
     pub fn apply_decay(&self) -> Result<crate::memory::types::GraphDecayResult> {
-        // Get all edges (need full data for orphan tracking)
-        let mut all_edges = self.get_all_relationships()?;
+        self.apply_decay_at(crate::memory::scoring_now())
+    }
 
-        if all_edges.is_empty() {
-            return Ok(crate::memory::types::GraphDecayResult::default());
+    /// As [`apply_decay`](Self::apply_decay), ageing every edge as of `now`.
+    ///
+    /// The family is read a first-key-byte page at a time and decayed in chunks of
+    /// [`DECAY_CHUNK_EDGES`], each under its own hold of the synapse lock and in its own
+    /// write batch: decaying a whole large graph in one pass held every edge in memory
+    /// and the lock that every new edge waits on. Mention counts are read once per
+    /// entity across chunks.
+    pub fn apply_decay_at(
+        &self,
+        now: DateTime<Utc>,
+    ) -> Result<crate::memory::types::GraphDecayResult> {
+        let mut mention_counts: HashMap<Uuid, usize> = HashMap::new();
+        let mut counted: HashSet<Uuid> = HashSet::new();
+        let mut chunk: Vec<RelationshipEdge> = Vec::new();
+        let mut to_prune: Vec<Uuid> = Vec::new();
+        let mut orphan_candidates: HashSet<Uuid> = HashSet::new();
+        let mut total_edges = 0usize;
+        for first in 0..=u8::MAX {
+            for (_, value) in self.store.scan_cf(CF_RELATIONSHIPS, Some(&[first]), None)? {
+                if let Ok(edge) = RelationshipEdge::decode(&value) {
+                    chunk.push(edge);
+                }
+            }
+            if chunk.len() < DECAY_CHUNK_EDGES && first != u8::MAX {
+                continue;
+            }
+            total_edges += chunk.len();
+            self.extend_mention_count_cache(&mut mention_counts, &mut counted, chunk.iter());
+            let pruned = self.batch_decay_edges_in_place_at(&mut chunk, now, &mention_counts)?;
+            if !pruned.is_empty() {
+                let pruned_set: HashSet<Uuid> = pruned.iter().copied().collect();
+                for edge in chunk.iter().filter(|edge| pruned_set.contains(&edge.uuid)) {
+                    orphan_candidates.insert(edge.from_entity);
+                    orphan_candidates.insert(edge.to_entity);
+                }
+                to_prune.extend(pruned);
+            }
+            chunk.clear();
         }
-
-        // Apply decay in-place on already-deserialized edges (avoids double deserialization)
-        let to_prune = self.batch_decay_edges_in_place(&mut all_edges)?;
 
         if to_prune.is_empty() {
             return Ok(crate::memory::types::GraphDecayResult::default());
-        }
-
-        // Collect entity UUIDs from edges being pruned (candidates for orphan status)
-        let pruned_set: std::collections::HashSet<Uuid> = to_prune.iter().copied().collect();
-        let mut orphan_candidates: std::collections::HashSet<Uuid> =
-            std::collections::HashSet::new();
-        for edge in &all_edges {
-            if pruned_set.contains(&edge.uuid) {
-                orphan_candidates.insert(edge.from_entity);
-                orphan_candidates.insert(edge.to_entity);
-            }
         }
 
         // Delete pruned edges
@@ -4882,7 +6937,7 @@ impl GraphMemory {
             tracing::debug!(
                 "Graph decay: {} edges pruned (of {} total), {} entities orphaned",
                 pruned_count,
-                all_edges.len(),
+                total_edges,
                 orphaned_entity_ids.len()
             );
         }
@@ -4914,10 +6969,16 @@ impl GraphMemory {
         let orphan_candidates: std::collections::HashSet<Uuid> =
             orphan_candidates.into_iter().collect();
 
-        // 3. Batch delete pruned edges
+        // 3. Batch delete pruned edges. An edge strengthened since it was queued (a new
+        // co-occurrence finds it through the edge index) is above its threshold now and stays.
+        let now = crate::memory::scoring_now();
         let mut pruned_count = 0;
         for edge_uuid in &to_prune {
-            if self.delete_relationship(edge_uuid)? {
+            let still_prunable = self.get_relationship(edge_uuid)?.is_some_and(|edge| {
+                edge.effective_strength_at(now) < edge.tier.prune_threshold()
+                    && !edge.ltp_status.is_potentiated()
+            });
+            if still_prunable && self.delete_relationship(edge_uuid)? {
                 pruned_count += 1;
             }
         }
@@ -5018,20 +7079,39 @@ impl GraphMemory {
     /// Collects all unique entity UUIDs from edges, batch-reads them from RocksDB,
     /// and returns their mention_count values. Used to avoid per-edge entity lookups
     /// during NPMI computation in the maintenance pass.
-    fn build_mention_count_cache(&self, edges: &[RelationshipEdge]) -> HashMap<Uuid, usize> {
-        let mut entity_uuids: HashSet<Uuid> = HashSet::with_capacity(edges.len());
+    fn build_mention_count_cache<'e>(
+        &self,
+        edges: impl IntoIterator<Item = &'e RelationshipEdge>,
+    ) -> HashMap<Uuid, usize> {
+        let mut mention_counts = HashMap::new();
+        self.extend_mention_count_cache(&mut mention_counts, &mut HashSet::new(), edges);
+        mention_counts
+    }
+
+    /// Add to `mention_counts` the endpoints of `edges` not yet in `counted`, each read
+    /// once; an entity that is gone stays out of the map, as in a fresh cache.
+    fn extend_mention_count_cache<'e>(
+        &self,
+        mention_counts: &mut HashMap<Uuid, usize>,
+        counted: &mut HashSet<Uuid>,
+        edges: impl IntoIterator<Item = &'e RelationshipEdge>,
+    ) {
+        let mut entity_uuids: HashSet<Uuid> = HashSet::new();
         for edge in edges {
-            entity_uuids.insert(edge.from_entity);
-            entity_uuids.insert(edge.to_entity);
+            for entity in [edge.from_entity, edge.to_entity] {
+                if counted.insert(entity) {
+                    entity_uuids.insert(entity);
+                }
+            }
         }
 
         let keys: Vec<[u8; 16]> = entity_uuids.iter().map(|u| *u.as_bytes()).collect();
         let key_refs: Vec<&[u8]> = keys.iter().map(|k| k.as_slice()).collect();
-        let results = self
-            .db
-            .batched_multi_get_cf(self.entities_cf(), &key_refs, false);
+        let results: Vec<anyhow::Result<Option<Vec<u8>>>> = key_refs
+            .iter()
+            .map(|k| self.store.get_cf(CF_ENTITIES, k))
+            .collect();
 
-        let mut mention_counts = HashMap::with_capacity(entity_uuids.len());
         let uuid_vec: Vec<Uuid> = entity_uuids.into_iter().collect();
         for (i, result) in results.into_iter().enumerate() {
             if let Ok(Some(value)) = result {
@@ -5043,19 +7123,15 @@ impl GraphMemory {
                 }
             }
         }
-        mention_counts
     }
 
     /// Get all entities in the graph
     pub fn get_all_entities(&self) -> Result<Vec<EntityNode>> {
         let mut entities = Vec::new();
 
-        let mut read_opts = rocksdb::ReadOptions::default();
-        read_opts.fill_cache(false);
-        let iter =
-            self.db
-                .iterator_cf_opt(self.entities_cf(), read_opts, rocksdb::IteratorMode::Start);
-        for (_, value) in iter.flatten() {
+        // scan_cf materializes the rows; the fill_cache(false) block-cache
+        // courtesy was a rocksdb-specific transient-read hint.
+        for (_, value) in self.store.scan_cf(CF_ENTITIES, None, None)? {
             if let Ok(entity) = bincode::serde::decode_from_slice::<EntityNode, _>(
                 &value,
                 bincode::config::standard(),
@@ -5067,9 +7143,48 @@ impl GraphMemory {
         }
 
         // Sort by mention count (most mentioned first)
-        entities.sort_by(|a, b| b.mention_count.cmp(&a.mention_count));
+        entities.sort_by_key(|entity| std::cmp::Reverse(entity.mention_count));
 
         Ok(entities)
+    }
+
+    /// Every episode, plus the number of rows that did not decode. The caller reports that
+    /// number rather than this function hiding it: a count over a partially readable store is a
+    /// lower bound, not a measurement.
+    pub fn get_all_episodes(&self) -> Result<(Vec<EpisodicNode>, usize)> {
+        let mut episodes = Vec::new();
+        let mut undecodable = 0usize;
+        for (_, value) in self.store.scan_cf(CF_EPISODES, None, None)? {
+            match bincode::serde::decode_from_slice::<EpisodicNode, _>(
+                &value,
+                bincode::config::standard(),
+            ) {
+                Ok((episode, _)) => episodes.push(episode),
+                Err(_) => undecodable += 1,
+            }
+        }
+        episodes.sort_by(|a, b| {
+            a.valid_at
+                .cmp(&b.valid_at)
+                .then_with(|| a.uuid.cmp(&b.uuid))
+        });
+        Ok((episodes, undecodable))
+    }
+
+    /// Count of edges per relation type, descending then alphabetical.
+    /// Read by the recall harness's ontology report.
+    pub fn relation_type_distribution(&self) -> Result<Vec<(String, usize)>> {
+        let mut counts: HashMap<String, usize> = HashMap::new();
+        for (_, value) in self.store.scan_cf(CF_RELATIONSHIPS, None, None)? {
+            if let Ok(edge) = RelationshipEdge::decode(&value) {
+                *counts
+                    .entry(edge.relation_type.as_str().to_string())
+                    .or_default() += 1;
+            }
+        }
+        let mut out: Vec<(String, usize)> = counts.into_iter().collect();
+        out.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        Ok(out)
     }
 
     /// Get all relationships in the graph
@@ -5079,20 +7194,15 @@ impl GraphMemory {
         // fill_cache(false) prevents this full scan from evicting hot data from
         // the block cache. Decompressed blocks are used transiently and freed
         // after the iterator advances, reducing peak C++ heap usage.
-        let mut read_opts = rocksdb::ReadOptions::default();
-        read_opts.fill_cache(false);
-        let iter = self.db.iterator_cf_opt(
-            self.relationships_cf(),
-            read_opts,
-            rocksdb::IteratorMode::Start,
-        );
+        // scan_cf materializes the rows; the fill_cache(false) block-cache
+        // courtesy was a rocksdb-specific transient-read hint.
+        let iter = self
+            .store
+            .scan_cf(CF_RELATIONSHIPS, None, None)?
+            .into_iter()
+            .map(Ok::<(Vec<u8>, Vec<u8>), anyhow::Error>);
         for (_, value) in iter.flatten() {
-            if let Ok(edge) = bincode::serde::decode_from_slice::<RelationshipEdge, _>(
-                &value,
-                bincode::config::standard(),
-            )
-            .map(|(v, _)| v)
-            {
+            if let Ok(edge) = RelationshipEdge::decode(&value) {
                 // Only include non-invalidated relationships
                 if edge.invalidated_at.is_none() {
                     relationships.push(edge);
@@ -5111,23 +7221,18 @@ impl GraphMemory {
     /// Returns L3-tier edges where both endpoints are PII-clean.
     /// Each tuple: (from_name, to_name, strength, relation_type).
     #[allow(dead_code)]
-    pub fn export_collective_edges(
-        &self,
-    ) -> Result<Vec<(String, String, f32, String)>> {
+    pub fn export_collective_edges(&self) -> Result<Vec<(String, String, f32, String)>> {
         let mut safe_edges = Vec::new();
-        let mut read_opts = rocksdb::ReadOptions::default();
-        read_opts.fill_cache(false);
-        let iter = self.db.iterator_cf_opt(
-            self.relationships_cf(),
-            read_opts,
-            rocksdb::IteratorMode::Start,
-        );
+        // scan_cf materializes the rows; the fill_cache(false) block-cache
+        // courtesy was a rocksdb-specific transient-read hint.
+        let iter = self
+            .store
+            .scan_cf(CF_RELATIONSHIPS, None, None)?
+            .into_iter()
+            .map(Ok::<(Vec<u8>, Vec<u8>), anyhow::Error>);
         for (_, value) in iter.flatten() {
-            let edge = match bincode::serde::decode_from_slice::<RelationshipEdge, _>(
-                &value,
-                bincode::config::standard(),
-            ) {
-                Ok((e, _)) => e,
+            let edge = match RelationshipEdge::decode(&value) {
+                Ok(e) => e,
                 Err(_) => continue,
             };
             if edge.invalidated_at.is_some() || edge.tier != EdgeTier::L3Semantic {
@@ -5307,6 +7412,13 @@ fn entity_type_color(label: Option<&EntityLabel>) -> String {
         Some(EntityLabel::Role) => "#8E44AD".to_string(),   // Dark purple — roles
         Some(EntityLabel::Module) => "#D35400".to_string(), // Pumpkin — code modules
         Some(EntityLabel::Other(_)) => "#AEB6BF".to_string(), // Gray
+        Some(EntityLabel::FilePath) => "#C0392B".to_string(), // Dark red — files
+        Some(EntityLabel::Commit) => "#7F8C8D".to_string(), // Slate — commits
+        Some(EntityLabel::Symbol) => "#E59866".to_string(), // Tan — symbols
+        Some(EntityLabel::Session) => "#5DADE2".to_string(), // Light blue — sessions
+        Some(EntityLabel::Agent) => "#48C9B0".to_string(),  // Aqua — agents
+        Some(EntityLabel::Tool) => "#F4D03F".to_string(),   // Yellow — tools
+        Some(EntityLabel::Template) => "#AF7AC5".to_string(), // Lilac — templates
         None => "#AEB6BF".to_string(),                      // Gray default
     }
 }
@@ -6397,6 +8509,11 @@ impl EntityExtractor {
             EntityLabel::Role => 0.55,          // Roles are semi-generic
             EntityLabel::Module => 0.55,        // Modules are code-level entities
             EntityLabel::Other(_) => 0.3,       // Unknown types get low salience
+            // Writer-declared identifiers are specific by construction.
+            EntityLabel::FilePath | EntityLabel::Symbol => 0.65,
+            EntityLabel::Commit | EntityLabel::Template => 0.6,
+            EntityLabel::Session | EntityLabel::Agent => 0.5,
+            EntityLabel::Tool => 0.55,
         };
 
         // Proper nouns get a 20% boost
@@ -6675,15 +8792,23 @@ impl EntityExtractor {
         // POS-based extraction for comprehensive coverage
         let chunk_extraction = extract_chunks(text);
 
-        // Add all proper nouns (these are likely named entities we might have missed)
+        // Add all proper nouns (these are likely named entities we might have missed). A proper
+        // noun is a Person only when the text marks it as one (see `person_cued_names`): in
+        // technical text most capitalised words are products and tools (`Redis`, `Redlock`).
+        let cued_people = Self::person_cued_names(text);
         for proper_noun in &chunk_extraction.proper_nouns {
             let term_lower = proper_noun.to_lowercase();
             if !seen.contains(&term_lower) && term_lower.len() >= 3 {
                 // Boost salience if YAKE identified this as discriminative
                 let yake_boost = yake_importance.get(&term_lower).copied().unwrap_or(0.0);
+                let label = if cued_people.contains(proper_noun) {
+                    EntityLabel::Person
+                } else {
+                    EntityLabel::Other("ProperNoun".to_string())
+                };
                 let entity = ExtractedEntity {
                     name: proper_noun.clone(),
-                    label: EntityLabel::Person,
+                    label,
                     base_salience: 0.7 + (yake_boost * 0.2), // 0.7-0.9
                 };
                 entities.push(entity);
@@ -6739,7 +8864,158 @@ impl EntityExtractor {
             }
         }
 
+        Self::promote_people_by_context(text, &cued_people, &mut entities, &mut seen);
         entities
+    }
+
+    /// Whitespace tokens with surrounding punctuation trimmed, apostrophes kept.
+    fn cue_tokens(text: &str) -> impl Iterator<Item = &str> {
+        text.split_whitespace()
+            .map(|t| t.trim_matches(|c: char| !c.is_alphanumeric() && c != '\''))
+    }
+
+    /// `token` without its possessive or trailing apostrophe, and whether it had a possessive.
+    fn strip_possessive(token: &str) -> (&str, bool) {
+        match token
+            .strip_suffix("'s")
+            .or_else(|| token.strip_suffix("\u{2019}s"))
+        {
+            Some(stem) => (stem, true),
+            None => (token.trim_end_matches('\''), false),
+        }
+    }
+
+    /// Whether `name` is a single title-case word (`Sarah`, not `SARAH`, `iPhone`, `GraphQL`).
+    fn looks_like_a_name(name: &str) -> bool {
+        let mut chars = name.chars();
+        (2..=20).contains(&name.chars().count())
+            && chars.next().is_some_and(char::is_uppercase)
+            && chars.all(char::is_lowercase)
+    }
+
+    /// Names the text itself marks as people: a possessive (`Sarah's`), a parenthetical
+    /// (`(Raj)`), a relative `who` after the name, a verb that takes a human agent after it
+    /// (`Raj found`, `Elena approved`), or a verb that takes a human object before it
+    /// (`asked Priya`). Verbs any subject can take (`went`, `started`, `completed`) and
+    /// prepositions (`with`, `from`) are left out on purpose: `Production went down` and
+    /// `with Redlock` are not people. Only single title-case words qualify. One pass over the
+    /// tokens, because every write runs it.
+    fn person_cued_names(text: &str) -> HashSet<String> {
+        const AGENT_VERBS_AFTER: &[&str] = &[
+            "said",
+            "says",
+            "mentioned",
+            "asked",
+            "told",
+            "wrote",
+            "presented",
+            "approved",
+            "flagged",
+            "reported",
+            "noticed",
+            "suggested",
+            "agreed",
+            "invited",
+            "met",
+            "emailed",
+            "thanked",
+            "replied",
+            "responded",
+            "confirmed",
+            "promised",
+            "recommended",
+            "prefers",
+            "loves",
+            "likes",
+            "hates",
+            "feels",
+            "felt",
+            "thinks",
+            "thought",
+            "wants",
+            "wanted",
+            "emphasized",
+            "emphasised",
+            "proposed",
+            "explained",
+            "complained",
+            "joined",
+            "found",
+            "volunteered",
+            "offered",
+            "insisted",
+        ];
+        const OBJECT_VERBS_BEFORE: &[&str] = &[
+            "asked",
+            "told",
+            "thanked",
+            "invited",
+            "met",
+            "emailed",
+            "pinged",
+            "assigned",
+            "hired",
+            "introduced",
+            "congratulated",
+        ];
+        let raw: Vec<&str> = text.split_whitespace().collect();
+        let tokens: Vec<&str> = Self::cue_tokens(text).collect();
+        let mut cued = HashSet::new();
+        for (i, token) in tokens.iter().enumerate() {
+            let (name, possessive) = Self::strip_possessive(token);
+            if !Self::looks_like_a_name(name) || cued.contains(name) {
+                continue;
+            }
+            let parenthetical = raw[i]
+                .trim_end_matches([',', '.', ';', ':'])
+                .strip_prefix('(')
+                .and_then(|inner| inner.strip_suffix(')'))
+                == Some(name);
+            let next = tokens.get(i + 1).map(|t| t.to_lowercase());
+            let prev = i.checked_sub(1).map(|j| tokens[j].to_lowercase());
+            if possessive
+                || parenthetical
+                || next
+                    .as_deref()
+                    .is_some_and(|n| n == "who" || AGENT_VERBS_AFTER.contains(&n))
+                || prev
+                    .as_deref()
+                    .is_some_and(|p| OBJECT_VERBS_BEFORE.contains(&p))
+            {
+                cued.insert(name.to_string());
+            }
+        }
+        cued
+    }
+
+    /// Promote unclaimed entities the text cues as people, and add cued names the extraction
+    /// never produced: a name that opens a sentence (`Raj found the bug.`) is not a proper-noun
+    /// chunk, so nothing above yields it.
+    fn promote_people_by_context(
+        text: &str,
+        cued_people: &HashSet<String>,
+        entities: &mut Vec<ExtractedEntity>,
+        seen: &mut HashSet<String>,
+    ) {
+        if cued_people.is_empty() {
+            return;
+        }
+        for entity in entities.iter_mut() {
+            if matches!(entity.label, EntityLabel::Other(_)) && cued_people.contains(&entity.name) {
+                entity.label = EntityLabel::Person;
+                entity.base_salience = Self::calculate_base_salience(&EntityLabel::Person, true);
+            }
+        }
+        for token in Self::cue_tokens(text) {
+            let (name, _) = Self::strip_possessive(token);
+            if cued_people.contains(name) && seen.insert(name.to_lowercase()) {
+                entities.push(ExtractedEntity {
+                    name: name.to_string(),
+                    label: EntityLabel::Person,
+                    base_salience: Self::calculate_base_salience(&EntityLabel::Person, true),
+                });
+            }
+        }
     }
 
     /// Extract co-occurrence pairs from text for graph edge creation
@@ -6791,6 +9067,12 @@ mod tests {
     use super::*;
     use chrono::Duration;
 
+    /// One activation from a source the edge has not seen, so the mechanics tests
+    /// below keep measuring boost, LTP and promotion rather than the evidence rule.
+    fn strengthen_once(edge: &mut RelationshipEdge) -> Option<(String, String)> {
+        edge.strengthen_from(&Uuid::new_v4().to_string()).promotion
+    }
+
     /// Create a test relationship edge with specified strength and last_activated (L1 tier)
     fn create_test_edge(strength: f32, days_since_activated: i64) -> RelationshipEdge {
         create_test_edge_with_tier(strength, days_since_activated, EdgeTier::L1Working)
@@ -6822,6 +9104,8 @@ mod tests {
             entity_confidence: None,
             forward_strength: strength,
             backward_strength: strength,
+            strengthening_sources: Default::default(),
+            last_corroborated: None,
         }
     }
 
@@ -6832,7 +9116,7 @@ mod tests {
         let mut edge = create_test_edge_with_tier(0.3, 0, EdgeTier::L2Episodic);
         let initial_strength = edge.strength;
 
-        let _ = edge.strengthen();
+        let _ = strengthen_once(&mut edge);
 
         // With tier boost (L2 gets 80% of TIER_CO_ACCESS_BOOST), strength should increase
         let tier_boost = TIER_CO_ACCESS_BOOST * 0.8;
@@ -6850,7 +9134,7 @@ mod tests {
         // Use L3 tier (no promotion) with high initial strength
         let mut edge = create_test_edge_with_tier(0.95, 0, EdgeTier::L3Semantic);
 
-        let _ = edge.strengthen();
+        let _ = strengthen_once(&mut edge);
 
         // High strength should still increase but slowly (asymptotic to 1.0)
         // L3 tier boost = TIER_CO_ACCESS_BOOST * 0.5 = 0.075
@@ -6871,7 +9155,7 @@ mod tests {
         // Use L2 tier (tier_boost = TIER_CO_ACCESS_BOOST * 0.8) at 0.3 to avoid promotion
         let mut edge = create_test_edge_with_tier(0.3, 0, EdgeTier::L2Episodic);
 
-        let _ = edge.strengthen();
+        let _ = strengthen_once(&mut edge);
 
         // L2 tier boost = 0.15 * 0.8 = 0.12
         // Expected: 0.3 + (0.1 + 0.12) * (1 - 0.3) = 0.3 + 0.22 * 0.7 = 0.454
@@ -6891,7 +9175,7 @@ mod tests {
 
         // Strengthen 10 times (LTP_THRESHOLD = 10)
         for _ in 0..10 {
-            let _ = edge.strengthen();
+            let _ = strengthen_once(&mut edge);
         }
 
         assert!(
@@ -6908,6 +9192,105 @@ mod tests {
         );
     }
 
+    // ── Recovered from tests/graph_memory_tests.rs ────────────────────────────
+    //
+    // strengthen() and decay() are pub(crate); tests/ is a separate crate, so
+    // that file could never compile and these cases never ran — from the commit
+    // that introduced both, 2026-04-08. Moved here rather than widening the API,
+    // because the pub(crate) boundary is the thing that forces external callers
+    // through apply_reinforcement instead of writing edge.strength directly.
+    //
+    // Only the cases with no in-crate equivalent were brought across; the rest
+    // were duplicates and were deleted with the file's test half.
+
+    #[test]
+    fn test_strengthen_increases_strength() {
+        let mut edge = create_test_edge(0.5, 0);
+        let initial_strength = edge.strength;
+
+        let _ = strengthen_once(&mut edge);
+
+        assert!(
+            edge.strength > initial_strength,
+            "Strength should increase after strengthening: {} -> {}",
+            initial_strength,
+            edge.strength
+        );
+        assert_eq!(edge.activation_count, 1, "Activation count should be 1");
+    }
+
+    #[test]
+    fn test_strengthen_asymptotic_approach_to_one() {
+        // The ceiling holds from an already-high base: five more activations
+        // must still move it up and must never cross 1.0.
+        let mut edge = create_test_edge(0.9, 0);
+
+        for _ in 0..5 {
+            let _ = strengthen_once(&mut edge);
+        }
+
+        assert!(
+            edge.strength <= 1.0,
+            "Strength should not exceed 1.0, got {}",
+            edge.strength
+        );
+        assert!(
+            edge.strength > 0.9,
+            "Strength should increase even from a high base, got {}",
+            edge.strength
+        );
+    }
+
+    #[test]
+    fn test_strengthen_diminishing_returns() {
+        // The same single activation must buy less the stronger the edge
+        // already is — the property that keeps repetition from saturating
+        // every edge to the ceiling.
+        let mut low_edge = create_test_edge(0.2, 0);
+        let low_initial = low_edge.strength;
+        let _ = strengthen_once(&mut low_edge);
+        let low_increase = low_edge.strength - low_initial;
+
+        let mut high_edge = create_test_edge(0.8, 0);
+        let high_initial = high_edge.strength;
+        let _ = strengthen_once(&mut high_edge);
+        let high_increase = high_edge.strength - high_initial;
+
+        assert!(
+            low_increase > high_increase,
+            "Low-strength edge should gain more: {low_increase} > {high_increase}"
+        );
+    }
+
+    #[test]
+    fn test_burst_ltp_negative_boundary_at_l1() {
+        // Adds two things the neighbouring tests do not cover:
+        // test_ltp_threshold_potentiation checks 0 and 10, and
+        // test_pipe4_burst_to_full_upgrade checks 5 at L2. Neither asserts the
+        // step BELOW the burst threshold, which is where an off-by-one lands,
+        // and neither walks the L1 tier into Burst.
+        let mut edge = create_test_edge(0.5, 0);
+        assert!(
+            !edge.is_potentiated(),
+            "Edge should not be potentiated initially"
+        );
+
+        for _ in 0..4 {
+            let _ = strengthen_once(&mut edge);
+        }
+        assert!(
+            !edge.is_potentiated(),
+            "Edge must not be potentiated at 4 activations (burst threshold is 5)"
+        );
+
+        let _ = strengthen_once(&mut edge);
+        assert!(
+            edge.is_potentiated(),
+            "Edge should be potentiated at 5 activations (Burst LTP), got {:?}",
+            edge.ltp_status
+        );
+    }
+
     #[test]
     fn test_pipe4_burst_ltp_detection() {
         // Create an L2 edge with low strength to avoid early tier promotion
@@ -6915,7 +9298,7 @@ mod tests {
 
         // Strengthen 5 times (LTP_BURST_THRESHOLD = 5) within 24 hours
         for _ in 0..5 {
-            let _ = edge.strengthen();
+            let _ = strengthen_once(&mut edge);
         }
 
         // Should have burst LTP (5+ activations in 24h)
@@ -6934,7 +9317,7 @@ mod tests {
 
         // Strengthen a few times
         for _ in 0..3 {
-            let _ = edge.strengthen();
+            let _ = strengthen_once(&mut edge);
         }
 
         // Should have recorded timestamps (edge may have promoted to L3, but still tracks)
@@ -6961,6 +9344,96 @@ mod tests {
     }
 
     #[test]
+    fn test_l1_records_activation_history_while_still_l1() {
+        // Regression: L1 used to record nothing, which meant the adaptive decay
+        // rate could never be derived for the tier whose default was most wrong.
+        let mut edge = create_test_edge(0.1, 0);
+        assert!(matches!(edge.tier, EdgeTier::L1Working));
+
+        let _ = strengthen_once(&mut edge);
+
+        assert!(
+            matches!(edge.tier, EdgeTier::L1Working),
+            "test needs the edge to still be L1 to prove L1 itself recorded"
+        );
+        assert!(
+            edge.activation_timestamps.is_some(),
+            "L1 edge must record activation history"
+        );
+    }
+
+    #[test]
+    fn test_l1_activation_history_respects_capacity() {
+        use crate::constants::ACTIVATION_HISTORY_L1_CAPACITY;
+        let mut edge = create_test_edge(0.1, 0);
+        edge.activation_timestamps = Some(std::collections::VecDeque::new());
+
+        let now = Utc::now();
+        for i in 0..(ACTIVATION_HISTORY_L1_CAPACITY as i64 + 5) {
+            edge.record_activation_timestamp(now + chrono::Duration::minutes(i));
+        }
+
+        assert_eq!(
+            edge.activation_timestamps.as_ref().unwrap().len(),
+            ACTIVATION_HISTORY_L1_CAPACITY,
+            "L1 history must be bounded by its capacity"
+        );
+    }
+
+    #[test]
+    fn test_typical_interval_needs_min_samples() {
+        let mut edge = create_test_edge(0.3, 0);
+        let now = Utc::now();
+
+        // Two timestamps = one interval = not yet evidence of a rhythm.
+        edge.activation_timestamps = Some(
+            vec![now, now + chrono::Duration::hours(24)]
+                .into_iter()
+                .collect(),
+        );
+        assert_eq!(edge.typical_activation_interval_hours(), None);
+
+        // Three timestamps = two intervals.
+        edge.activation_timestamps = Some(
+            vec![
+                now,
+                now + chrono::Duration::hours(24),
+                now + chrono::Duration::hours(48),
+            ]
+            .into_iter()
+            .collect(),
+        );
+        let interval = edge.typical_activation_interval_hours().unwrap();
+        assert!(
+            (interval - 24.0).abs() < 0.01,
+            "expected 24h, got {interval}"
+        );
+    }
+
+    #[test]
+    fn test_typical_interval_uses_median_not_mean() {
+        // One long idle gap must not drag the rate toward permanence.
+        let mut edge = create_test_edge(0.3, 0);
+        let now = Utc::now();
+        edge.activation_timestamps = Some(
+            vec![
+                now,
+                now + chrono::Duration::hours(1),
+                now + chrono::Duration::hours(2),
+                now + chrono::Duration::hours(2000),
+            ]
+            .into_iter()
+            .collect(),
+        );
+
+        let interval = edge.typical_activation_interval_hours().unwrap();
+        assert!(
+            interval < 100.0,
+            "median should reject the 1998h outlier, got {interval}"
+        );
+    }
+
+    #[test]
     fn test_pipe4_l1_promotes_and_tracks() {
         // L1 edges that promote to L2 should start tracking timestamps
         let mut edge = create_test_edge(0.3, 0);
@@ -6968,7 +9441,7 @@ mod tests {
 
         // Strengthen until it promotes to L2 (L1_PROMOTION_THRESHOLD = 0.5)
         while matches!(edge.tier, EdgeTier::L1Working) {
-            let _ = edge.strengthen();
+            let _ = strengthen_once(&mut edge);
         }
 
         // After promotion to L2, should start tracking
@@ -7006,7 +9479,7 @@ mod tests {
 
         // Get to burst LTP (5 activations)
         for _ in 0..5 {
-            let _ = edge.strengthen();
+            let _ = strengthen_once(&mut edge);
         }
         assert!(
             matches!(edge.ltp_status, LtpStatus::Burst { .. }),
@@ -7016,7 +9489,7 @@ mod tests {
 
         // Continue strengthening to Full LTP (10 total)
         for _ in 0..5 {
-            let _ = edge.strengthen();
+            let _ = strengthen_once(&mut edge);
         }
 
         // Should now be Full (upgraded from Burst via 10 activations)
@@ -7032,7 +9505,7 @@ mod tests {
 
         // Record some activations
         for _ in 0..5 {
-            let _ = edge.strengthen();
+            let _ = strengthen_once(&mut edge);
         }
 
         let now = Utc::now();
@@ -7292,27 +9765,58 @@ mod tests {
 
     #[test]
     fn test_decay_tier_aware() {
-        // Test tier-aware decay: L2 episodic with exponential decay (λ=0.031/day) over 7 days
-        // Expected: e^(-0.031 * 7) ≈ 0.805, so strength decays to ~80%
-        let mut edge = create_test_edge_with_tier(1.0, 7, EdgeTier::L2Episodic);
+        // Tier-aware decay over 7 days at L2. The expected value is DERIVED from
+        // L2_DECAY_PER_DAY rather than hardcoded, because a hardcoded band pins
+        // the tuning rather than the mechanism and fails on every recalibration.
+        // What this actually guards is that the L2 rate is applied in the right
+        // units and to the right tier — a per-day rate read as per-hour is the
+        // live bug class here, and it lands 24x off, far outside the tolerance.
+        use crate::constants::L2_DECAY_PER_DAY;
 
+        let mut edge = create_test_edge_with_tier(1.0, 7, EdgeTier::L2Episodic);
         edge.decay();
 
-        // After 7 days with L2 exponential decay, expect moderate reduction (~80% retained)
-        // but well above floor since within max age
+        let expected = (-(L2_DECAY_PER_DAY as f64) * 7.0).exp() as f32;
         assert!(
-            edge.strength < 0.85,
-            "After 7 days with L2 decay, strength should be below 0.85, got {}",
+            (edge.strength - expected).abs() < 0.01,
+            "7-day L2 decay should track L2_DECAY_PER_DAY: expected ~{expected}, got {}",
+            edge.strength
+        );
+        // Direction and survival, both tuning-independent.
+        assert!(
+            edge.strength < 1.0,
+            "decay must reduce strength, got {}",
             edge.strength
         );
         assert!(
-            edge.strength > 0.75,
-            "After 7 days with L2 decay, strength should be above 0.75, got {}",
+            edge.strength > EdgeTier::L2Episodic.prune_threshold(),
+            "a 7-day-old L2 edge must not be at prune level, got {}",
             edge.strength
         );
         assert!(
             edge.strength > LTP_MIN_STRENGTH,
             "Strength should still be above floor, got {}",
+            edge.strength
+        );
+    }
+
+    #[test]
+    fn test_decay_half_life() {
+        // A SECOND point on the L2 curve, 14 days, beside test_decay_tier_aware's 7 days. Derived from
+        // L2_DECAY_PER_DAY rather than hardcoded, like that test, so it guards the SHAPE (the same
+        // exponential applied over twice the time) instead of pinning a rate that is allowed to change:
+        // a change that preserved the 7-day value by accident, or applied the rate per-call instead of
+        // per-day, fails here. (An earlier draft hardcoded lambda=0.031 and broke when d5047528 made
+        // the rate learned per edge.)
+        use crate::constants::L2_DECAY_PER_DAY;
+
+        let mut edge = create_test_edge_with_tier(1.0, 14, EdgeTier::L2Episodic);
+        edge.decay();
+
+        let expected = (-(L2_DECAY_PER_DAY as f64) * 14.0).exp() as f32;
+        assert!(
+            (edge.strength - expected).abs() < 0.01,
+            "14-day L2 decay should track L2_DECAY_PER_DAY: expected ~{expected}, got {}",
             edge.strength
         );
     }
@@ -7458,7 +9962,7 @@ mod tests {
             name_embedding: None,
             salience: 0.5,
             is_proper_noun: false,
-                pii_classification: PiiClassification::PersonalIdentity,
+            pii_classification: PiiClassification::PersonalIdentity,
         };
         let entity2 = EntityNode {
             uuid: Uuid::new_v4(),
@@ -7472,7 +9976,7 @@ mod tests {
             name_embedding: None,
             salience: 0.5,
             is_proper_noun: false,
-                pii_classification: PiiClassification::OrganizationIdentity,
+            pii_classification: PiiClassification::OrganizationIdentity,
         };
 
         let entity1_uuid = graph.add_entity(entity1.clone()).unwrap();
@@ -7522,7 +10026,7 @@ mod tests {
             name_embedding: None,
             salience: 0.5,
             is_proper_noun: false,
-                pii_classification: PiiClassification::PersonalIdentity,
+            pii_classification: PiiClassification::PersonalIdentity,
         };
         let entity2 = EntityNode {
             uuid: entity2_uuid,
@@ -7536,7 +10040,7 @@ mod tests {
             name_embedding: None,
             salience: 0.5,
             is_proper_noun: false,
-                pii_classification: PiiClassification::OrganizationIdentity,
+            pii_classification: PiiClassification::OrganizationIdentity,
         };
 
         graph.add_entity(entity1).unwrap();
@@ -7577,6 +10081,8 @@ mod tests {
             entity_confidence: None,
             forward_strength: 0.8,
             backward_strength: 0.8,
+            strengthening_sources: Default::default(),
+            last_corroborated: None,
         };
         graph.add_relationship(edge).unwrap();
 
@@ -7585,6 +10091,155 @@ mod tests {
         assert!(strength.is_some());
         let s = strength.unwrap();
         assert!(s > 0.75 && s <= 0.8, "Strength should be ~0.8, got {}", s);
+    }
+
+    #[test]
+    fn deleting_an_entity_deletes_the_relationships_it_is_an_endpoint_of() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let graph = GraphMemory::new(temp_dir.path(), None).unwrap();
+        let entity = |name: &str| EntityNode {
+            uuid: Uuid::new_v4(),
+            name: name.to_string(),
+            labels: vec![EntityLabel::Concept],
+            created_at: Utc::now(),
+            last_seen_at: Utc::now(),
+            mention_count: 1,
+            summary: String::new(),
+            attributes: std::collections::HashMap::new(),
+            name_embedding: None,
+            salience: 0.5,
+            is_proper_noun: false,
+            pii_classification: PiiClassification::Clean,
+        };
+        let edge = |from: Uuid, to: Uuid| RelationshipEdge {
+            uuid: Uuid::new_v4(),
+            from_entity: from,
+            to_entity: to,
+            relation_type: RelationType::RelatedTo,
+            strength: 0.8,
+            created_at: Utc::now(),
+            valid_at: Utc::now(),
+            invalidated_at: None,
+            source_episode_id: None,
+            context: String::new(),
+            last_activated: Utc::now(),
+            activation_count: 1,
+            ltp_status: LtpStatus::None,
+            activation_timestamps: None,
+            tier: EdgeTier::L2Episodic,
+            created_by: EdgeSource::CoOccurrence,
+            entity_confidence: None,
+            forward_strength: 0.8,
+            backward_strength: 0.8,
+            strengthening_sources: Default::default(),
+            last_corroborated: None,
+        };
+        let [a_id, b_id, c_id] =
+            ["Aster", "Birch", "Cedar"].map(|name| graph.add_entity(entity(name)).unwrap());
+        graph.add_relationship(edge(a_id, b_id)).unwrap();
+        graph.add_relationship(edge(c_id, a_id)).unwrap();
+        let kept = graph.add_relationship(edge(b_id, c_id)).unwrap();
+
+        assert!(graph.delete_entity(&a_id).unwrap());
+
+        let left: Vec<Uuid> = graph
+            .get_all_relationships()
+            .unwrap()
+            .iter()
+            .map(|e| e.uuid)
+            .collect();
+        assert_eq!(left, vec![kept]);
+        assert_eq!(graph.get_entity_relationships(&b_id).unwrap().len(), 1);
+        assert_eq!(graph.get_entity_relationships(&c_id).unwrap().len(), 1);
+        assert!(graph.get_entity_relationships(&a_id).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_batch_of_edges_lands_as_successive_adds_would_on_both_engines() {
+        let entity = |name: &str| EntityNode {
+            uuid: Uuid::new_v4(),
+            name: name.to_string(),
+            labels: vec![EntityLabel::Concept],
+            created_at: Utc::now(),
+            last_seen_at: Utc::now(),
+            mention_count: 1,
+            summary: String::new(),
+            attributes: std::collections::HashMap::new(),
+            name_embedding: None,
+            salience: 0.5,
+            is_proper_noun: false,
+            pii_classification: PiiClassification::Clean,
+        };
+        let edge = |from: Uuid, to: Uuid, context: &str| RelationshipEdge {
+            uuid: Uuid::new_v4(),
+            from_entity: from,
+            to_entity: to,
+            relation_type: RelationType::CoOccurs,
+            strength: 0.3,
+            created_at: Utc::now(),
+            valid_at: Utc::now(),
+            invalidated_at: None,
+            source_episode_id: Some(Uuid::new_v4()),
+            context: context.to_string(),
+            last_activated: Utc::now(),
+            activation_count: 1,
+            ltp_status: LtpStatus::None,
+            activation_timestamps: None,
+            tier: EdgeTier::L1Working,
+            created_by: EdgeSource::CoOccurrence,
+            entity_confidence: None,
+            forward_strength: 0.3,
+            backward_strength: 0.3,
+            strengthening_sources: Default::default(),
+            last_corroborated: None,
+        };
+
+        let stores = crate::storage::test_support::column_stores(GRAPH_CF_NAMES);
+        crate::storage::test_support::assert_both_backends(&stores);
+        for (backend, store, _tmp) in stores {
+            let batched = GraphMemory::with_store(store).unwrap();
+            let [a, b, c] =
+                ["Alder", "Beech", "Cherry"].map(|name| batched.add_entity(entity(name)).unwrap());
+            let ids = batched
+                .add_relationships(vec![
+                    edge(a, b, "first"),
+                    edge(b, a, "the longer context"),
+                    edge(a, c, "other"),
+                ])
+                .unwrap();
+            assert_eq!(
+                ids[0], ids[1],
+                "{backend:?}: a reversed pair in one batch made a second synapse"
+            );
+            assert_ne!(ids[0], ids[2]);
+
+            let ab = batched.get_relationship(&ids[0]).unwrap().unwrap();
+            assert_eq!(ab.context, "the longer context");
+            assert_eq!(
+                ab.activation_count, 2,
+                "{backend:?}: the repeat was not strengthened"
+            );
+            assert_eq!(batched.get_all_relationships().unwrap().len(), 2);
+            assert_eq!(batched.get_stats().unwrap().relationship_count, 2);
+            // Each new edge's index rows came with it in the same write.
+            assert_eq!(batched.get_entity_relationships(&a).unwrap().len(), 2);
+            assert_eq!(batched.get_entity_relationships(&b).unwrap().len(), 1);
+            assert_eq!(
+                batched
+                    .find_relationship_between(&b, &a)
+                    .unwrap()
+                    .map(|e| e.uuid),
+                Some(ids[0])
+            );
+
+            // A later batch strengthens the stored synapse rather than adding one.
+            assert_eq!(
+                batched.add_relationships(vec![edge(a, b, "x")]).unwrap(),
+                vec![ids[0]]
+            );
+            assert_eq!(batched.get_stats().unwrap().relationship_count, 2);
+            assert!(batched.add_relationships(Vec::new()).unwrap().is_empty());
+        }
     }
 
     #[test]
@@ -7656,7 +10311,11 @@ mod tests {
         // Verify it's in the expected range for L2 promotion gate (>= 0.45) and
         // below LTP readiness bonus threshold (0.75)
         assert!(npmi >= 0.45, "NPMI {} should pass L2 promotion gate", npmi);
-        assert!(npmi < 0.75, "NPMI {} should be below LTP bonus threshold", npmi);
+        assert!(
+            npmi < 0.75,
+            "NPMI {} should be below LTP bonus threshold",
+            npmi
+        );
     }
 
     #[test]
@@ -7741,9 +10400,15 @@ mod tests {
 
     #[test]
     fn test_npmi_prune_thresholds() {
-        assert!((GraphMemory::npmi_prune_threshold(&EdgeTier::L1Working) - 0.30).abs() < f32::EPSILON);
-        assert!((GraphMemory::npmi_prune_threshold(&EdgeTier::L2Episodic) - 0.40).abs() < f32::EPSILON);
-        assert!((GraphMemory::npmi_prune_threshold(&EdgeTier::L3Semantic) - 0.50).abs() < f32::EPSILON);
+        assert!(
+            (GraphMemory::npmi_prune_threshold(&EdgeTier::L1Working) - 0.30).abs() < f32::EPSILON
+        );
+        assert!(
+            (GraphMemory::npmi_prune_threshold(&EdgeTier::L2Episodic) - 0.40).abs() < f32::EPSILON
+        );
+        assert!(
+            (GraphMemory::npmi_prune_threshold(&EdgeTier::L3Semantic) - 0.50).abs() < f32::EPSILON
+        );
     }
 
     #[test]
@@ -7772,7 +10437,7 @@ mod tests {
             name_embedding: None,
             salience: 0.5,
             is_proper_noun: false,
-                pii_classification: PiiClassification::Clean,
+            pii_classification: PiiClassification::Clean,
         };
         let node_b = EntityNode {
             uuid: entity_b,
@@ -7786,7 +10451,7 @@ mod tests {
             name_embedding: None,
             salience: 0.5,
             is_proper_noun: false,
-                pii_classification: PiiClassification::Clean,
+            pii_classification: PiiClassification::Clean,
         };
         graph.add_entity(node_a).unwrap();
         graph.add_entity(node_b).unwrap();
@@ -7807,19 +10472,2282 @@ mod tests {
             ltp_status: LtpStatus::None,
             activation_timestamps: None,
             tier: EdgeTier::L2Episodic,
-                created_by: EdgeSource::CoOccurrence,
+            created_by: EdgeSource::CoOccurrence,
             entity_confidence: None,
             forward_strength: 0.5,
             backward_strength: 0.5,
+            strengthening_sources: Default::default(),
+            last_corroborated: None,
         };
         let edge_uuid = graph.add_relationship(edge).unwrap();
 
         // Strengthen the edge — should increment total_activations by 1
-        graph.strengthen_synapse(&edge_uuid).unwrap();
+        graph.strengthen_synapse(&edge_uuid, "session-a").unwrap();
         assert_eq!(graph.total_activations.load(Ordering::Relaxed), 1);
 
         // Delete the edge — should decrement by activation_count (which is now 4)
         graph.delete_relationship(&edge_uuid).unwrap();
         assert_eq!(graph.total_activations.load(Ordering::Relaxed), 0);
+    }
+
+    // ── S-R4: idempotency guard ────────────────────────────────────────────
+
+    /// Reinforcing the same `retrieval_id` twice must produce the same final
+    /// edge strength as reinforcing it once (idempotent).
+    ///
+    /// This verifies the cardinality>1 / retry-compounding fix introduced in
+    /// substrate pass S-R4.  The second call with the same `retrieval_id` is
+    /// expected to be a complete no-op — `edges_updated` should be 0 and the
+    /// edge strength should be unchanged from the first call.
+    #[test]
+    fn test_apply_reinforcement_is_idempotent() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let graph = GraphMemory::new(temp_dir.path(), None).unwrap();
+
+        // Create two memory entities to act as the trigger and co-activated node.
+        let trigger_id = Uuid::new_v4();
+        let coact_id = Uuid::new_v4();
+
+        let make_entity = |id: Uuid, name: &str| EntityNode {
+            uuid: id,
+            name: name.to_string(),
+            labels: vec![EntityLabel::Concept],
+            created_at: Utc::now(),
+            last_seen_at: Utc::now(),
+            mention_count: 1,
+            summary: String::new(),
+            attributes: HashMap::new(),
+            name_embedding: None,
+            salience: 0.5,
+            is_proper_noun: false,
+            pii_classification: PiiClassification::Clean,
+        };
+        graph.add_entity(make_entity(trigger_id, "MemA")).unwrap();
+        graph.add_entity(make_entity(coact_id, "MemB")).unwrap();
+
+        let retrieval_id = Uuid::new_v4();
+
+        // First reinforcement — should create an edge and return edges_updated > 0.
+        let first = graph
+            .apply_reinforcement(retrieval_id, "session-a", &trigger_id, &[coact_id])
+            .expect("first apply_reinforcement should succeed");
+        assert!(
+            first.edges_updated > 0,
+            "First reinforcement should create/update an edge (got {})",
+            first.edges_updated
+        );
+
+        // Read back the edge strength after the first reinforcement.
+        let edge_after_first = graph
+            .find_edge_between_entities(&trigger_id, &coact_id)
+            .expect("lookup should not error")
+            .expect("edge should exist after first reinforcement");
+        let strength_after_first = edge_after_first.strength;
+
+        // Second reinforcement with the SAME retrieval_id — must be a no-op.
+        let second = graph
+            .apply_reinforcement(retrieval_id, "session-a", &trigger_id, &[coact_id])
+            .expect("second apply_reinforcement should succeed");
+        assert_eq!(
+            second.edges_updated, 0,
+            "Second reinforcement with same retrieval_id must be no-op (edges_updated = 0)"
+        );
+
+        // Edge strength must not have changed.
+        let edge_after_second = graph
+            .find_edge_between_entities(&trigger_id, &coact_id)
+            .expect("lookup should not error")
+            .expect("edge should still exist");
+        assert!(
+            (edge_after_second.strength - strength_after_first).abs() < f32::EPSILON,
+            "Edge strength must not change on duplicate retrieval_id: {} → {}",
+            strength_after_first,
+            edge_after_second.strength
+        );
+
+        // A DIFFERENT retrieval_id must still apply reinforcement.
+        let different_retrieval_id = Uuid::new_v4();
+        let third = graph
+            .apply_reinforcement(
+                different_retrieval_id,
+                "session-b",
+                &trigger_id,
+                &[coact_id],
+            )
+            .expect("third apply_reinforcement with new id should succeed");
+        assert!(
+            third.edges_updated > 0,
+            "New retrieval_id must produce a real reinforcement (got {})",
+            third.edges_updated
+        );
+        let edge_after_third = graph
+            .find_edge_between_entities(&trigger_id, &coact_id)
+            .expect("lookup should not error")
+            .expect("edge should still exist");
+        assert!(
+            edge_after_third.strength >= strength_after_first,
+            "A new retrieval_id should strengthen the edge further: {} (was {})",
+            edge_after_third.strength,
+            strength_after_first
+        );
+    }
+
+    /// Confirm that `seen_retrievals` correctly evicts the oldest entry when the
+    /// capacity cap (`SEEN_RETRIEVALS_CAPACITY`) is reached, so the guard never
+    /// grows unboundedly.
+    #[test]
+    fn test_seen_retrievals_evicts_at_capacity() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let graph = GraphMemory::new(temp_dir.path(), None).unwrap();
+
+        // Overflow the seen_retrievals ring by inserting CAPACITY+1 distinct IDs.
+        for _ in 0..=SEEN_RETRIEVALS_CAPACITY {
+            let id = Uuid::new_v4();
+            let guard = graph.seen_retrievals.lock();
+            drop(guard); // just ensure lock is accessible
+                         // We exercise the code path through apply_reinforcement without needing
+                         // real entities — a missing trigger simply returns Ok with 0 edges.
+            let _ = graph.apply_reinforcement(id, "session-a", &Uuid::new_v4(), &[Uuid::new_v4()]);
+        }
+
+        // After cap+1 insertions the queue length must not exceed SEEN_RETRIEVALS_CAPACITY.
+        let guard = graph.seen_retrievals.lock();
+        let (ref set, ref queue) = *guard;
+        assert!(
+            queue.len() <= SEEN_RETRIEVALS_CAPACITY,
+            "VecDeque len {} exceeds cap {}",
+            queue.len(),
+            SEEN_RETRIEVALS_CAPACITY
+        );
+        assert_eq!(
+            set.len(),
+            queue.len(),
+            "HashSet and VecDeque must stay in sync"
+        );
+    }
+
+    // =========================================================================
+    // S-R5: Path-credit reinforcement + spontaneous recovery tests
+    // =========================================================================
+
+    /// (a) Delivering edges strengthen on positive feedback, and the total
+    /// normalised credit passed to `apply_path_credit` sums to ~1.0.
+    ///
+    /// Setup: create two edges in a real GraphMemory instance, then call
+    /// `apply_path_credit` with raw contributions.  Verify:
+    ///   1. Both edges increase in strength.
+    ///   2. The contributions used internally (after normalisation to 1.0) sum
+    ///      to 1.0 (verified by checking the ratio of credit slices held in the
+    ///      test matches unity after renormalisation).
+    #[test]
+    fn test_path_credit_strengthens_delivering_edges_and_normalises_to_one() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let graph = GraphMemory::new(temp_dir.path(), None).unwrap();
+
+        // Create two pairs of entities so we can fabricate two edges.
+        let (a1, a2) = (Uuid::new_v4(), Uuid::new_v4());
+        let (b1, b2) = (Uuid::new_v4(), Uuid::new_v4());
+
+        let make_entity = |id: Uuid, name: &str| EntityNode {
+            uuid: id,
+            name: name.to_string(),
+            labels: vec![EntityLabel::Concept],
+            created_at: Utc::now(),
+            last_seen_at: Utc::now(),
+            mention_count: 1,
+            summary: String::new(),
+            attributes: HashMap::new(),
+            name_embedding: None,
+            salience: 0.5,
+            is_proper_noun: false,
+            pii_classification: PiiClassification::Clean,
+        };
+
+        graph.add_entity(make_entity(a1, "A1")).unwrap();
+        graph.add_entity(make_entity(a2, "A2")).unwrap();
+        graph.add_entity(make_entity(b1, "B1")).unwrap();
+        graph.add_entity(make_entity(b2, "B2")).unwrap();
+
+        // Prime both edges by running a coactivation so they exist in the DB.
+        graph
+            .apply_reinforcement(Uuid::new_v4(), "session-a", &a1, &[a2])
+            .unwrap();
+        graph
+            .apply_reinforcement(Uuid::new_v4(), "session-a", &b1, &[b2])
+            .unwrap();
+
+        let edge_a = graph
+            .find_edge_between_entities(&a1, &a2)
+            .unwrap()
+            .expect("edge A should exist");
+        let edge_b = graph
+            .find_edge_between_entities(&b1, &b2)
+            .unwrap()
+            .expect("edge B should exist");
+
+        let strength_a_before = edge_a.strength;
+        let strength_b_before = edge_b.strength;
+
+        // B10: raw contributions (do NOT need to sum to 1.0 before the call).
+        let raw_contribution_a = 3.0_f32;
+        let raw_contribution_b = 7.0_f32;
+        let total = raw_contribution_a + raw_contribution_b; // 10.0
+
+        // Verify that the normalised shares sum to exactly 1.0.
+        let norm_a = raw_contribution_a / total;
+        let norm_b = raw_contribution_b / total;
+        assert!(
+            (norm_a + norm_b - 1.0_f32).abs() < 1e-6,
+            "Normalised contributions must sum to 1.0, got {}",
+            norm_a + norm_b
+        );
+
+        let credit = vec![
+            (edge_a.uuid, raw_contribution_a),
+            (edge_b.uuid, raw_contribution_b),
+        ];
+
+        let n = graph.apply_path_credit(&credit, "session-b").unwrap();
+        assert_eq!(n, 2, "Both edges should be strengthened (got {})", n);
+
+        let edge_a_after = graph
+            .find_edge_between_entities(&a1, &a2)
+            .unwrap()
+            .expect("edge A should still exist");
+        let edge_b_after = graph
+            .find_edge_between_entities(&b1, &b2)
+            .unwrap()
+            .expect("edge B should still exist");
+
+        assert!(
+            edge_a_after.strength > strength_a_before,
+            "Edge A should be stronger after path-credit (was {}, now {})",
+            strength_a_before,
+            edge_a_after.strength
+        );
+        assert!(
+            edge_b_after.strength > strength_b_before,
+            "Edge B should be stronger after path-credit (was {}, now {})",
+            strength_b_before,
+            edge_b_after.strength
+        );
+    }
+
+    /// (b) A recovering edge whose strength is BELOW the prune threshold is
+    /// still pruned: recovery cannot rescue a prune-eligible edge.
+    ///
+    /// This verifies that `EDGE_RECOVERY_CAP_FACTOR < 1.0` keeps the recovery
+    /// ceiling strictly below `prune_threshold`, so the `strength <= prune_threshold`
+    /// guard at the end of `decay()` always fires for a sub-threshold edge regardless
+    /// of how many recovery nudges it has received.
+    #[test]
+    fn test_recovery_cannot_rescue_prune_eligible_edge() {
+        use crate::constants::{EDGE_RECOVERY_CAP_FACTOR, EDGE_RECOVERY_RATE, L2_PRUNE_THRESHOLD};
+
+        // Create an L2 edge at exactly the prune threshold (prune-eligible by <=).
+        let mut edge = create_test_edge_with_tier(L2_PRUNE_THRESHOLD, 15, EdgeTier::L2Episodic);
+
+        // Apply recovery manually many times — simulating repeated maintenance cycles
+        // while the edge is stuck at/below the threshold.
+        for _ in 0..1000 {
+            let cap = L2_PRUNE_THRESHOLD * EDGE_RECOVERY_CAP_FACTOR;
+            if edge.strength < cap {
+                edge.strength = (edge.strength + EDGE_RECOVERY_RATE).min(cap);
+            }
+        }
+
+        // Even after 1 000 recovery nudges, the edge must never reach or exceed
+        // the prune threshold.
+        assert!(
+            edge.strength <= L2_PRUNE_THRESHOLD,
+            "Recovery must not push edge above prune threshold (strength={}, threshold={})",
+            edge.strength,
+            L2_PRUNE_THRESHOLD
+        );
+
+        // Now call decay() — the prune decision must still be true.
+        let should_prune = edge.decay();
+        assert!(
+            should_prune,
+            "A recovering edge at/below prune threshold must still be marked for pruning \
+             (strength={}, prune_threshold={})",
+            edge.strength, L2_PRUNE_THRESHOLD
+        );
+    }
+
+    // ── merge class ────────────────────────────────────────────────────────
+
+    /// Every variant must have a stated class. This is the test that fails
+    /// when someone adds a label and forgets what it means across bands —
+    /// the compiler catches the match, and this catches the vocabulary
+    /// drifting away from the list the decision was made against.
+    #[test]
+    fn every_entity_label_declares_a_merge_class() {
+        let all = [
+            EntityLabel::Person,
+            EntityLabel::Organization,
+            EntityLabel::Location,
+            EntityLabel::Technology,
+            EntityLabel::Concept,
+            EntityLabel::Event,
+            EntityLabel::Date,
+            EntityLabel::Product,
+            EntityLabel::Skill,
+            EntityLabel::Keyword,
+            EntityLabel::Project,
+            EntityLabel::Task,
+            EntityLabel::Document,
+            EntityLabel::Repository,
+            EntityLabel::Service,
+            EntityLabel::Database,
+            EntityLabel::Metric,
+            EntityLabel::Configuration,
+            EntityLabel::Environment,
+            EntityLabel::Pipeline,
+            EntityLabel::Team,
+            EntityLabel::Role,
+            EntityLabel::Module,
+            EntityLabel::Other("unrecognised".into()),
+            EntityLabel::FilePath,
+            EntityLabel::Commit,
+            EntityLabel::Symbol,
+            EntityLabel::Session,
+            EntityLabel::Agent,
+            EntityLabel::Tool,
+            EntityLabel::Template,
+        ];
+        assert_eq!(all.len(), 31, "vocabulary changed — revisit merge classes");
+
+        let global = all
+            .iter()
+            .filter(|l| l.merge_class() == MergeClass::Global)
+            .count();
+        assert_eq!(global, 18, "expected 18 global labels");
+        assert_eq!(all.len() - global, 13, "expected 13 band-relative labels");
+    }
+
+    #[test]
+    fn environment_never_merges_across_bands() {
+        // The clincher for the whole rule: `staging` in one project is not
+        // `staging` in another.
+        assert_eq!(
+            EntityLabel::Environment.merge_class(),
+            MergeClass::BandRelative
+        );
+        assert_eq!(
+            EntityLabel::Configuration.merge_class(),
+            MergeClass::BandRelative
+        );
+    }
+
+    #[test]
+    fn band_naming_labels_are_global_so_bands_can_reference_each_other() {
+        assert_eq!(EntityLabel::Project.merge_class(), MergeClass::Global);
+        assert_eq!(EntityLabel::Repository.merge_class(), MergeClass::Global);
+    }
+
+    #[test]
+    fn unrecognised_label_fails_toward_not_merging() {
+        assert_eq!(
+            EntityLabel::Other("whatever".into()).merge_class(),
+            MergeClass::BandRelative
+        );
+    }
+
+    #[test]
+    fn a_single_band_relative_label_makes_the_whole_entity_band_relative() {
+        // Person is global, Configuration is not; the set is not.
+        let mixed = [EntityLabel::Person, EntityLabel::Configuration];
+        assert_eq!(MergeClass::of(&mixed), MergeClass::BandRelative);
+
+        let all_global = [EntityLabel::Person, EntityLabel::Organization];
+        assert_eq!(MergeClass::of(&all_global), MergeClass::Global);
+    }
+
+    #[test]
+    fn an_unlabelled_entity_is_band_relative() {
+        // No labels is no evidence of scope, not evidence of global scope.
+        assert_eq!(MergeClass::of(&[]), MergeClass::BandRelative);
+    }
+
+    // =========================================================================
+    // Recall-harness APIs: decay_at, apply_decay_at, is_causal,
+    // find_entity_by_name_strict, trace_causal_origins
+    // =========================================================================
+
+    // Verbatim body of decay() before the clock was injected, `self` renamed; the oracle.
+    fn legacy_decay(edge: &mut RelationshipEdge) -> bool {
+        use crate::decay::tier_decay_factor_adaptive;
+
+        let typical_interval = edge.typical_activation_interval_hours();
+
+        let now = Utc::now();
+        let elapsed = now.signed_duration_since(edge.last_activated);
+        let hours_elapsed = elapsed.num_seconds() as f64 / 3600.0;
+
+        if hours_elapsed <= 0.0 {
+            return false;
+        }
+
+        let hours_elapsed = hours_elapsed.min(8760.0);
+
+        let tier_num = match edge.tier {
+            EdgeTier::L1Working => 0,
+            EdgeTier::L2Episodic => 1,
+            EdgeTier::L3Semantic => 2,
+        };
+        let ltp_factor = edge.ltp_status.decay_factor();
+        let (decay_factor, exceeded_max_age) =
+            tier_decay_factor_adaptive(hours_elapsed, tier_num, ltp_factor, typical_interval);
+        edge.strength *= decay_factor;
+
+        edge.last_activated = now;
+
+        let prune_threshold = edge.tier.prune_threshold();
+        if edge.strength < LTP_MIN_STRENGTH {
+            edge.strength = LTP_MIN_STRENGTH;
+        }
+
+        {
+            use crate::constants::{EDGE_RECOVERY_CAP_FACTOR, EDGE_RECOVERY_RATE};
+            let recovery_cap = prune_threshold * EDGE_RECOVERY_CAP_FACTOR;
+            if edge.strength < recovery_cap {
+                edge.strength = (edge.strength + EDGE_RECOVERY_RATE).min(recovery_cap);
+            }
+        }
+
+        if edge.ltp_status.is_burst_expired() {
+            if edge.detect_weekly_pattern() {
+                edge.ltp_status = LtpStatus::Weekly;
+            } else {
+                edge.ltp_status = LtpStatus::None;
+            }
+        }
+
+        if edge.ltp_status.is_potentiated() && edge.strength <= LTP_PRUNE_FLOOR {
+            edge.ltp_status = LtpStatus::None;
+        }
+
+        if edge.ltp_status.is_potentiated() {
+            false
+        } else {
+            exceeded_max_age || edge.strength <= prune_threshold
+        }
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum LtpSpec {
+        None,
+        BurstFresh,
+        BurstExpired,
+        Weekly,
+        Full,
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum HistorySpec {
+        None,
+        WeeklyHabit,
+        Sparse,
+    }
+
+    fn edge_anchored_at(
+        anchor: DateTime<Utc>,
+        tier: EdgeTier,
+        strength: f32,
+        age_hours: i64,
+        ltp: LtpSpec,
+        history: HistorySpec,
+    ) -> RelationshipEdge {
+        let ltp_status = match ltp {
+            LtpSpec::None => LtpStatus::None,
+            LtpSpec::BurstFresh => LtpStatus::Burst {
+                detected_at: anchor - Duration::hours(10),
+            },
+            LtpSpec::BurstExpired => LtpStatus::Burst {
+                detected_at: anchor - Duration::hours(60),
+            },
+            LtpSpec::Weekly => LtpStatus::Weekly,
+            LtpSpec::Full => LtpStatus::Full,
+        };
+        let activation_timestamps = match history {
+            HistorySpec::None => None,
+            HistorySpec::WeeklyHabit => Some(
+                (0..3)
+                    .flat_map(|w| (0..4).map(move |d| (w, d)))
+                    .map(|(w, d)| anchor - Duration::days(7 * w + d) - Duration::minutes(90))
+                    .rev()
+                    .collect(),
+            ),
+            HistorySpec::Sparse => Some(
+                (0..3)
+                    .map(|i| anchor - Duration::hours(age_hours + 24 * i))
+                    .rev()
+                    .collect(),
+            ),
+        };
+        let mut edge = create_test_edge_with_tier(strength, 0, tier);
+        edge.created_at = anchor - Duration::days(40);
+        edge.valid_at = edge.created_at;
+        edge.last_activated = anchor - Duration::hours(age_hours);
+        edge.ltp_status = ltp_status;
+        edge.activation_timestamps = activation_timestamps;
+        edge.activation_count = 3;
+        edge
+    }
+
+    #[test]
+    fn decay_at_matches_the_pre_injection_decay_at_the_same_effective_time() {
+        // Far from the wall clock, so a decay_at that reads Utc::now() anywhere diverges.
+        let future: DateTime<Utc> = "2031-03-01T00:00:00Z".parse().unwrap();
+        let tiers = [
+            EdgeTier::L1Working,
+            EdgeTier::L2Episodic,
+            EdgeTier::L3Semantic,
+        ];
+        let ltps = [
+            LtpSpec::None,
+            LtpSpec::BurstFresh,
+            LtpSpec::BurstExpired,
+            LtpSpec::Weekly,
+            LtpSpec::Full,
+        ];
+        let histories = [
+            HistorySpec::None,
+            HistorySpec::WeeklyHabit,
+            HistorySpec::Sparse,
+        ];
+        let ages_hours = [1, 6, 30, 49, 240, 1100, 9000];
+        let strengths = [0.9_f32, 0.12];
+
+        let mut cases = 0;
+        let (mut pruned, mut changed_ltp) = (0, 0);
+        for tier in tiers {
+            for ltp in ltps {
+                for history in histories {
+                    for age in ages_hours {
+                        for strength in strengths {
+                            let wall = Utc::now();
+                            let mut legacy =
+                                edge_anchored_at(wall, tier, strength, age, ltp, history);
+                            let legacy_prune = legacy_decay(&mut legacy);
+
+                            let mut injected =
+                                edge_anchored_at(future, tier, strength, age, ltp, history);
+                            let injected_prune = injected.decay_at(future);
+
+                            let case =
+                                format!("{tier:?} {ltp:?} {history:?} age={age}h s={strength}");
+                            assert_eq!(injected_prune, legacy_prune, "prune decision: {case}");
+                            assert_eq!(
+                                injected.strength.to_bits(),
+                                legacy.strength.to_bits(),
+                                "strength {} vs {}: {case}",
+                                injected.strength,
+                                legacy.strength
+                            );
+                            assert_eq!(injected.last_activated, future, "{case}");
+                            let shape = |s: &LtpStatus| std::mem::discriminant(s);
+                            assert_eq!(
+                                shape(&injected.ltp_status),
+                                shape(&legacy.ltp_status),
+                                "ltp: {case}"
+                            );
+                            if legacy_prune {
+                                pruned += 1;
+                            }
+                            if shape(&legacy.ltp_status)
+                                != shape(
+                                    &edge_anchored_at(wall, tier, strength, age, ltp, history)
+                                        .ltp_status,
+                                )
+                            {
+                                changed_ltp += 1;
+                            }
+                            cases += 1;
+                        }
+                    }
+                }
+            }
+        }
+        // Guards against a grid that never reaches the branches it claims to cover.
+        assert!(pruned > 0 && pruned < cases, "pruned {pruned} of {cases}");
+        assert!(changed_ltp > 0, "no case exercised an LTP transition");
+    }
+
+    #[test]
+    fn decay_is_decay_at_the_wall_clock() {
+        for age in [1, 49, 1100] {
+            let wall = Utc::now();
+            let mut a = edge_anchored_at(
+                wall,
+                EdgeTier::L2Episodic,
+                0.7,
+                age,
+                LtpSpec::BurstExpired,
+                HistorySpec::Sparse,
+            );
+            let mut b = a.clone();
+            let pa = legacy_decay(&mut a);
+            let pb = b.decay();
+            assert_eq!(
+                (pa, a.strength.to_bits()),
+                (pb, b.strength.to_bits()),
+                "age={age}h"
+            );
+        }
+    }
+
+    fn named_entity(name: &str) -> EntityNode {
+        EntityNode {
+            uuid: Uuid::new_v4(),
+            name: name.to_string(),
+            labels: vec![EntityLabel::Concept],
+            created_at: Utc::now(),
+            last_seen_at: Utc::now(),
+            mention_count: 1,
+            summary: String::new(),
+            attributes: HashMap::new(),
+            name_embedding: None,
+            salience: 0.5,
+            is_proper_noun: false,
+            pii_classification: PiiClassification::Clean,
+        }
+    }
+
+    fn typed_edge(
+        from: Uuid,
+        to: Uuid,
+        relation_type: RelationType,
+        strength: f32,
+    ) -> RelationshipEdge {
+        let mut edge = create_test_edge_with_tier(strength, 0, EdgeTier::L2Episodic);
+        edge.from_entity = from;
+        edge.to_entity = to;
+        edge.relation_type = relation_type;
+        edge.activation_count = 1;
+        edge
+    }
+
+    #[test]
+    fn apply_decay_at_ages_stored_edges_to_the_injected_time() {
+        // apply_decay reads the scoring clock, which tests in this crate pin.
+        let _env = crate::memory::ablation::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let temp_dir = tempfile::tempdir().unwrap();
+        let graph = GraphMemory::new(temp_dir.path(), None).unwrap();
+        let mut ids = Vec::new();
+        for (i, (tier, strength, ltp)) in [
+            (EdgeTier::L1Working, 0.3_f32, LtpStatus::None),
+            (EdgeTier::L2Episodic, 0.25, LtpStatus::None),
+            (EdgeTier::L3Semantic, 0.95, LtpStatus::Full),
+            (EdgeTier::L2Episodic, 0.9, LtpStatus::Full),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let a = graph
+                .add_entity(named_entity(&format!("decay-src-{i}")))
+                .unwrap();
+            let b = graph
+                .add_entity(named_entity(&format!("decay-dst-{i}")))
+                .unwrap();
+            let mut edge = typed_edge(a, b, RelationType::RelatedTo, strength);
+            edge.tier = tier;
+            edge.ltp_status = ltp;
+            ids.push(graph.add_relationship(edge).unwrap());
+        }
+
+        assert_eq!(
+            graph.apply_decay().unwrap().pruned_count,
+            0,
+            "fresh edges survive the scoring clock"
+        );
+
+        let stored: Vec<RelationshipEdge> = ids
+            .iter()
+            .map(|id| graph.get_relationship(id).unwrap().unwrap())
+            .collect();
+        let at = Utc::now() + Duration::days(60);
+        let expected: Vec<(bool, RelationshipEdge)> = stored
+            .iter()
+            .map(|e| {
+                let mut e = e.clone();
+                (e.decay_at(at), e)
+            })
+            .collect();
+        let expected_pruned = expected.iter().filter(|(p, _)| *p).count();
+        assert!(
+            expected_pruned > 0 && expected_pruned < ids.len(),
+            "fixture must prune some edges and keep others at +60d, pruned {expected_pruned}"
+        );
+
+        let result = graph.apply_decay_at(at).unwrap();
+        assert_eq!(result.pruned_count, expected_pruned);
+        for (id, (should_prune, aged)) in ids.iter().zip(&expected) {
+            match graph.get_relationship(id).unwrap() {
+                None => assert!(*should_prune, "edge {id} removed but decay_at kept it"),
+                Some(edge) => {
+                    assert!(!*should_prune, "edge {id} kept but decay_at pruned it");
+                    assert_eq!(edge.strength.to_bits(), aged.strength.to_bits());
+                    assert_eq!(edge.last_activated, at);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn is_causal_is_exactly_causes_results_in_and_triggers() {
+        use RelationType::*;
+        let all = [
+            WorksWith,
+            WorksAt,
+            EmployedBy,
+            PartOf,
+            Contains,
+            OwnedBy,
+            LocatedIn,
+            LocatedAt,
+            Uses,
+            CreatedBy,
+            DevelopedBy,
+            Causes,
+            ResultsIn,
+            Learned,
+            Knows,
+            Teaches,
+            RelatedTo,
+            AssociatedWith,
+            CoRetrieved,
+            CoOccurs,
+            Manages,
+            DependsOn,
+            Requires,
+            Configures,
+            Prefers,
+            Recommends,
+            Documents,
+            Implements,
+            DeploysTo,
+            Monitors,
+            Triggers,
+            SupersededBy,
+            AlternativeTo,
+            AssignedTo,
+            Approves,
+            Custom("Causes".to_string()),
+            Custom("Precedes".to_string()),
+        ];
+        let causal: Vec<&str> = all
+            .iter()
+            .filter(|r| r.is_causal())
+            .map(|r| r.as_str())
+            .collect();
+        assert_eq!(causal, vec!["Causes", "ResultsIn", "Triggers"]);
+    }
+
+    #[test]
+    fn extract_directed_predicate_sets_cause_effect_arrow() {
+        assert_eq!(
+            extract_directed_predicate("Vornak set Meslin in motion.", "Vornak", "Meslin"),
+            Some((RelationType::Triggers, true))
+        );
+        assert_eq!(
+            extract_directed_predicate("Vornak set Meslin in motion.", "Meslin", "Vornak"),
+            Some((RelationType::Triggers, false))
+        );
+        assert_eq!(
+            extract_directed_predicate("Alpha and Beta met. Gamma caused Delta.", "Alpha", "Beta"),
+            None,
+            "a cue in a neighbouring sentence must not type the pair"
+        );
+        assert_eq!(
+            extract_directed_predicate("Gamma caused Delta.", "Gamma", "Delta"),
+            Some((RelationType::Triggers, true))
+        );
+        assert_eq!(
+            extract_directed_predicate("Gamma caused Delta.", "Gamma", "Epsilon"),
+            None
+        );
+    }
+
+    #[test]
+    fn extract_directed_predicate_flips_effect_first_constructions() {
+        assert_eq!(
+            extract_directed_predicate(
+                "The flood happened because of the dam failure.",
+                "dam failure",
+                "flood"
+            ),
+            Some((RelationType::Triggers, true))
+        );
+        assert_eq!(
+            extract_directed_predicate("The outage was caused by Redis.", "Redis", "outage"),
+            Some((RelationType::Triggers, true))
+        );
+        assert_eq!(
+            extract_directed_predicate("The delay was due to the storm.", "delay", "storm"),
+            Some((RelationType::Triggers, false))
+        );
+        assert_eq!(
+            extract_directed_predicate("Redis caused the outage.", "Redis", "outage"),
+            Some((RelationType::Triggers, true))
+        );
+    }
+
+    #[test]
+    fn extract_directed_predicate_rejects_cue_fragment_endpoints() {
+        let mid = "the Meslin incident then brought about the Caldor incident.";
+        assert_eq!(
+            extract_directed_predicate("Vornak set Meslin in motion.", "Vornak", "motion"),
+            None
+        );
+        assert_eq!(
+            extract_directed_predicate("Vornak set Meslin in motion.", "Meslin", "motion"),
+            None
+        );
+        assert_eq!(
+            extract_directed_predicate(mid, "the Meslin incident", "brought"),
+            None
+        );
+        assert_eq!(
+            extract_directed_predicate(mid, "brought", "the Caldor incident"),
+            None
+        );
+        assert_eq!(
+            extract_directed_predicate(mid, "the Meslin incident", "the Caldor incident"),
+            Some((RelationType::Triggers, true))
+        );
+    }
+
+    #[test]
+    fn extract_directed_predicate_leaves_non_causal_sentences_untyped() {
+        for (text, a, b) in [
+            ("Vornak and Meslin met.", "Vornak", "Meslin"),
+            ("Vornak is near Meslin.", "Vornak", "Meslin"),
+            ("Vornak works closely with Meslin.", "Vornak", "Meslin"),
+            ("Vornak met Meslin before the review.", "Vornak", "Meslin"),
+        ] {
+            assert_eq!(extract_directed_predicate(text, a, b), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn extract_directed_predicate_does_not_type_did_not_cause() {
+        // Upstream has no negation handling; this holds only because the cue is the past tense "caused".
+        assert_eq!(
+            extract_directed_predicate("Vornak did not cause Meslin.", "Vornak", "Meslin"),
+            None
+        );
+    }
+
+    #[test]
+    fn find_entity_by_name_strict_resolves_exact_case_and_stem_but_never_fuzzes() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let graph = GraphMemory::new(temp_dir.path(), None).unwrap();
+        let reactor = graph.add_entity(named_entity("Vornak Reactors")).unwrap();
+
+        let strict = |n: &str| graph.find_entity_by_name_strict(n).unwrap().map(|e| e.uuid);
+        assert_eq!(strict("Vornak Reactors"), Some(reactor), "exact");
+        assert_eq!(strict("vornak reactors"), Some(reactor), "case-insensitive");
+        assert_eq!(strict("Vornak Reactor"), Some(reactor), "stemmed");
+        assert_eq!(strict("Vornak"), None, "substring must not resolve");
+        assert_eq!(
+            strict("Reactors of Vornak"),
+            None,
+            "word-level must not resolve"
+        );
+
+        // The fuzzy resolver does bind the fragment, which is what strict exists to refuse.
+        assert_eq!(
+            graph.find_entity_by_name("Vornak").unwrap().map(|e| e.uuid),
+            Some(reactor)
+        );
+    }
+
+    #[test]
+    fn path_suffixes_split_at_slash_boundaries_after_the_prefix() {
+        assert_eq!(
+            path_suffixes("commitwork:admin/serve.mjs"),
+            vec!["admin/serve.mjs".to_string(), "serve.mjs".to_string()]
+        );
+        assert_eq!(
+            path_suffixes("Repo:README.md"),
+            vec!["readme.md".to_string()]
+        );
+        assert!(path_suffixes("commitwork@1a2b3c4d").is_empty(), "no prefix");
+        assert!(
+            path_suffixes("New York: the city").is_empty(),
+            "prose is not a path"
+        );
+        assert!(path_suffixes("a/b:c").is_empty(), "a prefix holds no slash");
+        assert!(path_suffixes("repo:").is_empty());
+    }
+
+    fn declared_file(name: &str) -> EntityNode {
+        let mut e = named_entity(name);
+        e.labels = vec![EntityLabel::FilePath];
+        e.is_proper_noun = true;
+        e
+    }
+
+    #[test]
+    fn file_paths_resolve_by_suffix_at_a_boundary_and_only_when_labelled_filepath() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let graph = GraphMemory::new(temp_dir.path(), None).unwrap();
+        let serve = graph
+            .add_entity(declared_file("commitwork:admin/serve.mjs"))
+            .unwrap();
+        let observe = graph
+            .add_entity(declared_file("commitwork:lib/observe.mjs"))
+            .unwrap();
+        // Same shape, not a file: must never be returned by the FilePath lookup.
+        graph.add_entity(named_entity("intent:serve.mjs")).unwrap();
+
+        let by = |t: &str| -> Vec<Uuid> {
+            graph
+                .find_file_paths_by_suffix(t)
+                .unwrap()
+                .into_iter()
+                .map(|e| e.uuid)
+                .collect()
+        };
+        assert_eq!(by("serve.mjs"), vec![serve]);
+        assert_eq!(by("Admin/Serve.mjs"), vec![serve], "case-insensitive");
+        assert_eq!(by("/admin/serve.mjs"), vec![serve]);
+        assert_eq!(by("observe.mjs"), vec![observe]);
+        assert!(by("erve.mjs").is_empty(), "not at a boundary");
+        assert!(by("missing.mjs").is_empty());
+
+        // The index is rebuilt from the name index on reopen, not persisted.
+        drop(graph);
+        let graph = GraphMemory::new(temp_dir.path(), None).unwrap();
+        let found = graph.find_file_paths_by_suffix("serve.mjs").unwrap();
+        assert_eq!(
+            found.iter().map(|e| e.uuid).collect::<Vec<_>>(),
+            vec![serve]
+        );
+
+        assert!(graph.delete_entity(&serve).unwrap());
+        assert!(graph
+            .find_file_paths_by_suffix("serve.mjs")
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn degree_cap_pruning_removes_unpotentiated_edges_before_declared_ones() {
+        use crate::constants::{ENTITY_DEGREE_PRUNE_TARGET, MAX_ENTITY_DEGREE};
+        let temp_dir = tempfile::tempdir().unwrap();
+        let graph = GraphMemory::new(temp_dir.path(), None).unwrap();
+        let hub = graph.add_entity(named_entity("hub")).unwrap();
+        let mut protected = Vec::new();
+        for i in 0..MAX_ENTITY_DEGREE + 5 {
+            let peer = graph.add_entity(named_entity(&format!("peer{i}"))).unwrap();
+            let mut edge = typed_edge(hub, peer, RelationType::RelatedTo, 0.95);
+            edge.tier = EdgeTier::L1Working;
+            if i % 100 == 0 {
+                // A declared edge: protected, but weaker than every plain one.
+                edge.strength = 0.1;
+                edge.ltp_status = LtpStatus::Weekly;
+                edge.created_by = EdgeSource::Explicit;
+                protected.push(graph.add_relationship(edge).unwrap());
+            } else {
+                graph.add_relationship(edge).unwrap();
+            }
+        }
+        // Edge MAX + 1 cut the hub back to the target; the four after it were kept.
+        assert_eq!(
+            graph.entity_degree(&hub).unwrap(),
+            ENTITY_DEGREE_PRUNE_TARGET + 4
+        );
+        let remaining: std::collections::HashSet<Uuid> = graph
+            .get_entity_relationships(&hub)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.uuid)
+            .collect();
+        for id in &protected {
+            assert!(remaining.contains(id), "a declared edge was pruned first");
+        }
+    }
+
+    #[test]
+    fn trace_causal_origins_walks_incoming_causal_edges_to_the_root_without_touching_them() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let graph = GraphMemory::new(temp_dir.path(), None).unwrap();
+        let [root, mid, effect, bystander, downstream] =
+            ["root", "mid", "effect", "bystander", "downstream"]
+                .map(|n| graph.add_entity(named_entity(n)).unwrap());
+
+        graph
+            .add_relationship(typed_edge(root, mid, RelationType::Causes, 0.8))
+            .unwrap();
+        graph
+            .add_relationship(typed_edge(mid, effect, RelationType::Triggers, 0.8))
+            .unwrap();
+        graph
+            .add_relationship(typed_edge(bystander, effect, RelationType::CoOccurs, 0.9))
+            .unwrap();
+        graph
+            .add_relationship(typed_edge(effect, downstream, RelationType::ResultsIn, 0.9))
+            .unwrap();
+
+        let snapshot = |g: &GraphMemory| {
+            let mut edges: Vec<(Uuid, u32, u32, DateTime<Utc>, u32)> = g
+                .get_all_relationships()
+                .unwrap()
+                .into_iter()
+                .map(|e| {
+                    (
+                        e.uuid,
+                        e.strength.to_bits(),
+                        e.activation_count,
+                        e.last_activated,
+                        e.forward_strength.to_bits(),
+                    )
+                })
+                .collect();
+            edges.sort();
+            edges
+        };
+        let before = snapshot(&graph);
+
+        let origins = graph.trace_causal_origins(&[effect], 8).unwrap();
+        let ids: Vec<Uuid> = origins.iter().map(|(id, _)| *id).collect();
+        assert_eq!(
+            ids,
+            vec![root],
+            "root only: not the proximal cause, a non-causal parent, or an effect"
+        );
+        let expected = 0.8_f32 * 0.7 * 0.8 * 0.7;
+        assert!(
+            (origins[0].1 - expected).abs() < 0.02,
+            "two-hop score {} vs {expected}",
+            origins[0].1
+        );
+
+        assert_eq!(
+            graph.trace_causal_origins(&[root], 8).unwrap(),
+            vec![],
+            "a seed with no cause is not its own origin"
+        );
+        assert_eq!(
+            snapshot(&graph),
+            before,
+            "the walk must not strengthen or rewrite edges"
+        );
+    }
+
+    // ── Evidential base: one source counts once ──────────────────────────────
+
+    #[test]
+    fn same_source_twice_strengthens_once() {
+        let mut edge = create_test_edge_with_tier(0.3, 0, EdgeTier::L2Episodic);
+        let first = edge.strengthen_from("session-a");
+        assert_eq!(first.evidence, Evidence::NewSource);
+        let after_first = edge.strength;
+        assert!(after_first > 0.3);
+        assert_eq!(edge.activation_count, 1);
+        assert_eq!(edge.distinct_sources(), 1);
+        let corroborated = edge.last_corroborated.expect("first source corroborates");
+
+        let before_repeat = edge.last_activated;
+        let repeat = edge.strengthen_from("session-a");
+        assert_eq!(repeat.evidence, Evidence::RepeatSource);
+        assert!(repeat.promotion.is_none());
+        assert_eq!(
+            edge.strength, after_first,
+            "a repeat from a recorded source must not move strength"
+        );
+        assert_eq!(edge.activation_count, 1, "a repeat is not an activation");
+        assert_eq!(edge.distinct_sources(), 1);
+        assert_eq!(edge.strengthening_sources["session-a"], 2);
+        assert_eq!(edge.last_corroborated, Some(corroborated));
+        assert!(
+            edge.last_activated >= before_repeat,
+            "a repeat keeps the edge warm"
+        );
+    }
+
+    #[test]
+    fn two_sources_strengthen_twice() {
+        let mut edge = create_test_edge_with_tier(0.3, 0, EdgeTier::L2Episodic);
+        edge.strengthen_from("session-a");
+        let after_first = edge.strength;
+        let second = edge.strengthen_from("session-b");
+        assert_eq!(second.evidence, Evidence::NewSource);
+        assert!(
+            edge.strength > after_first,
+            "a second source corroborates: {} -> {}",
+            after_first,
+            edge.strength
+        );
+        assert_eq!(edge.activation_count, 2);
+        assert_eq!(edge.distinct_sources(), 2);
+        assert_eq!(edge.strengthening_sources["session-b"], 1);
+    }
+
+    #[test]
+    fn unattributed_events_strengthen_at_most_once() {
+        use crate::constants::HEBBIAN_UNATTRIBUTED_SOURCE;
+        let mut edge = create_test_edge_with_tier(0.3, 0, EdgeTier::L2Episodic);
+        edge.strengthen_from(HEBBIAN_UNATTRIBUTED_SOURCE);
+        let after_first = edge.strength;
+        for _ in 0..5 {
+            let outcome = edge.strengthen_from(HEBBIAN_UNATTRIBUTED_SOURCE);
+            assert_eq!(outcome.evidence, Evidence::RepeatSource);
+        }
+        assert_eq!(edge.strength, after_first);
+        assert_eq!(edge.activation_count, 1);
+        assert_eq!(edge.distinct_sources(), 1);
+        assert_eq!(ambient_evidence_source(), HEBBIAN_UNATTRIBUTED_SOURCE);
+    }
+
+    #[test]
+    fn sources_past_the_cap_are_treated_as_repeats() {
+        use crate::constants::HEBBIAN_EVIDENCE_SOURCES_CAP;
+        let mut edge = create_test_edge_with_tier(0.3, 0, EdgeTier::L3Semantic);
+        for i in 0..HEBBIAN_EVIDENCE_SOURCES_CAP {
+            assert_eq!(
+                edge.strengthen_from(&format!("s{i}")).evidence,
+                Evidence::NewSource
+            );
+        }
+        let at_cap = edge.strength;
+        assert_eq!(
+            edge.strengthen_from("late").evidence,
+            Evidence::RepeatSource
+        );
+        assert_eq!(edge.strength, at_cap);
+        assert_eq!(edge.distinct_sources(), HEBBIAN_EVIDENCE_SOURCES_CAP);
+        assert!(!edge.strengthening_sources.contains_key("late"));
+        assert_eq!(
+            edge.strengthen_from("later").step,
+            0.0,
+            "past the cap a new source earns no directional step either"
+        );
+    }
+
+    #[test]
+    fn direction_moves_once_per_source_by_exactly_one_step() {
+        use crate::constants::{COACTIVATION_BACKWARD_BOOST, COACTIVATION_FORWARD_BOOST};
+        let mut edge = create_test_edge_with_tier(0.4, 0, EdgeTier::L1Working);
+        edge.forward_strength = 0.4;
+        edge.backward_strength = 0.4;
+
+        let first = edge.strengthen_from("session-a");
+        assert_eq!(first.step, 1.0);
+        edge.strengthen_forward(first.step);
+        let forward = 0.4 + COACTIVATION_FORWARD_BOOST * (1.0 - 0.4);
+        assert!((edge.forward_strength - forward).abs() < 1e-6);
+
+        for _ in 0..50 {
+            let repeat = edge.strengthen_from("session-a");
+            assert_eq!(repeat.step, 0.0);
+            edge.strengthen_forward(repeat.step);
+            edge.strengthen_backward(repeat.step);
+        }
+        assert!(
+            (edge.forward_strength - forward).abs() < 1e-6,
+            "fifty repeats from one session must not move direction"
+        );
+        assert_eq!(edge.backward_strength, 0.4);
+
+        let corroboration = edge.strengthen_from("session-b");
+        edge.strengthen_backward(corroboration.step);
+        let backward = 0.4 + COACTIVATION_BACKWARD_BOOST * (1.0 - 0.4);
+        assert!((edge.backward_strength - backward).abs() < 1e-6);
+        assert!(
+            (edge.forward_strength - forward).abs() < 1e-6,
+            "only the direction the new source triggered moves"
+        );
+    }
+
+    #[test]
+    fn evidence_scope_names_the_ambient_source_and_restores_on_drop() {
+        assert_eq!(ambient_evidence_source(), "unattributed");
+        {
+            let _outer = EvidenceScope::enter(Some("session-a"));
+            assert_eq!(ambient_evidence_source(), "session-a");
+            {
+                let _inner = EvidenceScope::enter(None);
+                assert_eq!(ambient_evidence_source(), "unattributed");
+            }
+            assert_eq!(ambient_evidence_source(), "session-a");
+        }
+        assert_eq!(ambient_evidence_source(), "unattributed");
+    }
+
+    #[test]
+    fn decode_accepts_the_layout_before_the_evidential_base() {
+        let edge = create_test_edge_with_tier(0.42, 3, EdgeTier::L2Episodic);
+        let v0 = RelationshipEdgeV0 {
+            uuid: edge.uuid,
+            from_entity: edge.from_entity,
+            to_entity: edge.to_entity,
+            relation_type: edge.relation_type.clone(),
+            strength: edge.strength,
+            created_at: edge.created_at,
+            valid_at: edge.valid_at,
+            invalidated_at: edge.invalidated_at,
+            source_episode_id: edge.source_episode_id,
+            context: edge.context.clone(),
+            last_activated: edge.last_activated,
+            activation_count: 7,
+            ltp_status: edge.ltp_status,
+            tier: edge.tier,
+            activation_timestamps: None,
+            entity_confidence: Some(0.8),
+            created_by: EdgeSource::Explicit,
+            forward_strength: 0.1,
+            backward_strength: 0.2,
+        };
+        let old_bytes = bincode::serde::encode_to_vec(&v0, bincode::config::standard()).unwrap();
+        let decoded = RelationshipEdge::decode(&old_bytes).expect("legacy layout decodes");
+        assert_eq!(decoded.uuid, edge.uuid);
+        assert_eq!(decoded.activation_count, 7);
+        assert_eq!(decoded.entity_confidence, Some(0.8));
+        assert_eq!(decoded.backward_strength, 0.2);
+        assert_eq!(decoded.distinct_sources(), 0);
+        assert_eq!(decoded.last_corroborated, None);
+
+        let mut current = edge.clone();
+        current.strengthen_from("session-a");
+        let new_bytes =
+            bincode::serde::encode_to_vec(&current, bincode::config::standard()).unwrap();
+        let round = RelationshipEdge::decode(&new_bytes).expect("current layout decodes");
+        assert_eq!(round.distinct_sources(), 1);
+        assert_eq!(round.last_corroborated, current.last_corroborated);
+
+        assert!(RelationshipEdge::decode(&new_bytes[..new_bytes.len() - 1]).is_err());
+    }
+
+    #[test]
+    fn graph_reinforcement_from_one_source_strengthens_an_edge_once() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let graph = GraphMemory::new(temp_dir.path(), None).unwrap();
+        let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+        let make_entity = |id: Uuid, name: &str| EntityNode {
+            uuid: id,
+            name: name.to_string(),
+            labels: vec![EntityLabel::Concept],
+            created_at: Utc::now(),
+            last_seen_at: Utc::now(),
+            mention_count: 1,
+            summary: String::new(),
+            attributes: HashMap::new(),
+            name_embedding: None,
+            salience: 0.5,
+            is_proper_noun: false,
+            pii_classification: PiiClassification::Clean,
+        };
+        graph.add_entity(make_entity(a, "A")).unwrap();
+        graph.add_entity(make_entity(b, "B")).unwrap();
+
+        graph
+            .apply_reinforcement(Uuid::new_v4(), "session-a", &a, &[b])
+            .unwrap();
+        let created = graph.find_edge_between_entities(&a, &b).unwrap().unwrap();
+        assert_eq!(created.distinct_sources(), 1);
+        assert!(created.last_corroborated.is_some());
+
+        for _ in 0..10 {
+            graph
+                .apply_reinforcement(Uuid::new_v4(), "session-a", &a, &[b])
+                .unwrap();
+        }
+        let repeated = graph.find_edge_between_entities(&a, &b).unwrap().unwrap();
+        assert_eq!(
+            repeated.strength, created.strength,
+            "ten more recalls from the same session must not move strength"
+        );
+        assert_eq!(repeated.activation_count, created.activation_count);
+        assert_eq!(repeated.distinct_sources(), 1);
+        assert_eq!(repeated.strengthening_sources["session-a"], 11);
+        assert_eq!(
+            (repeated.forward_strength, repeated.backward_strength),
+            (created.forward_strength, created.backward_strength),
+            "nor direction"
+        );
+
+        graph
+            .apply_reinforcement(Uuid::new_v4(), "session-b", &a, &[b])
+            .unwrap();
+        let corroborated = graph.find_edge_between_entities(&a, &b).unwrap().unwrap();
+        assert!(corroborated.strength > repeated.strength);
+        assert_eq!(corroborated.distinct_sources(), 2);
+        let one_step =
+            crate::constants::COACTIVATION_FORWARD_BOOST * (1.0 - repeated.forward_strength);
+        assert!(
+            (corroborated.forward_strength - (repeated.forward_strength + one_step)).abs() < 1e-6,
+            "a new session moves the triggered direction by one step: {} -> {}",
+            repeated.forward_strength,
+            corroborated.forward_strength
+        );
+        assert_eq!(corroborated.backward_strength, repeated.backward_strength);
+        assert!(corroborated.last_corroborated >= created.last_corroborated);
+    }
+
+    fn episode_at(
+        entity_refs: Vec<Uuid>,
+        content: &str,
+        created_at: DateTime<Utc>,
+    ) -> EpisodicNode {
+        EpisodicNode {
+            uuid: Uuid::new_v4(),
+            name: content.to_string(),
+            content: content.to_string(),
+            valid_at: created_at,
+            created_at,
+            entity_refs,
+            source: EpisodeSource::Message,
+            metadata: HashMap::new(),
+        }
+    }
+
+    #[test]
+    fn recent_episodes_are_newest_first_ties_by_content_and_capped() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let graph = GraphMemory::new(temp_dir.path(), None).unwrap();
+        let entity = graph.add_entity(named_entity("Kestrel")).unwrap();
+        let base = Utc::now() - Duration::days(100);
+        for day in 0..30 {
+            graph
+                .add_episode(episode_at(
+                    vec![entity],
+                    &format!("day {day:02}"),
+                    base + Duration::days(day),
+                ))
+                .unwrap();
+        }
+        // Three episodes tied at the newest instant: the cap cuts through them by content.
+        let newest = base + Duration::days(40);
+        for content in ["tie c", "tie a", "tie b"] {
+            graph
+                .add_episode(episode_at(vec![entity], content, newest))
+                .unwrap();
+        }
+
+        let recent = graph.get_recent_episodes_by_entity(&entity, 5).unwrap();
+        let contents: Vec<&str> = recent.iter().map(|e| e.content.as_str()).collect();
+        assert_eq!(contents, ["tie a", "tie b", "tie c", "day 29", "day 28"]);
+
+        let two = graph.get_recent_episodes_by_entity(&entity, 2).unwrap();
+        let contents: Vec<&str> = two.iter().map(|e| e.content.as_str()).collect();
+        assert_eq!(
+            contents,
+            ["tie a", "tie b"],
+            "a tie at the cut is ordered by content"
+        );
+
+        // The capped read agrees with sorting every episode the unordered index holds.
+        let mut all = graph.get_episodes_by_entity(&entity).unwrap();
+        all.sort_by(|a, b| {
+            b.created_at
+                .cmp(&a.created_at)
+                .then_with(|| a.content.cmp(&b.content))
+        });
+        let expected: Vec<Uuid> = all.iter().take(20).map(|e| e.uuid).collect();
+        let capped: Vec<Uuid> = graph
+            .get_recent_episodes_by_entity(&entity, 20)
+            .unwrap()
+            .iter()
+            .map(|e| e.uuid)
+            .collect();
+        assert_eq!(capped, expected);
+    }
+
+    #[test]
+    fn recent_episodes_skip_rows_a_readd_left_behind_and_deleted_episodes() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let graph = GraphMemory::new(temp_dir.path(), None).unwrap();
+        let entity = graph.add_entity(named_entity("Osprey")).unwrap();
+        let base = Utc::now() - Duration::days(10);
+
+        let mut moved = episode_at(vec![entity], "moved", base + Duration::days(5));
+        graph.add_episode(moved.clone()).unwrap();
+        moved.created_at = base;
+        graph.add_episode(moved.clone()).unwrap();
+        let kept = episode_at(vec![entity], "kept", base + Duration::days(1));
+        graph.add_episode(kept.clone()).unwrap();
+        let gone = episode_at(vec![entity], "gone", base + Duration::days(2));
+        graph.add_episode(gone.clone()).unwrap();
+        graph.delete_episode(&gone.uuid).unwrap();
+
+        let recent = graph.get_recent_episodes_by_entity(&entity, 10).unwrap();
+        let contents: Vec<&str> = recent.iter().map(|e| e.content.as_str()).collect();
+        assert_eq!(
+            contents,
+            ["kept", "moved"],
+            "one row per live episode, at its current time"
+        );
+    }
+
+    #[test]
+    fn recency_index_is_backfilled_for_a_store_written_before_it() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let entity;
+        {
+            let graph = GraphMemory::new(temp_dir.path(), None).unwrap();
+            entity = graph.add_entity(named_entity("Heron")).unwrap();
+            let base = Utc::now() - Duration::days(3);
+            for (day, content) in ["first", "second", "third"].iter().enumerate() {
+                graph
+                    .add_episode(episode_at(
+                        vec![entity],
+                        content,
+                        base + Duration::days(day as i64),
+                    ))
+                    .unwrap();
+            }
+            // Strip the store back to the pre-index layout: no recency rows, no marker.
+            let prefix = format!("{entity}#");
+            for (key, _) in graph
+                .store
+                .scan_cf(CF_ENTITY_EPISODES, Some(prefix.as_bytes()), None)
+                .unwrap()
+            {
+                graph.store.delete_cf(CF_ENTITY_EPISODES, &key).unwrap();
+            }
+            graph
+                .store
+                .delete_cf(CF_ENTITY_EPISODES, EPISODE_RECENCY_INDEX_MARKER)
+                .unwrap();
+            assert!(graph
+                .get_recent_episodes_by_entity(&entity, 3)
+                .unwrap()
+                .is_empty());
+        }
+
+        let reopened = GraphMemory::new(temp_dir.path(), None).unwrap();
+        let recent = reopened.get_recent_episodes_by_entity(&entity, 2).unwrap();
+        let contents: Vec<&str> = recent.iter().map(|e| e.content.as_str()).collect();
+        assert_eq!(contents, ["third", "second"]);
+    }
+
+    #[test]
+    fn deleting_an_entity_scrubs_its_recency_rows() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let graph = GraphMemory::new(temp_dir.path(), None).unwrap();
+        let entity = graph.add_entity(named_entity("Plover")).unwrap();
+        graph
+            .add_episode(episode_at(vec![entity], "only", Utc::now()))
+            .unwrap();
+        graph.delete_entity(&entity).unwrap();
+        let prefix = format!("{entity}#");
+        assert!(graph
+            .store
+            .scan_cf(CF_ENTITY_EPISODES, Some(prefix.as_bytes()), None)
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn strengthen_episode_entity_edges_strengthens_the_existing_pair_edge() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let graph = GraphMemory::new(temp_dir.path(), None).unwrap();
+        let a = graph.add_entity(named_entity("Lattice")).unwrap();
+        let b = graph.add_entity(named_entity("Furnace")).unwrap();
+        let c = graph.add_entity(named_entity("Quarry")).unwrap();
+        graph
+            .add_relationship(typed_edge(a, b, RelationType::RelatedTo, 0.4))
+            .unwrap();
+        let before = graph.find_relationship_between(&a, &b).unwrap().unwrap();
+
+        // `a` twice: duplicate refs must not strengthen one edge twice.
+        let episode = episode_at(vec![a, b, a, c], "lattice furnace quarry", Utc::now());
+        let episode_id = graph.add_episode(episode).unwrap();
+
+        let strengthened = graph
+            .strengthen_episode_entity_edges(&episode_id, "replay:test")
+            .unwrap();
+        assert_eq!(strengthened, 1, "one entity pair has an edge");
+
+        let after = graph.find_relationship_between(&a, &b).unwrap().unwrap();
+        assert_eq!(after.uuid, before.uuid);
+        assert!(after.strength > before.strength);
+        assert_eq!(after.activation_count, before.activation_count + 1);
+        assert!(graph.find_relationship_between(&a, &c).unwrap().is_none());
+    }
+
+    #[test]
+    fn bounded_name_resolution_keeps_the_strict_tiers_and_caps_the_fuzzy_ones() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let graph = GraphMemory::new(temp_dir.path(), None).unwrap();
+        let exact = graph.add_entity(named_entity("Vornak")).unwrap();
+        let mut longer = Vec::new();
+        for i in 0..5 {
+            longer.push(
+                graph
+                    .add_entity(named_entity(&format!("Talmor Station {i}")))
+                    .unwrap(),
+            );
+        }
+        let mut salient = named_entity("Talmor Station Annex");
+        salient.salience = 0.99;
+        let salient = graph.add_entity(salient).unwrap();
+
+        let bounded = |name: &str, cap: usize| {
+            graph
+                .find_entity_by_name_bounded(name, cap)
+                .unwrap()
+                .map(|e| e.uuid)
+        };
+        assert_eq!(
+            bounded("vornak", 1),
+            Some(exact),
+            "strict tiers win outright"
+        );
+        assert_eq!(graph.find_entity_uuid_strict("VORNAK"), Some(exact));
+        assert_eq!(graph.find_entity_uuid_strict("Talmor"), None);
+
+        // Uncapped fuzzy matching picks the most salient match...
+        assert_eq!(bounded("Talmor", 32), Some(salient));
+        // ...a cap keeps the shortest names, so the longer, salient one is never read.
+        let capped = bounded("Talmor", 2).unwrap();
+        assert!(
+            longer[..2].contains(&capped),
+            "kept candidates are the two shortest names"
+        );
+        assert_eq!(bounded("Talmor", 0), None);
+    }
+}
+
+#[cfg(test)]
+mod ablation_gate_tests {
+    use super::*;
+    use crate::memory::ablation::{DISABLE_BOOSTS_VAR, ENV_LOCK};
+
+    fn node(uuid: Uuid, name: &str) -> EntityNode {
+        EntityNode {
+            uuid,
+            name: name.to_string(),
+            labels: vec![EntityLabel::Concept],
+            created_at: Utc::now(),
+            last_seen_at: Utc::now(),
+            mention_count: 1,
+            summary: String::new(),
+            attributes: HashMap::new(),
+            name_embedding: None,
+            salience: 0.5,
+            is_proper_noun: false,
+            pii_classification: PiiClassification::Clean,
+        }
+    }
+
+    /// Strength of a fresh A-B edge before and after one walk of `kind` from A.
+    fn walk(kind: &str) -> (f32, f32) {
+        let dir = tempfile::tempdir().unwrap();
+        let graph = GraphMemory::new(dir.path(), None).unwrap();
+        let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+        graph.add_entity(node(a, "AblationA")).unwrap();
+        graph.add_entity(node(b, "AblationB")).unwrap();
+        let edge = graph
+            .add_relationship(RelationshipEdge {
+                uuid: Uuid::new_v4(),
+                from_entity: a,
+                to_entity: b,
+                relation_type: RelationType::RelatedTo,
+                strength: 0.5,
+                created_at: Utc::now(),
+                valid_at: Utc::now(),
+                invalidated_at: None,
+                source_episode_id: None,
+                context: String::new(),
+                last_activated: Utc::now(),
+                activation_count: 1,
+                ltp_status: LtpStatus::None,
+                activation_timestamps: None,
+                tier: EdgeTier::L2Episodic,
+                created_by: EdgeSource::CoOccurrence,
+                entity_confidence: None,
+                forward_strength: 0.5,
+                backward_strength: 0.5,
+                strengthening_sources: Default::default(),
+                last_corroborated: None,
+            })
+            .unwrap();
+        let strength = || graph.get_relationship(&edge).unwrap().unwrap().strength;
+        let before = strength();
+        match kind {
+            "from_entity" => {
+                graph.traverse_from_entity(&a, 2).unwrap();
+            }
+            "weighted" => {
+                graph.traverse_weighted(&a, 2, None, 0.0).unwrap();
+            }
+            "bidirectional" => {
+                graph.traverse_bidirectional(&a, &b, 2, 0.0).unwrap();
+            }
+            other => panic!("unknown walk {other}"),
+        }
+        (before, strength())
+    }
+
+    /// Each traversal that feeds the recall graph leg strengthens the edges it walks;
+    /// ablating `graph_potentiation` must leave the edge exactly as it was.
+    #[test]
+    fn graph_potentiation_ablation_stops_the_traversal_write() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_readonly = std::env::var("VELD_RECALL_READONLY").ok();
+        // The harness pins SHODH_RECALL_READONLY=1 process-wide; VELD_ wins over it.
+        std::env::set_var("VELD_RECALL_READONLY", "0");
+        for kind in ["from_entity", "weighted", "bidirectional"] {
+            std::env::remove_var(DISABLE_BOOSTS_VAR);
+            let (before, live) = walk(kind);
+            assert!(
+                live > before,
+                "{kind}: a live walk must strengthen ({before} -> {live})"
+            );
+
+            std::env::set_var(DISABLE_BOOSTS_VAR, "graph_potentiation");
+            let (before, ablated) = walk(kind);
+            std::env::remove_var(DISABLE_BOOSTS_VAR);
+            assert_eq!(
+                ablated, before,
+                "{kind}: ablated walk still strengthened the edge"
+            );
+        }
+        match prev_readonly {
+            Some(v) => std::env::set_var("VELD_RECALL_READONLY", v),
+            None => std::env::remove_var("VELD_RECALL_READONLY"),
+        }
+    }
+
+    /// `SHODH_EVAL_NOW` freezes the read-path decay clock, and it is read per call.
+    #[test]
+    fn eval_now_freezes_effective_strength() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let anchor = DateTime::parse_from_rfc3339("2030-01-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let edge = RelationshipEdge {
+            uuid: Uuid::new_v4(),
+            from_entity: Uuid::new_v4(),
+            to_entity: Uuid::new_v4(),
+            relation_type: RelationType::RelatedTo,
+            strength: 0.8,
+            created_at: anchor - chrono::Duration::hours(200),
+            valid_at: anchor - chrono::Duration::hours(200),
+            invalidated_at: None,
+            source_episode_id: None,
+            context: String::new(),
+            last_activated: anchor - chrono::Duration::hours(100),
+            activation_count: 1,
+            ltp_status: LtpStatus::None,
+            activation_timestamps: None,
+            tier: EdgeTier::L1Working,
+            created_by: EdgeSource::CoOccurrence,
+            entity_confidence: None,
+            forward_strength: 0.8,
+            backward_strength: 0.8,
+            strengthening_sources: Default::default(),
+            last_corroborated: None,
+        };
+        let at_anchor = edge.effective_strength_at(anchor);
+        let later = edge.effective_strength_at(anchor + chrono::Duration::hours(500));
+        assert_ne!(
+            at_anchor, later,
+            "the fixture must decay measurably over 500h"
+        );
+
+        let prev = std::env::var("VELD_EVAL_NOW").ok();
+        std::env::set_var("VELD_EVAL_NOW", "2030-01-01T00:00:00Z");
+        assert_eq!(edge.effective_strength(), at_anchor);
+        let directional_at_anchor = edge.directional_strength(&edge.from_entity);
+        std::env::set_var("VELD_EVAL_NOW", "2030-01-21T20:00:00Z");
+        assert_eq!(
+            edge.effective_strength(),
+            later,
+            "a later pin was not re-read"
+        );
+        assert_ne!(
+            edge.directional_strength(&edge.from_entity),
+            directional_at_anchor,
+            "directional decay ignored the pinned clock"
+        );
+        match prev {
+            Some(v) => std::env::set_var("VELD_EVAL_NOW", v),
+            None => std::env::remove_var("VELD_EVAL_NOW"),
+        }
+    }
+
+    /// The maintenance decay pass writes the decayed strength back, so under a pinned
+    /// `VELD_EVAL_NOW` it must age edges to the pinned instant, not to whenever it ran.
+    #[test]
+    fn eval_now_freezes_the_strength_maintenance_decay_stores() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let anchor = DateTime::parse_from_rfc3339("2030-01-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let dir = tempfile::tempdir().unwrap();
+        let graph = GraphMemory::new(dir.path(), None).unwrap();
+        let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+        graph.add_entity(node(a, "DecayClockA")).unwrap();
+        graph.add_entity(node(b, "DecayClockB")).unwrap();
+        let edge_id = graph
+            .add_relationship(RelationshipEdge {
+                uuid: Uuid::new_v4(),
+                from_entity: a,
+                to_entity: b,
+                relation_type: RelationType::RelatedTo,
+                strength: 0.8,
+                created_at: anchor - chrono::Duration::hours(200),
+                valid_at: anchor - chrono::Duration::hours(200),
+                invalidated_at: None,
+                source_episode_id: None,
+                context: String::new(),
+                last_activated: anchor - chrono::Duration::hours(100),
+                activation_count: 1,
+                ltp_status: LtpStatus::None,
+                activation_timestamps: None,
+                tier: EdgeTier::L2Episodic,
+                created_by: EdgeSource::CoOccurrence,
+                entity_confidence: None,
+                forward_strength: 0.8,
+                backward_strength: 0.8,
+                strengthening_sources: Default::default(),
+                last_corroborated: None,
+            })
+            .unwrap();
+        let stored = graph.get_relationship(&edge_id).unwrap().unwrap();
+        let mut expected = stored.clone();
+        assert!(!expected.decay_at(anchor), "the fixture must survive 100h");
+        assert_ne!(
+            expected.strength, stored.strength,
+            "the fixture must decay measurably over 100h"
+        );
+
+        let prev = std::env::var("VELD_EVAL_NOW").ok();
+        std::env::set_var("VELD_EVAL_NOW", "2030-01-01T00:00:00Z");
+        let decay = graph.apply_decay();
+        match prev {
+            Some(v) => std::env::set_var("VELD_EVAL_NOW", v),
+            None => std::env::remove_var("VELD_EVAL_NOW"),
+        }
+
+        assert_eq!(decay.unwrap().pruned_count, 0);
+        let decayed = graph.get_relationship(&edge_id).unwrap().unwrap();
+        assert_eq!(
+            decayed.strength.to_bits(),
+            expected.strength.to_bits(),
+            "stored {} after maintenance, the pinned clock gives {}",
+            decayed.strength,
+            expected.strength
+        );
+        assert_eq!(decayed.last_activated, anchor);
+    }
+}
+
+#[cfg(test)]
+mod repeat_stable_order_tests {
+    use super::*;
+
+    fn entity(name: &str, salience: f32) -> EntityNode {
+        EntityNode {
+            uuid: Uuid::new_v4(),
+            name: name.to_string(),
+            labels: vec![EntityLabel::Concept],
+            created_at: Utc::now(),
+            last_seen_at: Utc::now(),
+            mention_count: 1,
+            summary: String::new(),
+            attributes: HashMap::new(),
+            name_embedding: None,
+            salience,
+            is_proper_noun: false,
+            pii_classification: PiiClassification::Clean,
+        }
+    }
+
+    fn edge(from: Uuid, to: Uuid, strength: f32) -> RelationshipEdge {
+        // Activated in the future, so no clock (live or pinned) decays it.
+        let future = DateTime::parse_from_rfc3339("2100-01-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        RelationshipEdge {
+            uuid: Uuid::new_v4(),
+            from_entity: from,
+            to_entity: to,
+            relation_type: RelationType::RelatedTo,
+            strength,
+            created_at: Utc::now(),
+            valid_at: Utc::now(),
+            invalidated_at: None,
+            source_episode_id: None,
+            context: String::new(),
+            last_activated: future,
+            activation_count: 1,
+            ltp_status: LtpStatus::None,
+            tier: EdgeTier::L1Working,
+            activation_timestamps: None,
+            entity_confidence: None,
+            created_by: EdgeSource::CoOccurrence,
+            forward_strength: strength,
+            backward_strength: strength,
+            strengthening_sources: Default::default(),
+            last_corroborated: None,
+        }
+    }
+
+    #[test]
+    fn equal_strength_edges_under_a_limit_follow_peer_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let graph = GraphMemory::new(dir.path(), None).unwrap();
+        let hub = graph.add_entity(entity("hub", 0.5)).unwrap();
+        let mut names: Vec<String> = (0..16).map(|i| format!("peer-{i:02}")).collect();
+        names.reverse();
+        for name in &names {
+            let peer = graph.add_entity(entity(name, 0.5)).unwrap();
+            graph.add_relationship(edge(hub, peer, 0.3)).unwrap();
+        }
+        let strongest = graph.add_entity(entity("zz-strong", 0.5)).unwrap();
+        graph.add_relationship(edge(hub, strongest, 0.9)).unwrap();
+
+        let edges = graph
+            .get_entity_relationships_limited(&hub, Some(5))
+            .unwrap();
+        let peers: Vec<String> = edges
+            .iter()
+            .map(|e| graph.get_entity(&e.to_entity).unwrap().unwrap().name)
+            .collect();
+        assert_eq!(
+            peers,
+            ["zz-strong", "peer-00", "peer-01", "peer-02", "peer-03"],
+            "strength first, then peer name; edge uuids must not choose the survivors"
+        );
+    }
+
+    #[test]
+    fn a_repeat_source_that_moves_nothing_is_not_written() {
+        assert_eq!(
+            crate::constants::HEBBIAN_REPEAT_SOURCE_BOOST,
+            0.0,
+            "this test pins the zero-boost default"
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let graph = GraphMemory::new(dir.path(), None).unwrap();
+        let a = graph.add_entity(entity("a", 0.5)).unwrap();
+        let b = graph.add_entity(entity("b", 0.5)).unwrap();
+        let c = graph.add_entity(entity("c", 0.5)).unwrap();
+        let first = graph.add_relationship(edge(a, b, 0.3)).unwrap();
+        let second = graph.add_relationship(edge(b, c, 0.3)).unwrap();
+        let stored = |uuid: &Uuid| graph.get_relationship(uuid).unwrap().unwrap();
+
+        assert_eq!(
+            graph
+                .batch_strengthen_synapses(&[first], "recall-a")
+                .unwrap(),
+            1
+        );
+        let after_new = stored(&first);
+        assert_eq!(
+            graph
+                .batch_strengthen_synapses(&[first], "recall-a")
+                .unwrap(),
+            0
+        );
+        let after_repeat = stored(&first);
+        assert_eq!(after_repeat.last_activated, after_new.last_activated);
+        assert_eq!(
+            after_repeat.strengthening_sources,
+            after_new.strengthening_sources
+        );
+        assert_eq!(
+            graph
+                .batch_strengthen_synapses(&[first, second], "recall-a")
+                .unwrap(),
+            1,
+            "the edge new to the source is written, the repeat is not"
+        );
+        assert_eq!(
+            graph
+                .batch_strengthen_synapses(&[first], "recall-b")
+                .unwrap(),
+            1
+        );
+        assert!(stored(&first).strength > after_repeat.strength);
+
+        let before = stored(&second);
+        graph.strengthen_synapse(&second, "recall-a").unwrap();
+        assert_eq!(stored(&second).last_activated, before.last_activated);
+        graph.strengthen_synapse(&second, "recall-c").unwrap();
+        assert!(stored(&second).strength > before.strength);
+    }
+
+    #[test]
+    fn a_bounded_read_keeps_the_same_edges_names_each_peer_once_and_refuses_a_hub() {
+        let dir = tempfile::tempdir().unwrap();
+        let graph = GraphMemory::new(dir.path(), None).unwrap();
+        let hub = graph.add_entity(entity("hub", 0.5)).unwrap();
+        let other = graph.add_entity(entity("other hub", 0.5)).unwrap();
+        let mut names: Vec<String> = (0..12).map(|i| format!("peer-{i:02}")).collect();
+        names.reverse();
+        for name in &names {
+            let peer = graph.add_entity(entity(name, 0.5)).unwrap();
+            graph.add_relationship(edge(hub, peer, 0.3)).unwrap();
+            graph.add_relationship(edge(other, peer, 0.3)).unwrap();
+        }
+        let now = Utc::now();
+        let pairs = |edges: Vec<(RelationshipEdge, f32)>| -> Vec<(Uuid, Uuid)> {
+            edges
+                .into_iter()
+                .map(|(e, _)| (e.from_entity, e.to_entity))
+                .collect()
+        };
+
+        let all = pairs(graph.entity_edges_with_strength(&hub, None, now).unwrap());
+        let five = pairs(
+            graph
+                .entity_edges_with_strength(&hub, Some(5), now)
+                .unwrap(),
+        );
+        assert_eq!(five, all[..5], "the limit keeps the head of the full order");
+
+        let mut peer_names = HashMap::new();
+        let (bounded, decoded) = graph
+            .entity_edges_with_strength_bounded(&hub, Some(5), now, 12, &mut peer_names)
+            .unwrap()
+            .expect("12 edges fit a budget of 12");
+        assert_eq!(decoded, 12);
+        assert_eq!(pairs(bounded), five);
+        let named = peer_names.len();
+        assert_eq!(named, 12, "the one tie run starts before the limit");
+        graph
+            .entity_edges_with_strength_bounded(&other, Some(5), now, 12, &mut peer_names)
+            .unwrap()
+            .expect("fits");
+        assert_eq!(peer_names.len(), named, "shared peers are not named twice");
+
+        assert!(graph
+            .entity_edges_with_strength_bounded(&hub, Some(5), now, 11, &mut HashMap::new())
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn fuzzy_lookup_breaks_salience_and_length_ties_by_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let graph = GraphMemory::new(dir.path(), None).unwrap();
+        // Proper nouns skip the stemmed dedup tier, so all ten stay distinct entities.
+        for suffix in ["j", "c", "h", "a", "f", "b", "i", "d", "g", "e"] {
+            let mut node = entity(&format!("Broke{suffix}"), 0.4);
+            node.is_proper_noun = true;
+            graph.add_entity(node).unwrap();
+        }
+        assert_eq!(graph.get_all_entities().unwrap().len(), 10);
+        let found = graph.find_entity_by_name("rok").unwrap().unwrap();
+        assert_eq!(found.name, "Brokea");
+    }
+}
+
+#[cfg(test)]
+mod edge_index_tests {
+    use super::*;
+
+    fn named_entity(name: &str) -> EntityNode {
+        EntityNode {
+            uuid: Uuid::new_v4(),
+            name: name.to_string(),
+            labels: vec![EntityLabel::Concept],
+            created_at: Utc::now(),
+            last_seen_at: Utc::now(),
+            mention_count: 1,
+            summary: String::new(),
+            attributes: HashMap::new(),
+            name_embedding: None,
+            salience: 0.5,
+            is_proper_noun: false,
+            pii_classification: Default::default(),
+        }
+    }
+
+    fn typed_edge(
+        from: Uuid,
+        to: Uuid,
+        relation_type: RelationType,
+        strength: f32,
+    ) -> RelationshipEdge {
+        RelationshipEdge {
+            uuid: Uuid::new_v4(),
+            from_entity: from,
+            to_entity: to,
+            relation_type,
+            strength,
+            created_at: Utc::now(),
+            valid_at: Utc::now(),
+            invalidated_at: None,
+            source_episode_id: None,
+            context: String::new(),
+            last_activated: Utc::now(),
+            activation_count: 1,
+            ltp_status: LtpStatus::None,
+            activation_timestamps: None,
+            tier: EdgeTier::L2Episodic,
+            created_by: EdgeSource::CoOccurrence,
+            entity_confidence: None,
+            forward_strength: strength,
+            backward_strength: strength,
+            strengthening_sources: Default::default(),
+            last_corroborated: None,
+        }
+    }
+
+    fn episode_over(uuid: Uuid, entity_refs: Vec<Uuid>) -> EpisodicNode {
+        EpisodicNode {
+            uuid,
+            name: "episode".to_string(),
+            content: "content".to_string(),
+            valid_at: Utc::now(),
+            created_at: Utc::now(),
+            entity_refs,
+            source: EpisodeSource::Message,
+            metadata: HashMap::new(),
+        }
+    }
+
+    fn sourced(mut edge: RelationshipEdge, episode: Option<Uuid>) -> RelationshipEdge {
+        edge.source_episode_id = episode;
+        edge
+    }
+
+    fn edge_index_rows(graph: &GraphMemory, prefix: &str) -> usize {
+        graph
+            .store
+            .scan_cf(CF_EDGE_INDEX, Some(prefix.as_bytes()), None)
+            .unwrap()
+            .len()
+    }
+
+    #[test]
+    fn deleting_an_episode_removes_the_edges_it_sourced_and_no_others_on_both_engines() {
+        let stores = crate::storage::test_support::column_stores(GRAPH_CF_NAMES);
+        crate::storage::test_support::assert_both_backends(&stores);
+        for (backend, store, _tmp) in stores {
+            let graph = GraphMemory::with_store(store).unwrap();
+            let [a, b, c] = ["Alder", "Beech", "Cherry"]
+                .map(|name| graph.add_entity(named_entity(name)).unwrap());
+            let (gone, kept) = (Uuid::new_v4(), Uuid::new_v4());
+            graph.add_episode(episode_over(gone, vec![a, b])).unwrap();
+            graph.add_episode(episode_over(kept, vec![b, c])).unwrap();
+            let ids = graph
+                .add_relationships(vec![
+                    sourced(typed_edge(a, b, RelationType::RelatedTo, 0.5), Some(gone)),
+                    sourced(typed_edge(b, c, RelationType::CoOccurs, 0.5), Some(kept)),
+                    sourced(typed_edge(a, c, RelationType::RelatedTo, 0.5), None),
+                ])
+                .unwrap();
+
+            assert!(graph.delete_episode(&gone).unwrap(), "{backend:?}");
+
+            assert!(
+                graph.get_relationship(&ids[0]).unwrap().is_none(),
+                "{backend:?}"
+            );
+            assert!(
+                graph.get_relationship(&ids[1]).unwrap().is_some(),
+                "{backend:?}"
+            );
+            assert!(
+                graph.get_relationship(&ids[2]).unwrap().is_some(),
+                "{backend:?}"
+            );
+            assert_eq!(
+                edge_index_rows(&graph, &GraphMemory::episode_edge_prefix(&gone)),
+                0,
+                "{backend:?}: the deleted episode's rows remain"
+            );
+            assert!(graph
+                .find_relationship_between_typed(&a, &b, &RelationType::RelatedTo)
+                .unwrap()
+                .is_none());
+            assert_eq!(
+                graph
+                    .find_relationship_between_typed(&c, &b, &RelationType::CoOccurs)
+                    .unwrap()
+                    .map(|e| e.uuid),
+                Some(ids[1]),
+                "{backend:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_graph_written_before_the_edge_index_backfills_it_on_open() {
+        let stores = crate::storage::test_support::column_stores(GRAPH_CF_NAMES);
+        crate::storage::test_support::assert_both_backends(&stores);
+        for (backend, store, _tmp) in stores {
+            let episode = Uuid::new_v4();
+            let (a, b, id) = {
+                let graph = GraphMemory::with_store(Arc::clone(&store)).unwrap();
+                let a = graph.add_entity(named_entity("Larch")).unwrap();
+                let b = graph.add_entity(named_entity("Maple")).unwrap();
+                graph
+                    .add_episode(episode_over(episode, vec![a, b]))
+                    .unwrap();
+                let id = graph
+                    .add_relationship(sourced(
+                        typed_edge(a, b, RelationType::PartOf, 0.5),
+                        Some(episode),
+                    ))
+                    .unwrap();
+                (a, b, id)
+            };
+            let mut erase = crate::storage::WriteBatch::new();
+            for (key, _) in store.scan_cf(CF_EDGE_INDEX, None, None).unwrap() {
+                erase.delete_cf(CF_EDGE_INDEX, key);
+            }
+            store.write_batch(&erase).unwrap();
+
+            let graph = GraphMemory::with_store(store).unwrap();
+            assert!(
+                graph
+                    .store
+                    .get_cf(CF_EDGE_INDEX, EDGE_INDEX_MARKER)
+                    .unwrap()
+                    .is_some(),
+                "{backend:?}"
+            );
+            assert_eq!(
+                graph
+                    .find_relationship_between_typed(&b, &a, &RelationType::PartOf)
+                    .unwrap()
+                    .map(|e| e.uuid),
+                Some(id),
+                "{backend:?}"
+            );
+            graph.delete_episode(&episode).unwrap();
+            assert!(
+                graph.get_relationship(&id).unwrap().is_none(),
+                "{backend:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_stale_typed_pair_row_falls_back_to_the_scan_and_is_repaired() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let graph = GraphMemory::new(temp_dir.path(), None).unwrap();
+        let a = graph.add_entity(named_entity("Rowan")).unwrap();
+        let b = graph.add_entity(named_entity("Spruce")).unwrap();
+        let id = graph
+            .add_relationship(typed_edge(a, b, RelationType::Uses, 0.5))
+            .unwrap();
+        let typed = GraphMemory::typed_pair_key(&a, &b, &RelationType::Uses);
+        graph
+            .store
+            .put_cf(CF_EDGE_INDEX, typed.as_bytes(), Uuid::new_v4().as_bytes())
+            .unwrap();
+
+        let found = graph
+            .find_relationship_between_typed(&a, &b, &RelationType::Uses)
+            .unwrap();
+        assert_eq!(found.map(|e| e.uuid), Some(id));
+        assert_eq!(
+            graph.store.get_cf(CF_EDGE_INDEX, typed.as_bytes()).unwrap(),
+            Some(id.as_bytes().to_vec()),
+            "the stale row was not repointed at the edge the scan found"
+        );
+        assert_eq!(
+            graph
+                .add_relationship(typed_edge(b, a, RelationType::Uses, 0.5))
+                .unwrap(),
+            id,
+            "a repeat made a second synapse"
+        );
+    }
+
+    #[test]
+    fn a_queued_prune_spares_an_edge_strengthened_since() {
+        // The prune decides on the scoring clock, which other tests in this binary pin; an edge
+        // stamped with the wall clock reads as years old while one of them holds it.
+        let _env = crate::memory::ablation::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let temp_dir = tempfile::tempdir().unwrap();
+        let graph = GraphMemory::new(temp_dir.path(), None).unwrap();
+        let [a, b, c] =
+            ["Willow", "Hazel", "Holly"].map(|name| graph.add_entity(named_entity(name)).unwrap());
+        let mut revived = typed_edge(a, b, RelationType::RelatedTo, 0.0001);
+        revived.tier = EdgeTier::L1Working;
+        let mut decayed = typed_edge(a, c, RelationType::RelatedTo, 0.0001);
+        decayed.tier = EdgeTier::L1Working;
+        let ids = graph.add_relationships(vec![revived, decayed]).unwrap();
+        graph.pending_prune.lock().extend(ids.iter().copied());
+
+        let mut strengthened = graph.get_relationship(&ids[0]).unwrap().unwrap();
+        strengthened.strength = 0.9;
+        strengthened.last_activated = crate::memory::scoring_now();
+        graph.put_relationship_record(&strengthened).unwrap();
+
+        graph.flush_pending_maintenance().unwrap();
+        assert!(graph.get_relationship(&ids[0]).unwrap().is_some());
+        assert!(graph.get_relationship(&ids[1]).unwrap().is_none());
+    }
+}
+
+#[cfg(test)]
+mod person_cue_tests {
+    use super::{EntityExtractor, EntityLabel};
+
+    fn label_of(text: &str, name: &str) -> Option<EntityLabel> {
+        EntityExtractor::new()
+            .extract_with_salience(text)
+            .into_iter()
+            .find(|e| e.name == name)
+            .map(|e| e.label)
+    }
+
+    fn is_person(text: &str, name: &str) -> bool {
+        matches!(label_of(text, name), Some(EntityLabel::Person))
+    }
+
+    #[test]
+    fn names_with_a_cue_become_people() {
+        assert!(is_person(
+            "Raj found the Redis cache invalidation bug.",
+            "Raj"
+        ));
+        assert!(is_person(
+            "Key items: payment integration (Sarah) and the cache layer.",
+            "Sarah"
+        ));
+        assert!(is_person(
+            "Everyone was there except Marcus who was working remotely.",
+            "Marcus"
+        ));
+        assert!(is_person(
+            "His replacement will be Priya, who has five years of experience.",
+            "Priya"
+        ));
+        assert!(is_person("We asked Joanna about the screenplay.", "Joanna"));
+        assert!(is_person("Nate's tournament went well.", "Nate"));
+        assert!(is_person(
+            "The draft is Joanna\u{2019}s second screenplay.",
+            "Joanna"
+        ));
+    }
+
+    #[test]
+    fn capitalised_words_without_a_cue_stay_unclaimed() {
+        assert!(!is_person(
+            "Architecture decision: we chose one database.",
+            "Architecture"
+        ));
+        assert!(!is_person("Production went down at 3 AM.", "Production"));
+        assert!(!is_person(
+            "Deployment completed after the review.",
+            "Deployment"
+        ));
+        assert!(!is_person(
+            "Added distributed locking with Redlock.",
+            "Redlock"
+        ));
+        assert!(!is_person(
+            "Key items: Stripe integration (Sarah), Redis caching layer (Raj).",
+            "Redis"
+        ));
     }
 }

@@ -1,0 +1,419 @@
+name: Recall Gate
+
+# Measures retrieval quality on the 100-case LoCoMo gate with `recall-eval`, once per storage engine.
+# Each engine's run is gated against tests/recall/locomo-gate-baseline.json, and the two engines'
+# scores must be equal. Weekly and on demand, not per push: the Actions budget (2026-09-27 ruling
+# in ci.yml) cannot carry two release builds on every commit. A retrieval, graph or NER port runs
+# it by dispatch before it lands (docs/upstream/PLAN.md, 1.5).
+
+on:
+  schedule:
+    - cron: '17 3 * * 1'
+  workflow_dispatch:
+    inputs:
+      tolerance:
+        description: 'Allowed regression in percent of baseline'
+        required: false
+        default: '2.0'
+      repeats:
+        description: 'Ingest+query repeats'
+        required: false
+        default: '5'
+      layer:
+        description: 'Layer attribution: full (gated) or all (every cumulative rung, for diagnosis)'
+        required: false
+        default: 'full'
+        type: choice
+        options: ['full', 'all']
+      suite:
+        description: >-
+          locomo-gate is the 100-case gate. locomo is all 1,531 LoCoMo cases, for a question the
+          gate is too coarse to settle: whole-case metrics move in steps of 1/n, 0.01 overall and
+          0.04 on multi_hop at n=100, both above a 2% allowance. locomo contains the gate's
+          conversation; locomo-holdout leaves it out, and every case someone has examined, and
+          is the number to report. Neither is gated. smoke is the 108-case set over hand-written
+          engineering memories, no dialogue: the check that a ranking change made for LoCoMo
+          does not cost non-conversational recall. agent-episodes is agent sessions shaped the
+          way the Claude Code hook writes them (tasks, errors and fixes threaded by episode)
+          among unthreaded project notes. directional asks who did what to whom over
+          role-swapped twin memories made of the same words (chance is 50% p@1). All three
+          are diagnostic and ungated.
+        required: false
+        default: 'locomo-gate'
+        type: choice
+        options: ['locomo-gate', 'locomo', 'locomo-holdout', 'smoke', 'agent-episodes', 'directional']
+      record:
+        description: 'Record a new baseline: run ungated and upload the reports'
+        required: false
+        default: 'false'
+        type: choice
+        options: ['false', 'true']
+      model_tape:
+        description: >-
+          Model tape (src/embeddings/model_tape.rs). pinned replays the tape named in
+          tests/recall/model-tape.json, as the schedule does, so no model arithmetic happens and
+          the result cannot depend on the CPU; with no pin file the models run live. record runs
+          the models and uploads every output they gave as the model-tape-<engine> artifact.
+          replay answers every model call from the RocksDB tape of run tape_run. off runs the
+          models live.
+        required: false
+        default: 'pinned'
+        type: choice
+        options: ['pinned', 'off', 'record', 'replay']
+      tape_run:
+        description: 'Run id whose model-tape-rocksdb artifact to replay (model_tape=replay only)'
+        required: false
+        default: ''
+      rerank_model:
+        description: >-
+          Cross-encoder registry id for the rerank_model dial (src/embeddings/cross_encoder.rs);
+          empty keeps the shipped default. The baseline was recorded under mxbai-rerank-xsmall-v1,
+          so another model is another pipeline: the gate refuses the comparison, so pair this
+          with record=true and read the diff table as a comparison, not a gate.
+        required: false
+        default: ''
+      rerank_count:
+        description: >-
+          Cross-encoder budget for the rerank_count dial; empty keeps the shipped default (30).
+          As with rerank_model, a different cap is not gated: pair it with record=true.
+        required: false
+        default: ''
+      rerank_pool:
+        description: >-
+          Fused candidates kept for the cross-encoder (rerank_pool dial); empty keeps the shipped
+          50. Not gated: pair it with record=true.
+        required: false
+        default: ''
+      ce_blend:
+        description: >-
+          Cross-encoder share of the final blend for every query shape (ce_blend dial, 0..1);
+          empty keeps each shape's own share. Not gated: pair it with record=true.
+        required: false
+        default: ''
+      fusion:
+        description: >-
+          Layer 4 fusion for the fusion dial: rrf (reciprocal rank) or flat (calibrated max);
+          empty keeps the shipped rrf. A set value is recorded as an override, so the gate
+          refuses it against the baseline: pair it with record=true.
+        required: false
+        default: ''
+      graph_candidates_only:
+        description: >-
+          true sets the graph_candidates_only dial: graph hits join the fusion pool but add no
+          score, so a hit is ranked by the vector and BM25 lists alone. Empty keeps the shipped
+          graph term. Recorded as an override like fusion: pair it with record=true.
+        required: false
+        default: ''
+      disable_signals:
+        description: >-
+          Comma-separated recall signals to switch off for this run (CognitiveDials
+          disabled_signals, VELD_DIALS_DISABLE_SIGNALS), for an ablation arm on one build: e.g.
+          turn_context,neighbour_expansion. A signal is a [signal: id] marker in
+          src/memory/recall.rs. Not gated: pair it with record=true.
+        required: false
+        default: ''
+      enable_signals:
+        description: >-
+          Comma-separated opt-in recall signals to switch on for this run (CognitiveDials
+          enabled_signals, VELD_DIALS_ENABLE_SIGNALS): ranking changes that did not earn a
+          default, e.g. rerank_context. Not gated: pair it with record=true.
+        required: false
+        default: ''
+      stage_trace:
+        description: >-
+          true adds, per case, gold's rank and the leading memory at every recall stage to the
+          per-case output, naming the stage at which another memory took rank 1. Diagnostic: it
+          sorts inside the timed recall, so latency is not comparable with a run without it.
+        required: false
+        default: 'false'
+        type: choice
+        options: ['false', 'true']
+      embedder:
+        description: >-
+          Primary embedder. minilm-l6-v2 is what the baseline measures. arctic-embed-xs
+          (snowflake-arctic-embed-xs, CLS-pooled, query prefix) and nomic-embed-text-v1.5 (the
+          in-process ONNX build of the model a live server reaches over HTTP, with its task
+          prefixes) are alternative arms: recall-eval refuses to gate across embedders, so dispatch
+          them with record=true.
+        required: false
+        default: 'minilm-l6-v2'
+        type: choice
+        options: ['minilm-l6-v2', 'arctic-embed-xs', 'nomic-embed-text-v1.5']
+      ingest:
+        description: >-
+          Write path the harness ingests through: sync stores with MemorySystem::remember (the
+          baseline's path); deferred takes the remember handler's journaled path, so the write
+          gate, deferred interference and the journaled BM25 projection run. recall-eval refuses
+          to gate across paths, so dispatch deferred with record=true.
+        required: false
+        default: 'sync'
+        type: choice
+        options: ['sync', 'deferred']
+      similarity_scale:
+        description: >-
+          on maps every similarity bar's cosine onto MiniLM's scale (the shipped behaviour);
+          off reads raw cosines (VELD_SIMILARITY_SCALE=off). Only changes an arm whose embedder
+          is not MiniLM.
+        required: false
+        default: 'on'
+        type: choice
+        options: ['on', 'off']
+
+permissions:
+  contents: read
+  # model_tape=replay downloads another run's artifact.
+  actions: read
+
+# A dispatched run is a deliberate measurement and is never redundant with another, so it gets a
+# group of its own: a second arm dispatched on the same branch must not cancel the first. A
+# scheduled run still supersedes the one before it.
+concurrency:
+  group: recall-${{ github.ref }}-${{ github.event_name == 'workflow_dispatch' && github.run_id || 'auto' }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_PROFILE_RELEASE_DEBUG: 0
+  TOLERANCE: ${{ github.event.inputs.tolerance || '2.0' }}
+  REPEATS: ${{ github.event.inputs.repeats || '5' }}
+  # The schedule always runs the gated `full` rung; only a dispatch widens to every rung. The gate
+  # reads `full` alone, so `all` still gates.
+  LAYER: ${{ github.event.inputs.layer || 'full' }}
+  # The schedule runs the gate suite; only a dispatch reaches the full and held-out sets, which
+  # have no baseline and are never gated.
+  SUITE: ${{ github.event.inputs.suite || 'locomo-gate' }}
+  RECORD: ${{ github.event.inputs.record || 'false' }}
+  # Scheduled runs replay the pinned tape: the same model outputs on every runner.
+  MODEL_TAPE: ${{ github.event.inputs.model_tape || 'pinned' }}
+  # The report's `embedder` field names what produced it. VELD_EMBEDDER selects it explicitly in
+  # the eval step, so an arm never reaches its embedder through the fallback order.
+  EMBEDDER: ${{ github.event.inputs.embedder || 'minilm-l6-v2' }}
+
+jobs:
+  gate:
+    name: Recall gate (${{ matrix.engine }})
+    runs-on: ubuntu-latest
+    # A recording runs every model live on every call, then scores the rest of the 100 x 629
+    # cross-encoder table, so it gets longer. The full and held-out suites (5,882 and 5,253
+    # turns, over a thousand questions each, reranked) get the job maximum: upstream's runs of
+    # the full suite were cancelled at 60 minutes.
+    timeout-minutes: ${{ (github.event.inputs.suite == 'locomo' || github.event.inputs.suite == 'locomo-holdout') && 360 || github.event.inputs.model_tape == 'record' && 180 || 90 }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - engine: rocksdb
+            features: ''
+          - engine: redb
+            features: '--no-default-features --features storage-redb'
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: recall-eval-${{ matrix.engine }}
+
+      - name: Install LLVM
+        if: matrix.engine == 'rocksdb'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y llvm-dev libclang-dev clang
+
+      # The harness refuses the hash embedder, so the ONNX runtime and the arm's embedder are
+      # fetched, pinned and SHA-256 verified by veld's own downloader. The key names the embedder,
+      # so each arm restores a cache holding its own model.
+      - uses: actions/cache@v6
+        id: models
+        with:
+          path: ~/.cache/veld
+          key: veld-models-${{ runner.os }}-${{ env.EMBEDDER }}-${{ hashFiles('src/embeddings/downloader.rs') }}
+      - name: Fetch the ONNX runtime and the embedder
+        if: steps.models.outputs.cache-hit != 'true'
+        run: >-
+          cargo run --release --quiet --bin model-fetch ${{ matrix.features }} -- --onnxruntime
+          ${{ env.EMBEDDER == 'arctic-embed-xs' && '--arctic-xs' || env.EMBEDDER == 'nomic-embed-text-v1.5' && '--nomic' || '--minilm' }}
+
+      # The cross-encoder downloads itself on first use; the models cache above is saved only on
+      # a miss, so without this it would download every run, and a failed download in one repeat
+      # makes the repeats diverge.
+      - uses: actions/cache@v6
+        with:
+          path: ~/.cache/veld/cross-encoder
+          key: veld-cross-encoder-${{ runner.os }}-${{ hashFiles('src/embeddings/cross_encoder.rs') }}
+
+      - name: Cache the pinned model tape
+        if: env.MODEL_TAPE == 'pinned' && hashFiles('tests/recall/model-tape.json') != ''
+        uses: actions/cache@v6
+        with:
+          path: model-tape
+          key: model-tape-${{ hashFiles('tests/recall/model-tape.json') }}
+
+      # Decides where this run's model outputs come from and exports TAPE_PATH (empty: the models
+      # run live). A pinned tape is checked against its pinned sha256; recall-eval records the same
+      # digest in its report, and compare_to_baseline refuses two reports whose model outputs came
+      # from different places.
+      - name: Resolve the model tape
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAPE_RUN: ${{ github.event.inputs.tape_run }}
+        run: |
+          set -euo pipefail
+          TAPE_PATH=""
+          case "$MODEL_TAPE" in
+            pinned)
+              PIN=tests/recall/model-tape.json
+              if [ -f "$PIN" ]; then
+                TAG=$(jq -r '.tag' "$PIN")
+                ASSET=$(jq -r '.asset' "$PIN")
+                SHA=$(jq -r '.sha256' "$PIN")
+                mkdir -p model-tape
+                if [ ! -f "model-tape/$ASSET" ]; then
+                  gh release download "$TAG" --repo "$GITHUB_REPOSITORY" -p "$ASSET" -D model-tape
+                fi
+                echo "$SHA  model-tape/$ASSET" | sha256sum -c - || {
+                  echo "::error::model-tape/$ASSET does not match the sha256 pinned in $PIN."
+                  exit 1
+                }
+                TAPE_PATH="model-tape/$ASSET"
+              else
+                echo "::notice::No pinned model tape ($PIN), so the models run live."
+              fi
+              ;;
+            replay)
+              if [ -z "$TAPE_RUN" ]; then
+                echo "::error::model_tape=replay needs tape_run, the id of a run that recorded one."
+                exit 1
+              fi
+              gh run download "$TAPE_RUN" --repo "$GITHUB_REPOSITORY" -n model-tape-rocksdb -D model-tape
+              TAPE_PATH="model-tape/model-tape-rocksdb.jsonl.gz"
+              ;;
+            record|off) ;;
+            *)
+              echo "::error::unknown model_tape value '$MODEL_TAPE'"
+              exit 1
+              ;;
+          esac
+          echo "Model tape: mode=$MODEL_TAPE path=${TAPE_PATH:-<none, models run live>}"
+          echo "TAPE_PATH=$TAPE_PATH" >> "$GITHUB_ENV"
+
+      - name: Build recall-eval
+        run: cargo build --release --bin recall-eval ${{ matrix.features }}
+
+      - name: Run the LoCoMo gate
+        id: run
+        env:
+          # veld ships with neural NER off (VELD_NEURAL_NER defaults to false), so the rule-based
+          # NER is the shipped system here; the harness's refusal of it is upstream's, which ships
+          # GLiNER.
+          SHODH_ALLOW_FALLBACK_NER: '1'
+          # A second, 100-deep recall per case fills the per-case recall@50/@100 fields so a miss
+          # can be read as rank-low (gold in 11..100) or never retrieved. The headline metrics come
+          # from the production-depth query alone (src/recall_harness/runner.rs, diag_k).
+          RECALL_DIAG_K: '100'
+          # Gold's rank and the leading memory at every recall stage, per case, in the per-case
+          # output (memory::gold_funnel). It sorts inside the timed recall, so it is off unless
+          # dispatched with stage_trace=true.
+          RECALL_STAGE_TRACE: ${{ github.event.inputs.stage_trace == 'true' && '1' || '' }}
+          # The reranker dials. Empty is unset: CognitiveDials::from_env keeps None for an
+          # empty model id (sanitized away) and an unparsable count.
+          VELD_DIALS_RERANK_MODEL: ${{ github.event.inputs.rerank_model || '' }}
+          VELD_DIALS_RERANK_COUNT: ${{ github.event.inputs.rerank_count || '' }}
+          VELD_DIALS_RERANK_POOL: ${{ github.event.inputs.rerank_pool || '' }}
+          VELD_TUNE_CE_BLEND: ${{ github.event.inputs.ce_blend || '' }}
+          VELD_DIALS_FUSION: ${{ github.event.inputs.fusion || '' }}
+          VELD_DIALS_GRAPH_CANDIDATES_ONLY: ${{ github.event.inputs.graph_candidates_only || '' }}
+          VELD_DIALS_DISABLE_SIGNALS: ${{ github.event.inputs.disable_signals || '' }}
+          VELD_DIALS_ENABLE_SIGNALS: ${{ github.event.inputs.enable_signals || '' }}
+          SHODH_EVAL_INGEST: ${{ github.event.inputs.ingest || 'sync' }}
+          VELD_SIMILARITY_SCALE: ${{ github.event.inputs.similarity_scale || 'on' }}
+          VELD_MODEL_TAPE_RECORD: ${{ env.MODEL_TAPE == 'record' && format('model-tape-{0}.jsonl.gz', matrix.engine) || '' }}
+          VELD_MODEL_TAPE_REPLAY: ${{ env.TAPE_PATH }}
+          # minilm-l6-v2 is VELD_EMBEDDER=minilm, nomic-embed-text-v1.5 is VELD_EMBEDDER=nomic;
+          # arctic-embed-xs is its own id.
+          VELD_EMBEDDER: ${{ env.EMBEDDER == 'arctic-embed-xs' && 'arctic-embed-xs' || env.EMBEDDER == 'nomic-embed-text-v1.5' && 'nomic' || 'minilm' }}
+        run: |
+          set +e
+          set -o pipefail
+          gate_args=()
+          if [ "$RECORD" != "true" ] && [ "$SUITE" = "locomo-gate" ]; then
+            gate_args=(--baseline tests/recall/locomo-gate-baseline.json --tolerance "$TOLERANCE")
+          fi
+          ./target/release/recall-eval \
+            --suite "$SUITE" \
+            --layer "$LAYER" \
+            --repeats "$REPEATS" \
+            --output "current-${{ matrix.engine }}.json" \
+            --per-case-output "per-case-${{ matrix.engine }}.json" \
+            "${gate_args[@]}" \
+            --storage ./recall-storage 2>&1 | tee "recall-eval-${{ matrix.engine }}.log"
+          echo "exit_code=$?" >> "$GITHUB_OUTPUT"
+
+      - name: Test the diff renderer
+        if: always()
+        working-directory: scripts
+        run: python3 test_recall_diff.py
+
+      - name: Test the paired comparison
+        if: always()
+        working-directory: scripts
+        run: python3 test_recall_compare.py
+
+      - name: Render the diff table
+        if: always() && env.SUITE == 'locomo-gate' && hashFiles(format('current-{0}.json', matrix.engine)) != ''
+        run: |
+          # The per-case pair names the cases that moved; without it a red gate names a metric
+          # but not the query that paid for it.
+          python3 scripts/recall_diff.py tests/recall/locomo-gate-baseline.json \
+            "current-${{ matrix.engine }}.json" --tolerance "$TOLERANCE" \
+            --baseline-per-case tests/recall/locomo-gate-baseline.per-case.json \
+            --current-per-case "per-case-${{ matrix.engine }}.json" > "recall-diff-${{ matrix.engine }}.md"
+          cat "recall-diff-${{ matrix.engine }}.md" >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: recall-${{ matrix.engine }}
+          path: |
+            current-${{ matrix.engine }}.json
+            per-case-${{ matrix.engine }}.json
+            recall-eval-${{ matrix.engine }}.log
+            recall-diff-${{ matrix.engine }}.md
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: Upload the model tape
+        if: always() && env.MODEL_TAPE == 'record' && hashFiles(format('model-tape-{0}.jsonl.gz', matrix.engine)) != ''
+        uses: actions/upload-artifact@v7
+        with:
+          name: model-tape-${{ matrix.engine }}
+          path: model-tape-${{ matrix.engine }}.jsonl.gz
+          if-no-files-found: error
+          retention-days: 90
+
+      # Only when the eval step completed: after a timeout or an earlier failure the job is already
+      # red for the right reason, and an empty exit code here would add a misleading second error.
+      - name: Enforce the gate
+        if: always() && steps.run.conclusion == 'success'
+        env:
+          EXIT: ${{ steps.run.outputs.exit_code }}
+        run: |
+          case "$EXIT" in
+            0) echo "::notice::recall gate passed (${{ matrix.engine }}, record=$RECORD)" ;;
+            1) echo "::error::recall regression beyond ${TOLERANCE}% on ${{ matrix.engine }}"; exit 1 ;;
+            2) echo "::error::recall harness infrastructure failure on ${{ matrix.engine }}"; exit 1 ;;
+            *) echo "::error::recall-eval exited with '$EXIT' on ${{ matrix.engine }}"; exit 1 ;;
+          esac
+
+  engines-equal:
+    name: Engines score equal
+    needs: gate
+    if: always() && needs.gate.result != 'cancelled'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: recall-*
+          merge-multiple: true
+      - name: Compare the RocksDB and redb reports
+        run: python3 scripts/recall_engines_equal.py current-rocksdb.json current-redb.json

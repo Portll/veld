@@ -1,5 +1,5 @@
-//! Roots layer: transport infrastructure. Zenoh protocol routing for distributed Earth coordination.
-//! Zenoh Transport Layer for Roots
+//! Zenoh transport layer: infrastructure for routing Veld operations over the Zenoh protocol.
+//! Zenoh Transport Layer
 //!
 //! Exposes Veld operations over [Eclipse Zenoh](https://zenoh.io/) pub/sub and
 //! request/reply primitives. Runs alongside the Axum HTTP server, sharing the same
@@ -155,14 +155,38 @@ pub async fn start(
     let api_key = &config.api_key;
 
     // Register core subscribers and queryables
-    register_remember_subscriber(&session, prefix, &manager, api_key.clone(), shutdown_rx.clone())
-        .await?;
-    register_recall_queryable(&session, prefix, &manager, api_key.clone(), shutdown_rx.clone())
-        .await?;
-    register_forget_subscriber(&session, prefix, &manager, api_key.clone(), shutdown_rx.clone())
-        .await?;
-    register_stream_subscribers(&session, prefix, &manager, api_key.clone(), shutdown_rx.clone())
-        .await?;
+    register_remember_subscriber(
+        &session,
+        prefix,
+        &manager,
+        api_key.clone(),
+        shutdown_rx.clone(),
+    )
+    .await?;
+    register_recall_queryable(
+        &session,
+        prefix,
+        &manager,
+        api_key.clone(),
+        shutdown_rx.clone(),
+    )
+    .await?;
+    register_forget_subscriber(
+        &session,
+        prefix,
+        &manager,
+        api_key.clone(),
+        shutdown_rx.clone(),
+    )
+    .await?;
+    register_stream_subscribers(
+        &session,
+        prefix,
+        &manager,
+        api_key.clone(),
+        shutdown_rx.clone(),
+    )
+    .await?;
     register_health_queryable(&session, prefix, shutdown_rx.clone()).await?;
 
     // Register robotics-specific subscribers
@@ -197,13 +221,8 @@ pub async fn start(
     };
 
     // Register capability advertisement queryable
-    register_capabilities_queryable(
-        &session,
-        prefix,
-        capabilities.clone(),
-        shutdown_rx.clone(),
-    )
-    .await?;
+    register_capabilities_queryable(&session, prefix, capabilities.clone(), shutdown_rx.clone())
+        .await?;
 
     // Register embed queryable (only if we have a local embedder)
     if let Some(ref embedder) = local_embedder {
@@ -474,10 +493,10 @@ async fn register_stream_subscribers(
                                 }
                             };
 
-                            let earth = match mgr.get_user_earth(&user_id) {
+                            let user_mem = match mgr.get_user_memory_async(&user_id).await {
                                 Ok(m) => m,
                                 Err(e) => {
-                                    error!(user_id = %user_id, "Failed to get user earth: {}", e);
+                                    error!(user_id = %user_id, "Failed to get user memory: {}", e);
                                     continue;
                                 }
                             };
@@ -485,7 +504,7 @@ async fn register_stream_subscribers(
                             let mgr_clone = Arc::clone(&mgr);
                             let sid = session_id.clone();
                             tokio::spawn(async move {
-                                handlers::handle_stream_message(msg, &sid, earth, &mgr_clone).await;
+                                handlers::handle_stream_message(msg, &sid, user_mem, &mgr_clone).await;
                             });
                         }
                         Err(e) => {
@@ -1095,9 +1114,10 @@ async fn register_auto_topic(
     .await
     .map_err(|e| anyhow::anyhow!("Failed to create stream session for auto-topic: {e}"))?;
 
-    let _earth = manager
-        .get_user_earth(&topic.user_id)
-        .map_err(|e| anyhow::anyhow!("Failed to get user earth for auto-topic: {e}"))?;
+    let memory = manager
+        .get_user_memory_async(&topic.user_id)
+        .await
+        .map_err(|e| anyhow::anyhow!("Failed to get user memory for auto-topic: {e}"))?;
 
     let mgr = Arc::clone(manager);
     let user_id = topic.user_id.clone();

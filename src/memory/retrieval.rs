@@ -1,4 +1,4 @@
-//! Earth↔Veld seam: takes Earth capabilities (embedder, vector index) and applies Veld search strategy.
+//! UserMemory↔Veld seam: takes UserMemory capabilities (embedder, vector index) and applies Veld search strategy.
 //! Production-grade retrieval engine for memory search
 //! Integrated with Vamana graph-based ANN and MiniLM embeddings
 //!
@@ -16,8 +16,14 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tracing::{info, warn};
 
+use super::embedding_backlog::{BacklogKey, EmbeddingBacklogStore};
 use super::introspection::ConsolidationEventBuffer;
-use super::storage::{MemoryStorage, SearchCriteria};
+use super::recall::order_score_ties_by_content;
+pub(crate) use super::space_index::IdMapping;
+use super::space_index::{ExactVectors, SpaceCodec, SpaceIndex, SpaceIndexHealth};
+use super::space_legs::{self, Leg, LegDepth, LegHits, LegIndex, LegKind};
+use super::space_migration::{MigrationKind, MigrationStep, SpaceMigration, SpaceMigrationStore};
+use super::storage::SearchCriteria;
 use super::types::*;
 use crate::constants::{
     PREFETCH_RECENCY_FULL_BOOST, PREFETCH_RECENCY_FULL_HOURS, PREFETCH_RECENCY_PARTIAL_BOOST,
@@ -25,13 +31,35 @@ use crate::constants::{
     VECTOR_SEARCH_CANDIDATE_MULTIPLIER,
 };
 use crate::embeddings::competitive::CompetitiveEmbedder;
+use crate::embeddings::space::{self, SpaceId};
 use crate::embeddings::Embedder;
 use crate::vector_db::vamana::{VamanaConfig, VamanaIndex};
 
 /// Filename for persisted Vamana index (instant startup)
 const VAMANA_INDEX_FILE: &str = "vamana.idx";
-/// Filename for persisted secondary Vamana index
-const SECONDARY_VAMANA_INDEX_FILE: &str = "secondary_vamana.idx";
+/// Present beside a saved index when every stored vector mapping refers to it. Each path that
+/// assigns vector ids writes its mappings, and rebuilds remove the marker until the next save.
+pub(crate) const MAPPINGS_MARKER_FILE: &str = "mappings.authoritative";
+/// Where the secondary index lived before every non-primary space got its own directory under
+/// `space_indexes/`. Removed at start: a cache of the old layout, never read again.
+const LEGACY_SECONDARY_INDEX: (&str, &str) = ("secondary_vector_index", "secondary_vamana.idx");
+
+/// An index refused a stored vector because it is in another space than the index's.
+///
+/// The refusal is already a backlog row targeting the index's space when this is returned, so
+/// a caller neither warns nor records it again; see [`is_space_mismatch`].
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("memory {} stores a vector in {stored}; the index holds {index}", .memory.0)]
+pub struct SpaceMismatch {
+    pub memory: MemoryId,
+    pub stored: SpaceId,
+    pub index: SpaceId,
+}
+
+/// Whether an indexing error is a space refusal the engine has already recorded.
+pub fn is_space_mismatch(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<SpaceMismatch>().is_some()
+}
 
 /// Multi-modal retrieval engine with production vector search
 ///
@@ -41,8 +69,9 @@ const SECONDARY_VAMANA_INDEX_FILE: &str = "secondary_vamana.idx";
 ///
 /// 1. `vector_index` - Primary vector similarity search index (384d)
 /// 2. `id_mapping` - Primary memory ID ↔ vector ID mapping
-/// 3. `secondary_vector_index` - Secondary vector index (768d, optional)
-/// 4. `secondary_id_mapping` - Secondary memory ID ↔ vector ID mapping (optional)
+/// 3. `space_indexes` - one index per non-primary space. The map's own lock is held only to
+///    clone an index out (or, rarely, to add one); each index then locks its index before its
+///    mapping, never two spaces at once
 /// 5. `consolidation_events` - Introspection event buffer
 ///
 /// **Rules:**
@@ -53,16 +82,33 @@ const SECONDARY_VAMANA_INDEX_FILE: &str = "secondary_vamana.idx";
 /// **Note:** Memory graph (Hebbian learning) has been consolidated into GraphMemory
 /// which is managed at the API layer (MultiUserMemoryManager.graph_memories)
 pub struct RetrievalEngine {
-    storage: Arc<MemoryStorage>,
+    /// Vector index inserts lost after their error was handled and ingest
+    /// continued — the memory is stored and semantically unreachable.
+    vector_index_failures: std::sync::atomic::AtomicU64,
+    storage: Arc<dyn crate::storage::PrimaryMemoryStore>,
     embedder: Arc<CompetitiveEmbedder>,
     /// Lock order: 1 - Acquire first
     vector_index: Arc<RwLock<VamanaIndex>>,
     /// Lock order: 2 - Primary memory ID ↔ vector ID mapping
     id_mapping: Arc<RwLock<IdMapping>>,
-    /// Lock order: 3 - Secondary Vamana (768d), present only when secondary model is configured
-    secondary_vector_index: Option<Arc<RwLock<VamanaIndex>>>,
-    /// Lock order: 4 - Secondary ID mapping, mirrors secondary_vector_index
-    secondary_id_mapping: Option<Arc<RwLock<IdMapping>>>,
+    /// Lock order: 3 - One index per space other than the primary's, by space. Today the
+    /// secondary embedder's space; any space a query can reach has one.
+    space_indexes: RwLock<std::collections::BTreeMap<SpaceId, Arc<SpaceIndex>>>,
+    /// How every space index but the primary holds its vectors.
+    space_codec: SpaceCodec,
+    /// The space every vector in `vector_index` is in.
+    index_space: SpaceId,
+    /// The space the secondary embedder writes, a key of `space_indexes` when configured. The
+    /// memory's secondary slot is read as a vector in this space.
+    secondary_index_space: Option<SpaceId>,
+    /// Where a refusal is recorded: the ledger the memory system drains, over the same store.
+    backlog: EmbeddingBacklogStore,
+    /// The distribution of each space's best search similarity, learned from its searches and
+    /// seeded from the space registry at start.
+    score_stats: RwLock<std::collections::HashMap<SpaceId, space::ScoreStats>>,
+    /// How deep into each space's recall legs the returned results lay; sets the legs'
+    /// candidate budgets.
+    leg_depths: RwLock<std::collections::HashMap<SpaceId, LegDepth>>,
     /// Storage path for persisting vector index and ID mapping
     storage_path: PathBuf,
     /// Lock order: 5 - Acquire last
@@ -71,88 +117,60 @@ pub struct RetrievalEngine {
     consolidation_events: Option<Arc<RwLock<ConsolidationEventBuffer>>>,
 }
 
-/// Bidirectional mapping between memory IDs and vector IDs
-///
-/// Supports multiple vectors per memory for chunked embeddings.
-/// When long content is split into chunks, each chunk gets its own vector ID,
-/// but all map back to the same MemoryId.
-#[derive(serde::Serialize, serde::Deserialize, Default)]
-struct IdMapping {
-    /// Maps each memory to ALL its vector IDs (supports chunked embeddings)
-    memory_to_vectors: HashMap<MemoryId, Vec<u32>>,
-    /// Maps each vector ID back to its parent memory
-    vector_to_memory: HashMap<u32, MemoryId>,
+/// What retiring a space removed.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct RetireReport {
+    pub space: SpaceId,
+    pub vectors_dropped: usize,
+    pub maps_removed: usize,
 }
 
-impl IdMapping {
-    fn new() -> Self {
-        Self {
-            memory_to_vectors: HashMap::new(),
-            vector_to_memory: HashMap::new(),
-        }
+/// Put `vector` in the memory's primary slot, keeping the vector it replaces beside it.
+fn replace_primary(memory: &mut Memory, vector: Vec<f32>, space: SpaceId) {
+    // The slot's space is read off the vector in it, so it is read before the vector leaves.
+    let displaced_space = memory.experience.primary_space(None);
+    let displaced = memory.experience.embeddings.take().zip(displaced_space);
+    memory.experience.set_primary_vector(vector, space);
+    if let Some((old, old_space)) = displaced {
+        memory.experience.keep_vector(old_space, old);
     }
+}
 
-    /// Insert a single vector for a memory (legacy/simple case)
-    ///
-    /// Idempotent: removes any existing mappings for this memory first
-    /// to prevent orphaned vector IDs from accumulating.
-    fn insert(&mut self, memory_id: MemoryId, vector_id: u32) {
-        // Remove stale mappings to prevent orphans on re-index
-        if let Some(old_ids) = self.memory_to_vectors.remove(&memory_id) {
-            for old_id in old_ids {
-                self.vector_to_memory.remove(&old_id);
-            }
-        }
-        self.vector_to_memory.insert(vector_id, memory_id.clone());
-        self.memory_to_vectors.insert(memory_id, vec![vector_id]);
+/// What a corpus needs, decided from the two markers alone.
+///
+/// Pure, and separated from the migration for one reason: the defect this replaced
+/// was a decision, not a loop. `recorded_dim == target_dim` returned early over a
+/// corpus embedded by a DIFFERENT model at the same dimension, and the per-memory
+/// length check downstream was blind for the same reason — every vector the right
+/// shape, the wrong content. Two guards, one blind spot. A decision that can be
+/// enumerated in a test is one that cannot quietly regain it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CorpusAction {
+    /// Dimension and embedder both match what is configured.
+    UpToDate,
+    /// Dimension matches and nothing recorded WHICH model wrote the corpus. Not
+    /// knowable after the fact, so it is neither claimed current nor re-embedded.
+    RecordUnverified,
+    /// Dimension changed: the per-memory length check identifies what to redo.
+    MigrateChangedLength,
+    /// Embedder changed at the SAME dimension: length identifies nothing, so
+    /// everything must be redone.
+    MigrateAll,
+}
+
+pub(crate) fn corpus_action(
+    recorded_dim: Option<usize>,
+    recorded_id: Option<&str>,
+    target_dim: usize,
+    target_id: &str,
+) -> CorpusAction {
+    if recorded_dim != Some(target_dim) {
+        return CorpusAction::MigrateChangedLength;
     }
-
-    /// Insert multiple vectors for a memory (chunked embedding case)
-    ///
-    /// Idempotent: removes any existing mappings for this memory first
-    /// to prevent orphaned vector IDs from accumulating.
-    fn insert_chunks(&mut self, memory_id: MemoryId, vector_ids: Vec<u32>) {
-        // Remove stale mappings to prevent orphans on re-index
-        if let Some(old_ids) = self.memory_to_vectors.remove(&memory_id) {
-            for old_id in old_ids {
-                self.vector_to_memory.remove(&old_id);
-            }
-        }
-        for &vid in &vector_ids {
-            self.vector_to_memory.insert(vid, memory_id.clone());
-        }
-        self.memory_to_vectors.insert(memory_id, vector_ids);
-    }
-
-    fn get_memory_id(&self, vector_id: u32) -> Option<&MemoryId> {
-        self.vector_to_memory.get(&vector_id)
-    }
-
-    /// Remove a memory and return ALL its vector IDs
-    fn remove_all(&mut self, memory_id: &MemoryId) -> Vec<u32> {
-        if let Some(vector_ids) = self.memory_to_vectors.remove(memory_id) {
-            for vid in &vector_ids {
-                self.vector_to_memory.remove(vid);
-            }
-            vector_ids
-        } else {
-            Vec::new()
-        }
-    }
-
-    /// Number of unique memories in the mapping
-    fn len(&self) -> usize {
-        self.memory_to_vectors.len()
-    }
-
-    fn clear(&mut self) {
-        self.memory_to_vectors.clear();
-        self.vector_to_memory.clear();
-    }
-
-    /// Check if a memory ID has any vector mappings (for deletion verification)
-    fn contains(&self, memory_id: &MemoryId) -> bool {
-        self.memory_to_vectors.contains_key(memory_id)
+    match recorded_id {
+        Some(id) if id == target_id => CorpusAction::UpToDate,
+        Some(_) => CorpusAction::MigrateAll,
+        None => CorpusAction::RecordUnverified,
     }
 }
 
@@ -163,8 +181,12 @@ impl RetrievalEngine {
     /// - Vector mappings are stored atomically with memories in RocksDB
     /// - Vamana index is rebuilt from RocksDB on startup (pure in-memory cache)
     /// - No more file-based IdMapping = no more orphaned memories
-    pub fn new(storage: Arc<MemoryStorage>, embedder: Arc<CompetitiveEmbedder>) -> Result<Self> {
-        Self::with_event_buffer(storage, embedder, None)
+    pub fn new(
+        storage: Arc<dyn crate::storage::PrimaryMemoryStore>,
+        storage_path: &std::path::Path,
+        embedder: Arc<CompetitiveEmbedder>,
+    ) -> Result<Self> {
+        Self::with_event_buffer(storage, storage_path, embedder, None)
     }
 
     /// Create retrieval engine with event buffer for consolidation introspection
@@ -177,11 +199,14 @@ impl RetrievalEngine {
     ///
     /// ATOMIC STARTUP: Rebuilds Vamana from RocksDB mappings for crash safety.
     pub fn with_event_buffer(
-        storage: Arc<MemoryStorage>,
+        storage: Arc<dyn crate::storage::PrimaryMemoryStore>,
+        storage_path: &std::path::Path,
         embedder: Arc<CompetitiveEmbedder>,
         consolidation_events: Option<Arc<RwLock<ConsolidationEventBuffer>>>,
     ) -> Result<Self> {
-        let storage_path = storage.path().to_path_buf();
+        // The path is a PARAMETER, not a store method: where files live is an
+        // engine detail the trait deliberately does not carry.
+        let storage_path = storage_path.to_path_buf();
 
         // Initialize primary Vamana index optimized for 10M+ memories per user.
         // Dimension follows the active primary embedder (Nomic 768d / Matryoshka,
@@ -203,47 +228,91 @@ impl RetrievalEngine {
             .context("Failed to initialize Vamana vector index")?;
         let id_mapping = IdMapping::new();
 
-        // Initialize secondary Vamana index if secondary embedder is available
-        let (secondary_vector_index, secondary_id_mapping) =
-            if let Some(sec_dim) = embedder.secondary_dimension() {
-                let sec_config = VamanaConfig {
-                    dimension: sec_dim,
-                    max_degree: 32,
-                    search_list_size: 100,
-                    alpha: 1.2,
-                    use_mmap: true, // mmap by default for secondary to control memory footprint
-                    ..Default::default()
-                };
-                let sec_storage = storage_path.join("secondary_vector_index");
-                std::fs::create_dir_all(&sec_storage)?;
-                let sec_index =
-                    VamanaIndex::with_storage_path(sec_config, Some(sec_storage))
-                        .context("Failed to initialize secondary Vamana vector index")?;
-                info!(
-                    "Secondary Vamana index initialized ({}d, mmap)",
-                    sec_dim
+        // One index per space a query can reach besides the primary's: the secondary
+        // embedder's, when one is configured.
+        let index_space = embedder.primary_space();
+        let secondary_index_space = embedder
+            .secondary_space()
+            .filter(|space| *space != index_space);
+        let space_codec = SpaceCodec::from_env();
+        let mut space_indexes = std::collections::BTreeMap::new();
+        if let Some(space) = &secondary_index_space {
+            space_indexes.insert(
+                space.clone(),
+                Arc::new(
+                    SpaceIndex::open(&storage_path, space.clone(), space_codec)
+                        .with_context(|| format!("Failed to initialize the {space} index"))?,
+                ),
+            );
+            info!("Space index initialized: {space}");
+        }
+        // A space a fitted map reaches from a space this engine writes is searchable too: its
+        // index holds the memories' stored vectors in it, and queries arrive through the map.
+        let corpus_bridges = crate::embeddings::alignment_spaces::corpus_alignments(&storage_path);
+        let producible: Vec<SpaceId> = std::iter::once(index_space.clone())
+            .chain(secondary_index_space.clone())
+            .collect();
+        for (from, to, path, _) in &corpus_bridges {
+            if producible.contains(from)
+                && !producible.contains(to)
+                && !space_indexes.contains_key(to)
+            {
+                space_indexes.insert(
+                    to.clone(),
+                    Arc::new(
+                        SpaceIndex::open(&storage_path, to.clone(), space_codec)
+                            .with_context(|| format!("Failed to initialize the {to} index"))?,
+                    ),
                 );
-                (
-                    Some(Arc::new(RwLock::new(sec_index))),
-                    Some(Arc::new(RwLock::new(IdMapping::new()))),
-                )
-            } else {
-                (None, None)
-            };
-
+                info!(
+                    "Space index initialized: {to}, reached from {from} through {}",
+                    path.display()
+                );
+            }
+        }
+        let backlog = EmbeddingBacklogStore::with_kv(storage.key_value_store());
         let engine = Self {
+            vector_index_failures: std::sync::atomic::AtomicU64::new(0),
             storage,
             embedder,
             vector_index: Arc::new(RwLock::new(vector_index)),
             id_mapping: Arc::new(RwLock::new(id_mapping)),
-            secondary_vector_index,
-            secondary_id_mapping,
+            space_indexes: RwLock::new(space_indexes),
+            space_codec,
+            leg_depths: RwLock::new(std::collections::HashMap::new()),
+            score_stats: RwLock::new(
+                space::SpaceRegistry::read(&storage_path)
+                    .ok()
+                    .flatten()
+                    .map(|registry| {
+                        registry
+                            .spaces
+                            .into_iter()
+                            .filter_map(|s| s.scores.map(|stats| (s.id, stats)))
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+            ),
+            index_space,
+            secondary_index_space,
+            backlog,
             storage_path,
             consolidation_events,
         };
 
         // ATOMIC STARTUP: Rebuild Vamana from RocksDB (single source of truth)
         engine.rebuild_from_rocksdb()?;
+
+        for (from, to, path, alignment) in corpus_bridges {
+            let confidence = crate::embeddings::alignment_spaces::confidence_of(alignment.as_ref());
+            match engine
+                .embedder
+                .install_bridge(from.clone(), to.clone(), alignment, confidence)
+            {
+                Ok(()) => info!("Installed the {from} → {to} map from {}", path.display()),
+                Err(e) => warn!("{}: {e}", path.display()),
+            }
+        }
 
         // Alignment onboarding: load (or autofit, if VELD_ALIGNMENT_AUTOFIT=1)
         // a learned projection from secondary→primary space. No-op for
@@ -253,11 +322,26 @@ impl RetrievalEngine {
             engine.embedder.secondary_embedder(),
             engine.embedder.has_alignment(),
         ) {
-            let pair_id = crate::embeddings::AlignmentPairId::new(
-                engine.embedder.primary_embedder().model_id(),
-                secondary.model_id(),
-            );
-            match super::alignment_onboarding::resolve_or_fit(&pair_id) {
+            // Keyed by the spaces the map joins, not the models' names: two widths of one
+            // model are two spaces, and a map fitted for one is wrong for the other.
+            let pair_id = match engine.embedder.secondary_space() {
+                Some(from) => {
+                    crate::embeddings::alignment_spaces::pair_id_between(&from, &engine.index_space)
+                }
+                None => crate::embeddings::AlignmentPairId::new(
+                    engine.embedder.primary_embedder().model_id(),
+                    secondary.model_id(),
+                ),
+            };
+            // Hand the LIVE secondary instance to onboarding so auto-fit aligns
+            // the SAME vectors the secondary produces at ingest, and never tries
+            // to re-load an HTTP/runtime-only secondary by its (non-loadable)
+            // `model_id()` — which is the "unknown embedder id" autofit failure.
+            let live_secondary = secondary.clone();
+            match super::alignment_onboarding::resolve_or_fit_with_secondary(
+                &pair_id,
+                live_secondary,
+            ) {
                 Ok(Some(alignment)) => {
                     if let Err(e) = engine.embedder.install_alignment(alignment) {
                         tracing::warn!("could not install alignment {:?}: {}", pair_id, e);
@@ -271,129 +355,379 @@ impl RetrievalEngine {
         Ok(engine)
     }
 
-    /// Re-embed stored vectors when the primary embedding dimension changes.
+    /// Decide at start what the corpus's spaces need, and leave the work to the drain.
     ///
-    /// Triggered by promoting Nomic to primary, or by changing `VELD_NOMIC_DIM`.
-    /// A marker file (`.veld_embedding_dim`) records the dimension the corpus was
-    /// last embedded at; when it differs from the active embedder, every memory
-    /// whose primary embedding has the wrong length is re-embedded from content
-    /// and persisted.
+    /// - **Current and stamped**: O(1), nothing to do.
+    /// - **Never stamped**: a `Stamp` migration names the space of every vector that has none,
+    ///   in the background. Until it reaches a vector, that vector reads as the index's at the
+    ///   index's width, as every vector did before spaces were recorded.
+    /// - **Embedder changed**: a `Reembed` migration re-embeds every primary vector not in the
+    ///   active space, in the background, keeping the vector it replaces. The markers advance
+    ///   now: the migration record says what is pending, so a restart resumes it rather than
+    ///   starting another. A change of model at the SAME width over a corpus never stamped is
+    ///   stamped here first, before the markers move, because at one width a vector with no
+    ///   space would otherwise read as the new model's.
     ///
-    /// Properties:
-    /// - **Idempotent**: a matching marker short-circuits in O(1).
-    /// - **Crash-resumable**: the marker advances only after a clean pass; the
-    ///   per-memory length check skips already-migrated memories on retry.
-    /// - **Reuses vectors**: an old Nomic `embeddings_secondary` already at the
-    ///   target length is promoted in place instead of re-running ONNX.
-    fn migrate_embeddings_if_dimension_changed(&self) -> Result<()> {
+    /// Never names a model it was not told: a width the markers do not explain is recorded as
+    /// `unrecorded@<width>`.
+    fn reconcile_corpus_spaces(&self) -> Result<()> {
         let target = self.embedder.primary_dimension();
-        let marker = self.storage_path.join(".veld_embedding_dim");
+        let target_id = self.embedder.primary_id().to_string();
+        let target_space = self.index_space.clone();
+        let marker = self.storage_path.join(space::DIMENSION_MARKER);
+        let id_marker = self.storage_path.join(space::EMBEDDER_MARKER);
+        let stamp_marker = self.storage_path.join(space::STAMP_MARKER);
 
         let recorded: Option<usize> = std::fs::read_to_string(&marker)
             .ok()
             .and_then(|s| s.trim().parse().ok());
-        if recorded == Some(target) {
-            return Ok(()); // corpus already at the active dimension
-        }
+        let recorded_id: Option<String> = std::fs::read_to_string(&id_marker)
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
 
-        let ids = self.storage.get_all_ids()?;
-        if ids.is_empty() {
-            // Fresh / empty store — just record the dimension.
-            let _ = std::fs::write(&marker, target.to_string());
+        // DIMENSION IS NOT IDENTITY. Two different models at the same dimension —
+        // the hash-bigram fallback and MiniLM are both 384 — leave `recorded ==
+        // Some(target)` true, so a width check alone returns early over a corpus embedded by
+        // something else entirely: every vector the right SHAPE and the wrong CONTENT.
+        let action = corpus_action(recorded, recorded_id.as_deref(), target, &target_id);
+        let stamped = stamp_marker.exists();
+        if action == CorpusAction::UpToDate && stamped {
             return Ok(());
         }
 
-        info!(
-            "Embedding dimension change detected (was {:?}, now {}d) — checking {} memories",
-            recorded,
-            target,
-            ids.len()
+        let migrations = SpaceMigrationStore::with_kv(self.storage.key_value_store());
+        let pending = migrations.load()?.filter(|m| !m.is_finished());
+        let ids = self.storage.get_all_ids()?;
+        if ids.is_empty() {
+            // Fresh / empty store — record everything; nothing to stamp or migrate.
+            let _ = std::fs::write(&marker, target.to_string());
+            let _ = std::fs::write(&id_marker, &target_id);
+            let _ = std::fs::write(&stamp_marker, target_space.as_str());
+            return Ok(());
+        }
+
+        // A corpus written before the embedder marker existed. We CANNOT tell what embedded
+        // it, and neither answer is safe to assume: re-embedding thousands of vectors unasked
+        // is expensive, and writing the current id claims a provenance nobody established.
+        // So the unknown gets its own value — `unverified:<id>` — which is not equal to
+        // `<id>`, so it never satisfies the early return above, and says in the file itself
+        // that this was believed rather than checked.
+        if action == CorpusAction::RecordUnverified {
+            warn!(
+                embedder = %target_id,
+                memories = ids.len(),
+                "embedding provenance UNKNOWN for this corpus: the dimension matches the active \
+                 embedder but nothing recorded which model wrote it, and two models at one \
+                 dimension are indistinguishable in the store. Not re-embedding unasked. POST \
+                 /api/index/reembed to make the corpus current, after which this resolves."
+            );
+            let _ = std::fs::write(&id_marker, format!("unverified:{target_id}"));
+        }
+
+        // Read after an unverified marker is written: a corpus whose provenance was never
+        // recorded is stamped with what it is believed to be, which is what it was indexed as.
+        let corpus = space::corpus_space(&self.storage_path);
+        let migrate = matches!(
+            action,
+            CorpusAction::MigrateChangedLength | CorpusAction::MigrateAll
         );
 
-        // Stale persisted indices must not be loaded against the new dimension.
-        let _ = std::fs::remove_file(self.storage_path.join("vector_index").join(VAMANA_INDEX_FILE));
-        let _ = std::fs::remove_file(
-            self.storage_path
-                .join("secondary_vector_index")
-                .join(SECONDARY_VAMANA_INDEX_FILE),
-        );
+        if migrate {
+            info!(
+                "Embedding space change detected (corpus {:?} at {:?}d, now {}) — {} memories \
+                 will be re-embedded in the background",
+                recorded_id,
+                recorded,
+                target_space,
+                ids.len()
+            );
+            if action == CorpusAction::MigrateAll && !stamped {
+                self.stamp_now(corpus.as_ref(), &ids);
+            }
+            // A stale primary index must not be loaded against the new space. Other spaces'
+            // indexes are bound to their own space and stay valid.
+            let _ = std::fs::remove_file(
+                self.storage_path
+                    .join("vector_index")
+                    .join(VAMANA_INDEX_FILE),
+            );
+            let resumes = pending
+                .as_ref()
+                .is_some_and(|m| m.kind == MigrationKind::Reembed && m.to == target_space);
+            if !resumes {
+                migrations.save(&SpaceMigration::new(
+                    MigrationKind::Reembed,
+                    corpus,
+                    target_space.clone(),
+                    ids.len(),
+                ))?;
+            }
+            // Both markers advance together. The migration record carries what is pending.
+            let _ = std::fs::write(&marker, target.to_string());
+            let _ = std::fs::write(&id_marker, &target_id);
+            return Ok(());
+        }
 
-        let mut reembedded = 0usize;
-        let mut reused = 0usize;
-        let mut unchanged = 0usize;
-        let mut failed = 0usize;
+        if pending.is_none() {
+            info!(
+                memories = ids.len(),
+                space = %target_space,
+                "Embedding spaces not yet recorded on this corpus — stamping in the background"
+            );
+            migrations.save(&SpaceMigration::new(
+                MigrationKind::Stamp,
+                corpus.or_else(|| Some(target_space.clone())),
+                target_space,
+                ids.len(),
+            ))?;
+        }
+        Ok(())
+    }
 
-        for id in &ids {
+    /// Stamp every vector that has no space, now: the one case a stamp cannot wait for the
+    /// drain. No embedding, a rewrite of each record that changes.
+    fn stamp_now(&self, corpus: Option<&SpaceId>, ids: &[MemoryId]) {
+        let mut stamped = 0usize;
+        for id in ids {
+            let Ok(mut memory) = self.storage.get(id) else {
+                continue;
+            };
+            let primary = memory
+                .experience
+                .embeddings
+                .as_ref()
+                .and_then(|v| corpus.filter(|c| c.dimension() == v.len()).cloned());
+            let secondary = memory
+                .experience
+                .embeddings_secondary
+                .as_ref()
+                .and_then(|v| {
+                    self.secondary_index_space
+                        .clone()
+                        .filter(|s| s.dimension() == v.len())
+                });
+            if memory
+                .experience
+                .stamp_vector_spaces(primary.as_ref(), secondary.as_ref())
+            {
+                match self.storage.update(&memory) {
+                    Ok(()) => stamped += 1,
+                    Err(e) => warn!("Failed to stamp embedding spaces for {}: {}", id.0, e),
+                }
+            }
+        }
+        info!(stamped, "Stamped embedding spaces before the markers moved");
+    }
+
+    /// The corpus's space migration, finished or not, when one was ever recorded.
+    pub fn space_migration(&self) -> Option<SpaceMigration> {
+        SpaceMigrationStore::with_kv(self.storage.key_value_store())
+            .load()
+            .ok()
+            .flatten()
+    }
+
+    /// Whether a re-embed migration is under way: its memories are the migration's to index,
+    /// not the start-up repair's or the backlog's.
+    pub fn is_migrating(&self) -> bool {
+        self.space_migration()
+            .is_some_and(|m| m.kind == MigrationKind::Reembed && !m.is_finished())
+    }
+
+    /// One batch of the corpus's space migration: at most `limit` memories after the cursor,
+    /// embedded in one call. `None` when no migration is pending. The cursor is saved after the
+    /// batch, so a kill anywhere costs at most this batch, which is idempotent to redo; an
+    /// embedder that does not answer stops the batch without moving the cursor.
+    pub fn run_space_migration(&self, limit: usize) -> Result<Option<MigrationStep>> {
+        let migrations = SpaceMigrationStore::with_kv(self.storage.key_value_store());
+        let Some(mut m) = migrations.load()? else {
+            return Ok(None);
+        };
+        if m.is_finished() {
+            return Ok(None);
+        }
+        if m.kind == MigrationKind::Reembed && m.to != self.index_space {
+            info!(
+                "The embedder changed again ({} → {}) before the migration finished; re-walking",
+                m.to, self.index_space
+            );
+            m.to = self.index_space.clone();
+            m.cursor = None;
+        }
+        let mut ids = self.storage.get_all_ids()?;
+        ids.sort();
+        let start = m
+            .cursor
+            .as_ref()
+            .map_or(0, |cursor| ids.partition_point(|id| id <= cursor));
+        let batch: Vec<MemoryId> = ids[start..].iter().take(limit.max(1)).cloned().collect();
+        let mut step = MigrationStep::default();
+        if batch.is_empty() {
+            m.finished_at = Some(chrono::Utc::now());
+            migrations.save(&m)?;
+            let _ = std::fs::write(self.storage_path.join(space::STAMP_MARKER), m.to.as_str());
+            info!(
+                kind = ?m.kind,
+                to = %m.to,
+                walked = m.walked,
+                changed = m.changed,
+                failed = m.failed,
+                "Embedding space migration finished"
+            );
+            step.finished = true;
+            return Ok(Some(step));
+        }
+
+        let to = m.to.clone();
+        let from = m.from.clone();
+        let reembed = m.kind == MigrationKind::Reembed;
+        let mut loaded: Vec<(Memory, bool)> = Vec::with_capacity(batch.len());
+        for id in &batch {
             let mut memory = match self.storage.get(id) {
-                Ok(m) => m,
-                Err(_) => {
-                    failed += 1;
+                Ok(memory) if memory.is_forgotten() => continue,
+                Ok(memory) => memory,
+                Err(e) => {
+                    warn!("Space migration cannot load {}: {}", id.0, e);
+                    step.failed += 1;
                     continue;
                 }
             };
+            let primary = memory
+                .experience
+                .embeddings
+                .as_ref()
+                .and_then(|v| from.clone().filter(|f| f.dimension() == v.len()));
+            let secondary = memory
+                .experience
+                .embeddings_secondary
+                .as_ref()
+                .and_then(|v| {
+                    self.secondary_index_space
+                        .clone()
+                        .filter(|s| s.dimension() == v.len())
+                        .or_else(|| {
+                            Some(to.clone()).filter(|t| reembed && t.dimension() == v.len())
+                        })
+                });
+            let stamped = memory
+                .experience
+                .stamp_vector_spaces(primary.as_ref(), secondary.as_ref());
+            loaded.push((memory, stamped));
+        }
 
-            // Already the correct length — nothing to do (keeps retries cheap).
-            let needs_migration =
-                matches!(&memory.experience.embeddings, Some(e) if e.len() != target);
-            if !needs_migration {
-                unchanged += 1;
+        // Which memories need a vector in `to`: a secondary already in it is promoted, the rest
+        // are embedded in one call.
+        let mut to_embed: Vec<usize> = Vec::new();
+        if reembed {
+            for (i, (memory, dirty)) in loaded.iter_mut().enumerate() {
+                if memory.experience.primary_space(None).as_ref() == Some(&to) {
+                    continue;
+                }
+                let promoted = memory
+                    .experience
+                    .embeddings_secondary
+                    .clone()
+                    .filter(|_| memory.experience.secondary_space(None).as_ref() == Some(&to));
+                match promoted {
+                    Some(vector) => {
+                        replace_primary(memory, vector, to.clone());
+                        *dirty = true;
+                        step.changed += 1;
+                    }
+                    None => to_embed.push(i),
+                }
+            }
+        }
+        let mut reindex: Vec<usize> = Vec::new();
+        if !to_embed.is_empty() {
+            let texts: Vec<&str> = to_embed
+                .iter()
+                .map(|&i| loaded[i].0.experience.content.as_str())
+                .collect();
+            match self.embedder.encode_batch(&texts) {
+                Ok(vectors) => {
+                    for (&i, vector) in to_embed.iter().zip(vectors) {
+                        if vector.len() != to.dimension() {
+                            step.failed += 1;
+                            continue;
+                        }
+                        let space = self.embedder.primary_space_for(&vector);
+                        replace_primary(&mut loaded[i].0, vector, space);
+                        loaded[i].1 = true;
+                        step.changed += 1;
+                        reindex.push(i);
+                    }
+                }
+                Err(e) => {
+                    m.last_error = Some(format!("{e:#}"));
+                    migrations.save(&m)?;
+                    step.stopped = Some(format!("{e:#}"));
+                    return Ok(Some(step));
+                }
+            }
+        }
+        if !reembed {
+            step.changed = loaded.iter().filter(|(_, dirty)| *dirty).count();
+        }
+
+        for (i, (memory, dirty)) in loaded.iter().enumerate() {
+            if !*dirty {
                 continue;
             }
-
-            // Prefer an existing secondary embedding already at the target length
-            // (installs that ran the old Nomic secondary have one for free).
-            let new_emb = match &memory.experience.embeddings_secondary {
-                Some(sec) if sec.len() == target => {
-                    reused += 1;
-                    sec.clone()
+            if let Err(e) = self.storage.update(memory) {
+                warn!("Space migration cannot persist {}: {}", memory.id.0, e);
+                step.failed += 1;
+                continue;
+            }
+            step.rewritten.push(memory.id.clone());
+            if reindex.contains(&i) || (reembed && !self.is_indexed(&memory.id)) {
+                if let Err(e) = self.reindex_memory(memory) {
+                    if !is_space_mismatch(&e) {
+                        warn!("Space migration cannot index {}: {e}", memory.id.0);
+                    }
                 }
-                _ => match self.embedder.encode(&memory.experience.content) {
-                    Ok(e) if e.len() == target => {
-                        reembedded += 1;
-                        e
-                    }
-                    Ok(e) => {
-                        warn!(
-                            "Re-embed for {} produced {}d, expected {}d — skipping",
-                            id.0,
-                            e.len(),
-                            target
-                        );
-                        failed += 1;
-                        continue;
-                    }
-                    Err(e) => {
-                        warn!("Re-embed failed for {}: {}", id.0, e);
-                        failed += 1;
-                        continue;
-                    }
-                },
-            };
-
-            memory.experience.embeddings = Some(new_emb);
-            if let Err(e) = self.storage.update(&memory) {
-                warn!("Failed to persist re-embedded memory {}: {}", id.0, e);
-                failed += 1;
             }
         }
 
-        // Advance the marker only after a clean pass — a crash or failure leaves
-        // it stale so the next startup resumes the remaining memories.
-        if failed == 0 {
-            let _ = std::fs::write(&marker, target.to_string());
-        } else {
-            warn!(
-                "Embedding migration finished with {} failures — marker not advanced, will retry next startup",
-                failed
-            );
+        step.walked = batch.len();
+        m.cursor = batch.last().cloned();
+        m.walked += step.walked;
+        m.changed += step.changed;
+        m.failed += step.failed;
+        m.last_error = None;
+        migrations.save(&m)?;
+
+        if reembed {
+            self.bridge_back(&mut m, &migrations);
         }
+        Ok(Some(step))
+    }
 
-        info!(
-            "Embedding migration: {} re-embedded, {} reused from secondary, {} already correct, {} failed",
-            reembedded, reused, unchanged, failed
-        );
-
-        Ok(())
+    /// Once enough memories hold vectors in both spaces, fit the map from the new space back
+    /// into the old one, so a query reaches the memories the migration has not yet re-embedded
+    /// through the old space's index. Tried once per migration.
+    fn bridge_back(&self, m: &mut SpaceMigration, migrations: &SpaceMigrationStore) {
+        const PAIRS_BEFORE_BRIDGE: usize = 256;
+        let Some(from) = m.from.clone() else {
+            return;
+        };
+        if m.bridge_tried || from == m.to || m.changed < PAIRS_BEFORE_BRIDGE {
+            return;
+        }
+        m.bridge_tried = true;
+        if self.embedder.alignment_between(&m.to, &from).is_none() {
+            match self.fit_bridge(&m.to, &from) {
+                Ok(report) => info!(
+                    held_out_cosine = report.held_out_cosine,
+                    "Mapped {} back into {} for the memories not yet migrated", m.to, from
+                ),
+                Err(e) => warn!("Could not map {} back into {}: {e:#}", m.to, from),
+            }
+        }
+        if let Err(e) = migrations.save(m) {
+            warn!("Could not record the migration's bridge attempt: {e}");
+        }
     }
 
     /// Initialize Vamana index from persisted file or rebuild from RocksDB
@@ -407,11 +741,11 @@ impl RetrievalEngine {
     fn rebuild_from_rocksdb(&self) -> Result<()> {
         let start_time = std::time::Instant::now();
 
-        // MIGRATION: if the primary embedding dimension changed (Nomic promoted
-        // to primary, or VELD_NOMIC_DIM changed), re-embed stored vectors before
-        // any index load/rebuild so the corpus and index dimensions agree.
-        if let Err(e) = self.migrate_embeddings_if_dimension_changed() {
-            warn!("Embedding dimension migration failed (rebuilding best-effort): {e}");
+        // Stamp unnamed vectors with the space the corpus markers name, and re-embed into the
+        // active space if the embedder changed, before any index load or rebuild, so every
+        // vector an index admits is in the index's space.
+        if let Err(e) = self.reconcile_corpus_spaces() {
+            warn!("Embedding space pass failed (rebuilding best-effort): {e}");
         }
 
         let mut primary_loaded_from_file = false;
@@ -434,294 +768,83 @@ impl RetrievalEngine {
         }
 
         if !primary_loaded_from_file {
-            // Fall back to rebuilding from RocksDB
-            info!("No valid .vamana file, rebuilding from RocksDB...");
-
-            // Get all vector mappings from RocksDB
-            let mappings = self.storage.get_all_vector_mappings()?;
-
-            if !mappings.is_empty() {
-                // Fast path: Mappings exist in RocksDB
-                info!(
-                    "Loading {} vector mappings from RocksDB (atomic storage)",
-                    mappings.len()
-                );
-
-                // LOCK ORDERING: Always acquire vector_index (1) before id_mapping (2)
-                let mut vector_index = self.vector_index.write();
-                let mut id_mapping = self.id_mapping.write();
-                id_mapping.clear();
-                let mut indexed = 0;
-                let mut failed = 0;
-
-                for (memory_id, entry) in &mappings {
-                    // Check if this entry has text vectors (current modality)
-                    if entry.text_vectors().is_none() {
-                        continue;
-                    }
-
-                    // Get memory with embeddings from storage
-                    if let Ok(memory) = self.storage.get(memory_id) {
-                        if let Some(ref embedding) = memory.experience.embeddings {
-                            // Insert into Vamana and get new vector_id
-                            match vector_index.add_vector(embedding.clone()) {
-                                Ok(new_vector_id) => {
-                                    id_mapping.insert(memory_id.clone(), new_vector_id);
-                                    indexed += 1;
-                                }
-                                Err(e) => {
-                                    tracing::warn!(
-                                        "Failed to index memory {} during rebuild: {}",
-                                        memory_id.0,
-                                        e
-                                    );
-                                    failed += 1;
-                                }
-                            }
-                        }
-                    }
-                }
-
-                let elapsed = start_time.elapsed();
-                info!(
-                    "Rebuilt Vamana from RocksDB: {} indexed, {} failed in {:.2}s",
-                    indexed,
-                    failed,
-                    elapsed.as_secs_f64()
-                );
-            } else {
-                // Slow path: No mappings in RocksDB - need full migration
-                // This happens on first run after upgrade to atomic storage
-                info!("No vector mappings in RocksDB - checking for migration...");
-                self.migrate_to_atomic_storage()?;
-            }
+            self.rebuild_primary_index()?;
         }
 
-        // Rebuild secondary index if configured
-        self.rebuild_secondary_from_rocksdb()?;
+        let (legacy_dir, legacy_file) = LEGACY_SECONDARY_INDEX;
+        let _ = std::fs::remove_file(self.storage_path.join(legacy_dir).join(legacy_file));
+        self.load_or_rebuild_space_indexes()?;
 
         Ok(())
     }
 
-    /// Rebuild secondary Vamana index from RocksDB memory data
-    ///
-    /// Pre-fetches all memory data (I/O) outside lock scope to minimize
-    /// lock hold time, then acquires secondary locks (3, 4) to populate.
-    /// Secondary has no RocksDB vector mappings — it rebuilds from
-    /// `experience.embeddings_secondary` stored in each memory.
-    fn rebuild_secondary_from_rocksdb(&self) -> Result<()> {
-        let (sec_index, sec_mapping) = match (
-            &self.secondary_vector_index,
-            &self.secondary_id_mapping,
-        ) {
-            (Some(idx), Some(map)) => (idx, map),
-            _ => return Ok(()), // No secondary configured
-        };
+    /// Every non-primary space's index, cloned out of the map so no caller holds its lock.
+    fn space_index_list(&self) -> Vec<Arc<SpaceIndex>> {
+        self.space_indexes.read().values().cloned().collect()
+    }
 
-        let start_time = std::time::Instant::now();
+    fn space_index(&self, space: &SpaceId) -> Option<Arc<SpaceIndex>> {
+        self.space_indexes.read().get(space).cloned()
+    }
 
-        // Try instant startup from persisted secondary Vamana file
-        let sec_vamana_path = self
-            .storage_path
-            .join("secondary_vector_index")
-            .join(SECONDARY_VAMANA_INDEX_FILE);
-
-        if sec_vamana_path.exists() {
-            match VamanaIndex::load_from_file(&sec_vamana_path) {
-                // Dimension guard: only adopt a persisted secondary index whose
-                // dimension matches the current secondary embedder.
-                Ok(loaded_index)
-                    if self.embedder.secondary_dimension()
-                        != Some(loaded_index.config.dimension) =>
-                {
-                    warn!(
-                        "Persisted secondary Vamana dimension {} != expected {:?}, rebuilding",
-                        loaded_index.config.dimension,
-                        self.embedder.secondary_dimension()
-                    );
-                }
-                Ok(mut loaded_index) => {
-                    // Restore search_list_size to runtime config
-                    loaded_index.config.search_list_size = 100;
-                    let loaded_count = loaded_index.len();
-
-                    // Rebuild secondary IdMapping from RocksDB memories
-                    // (secondary has no separate RocksDB mapping store)
-                    let all_ids = self.storage.get_all_ids()?;
-                    let mut rebuilt_map = IdMapping::new();
-                    let mut mapped = 0usize;
-
-                    for memory_id in &all_ids {
-                        if let Ok(memory) = self.storage.get(memory_id) {
-                            if memory.is_forgotten() {
-                                continue;
-                            }
-                            if memory.experience.embeddings_secondary.is_some() {
-                                // Assign sequential vector IDs matching the order they were
-                                // inserted during the save that produced this file.
-                                // This works because VamanaIndex assigns IDs sequentially
-                                // and we iterate in the same order (get_all_ids is stable).
-                                if mapped < loaded_count {
-                                    rebuilt_map.insert(memory_id.clone(), mapped as u32);
-                                    mapped += 1;
-                                }
-                            }
-                        }
-                    }
-
-                    // If mapping count matches loaded vectors, use the fast path
-                    if mapped == loaded_count {
-                        *sec_index.write() = loaded_index;
-                        *sec_mapping.write() = rebuilt_map;
-                        info!(
-                            "Secondary Vamana loaded from file: {} vectors in {:.2}ms",
-                            loaded_count,
-                            start_time.elapsed().as_secs_f64() * 1000.0
-                        );
-                        return Ok(());
-                    }
-
-                    // Mismatch — fall through to full rebuild
-                    warn!(
-                        "Secondary Vamana file has {} vectors but found {} mappable memories, rebuilding",
-                        loaded_count, mapped
-                    );
-                }
+    /// Load every space index saved cleanly with its mapping; rebuild the rest from the memories
+    /// holding a vector in their space, in one pass over the store. A secondary slot holding a
+    /// vector in another space than the secondary index's is refused and queued.
+    fn load_or_rebuild_space_indexes(&self) -> Result<()> {
+        let mut to_rebuild: Vec<Arc<SpaceIndex>> = Vec::new();
+        for index in self.space_index_list() {
+            match index.load() {
+                Ok(true) => {}
+                Ok(false) => to_rebuild.push(index),
                 Err(e) => {
-                    warn!("Failed to load secondary Vamana file: {}, rebuilding", e);
+                    warn!("{}: saved index unreadable, rebuilding: {e}", index.space());
+                    to_rebuild.push(index);
                 }
             }
         }
+        self.rebuild_space_indexes(to_rebuild)
+    }
 
-        // Full rebuild: pre-fetch all memories with secondary embeddings (I/O outside locks)
-        let all_ids = self.storage.get_all_ids()?;
-        let mut to_index: Vec<(MemoryId, Vec<f32>)> = Vec::new();
-
-        for memory_id in &all_ids {
-            if let Ok(memory) = self.storage.get(memory_id) {
-                if memory.is_forgotten() {
-                    continue;
-                }
-                if let Some(ref sec_emb) = memory.experience.embeddings_secondary {
-                    to_index.push((memory_id.clone(), sec_emb.clone()));
-                }
-            }
-        }
-
-        if to_index.is_empty() {
-            info!("No secondary embeddings found, secondary index empty");
+    /// Rebuild `indexes` from every memory holding a vector in their spaces, in one pass.
+    fn rebuild_space_indexes(&self, to_rebuild: Vec<Arc<SpaceIndex>>) -> Result<()> {
+        if to_rebuild.is_empty() {
             return Ok(());
         }
-
-        // LOCK ORDERING: secondary_vector_index (3) before secondary_id_mapping (4)
-        let mut sec_idx = sec_index.write();
-        let mut sec_map = sec_mapping.write();
-        sec_map.clear();
-
-        let mut indexed = 0usize;
-        let mut failed = 0usize;
-
-        for (memory_id, embedding) in &to_index {
-            match sec_idx.add_vector(embedding.clone()) {
-                Ok(vector_id) => {
-                    sec_map.insert(memory_id.clone(), vector_id);
-                    indexed += 1;
-                }
-                Err(e) => {
-                    warn!(
-                        "Failed to index secondary for {}: {}",
-                        memory_id.0, e
-                    );
-                    failed += 1;
+        let mut members: Vec<Vec<(MemoryId, Vec<f32>)>> = vec![Vec::new(); to_rebuild.len()];
+        for memory_id in self.storage.get_all_ids()? {
+            let Ok(memory) = self.storage.get(&memory_id) else {
+                continue;
+            };
+            if memory.is_forgotten() {
+                continue;
+            }
+            for (slot, index) in to_rebuild.iter().enumerate() {
+                match self.stored_vector(&memory, index.space()) {
+                    Some(vector) => members[slot].push((memory_id.clone(), vector.clone())),
+                    None if self.secondary_index_space.as_ref() == Some(index.space())
+                        && memory.experience.embeddings_secondary.is_some() =>
+                    {
+                        self.refuse_secondary(&memory)
+                    }
+                    None => {}
                 }
             }
         }
-
-        info!(
-            "Rebuilt secondary Vamana from RocksDB: {} indexed, {} failed in {:.2}s",
-            indexed,
-            failed,
-            start_time.elapsed().as_secs_f64()
-        );
-
+        for (index, members) in to_rebuild.into_iter().zip(members) {
+            index.rebuild(members)?;
+        }
         Ok(())
     }
 
-    /// Migrate existing memories to atomic storage
-    ///
-    /// Called when RocksDB has no vector mappings (first run after upgrade).
-    /// Iterates all memories with embeddings and creates atomic mappings.
-    fn migrate_to_atomic_storage(&self) -> Result<()> {
-        let start_time = std::time::Instant::now();
-
-        // Get all memories from storage
-        let memories = self.storage.get_all()?;
-        let total = memories.len();
-
-        if total == 0 {
-            info!("No memories to migrate");
-            return Ok(());
-        }
-
-        info!("Migrating {} memories to atomic storage...", total);
-
-        // LOCK ORDERING: Always acquire vector_index (1) before id_mapping (2)
-        let mut vector_index = self.vector_index.write();
-        let mut id_mapping = self.id_mapping.write();
-        let mut migrated = 0;
-        let mut skipped = 0;
-        let mut failed = 0;
-
-        for (i, memory) in memories.iter().enumerate() {
-            // Only migrate memories with embeddings
-            if let Some(ref embedding) = memory.experience.embeddings {
-                // Insert into Vamana
-                match vector_index.add_vector(embedding.clone()) {
-                    Ok(vector_id) => {
-                        // Update in-memory mapping
-                        id_mapping.insert(memory.id.clone(), vector_id);
-
-                        // Store mapping in RocksDB for future startups
-                        if let Err(e) = self
-                            .storage
-                            .update_vector_mapping(&memory.id, vec![vector_id])
-                        {
-                            tracing::warn!("Failed to persist mapping for {}: {}", memory.id.0, e);
-                            failed += 1;
-                        } else {
-                            migrated += 1;
-                        }
-                    }
-                    Err(e) => {
-                        tracing::warn!("Failed to index memory {}: {}", memory.id.0, e);
-                        failed += 1;
-                    }
-                }
-            } else {
-                skipped += 1;
-            }
-
-            // Progress logging
-            if (i + 1) % 500 == 0 || i + 1 == total {
-                info!(
-                    "Migration progress: {}/{} ({:.1}%)",
-                    i + 1,
-                    total,
-                    (i + 1) as f64 / total as f64 * 100.0
-                );
-            }
-        }
-
-        let elapsed = start_time.elapsed();
-        info!(
-            "Migration complete: {} migrated, {} skipped (no embeddings), {} failed in {:.2}s",
-            migrated,
-            skipped,
-            failed,
-            elapsed.as_secs_f64()
-        );
-
-        Ok(())
+    /// The vector `memory` holds in `space`, reading absent slot spaces as the engine always
+    /// has: the primary slot in the primary space, the secondary slot in the secondary's. Any
+    /// cosine against a query in `space` must compare this vector and no other.
+    pub fn stored_vector<'m>(&self, memory: &'m Memory, space: &SpaceId) -> Option<&'m Vec<f32>> {
+        memory.experience.vector_in(
+            space,
+            Some(&self.index_space),
+            self.secondary_index_space.as_ref(),
+        )
     }
 
     /// Try loading Vamana from persisted file for instant startup
@@ -729,6 +852,10 @@ impl RetrievalEngine {
     /// Returns Ok(true) if successfully loaded, Ok(false) if should fall back to rebuild.
     /// Verifies checksum and cross-checks with RocksDB mappings.
     fn try_load_persisted_vamana(&self, vamana_path: &Path) -> Result<bool> {
+        if !vamana_path.with_file_name(MAPPINGS_MARKER_FILE).exists() {
+            info!("saved vector index predates authoritative mappings; rebuilding it");
+            return Ok(false);
+        }
         // Verify file integrity first
         if !VamanaIndex::verify_index_file(vamana_path)? {
             warn!("Vamana file checksum mismatch, will rebuild");
@@ -758,135 +885,245 @@ impl RetrievalEngine {
         }
 
         let loaded_count = loaded_index.len();
+        let deleted = loaded_index.deleted_ids.read().clone();
+        let live = |vid: u32| (vid as usize) < loaded_count && !deleted.contains(&vid);
 
-        // Get mappings from RocksDB to rebuild IdMapping
-        let mappings = self.storage.get_all_vector_mappings()?;
-        let rocksdb_count = mappings
-            .iter()
-            .filter(|(_, e)| e.text_vectors().is_some())
-            .count();
+        // A mapping whose ids are missing or deleted in this file was written after the last save;
+        // its memory goes back to the startup repair, which re-indexes and re-records it.
+        let mut usable: Vec<(MemoryId, Vec<u32>)> = Vec::new();
+        let mut stale: Vec<MemoryId> = Vec::new();
+        for (memory_id, entry) in self.storage.get_all_vector_mappings()? {
+            match entry.text_vectors() {
+                Some(ids) if !ids.is_empty() && ids.iter().all(|&vid| live(vid)) => {
+                    usable.push((memory_id, ids.clone()))
+                }
+                Some(ids) if !ids.is_empty() => stale.push(memory_id),
+                _ => {}
+            }
+        }
 
-        // Check for significant drift (>10% difference suggests corruption or data loss)
-        let drift_ratio = if loaded_count > 0 {
-            (loaded_count as f64 - rocksdb_count as f64).abs() / loaded_count as f64
-        } else {
-            0.0
-        };
-
-        if drift_ratio > 0.1 && loaded_count > 100 {
+        let (sampled, mismatched) = self.own_vector_mismatches(&loaded_index, &usable);
+        if mismatched * 10 > sampled {
             warn!(
-                "Vamana/RocksDB drift too high ({:.1}%): {} vs {}, will rebuild",
-                drift_ratio * 100.0,
-                loaded_count,
-                rocksdb_count
+                sampled,
+                mismatched, "saved vector index disagrees with memories' own vectors; rebuilding"
             );
             return Ok(false);
         }
 
-        // Identify mappings that point to vectors missing from persisted Vamana.
-        // We can recover these without a full rebuild when drift is small.
-        let missing_vector_mappings: Vec<MemoryId> = mappings
+        let referenced: HashSet<u32> = usable
             .iter()
-            .filter_map(|(memory_id, entry)| {
-                let vector_ids = entry.text_vectors()?;
-                if vector_ids.is_empty() {
-                    return None;
-                }
-                let has_in_range_vector =
-                    vector_ids.iter().any(|&vid| (vid as usize) < loaded_count);
-                if has_in_range_vector {
-                    None
-                } else {
-                    Some(memory_id.clone())
-                }
-            })
+            .flat_map(|(_, ids)| ids.iter().copied())
             .collect();
-
-        // Replace the vector index with the loaded one.
-        // Restore search_list_size to our configured value since persistence
-        // uses a hardcoded default (75) that is lower than our runtime config (100).
-        {
-            let mut index = self.vector_index.write();
-            loaded_index.config.search_list_size = 100;
-            *index = loaded_index;
+        let unreferenced: Vec<u32> = (0..loaded_count as u32)
+            .filter(|vid| !referenced.contains(vid) && !deleted.contains(vid))
+            .collect();
+        for &vid in &unreferenced {
+            loaded_index.mark_deleted(vid);
         }
-
-        // Rebuild IdMapping from RocksDB (fast - just HashMap operations)
-        let mut id_mapping = self.id_mapping.write();
-        id_mapping.clear();
-
-        for (memory_id, entry) in mappings.iter() {
-            if let Some(vector_ids) = entry.text_vectors() {
-                if !vector_ids.is_empty() {
-                    // Use the first vector_id for simple case
-                    // For chunked, we'd need to store all of them
-                    if vector_ids.len() == 1 {
-                        id_mapping.insert(memory_id.clone(), vector_ids[0]);
-                    } else {
-                        id_mapping.insert_chunks(memory_id.clone(), vector_ids.clone());
-                    }
-                }
-            }
-        }
-        drop(id_mapping);
-
-        // Recover memories whose mapped vectors are missing from loaded Vamana.
-        // This prevents permanently losing searchable vectors when persisted index
-        // has minor drift but not enough to trigger full rebuild.
-        if !missing_vector_mappings.is_empty() {
-            // LOCK ORDERING: vector_index (1) before id_mapping (2)
-            let mut index = self.vector_index.write();
-            let mut id_mapping = self.id_mapping.write();
-            let mut recovered = 0usize;
-            let mut recovery_failed = 0usize;
-
-            for memory_id in &missing_vector_mappings {
-                match self.storage.get(memory_id) {
-                    Ok(memory) => {
-                        if let Some(ref embedding) = memory.experience.embeddings {
-                            match index.add_vector(embedding.clone()) {
-                                Ok(new_vector_id) => {
-                                    id_mapping.remove_all(memory_id);
-                                    id_mapping.insert(memory_id.clone(), new_vector_id);
-                                    recovered += 1;
-                                }
-                                Err(e) => {
-                                    warn!(
-                                        "Failed to recover missing vector for memory {}: {}",
-                                        memory_id.0, e
-                                    );
-                                    recovery_failed += 1;
-                                }
-                            }
-                        } else {
-                            recovery_failed += 1;
-                        }
-                    }
-                    Err(e) => {
-                        warn!(
-                            "Failed to load memory {} for vector recovery: {}",
-                            memory_id.0, e
-                        );
-                        recovery_failed += 1;
-                    }
-                }
-            }
-
-            if recovered > 0 || recovery_failed > 0 {
-                info!(
-                    "Recovered {} missing vectors from RocksDB mappings ({} failed)",
-                    recovered, recovery_failed
+        for memory_id in &stale {
+            if let Err(e) = self.storage.delete_vector_mapping(memory_id) {
+                warn!(
+                    "Failed to clear stale vector mapping for {}: {}",
+                    memory_id.0, e
                 );
             }
         }
 
-        info!(
-            "Loaded {} vectors from .vamana, {} mappings from RocksDB",
-            self.vector_index.read().len(),
-            self.id_mapping.read().len()
-        );
+        // Persistence stores a construction default; recall searches with the runtime list size.
+        loaded_index.config.search_list_size = 100;
+        let needs_compaction = loaded_index.needs_compaction();
+        {
+            let mut index = self.vector_index.write();
+            let mut id_mapping = self.id_mapping.write();
+            *index = loaded_index;
+            id_mapping.clear();
+            for (memory_id, ids) in usable {
+                id_mapping.insert_chunks(memory_id, ids);
+            }
+        }
 
+        info!(
+            vectors = loaded_count,
+            memories = self.id_mapping.read().len(),
+            retired_vectors = unreferenced.len(),
+            stale_mappings = stale.len(),
+            "Loaded saved vector index"
+        );
+        if needs_compaction {
+            self.compact()?;
+        }
         Ok(true)
+    }
+
+    /// Over a sample of single-vector memories that keep their own vector: how many were checked,
+    /// and how many map to an index vector that is not that vector.
+    fn own_vector_mismatches(
+        &self,
+        index: &VamanaIndex,
+        usable: &[(MemoryId, Vec<u32>)],
+    ) -> (usize, usize) {
+        const SAMPLE: usize = 256;
+        let singles: Vec<&(MemoryId, Vec<u32>)> =
+            usable.iter().filter(|(_, ids)| ids.len() == 1).collect();
+        let step = (singles.len() / SAMPLE).max(1);
+        let (mut sampled, mut mismatched) = (0, 0);
+        for (memory_id, ids) in singles.into_iter().step_by(step).take(SAMPLE) {
+            let Ok(memory) = self.storage.get(memory_id) else {
+                continue;
+            };
+            let Some(own) =
+                memory.experience.embeddings.as_ref().filter(|e| {
+                    e.len() == index.config.dimension && self.holds_own_vector(&memory)
+                })
+            else {
+                continue;
+            };
+            sampled += 1;
+            let agrees = index.vector(ids[0]).is_ok_and(|indexed| {
+                crate::memory::hybrid_search::cosine_similarity_pub(own, &indexed) >= 0.999
+            });
+            if !agrees {
+                mismatched += 1;
+            }
+        }
+        (sampled, mismatched)
+    }
+
+    /// The saved index stops being authoritative the moment stored mappings start to change.
+    fn invalidate_saved_index(&self) {
+        let marker = self
+            .storage_path
+            .join("vector_index")
+            .join(MAPPINGS_MARKER_FILE);
+        if let Err(e) = fs::remove_file(&marker) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                warn!("Failed to remove {}: {}", marker.display(), e);
+            }
+        }
+    }
+
+    /// A fresh index for this engine, in memory: rebuilds replace the mapped vector file wholesale.
+    fn fresh_index(&self) -> Result<VamanaIndex> {
+        let current = self.vector_index.read();
+        let config = VamanaConfig {
+            use_mmap: false,
+            ..current.config.clone()
+        };
+        VamanaIndex::with_storage_path(config, current.storage_path.clone())
+    }
+
+    /// Build the primary index from storage. A memory that embeds as one vector, its own, is built
+    /// in with Vamana's batch construction and its mapping rewritten; a chunked memory, or one with
+    /// no own vector, loses its mapping and is left to the startup repair, which re-chunks it.
+    fn rebuild_primary_index(&self) -> Result<()> {
+        use crate::embeddings::chunking::{chunk_text, ChunkConfig};
+
+        let start = std::time::Instant::now();
+        self.invalidate_saved_index();
+        let dimension = self.embedder.primary_dimension();
+        let chunk_config = ChunkConfig::for_space(&self.index_space);
+        let mapped: HashSet<MemoryId> = self
+            .storage
+            .get_all_vector_mappings()?
+            .into_iter()
+            .map(|(memory_id, _)| memory_id)
+            .collect();
+
+        let mut members = Vec::new();
+        let mut vectors = Vec::new();
+        let mut left_to_repair = 0usize;
+        for memory_id in self.storage.get_all_ids()? {
+            let Ok(memory) = self.storage.get(&memory_id) else {
+                continue;
+            };
+            let own = memory
+                .experience
+                .embeddings
+                .as_ref()
+                .filter(|e| e.len() == dimension && self.holds_own_vector(&memory));
+            let single = own.is_some()
+                && !chunk_text(&Self::extract_searchable_text(&memory), &chunk_config).was_chunked;
+            match own {
+                Some(own) if single => {
+                    vectors.push(own.clone());
+                    members.push(memory_id);
+                }
+                _ => {
+                    left_to_repair += 1;
+                    if mapped.contains(&memory_id) {
+                        if let Err(e) = self.storage.delete_vector_mapping(&memory_id) {
+                            warn!("Failed to clear vector mapping for {}: {}", memory_id.0, e);
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut index = self.fresh_index()?;
+        index.build(vectors)?;
+        let mut id_mapping = IdMapping::new();
+        for (vid, memory_id) in members.into_iter().enumerate() {
+            self.storage
+                .update_vector_mapping(&memory_id, vec![vid as u32])?;
+            id_mapping.insert(memory_id, vid as u32);
+        }
+
+        let built = id_mapping.len();
+        *self.vector_index.write() = index;
+        *self.id_mapping.write() = id_mapping;
+        info!(
+            built,
+            left_to_repair,
+            secs = format!("{:.2}", start.elapsed().as_secs_f64()),
+            "Rebuilt primary vector index from storage"
+        );
+        Ok(())
+    }
+
+    /// Rebuild the index from its own live vectors, dropping soft-deleted ones. Chunk vectors
+    /// survive, so nothing is re-embedded; every memory's mapping is rewritten to the new ids.
+    pub fn compact(&self) -> Result<()> {
+        let start = std::time::Instant::now();
+        self.invalidate_saved_index();
+        let mut fresh = self.fresh_index()?;
+
+        // LOCK ORDERING: vector_index (1) before id_mapping (2)
+        let mut index = self.vector_index.write();
+        let mut id_mapping = self.id_mapping.write();
+        let mut members: Vec<(MemoryId, Vec<u32>)> = id_mapping
+            .memory_to_vectors
+            .iter()
+            .map(|(memory_id, ids)| (memory_id.clone(), ids.clone()))
+            .collect();
+        members.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let before = index.len();
+        let mut vectors = Vec::new();
+        let mut remapped = IdMapping::new();
+        for (memory_id, old_ids) in members {
+            let mut new_ids = Vec::with_capacity(old_ids.len());
+            for old in old_ids {
+                vectors.push(index.vector(old)?);
+                new_ids.push((vectors.len() - 1) as u32);
+            }
+            remapped.insert_chunks(memory_id, new_ids);
+        }
+        fresh.build(vectors)?;
+        for (memory_id, ids) in &remapped.memory_to_vectors {
+            self.storage.update_vector_mapping(memory_id, ids.clone())?;
+        }
+
+        *index = fresh;
+        *id_mapping = remapped;
+        info!(
+            before,
+            after = index.len(),
+            memories = id_mapping.len(),
+            secs = format!("{:.2}", start.elapsed().as_secs_f64()),
+            "Compacted primary vector index"
+        );
+        Ok(())
     }
 
     /// Set the consolidation event buffer (for late binding after construction)
@@ -908,78 +1145,43 @@ impl RetrievalEngine {
 
         let vamana_path = index_path.join(VAMANA_INDEX_FILE);
 
-        // LOCK ORDERING: Always acquire vector_index (1) before id_mapping (2)
+        // LOCK ORDERING: Always acquire vector_index (1) before id_mapping (2). The mapping
+        // is only counted: holding it through the save would stall every insert.
         let vector_index = self.vector_index.read();
-        let id_mapping = self.id_mapping.read();
-        let vector_count = id_mapping.len();
+        let vector_count = self.id_mapping.read().len();
         if vector_count > 0 {
-            // Atomic save: write to .tmp file then rename to avoid partial writes
-            let tmp_path = vamana_path.with_extension("vamana.tmp");
-            match vector_index.save_to_file(&tmp_path) {
+            // save_to_file replaces the file atomically: on a crash the old one survives.
+            match vector_index.save_to_file(&vamana_path) {
                 Ok(()) => {
-                    // Atomic rename — on crash, either the old or new file survives
-                    if let Err(e) = fs::rename(&tmp_path, &vamana_path) {
-                        warn!(
-                            "Failed to rename .vamana.tmp to .vamana: {} (removing tmp)",
-                            e
-                        );
-                        let _ = fs::remove_file(&tmp_path);
-                    } else {
-                        info!(
-                            "Saved Vamana index: {} vectors to {} (instant startup enabled)",
-                            vector_count,
-                            vamana_path.display()
-                        );
+                    if let Err(e) = fs::write(index_path.join(MAPPINGS_MARKER_FILE), b"") {
+                        warn!("Failed to write the vector mappings marker: {}", e);
                     }
+                    info!(
+                        "Saved Vamana index: {} memories to {} (instant startup enabled)",
+                        vector_count,
+                        vamana_path.display()
+                    );
                 }
                 Err(e) => {
                     warn!(
                         "Failed to save Vamana index (will rebuild on restart): {}",
                         e
                     );
-                    let _ = fs::remove_file(&tmp_path);
                 }
             }
         } else {
             info!("Vamana index empty, skipping persistence");
         }
         // Release primary locks before acquiring secondary
-        drop(id_mapping);
         drop(vector_index);
 
-        // Save secondary Vamana index if present
-        // LOCK ORDERING: secondary_vector_index (3)
-        if let Some(ref sec_index) = self.secondary_vector_index {
-            let sec_path = self.storage_path.join("secondary_vector_index");
-            fs::create_dir_all(&sec_path)?;
-            let sec_vamana_path = sec_path.join(SECONDARY_VAMANA_INDEX_FILE);
-
-            let sec_idx = sec_index.read();
-            if sec_idx.len() > 0 {
-                let tmp_path = sec_vamana_path.with_extension("vamana.tmp");
-                match sec_idx.save_to_file(&tmp_path) {
-                    Ok(()) => {
-                        if let Err(e) = fs::rename(&tmp_path, &sec_vamana_path) {
-                            warn!(
-                                "Failed to rename secondary .vamana.tmp: {} (removing tmp)",
-                                e
-                            );
-                            let _ = fs::remove_file(&tmp_path);
-                        } else {
-                            info!(
-                                "Saved secondary Vamana index: {} vectors",
-                                sec_idx.len()
-                            );
-                        }
-                    }
-                    Err(e) => {
-                        warn!(
-                            "Failed to save secondary Vamana (will rebuild on restart): {}",
-                            e
-                        );
-                        let _ = fs::remove_file(&tmp_path);
-                    }
-                }
+        // LOCK ORDERING: each space index after the primary's, one at a time.
+        for index in self.space_index_list() {
+            if let Err(e) = index.save() {
+                warn!(
+                    "Failed to save the {} index (will rebuild on restart): {e}",
+                    index.space()
+                );
             }
         }
 
@@ -997,6 +1199,24 @@ impl RetrievalEngine {
     }
 
     /// Get set of all indexed memory IDs (for integrity checking)
+    /// Whether the vector index holds this memory, without cloning the whole id set.
+    pub fn is_indexed(&self, memory_id: &MemoryId) -> bool {
+        self.id_mapping
+            .read()
+            .memory_to_vectors
+            .contains_key(memory_id)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn vector_ids_of(&self, memory_id: &MemoryId) -> Vec<u32> {
+        self.id_mapping
+            .read()
+            .memory_to_vectors
+            .get(memory_id)
+            .cloned()
+            .unwrap_or_default()
+    }
+
     pub fn get_indexed_memory_ids(&self) -> HashSet<MemoryId> {
         self.id_mapping
             .read()
@@ -1013,25 +1233,126 @@ impl RetrievalEngine {
     ///
     /// For long content, this chunks the text and creates multiple embeddings
     /// to ensure ALL content is searchable, not just the first 256 tokens.
+    /// Vector index inserts lost since process start. Non-zero means memories
+    /// are stored and semantically unreachable — the orphan condition the
+    /// startup recovery repairs, counted while it is accumulating rather than
+    /// only after a restart notices.
+    pub fn vector_index_failure_count(&self) -> u64 {
+        self.vector_index_failures
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     pub fn index_memory(&self, memory: &Memory) -> Result<()> {
+        self.recording_index_failures(memory, || {
+            let vector_ids = self.insert_vectors(memory)?;
+            // ATOMIC: Store vector mapping in RocksDB
+            // This ensures the mapping survives restarts and can't become orphaned
+            self.storage
+                .update_vector_mapping(&memory.id, vector_ids)
+                .context("Failed to persist vector mapping to RocksDB")
+        })
+    }
+
+    /// [`Self::index_memory`] without persisting the mapping: returns the text vector
+    /// ids, for a caller that writes them in the same storage transaction as the
+    /// memory itself (`PrimaryMemoryStore::store_with_vectors`).
+    pub fn index_vectors(&self, memory: &Memory) -> Result<Vec<u32>> {
+        self.recording_index_failures(memory, || self.insert_vectors(memory))
+    }
+
+    /// Counted and recorded at the boundary, not at the seven call sites. A space refusal is
+    /// not a loss: it becomes a row the drain fills in the index's space.
+    fn recording_index_failures<T>(
+        &self,
+        memory: &Memory,
+        index: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        let outcome = index();
+        if let Err(e) = &outcome {
+            match e.downcast_ref::<SpaceMismatch>() {
+                Some(mismatch) => self.record_refusal(&BacklogKey::primary(&memory.id), mismatch),
+                None => {
+                    self.vector_index_failures
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+        }
+        outcome
+    }
+
+    /// The space of the primary index.
+    pub fn index_space(&self) -> &SpaceId {
+        &self.index_space
+    }
+
+    /// The space of the secondary index, when there is one.
+    pub fn secondary_index_space(&self) -> Option<&SpaceId> {
+        self.secondary_index_space.as_ref()
+    }
+
+    /// Whether the memory's primary vector is in the primary index's space. A vector stored
+    /// without a space is taken to be in it when the widths agree, as before spaces existed.
+    fn holds_own_vector(&self, memory: &Memory) -> bool {
+        memory
+            .experience
+            .primary_space(Some(&self.index_space))
+            .as_ref()
+            == Some(&self.index_space)
+    }
+
+    fn record_refusal(&self, key: &BacklogKey, mismatch: &SpaceMismatch) {
+        tracing::debug!("{mismatch}; queued for a vector in {}", mismatch.index);
+        if let Err(e) = self
+            .backlog
+            .record_mismatch(key, &mismatch.stored, &mismatch.index)
+        {
+            tracing::error!(
+                "embedding backlog: could not record {}: {e}",
+                mismatch.memory.0
+            );
+        }
+    }
+
+    /// Record that the secondary index cannot hold the memory's secondary vector.
+    fn refuse_secondary(&self, memory: &Memory) {
+        let (Some(index), Some(vector)) = (
+            &self.secondary_index_space,
+            &memory.experience.embeddings_secondary,
+        ) else {
+            return;
+        };
+        let stored = space::resolve(
+            memory.experience.embedding_space_secondary.as_ref(),
+            vector.len(),
+            Some(index),
+        );
+        self.record_refusal(
+            &BacklogKey::in_space(&memory.id, index),
+            &SpaceMismatch {
+                memory: memory.id.clone(),
+                stored,
+                index: index.clone(),
+            },
+        );
+    }
+
+    /// Embed `memory` into the in-memory primary index and every other space's index and
+    /// return its primary vector ids; nothing is persisted.
+    fn insert_vectors(&self, memory: &Memory) -> Result<Vec<u32>> {
         use crate::embeddings::chunking::{chunk_text, ChunkConfig};
 
         let text = Self::extract_searchable_text(memory);
-        let chunk_config = ChunkConfig::default();
+        let chunk_config = ChunkConfig::for_space(&self.index_space);
         let chunk_result = chunk_text(&text, &chunk_config);
 
         let vector_ids = if chunk_result.was_chunked {
             // Long content: embed each chunk separately
             // Pre-compute all embeddings OUTSIDE the write lock to avoid blocking searches
-            let embeddings: Vec<Vec<f32>> = chunk_result
-                .chunks
-                .iter()
-                .map(|chunk| {
-                    self.embedder
-                        .encode(chunk)
-                        .context("Failed to generate chunk embedding")
-                })
-                .collect::<Result<Vec<_>>>()?;
+            let chunks: Vec<&str> = chunk_result.chunks.iter().map(String::as_str).collect();
+            let embeddings: Vec<Vec<f32>> = self
+                .embedder
+                .encode_batch(&chunks)
+                .context("Failed to generate chunk embedding")?;
 
             // Insert pre-computed vectors under a short write lock
             let mut ids = Vec::with_capacity(embeddings.len());
@@ -1059,12 +1380,24 @@ impl RetrievalEngine {
             ids
         } else {
             // Short content: single embedding (use pre-computed if available)
-            let embedding = if let Some(emb) = &memory.experience.embeddings {
-                emb.clone()
-            } else {
-                self.embedder
+            let embedding = match &memory.experience.embeddings {
+                Some(emb) if self.holds_own_vector(memory) => emb.clone(),
+                Some(emb) => {
+                    return Err(SpaceMismatch {
+                        memory: memory.id.clone(),
+                        stored: space::resolve(
+                            memory.experience.embedding_space.as_ref(),
+                            emb.len(),
+                            Some(&self.index_space),
+                        ),
+                        index: self.index_space.clone(),
+                    }
+                    .into())
+                }
+                None => self
+                    .embedder
                     .encode(&text)
-                    .context("Failed to generate embedding")?
+                    .context("Failed to generate embedding")?,
             };
 
             let mut index = self.vector_index.write();
@@ -1078,34 +1411,323 @@ impl RetrievalEngine {
             vec![vector_id]
         };
 
-        // ATOMIC: Store vector mapping in RocksDB
-        // This ensures the mapping survives restarts and can't become orphaned
-        self.storage
-            .update_vector_mapping(&memory.id, vector_ids)
-            .context("Failed to persist vector mapping to RocksDB")?;
+        // Other spaces' failures are non-fatal — the primary is authoritative. Each is recorded,
+        // so the drain gives that index its vector.
+        self.index_other_spaces(memory);
 
-        // Index into secondary Vamana if available and memory has secondary embeddings
-        if let (Some(ref sec_index), Some(ref sec_mapping)) =
-            (&self.secondary_vector_index, &self.secondary_id_mapping)
-        {
-            if let Some(ref sec_emb) = memory.experience.embeddings_secondary {
-                // LOCK ORDERING: secondary_vector_index (3) before secondary_id_mapping (4)
-                match sec_index.write().add_vector(sec_emb.clone()) {
-                    Ok(sec_vector_id) => {
-                        sec_mapping.write().insert(memory.id.clone(), sec_vector_id);
-                    }
-                    Err(e) => {
-                        // Secondary failure is non-fatal — primary is authoritative
-                        warn!(
-                            "Failed to index secondary for {}: {}",
-                            memory.id.0, e
-                        );
-                    }
+        Ok(vector_ids)
+    }
+
+    /// Drop the memory from every index and add back only its vectors in spaces other than the
+    /// primary's: for a memory whose primary vector is still to come.
+    pub fn reindex_other_spaces(&self, memory: &Memory) {
+        self.remove_memory(&memory.id);
+        self.index_other_spaces(memory);
+    }
+
+    /// Add the memory's vector in every other space that has an index, recording any space
+    /// whose index refused it.
+    fn index_other_spaces(&self, memory: &Memory) {
+        for index in self.space_index_list() {
+            if let Err(e) = self.add_in_space(memory, &index) {
+                if is_space_mismatch(&e) {
+                    continue;
+                }
+                if let Err(record_err) = self.backlog.record_key(
+                    &BacklogKey::in_space(&memory.id, index.space()),
+                    super::embedding_backlog::EnqueueReason::IndexFailed,
+                    Some(index.space()),
+                    None,
+                    Some(&e.to_string()),
+                ) {
+                    tracing::error!(
+                        "embedding backlog: could not record {}: {record_err}",
+                        memory.id.0
+                    );
                 }
             }
         }
+    }
 
-        Ok(())
+    /// Add the memory's vector in `index`'s space. A secondary slot holding a vector in
+    /// another space than the secondary index's is refused and recorded, never added.
+    fn add_in_space(&self, memory: &Memory, index: &SpaceIndex) -> Result<()> {
+        match self.stored_vector(memory, index.space()) {
+            Some(vector) => index.add(&memory.id, vector.clone()),
+            None if self.secondary_index_space.as_ref() == Some(index.space()) => {
+                let Some(sec_emb) = &memory.experience.embeddings_secondary else {
+                    return Ok(());
+                };
+                self.refuse_secondary(memory);
+                Err(SpaceMismatch {
+                    memory: memory.id.clone(),
+                    stored: space::resolve(
+                        memory.experience.embedding_space_secondary.as_ref(),
+                        sec_emb.len(),
+                        Some(index.space()),
+                    ),
+                    index: index.space().clone(),
+                }
+                .into())
+            }
+            None => Ok(()),
+        }
+    }
+
+    /// Replace the memory's vector in `space`'s index with the one it stores now. For the
+    /// drain of a row targeting that space.
+    pub fn reindex_space(&self, memory: &Memory, space: &SpaceId) -> Result<()> {
+        let index = self
+            .space_index(space)
+            .with_context(|| format!("no index here holds {space}"))?;
+        index.remove(&memory.id);
+        self.add_in_space(memory, &index)
+    }
+
+    /// Whether `space`'s index holds the memory. The primary space reads the primary index.
+    pub fn is_indexed_in(&self, space: &SpaceId, memory_id: &MemoryId) -> bool {
+        if *space == self.index_space {
+            return self.is_indexed(memory_id);
+        }
+        self.space_index(space)
+            .is_some_and(|index| index.contains(memory_id))
+    }
+
+    /// The spaces this engine can search: the primary index's, then every other index's.
+    pub fn spaces(&self) -> Vec<SpaceId> {
+        std::iter::once(self.index_space.clone())
+            .chain(self.space_indexes.read().keys().cloned())
+            .collect()
+    }
+
+    /// Memories each index holds, by the index's space.
+    pub fn indexed_by_space(&self) -> Vec<(SpaceId, usize)> {
+        std::iter::once((self.index_space.clone(), self.len()))
+            .chain(
+                self.space_index_list()
+                    .iter()
+                    .map(|index| (index.space().clone(), index.len())),
+            )
+            .collect()
+    }
+
+    /// Memories keeping a vector in a space no index here holds, by that space. One pass over
+    /// the store.
+    pub fn census_kept(&self) -> Result<std::collections::BTreeMap<SpaceId, usize>> {
+        let indexed = self.spaces();
+        let mut kept = std::collections::BTreeMap::new();
+        for memory_id in self.storage.get_all_ids()? {
+            let Ok(memory) = self.storage.get(&memory_id) else {
+                continue;
+            };
+            if memory.is_forgotten() {
+                continue;
+            }
+            let mut spaces: Vec<SpaceId> = memory
+                .experience
+                .other_vectors
+                .iter()
+                .map(|v| v.space.clone())
+                .collect();
+            spaces.extend(memory.experience.primary_space(Some(&self.index_space)));
+            spaces.extend(
+                memory
+                    .experience
+                    .secondary_space(self.secondary_index_space.as_ref()),
+            );
+            spaces.sort();
+            spaces.dedup();
+            for space in spaces.into_iter().filter(|s| !indexed.contains(s)) {
+                *kept.entry(space).or_insert(0) += 1;
+            }
+        }
+        Ok(kept)
+    }
+
+    /// Every installed map between spaces, with where the corpus keeps it.
+    pub fn bridges(&self) -> Vec<crate::embeddings::space::RegisteredAlignment> {
+        self.embedder
+            .bridges()
+            .into_iter()
+            .map(|(from, to, bridge)| {
+                let path = crate::embeddings::alignment_spaces::corpus_alignment_path(
+                    &self.storage_path,
+                    &from,
+                    &to,
+                );
+                crate::embeddings::space::RegisteredAlignment {
+                    method: bridge.alignment.method().to_string(),
+                    residual: Some(1.0 - bridge.confidence),
+                    path: path.display().to_string(),
+                    from,
+                    to,
+                }
+            })
+            .collect()
+    }
+
+    /// Fit the map from `from` into `to` on every memory holding a vector in both, save it
+    /// beside the corpus and install it. A target space this engine does not index yet gets an
+    /// index, built from the memories' stored vectors in it, when the map starts from a space
+    /// this engine writes: that is the space queries arrive in.
+    pub fn fit_bridge(
+        &self,
+        from: &SpaceId,
+        to: &SpaceId,
+    ) -> Result<crate::embeddings::alignment_spaces::BridgeReport> {
+        use crate::embeddings::alignment_spaces as bridging;
+        if from == to {
+            anyhow::bail!("a map from {from} to itself bridges nothing");
+        }
+        let mut pairs = Vec::new();
+        for memory_id in self.storage.get_all_ids()? {
+            let Ok(memory) = self.storage.get(&memory_id) else {
+                continue;
+            };
+            if memory.is_forgotten() {
+                continue;
+            }
+            if let (Some(f), Some(t)) = (
+                self.stored_vector(&memory, from),
+                self.stored_vector(&memory, to),
+            ) {
+                pairs.push((f.clone(), t.clone()));
+            }
+        }
+        let fit = bridging::fit_bridge(
+            from,
+            to,
+            &pairs,
+            &crate::embeddings::AlignmentConfig::from_env(),
+        )?;
+        let path = bridging::corpus_alignment_path(&self.storage_path, from, to);
+        if let Some(dir) = path.parent() {
+            fs::create_dir_all(dir)?;
+        }
+        crate::embeddings::save_alignment(&path, &fit.alignment)?;
+        self.embedder.install_bridge(
+            from.clone(),
+            to.clone(),
+            Arc::new(fit.alignment),
+            fit.report.held_out_cosine,
+        )?;
+        let writes_from =
+            *from == self.index_space || self.secondary_index_space.as_ref() == Some(from);
+        let reaches_new_space = writes_from && !self.spaces().contains(to);
+        if reaches_new_space {
+            let index = Arc::new(SpaceIndex::open(
+                &self.storage_path,
+                to.clone(),
+                self.space_codec,
+            )?);
+            self.space_indexes.write().insert(to.clone(), index.clone());
+            self.rebuild_space_indexes(vec![index])?;
+        }
+        info!(
+            from = %from,
+            to = %to,
+            pairs = fit.report.pairs,
+            held_out_cosine = fit.report.held_out_cosine,
+            recall_at_1 = fit.report.held_out_recall_at_1,
+            "Fitted a map between spaces"
+        );
+        Ok(fit.report)
+    }
+
+    /// Retire `space`: drop every memory's kept vector in it, its index and the maps into and
+    /// out of it. Refused for a space this engine writes, for the space a running migration
+    /// is leaving, and while any memory's only vector is in it: retiring would leave that
+    /// memory with no vector at all.
+    pub fn retire_space(&self, space: &SpaceId) -> Result<RetireReport> {
+        if *space == self.index_space || self.secondary_index_space.as_ref() == Some(space) {
+            anyhow::bail!("{space} is a space this server writes; change the embedder first");
+        }
+        if let Some(m) = self.space_migration().filter(|m| !m.is_finished()) {
+            if m.from.as_ref() == Some(space) {
+                anyhow::bail!(
+                    "the migration out of {space} has re-embedded {} of {} memories; retire it once it finishes",
+                    m.walked, m.total
+                );
+            }
+        }
+        let mut holders = Vec::new();
+        let mut sole = 0usize;
+        for memory_id in self.storage.get_all_ids()? {
+            let Ok(memory) = self.storage.get(&memory_id) else {
+                continue;
+            };
+            if memory.is_forgotten() || self.stored_vector(&memory, space).is_none() {
+                continue;
+            }
+            let elsewhere = memory
+                .experience
+                .primary_space(Some(&self.index_space))
+                .into_iter()
+                .chain(
+                    memory
+                        .experience
+                        .secondary_space(self.secondary_index_space.as_ref()),
+                )
+                .chain(
+                    memory
+                        .experience
+                        .other_vectors
+                        .iter()
+                        .map(|v| v.space.clone()),
+                )
+                .any(|s| s != *space);
+            if elsewhere {
+                holders.push(memory);
+            } else {
+                sole += 1;
+            }
+        }
+        if sole > 0 {
+            anyhow::bail!(
+                "{sole} memories hold a vector only in {space}; they need a vector in another space before it can be retired"
+            );
+        }
+        let mut dropped = 0usize;
+        for mut memory in holders {
+            let experience = &mut memory.experience;
+            if experience.primary_space(Some(&self.index_space)).as_ref() == Some(space) {
+                experience.clear_primary_vector();
+            }
+            if experience
+                .secondary_space(self.secondary_index_space.as_ref())
+                .as_ref()
+                == Some(space)
+            {
+                experience.clear_secondary_vector();
+            }
+            experience.forget_kept_vector(space);
+            match self.storage.update(&memory) {
+                Ok(()) => dropped += 1,
+                Err(e) => warn!("Retiring {space}: cannot persist {}: {e}", memory.id.0),
+            }
+        }
+        let mut maps_removed = 0usize;
+        for (from, to, _) in self.embedder.bridges() {
+            if from == *space || to == *space {
+                self.embedder.remove_bridge(&from, &to);
+                let _ =
+                    fs::remove_file(crate::embeddings::alignment_spaces::corpus_alignment_path(
+                        &self.storage_path,
+                        &from,
+                        &to,
+                    ));
+                maps_removed += 1;
+            }
+        }
+        if self.space_indexes.write().remove(space).is_some() {
+            let _ = fs::remove_dir_all(super::space_index::dir_for(&self.storage_path, space));
+        }
+        info!(space = %space, dropped, maps_removed, "Retired an embedding space");
+        Ok(RetireReport {
+            space: space.clone(),
+            vectors_dropped: dropped,
+            maps_removed,
+        })
     }
 
     /// Re-index an existing memory with updated embeddings
@@ -1145,33 +1767,13 @@ impl RetrievalEngine {
             }
         }
 
-        // Clean up secondary index for this memory
-        // LOCK ORDERING: secondary_vector_index (3) before secondary_id_mapping (4)
-        if let (Some(ref sec_index), Some(ref sec_mapping)) =
-            (&self.secondary_vector_index, &self.secondary_id_mapping)
-        {
-            // Peek at mapping to get vector IDs without removing yet
-            let old_sec_ids: Vec<u32> = {
-                let map = sec_mapping.read();
-                map.memory_to_vectors
-                    .get(&memory.id)
-                    .cloned()
-                    .unwrap_or_default()
-            };
-            if !old_sec_ids.is_empty() {
-                // Lock 3 first: mark deleted in secondary index
-                let sec_idx = sec_index.read();
-                for vid in &old_sec_ids {
-                    sec_idx.mark_deleted(*vid);
-                }
-                drop(sec_idx);
-                // Lock 4 second: remove from secondary mapping
-                sec_mapping.write().remove_all(&memory.id);
-            }
+        // Every other space's index drops the memory too; index_memory adds back what it holds.
+        for index in self.space_index_list() {
+            index.remove(&memory.id);
         }
 
         // Add with new embedding (may create multiple chunks)
-        // index_memory() also handles secondary indexing
+        // index_memory() also indexes the memory's other spaces
         self.index_memory(memory)
     }
 
@@ -1183,6 +1785,13 @@ impl RetrievalEngine {
     ///
     /// Returns true if the memory was found and removed, false if not indexed.
     pub fn remove_memory(&self, memory_id: &MemoryId) -> bool {
+        // Every other space first, whether or not the primary index held the memory: a memory
+        // the primary refused can still be in another space's index.
+        let mut removed_elsewhere = false;
+        for index in self.space_index_list() {
+            removed_elsewhere |= index.remove(memory_id);
+        }
+
         // Remove from in-memory ID mapping and get the vector IDs
         let vector_ids = self.id_mapping.write().remove_all(memory_id);
 
@@ -1193,31 +1802,6 @@ impl RetrievalEngine {
                 index.mark_deleted(*vid);
             }
             drop(index);
-
-            // Remove from secondary index if present
-            // LOCK ORDERING: secondary_vector_index (3) before secondary_id_mapping (4)
-            if let (Some(ref sec_index), Some(ref sec_mapping)) =
-                (&self.secondary_vector_index, &self.secondary_id_mapping)
-            {
-                // Peek at mapping to get vector IDs without removing yet
-                let sec_ids: Vec<u32> = {
-                    let map = sec_mapping.read();
-                    map.memory_to_vectors
-                        .get(memory_id)
-                        .cloned()
-                        .unwrap_or_default()
-                };
-                if !sec_ids.is_empty() {
-                    // Lock 3 first: mark deleted in secondary index
-                    let sec_idx = sec_index.read();
-                    for vid in &sec_ids {
-                        sec_idx.mark_deleted(*vid);
-                    }
-                    drop(sec_idx);
-                    // Lock 4 second: remove from secondary mapping
-                    sec_mapping.write().remove_all(memory_id);
-                }
-            }
 
             // NOTE: Memory graph edges are managed in GraphMemory at the API layer
             // GraphMemory handles cleanup via its own mechanisms
@@ -1239,7 +1823,7 @@ impl RetrievalEngine {
             true
         } else {
             tracing::debug!("Memory {:?} not found in vector index", memory_id);
-            false
+            removed_elsewhere
         }
     }
 
@@ -1429,7 +2013,7 @@ impl RetrievalEngine {
         // but whose best single chunk only scores 0.3 should outrank a memory with
         // one chunk at 0.35 and nothing else. When a memory has multiple high-scoring
         // chunks, this is evidence of distributed relevance across the content.
-        let mut memory_ids: Vec<(MemoryId, f32)> = all_chunk_scores
+        let memory_ids: Vec<(MemoryId, f32)> = all_chunk_scores
             .into_iter()
             .map(|(id, mut scores)| {
                 scores.sort_by(|a, b| b.total_cmp(a));
@@ -1443,121 +2027,304 @@ impl RetrievalEngine {
                 (id, agg)
             })
             .collect();
-        // Tie-break by MemoryId for deterministic rank order across runs (RH-10).
-        memory_ids.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        memory_ids.truncate(limit);
+        let memory_ids = self.rank_by_similarity(memory_ids, limit);
+        self.observe_scores(&self.index_space, &memory_ids);
 
         Ok(memory_ids)
     }
 
-    /// Search secondary Vamana index only (768d Nomic embeddings)
-    ///
-    /// Returns results from the secondary index, or empty vec if secondary
-    /// is not configured or the query has no secondary embedding.
+    /// Search the secondary embedder's space. Empty when no secondary is configured.
     /// Used as a 4th RRF signal in Layer 4 fusion.
     pub fn search_ids_secondary(
         &self,
         query_embedding_secondary: &[f32],
         limit: usize,
     ) -> Result<Vec<(MemoryId, f32)>> {
-        let (sec_index, sec_mapping) = match (
-            &self.secondary_vector_index,
-            &self.secondary_id_mapping,
-        ) {
-            (Some(idx), Some(map)) => (idx, map),
-            _ => return Ok(Vec::new()),
-        };
-
-        // LOCK ORDERING: secondary_vector_index (3) before secondary_id_mapping (4)
-        let index = sec_index.read();
-        let results = index
-            .search(query_embedding_secondary, limit * VECTOR_SEARCH_CANDIDATE_MULTIPLIER * 2)
-            .context("Secondary vector search failed")?;
-
-        let id_mapping = sec_mapping.read();
-        let mut best_scores: std::collections::HashMap<MemoryId, f32> =
-            std::collections::HashMap::new();
-
-        for (vector_id, distance) in results {
-            let similarity = -distance; // NormalizedDotProduct: similarity = -distance
-            if let Some(memory_id) = id_mapping.get_memory_id(vector_id) {
-                best_scores
-                    .entry(memory_id.clone())
-                    .and_modify(|score| {
-                        if similarity > *score {
-                            *score = similarity;
-                        }
-                    })
-                    .or_insert(similarity);
-            }
+        match &self.secondary_index_space {
+            Some(space) => self.search_space(space, query_embedding_secondary, limit),
+            None => Ok(Vec::new()),
         }
-
-        // Tie-break by MemoryId for deterministic rank order across runs (RH-10).
-        let mut memory_ids: Vec<(MemoryId, f32)> = best_scores.into_iter().collect();
-        memory_ids.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        memory_ids.truncate(limit);
-
-        Ok(memory_ids)
     }
 
-    /// Search the *primary* Vamana index using a query text encoded with the
-    /// secondary embedder and projected through the installed alignment.
-    ///
-    /// Returns an empty vec if no alignment is installed or no secondary
-    /// embedder is configured — the existing max-score union path is the
-    /// caller's fallback.
-    ///
-    /// Mirrors `search_ids_secondary`: distance is inverted to similarity,
-    /// duplicate `MemoryId`s are kept at max similarity, ties are broken by id
-    /// for deterministic ordering.
-    pub fn search_ids_aligned(
+    /// Fold a search's best similarity into its space's statistics.
+    pub fn observe_scores(&self, space: &SpaceId, results: &[(MemoryId, f32)]) {
+        if let Some((_, best)) = results.first() {
+            let mut stats = self.score_stats.write();
+            let current = stats.get(space).copied();
+            stats.insert(space.clone(), space::ScoreStats::observe(current, *best));
+        }
+    }
+
+    /// Each space's learned score statistics.
+    pub fn score_stats(&self) -> std::collections::HashMap<SpaceId, space::ScoreStats> {
+        self.score_stats.read().clone()
+    }
+
+    /// `similarity`, from `space`, on the primary space's scale, so a raw cosine from another
+    /// space can be compared with the primary's. Unchanged until both spaces have seen enough
+    /// searches to say what their scales are.
+    pub fn calibrated_similarity(&self, space: &SpaceId, similarity: f32) -> f32 {
+        if *space == self.index_space {
+            return similarity;
+        }
+        let stats = self.score_stats.read();
+        match (stats.get(space), stats.get(&self.index_space)) {
+            (Some(from), Some(to)) if from.ready() && to.ready() => from.onto(to, similarity),
+            _ => similarity,
+        }
+    }
+
+    /// Search `space`'s index with a query vector in that space: one score per memory (its
+    /// best vector), best first, ties ordered by content. Empty when no index here holds the space.
+    /// The primary space searches the primary index, chunk aggregation included.
+    pub fn search_space(
         &self,
-        query_text: &str,
+        space: &SpaceId,
+        query: &[f32],
         limit: usize,
     ) -> Result<Vec<(MemoryId, f32)>> {
-        use crate::embeddings::competitive::AlignedSide;
-
-        let projected = match self.embedder.encode_aligned(query_text, AlignedSide::Query)? {
-            Some(v) => v,
-            None => return Ok(Vec::new()),
+        let mut results = if *space == self.index_space {
+            self.search_by_embedding(query, limit, None)?
+        } else {
+            match self.space_index(space) {
+                Some(index) => index.search(
+                    query,
+                    limit * VECTOR_SEARCH_CANDIDATE_MULTIPLIER * 2,
+                    limit,
+                    &*self.exact_vectors(space.clone()),
+                )?,
+                None => Vec::new(),
+            }
         };
+        self.order_ties_by_content(&mut results);
+        self.observe_scores(space, &results);
+        Ok(results)
+    }
 
-        // LOCK ORDERING: primary vector_index (1) before id_mapping (2)
-        let index = self.vector_index.read();
-        let results = index
-            .search(&projected, limit * VECTOR_SEARCH_CANDIDATE_MULTIPLIER * 2)
-            .context("Aligned vector search failed")?;
+    /// The legs a query's vectors reach beyond the primary index, in the order recall fuses
+    /// them: the primary through the installed secondary-to-primary map, in place of the direct
+    /// secondary search, which runs only if the mapped one fails; each other space's index a
+    /// query vector in `space_queries` is in; every indexed space a map reaches from a space
+    /// with a query vector, unless a query vector is in it already. `dial` overrides a space's
+    /// candidate factor; a space without an entry asks for what its record supports.
+    pub fn space_legs(
+        &self,
+        primary_query: &[f32],
+        space_queries: &[(SpaceId, Vec<f32>)],
+        results: usize,
+        dial: &std::collections::BTreeMap<String, f32>,
+    ) -> Vec<Leg> {
+        let limit_for = |space: &SpaceId| -> usize {
+            let factor = dial
+                .get(space.as_str())
+                .copied()
+                .unwrap_or_else(|| self.candidate_factor(space));
+            space_legs::budget(factor, results)
+        };
+        let mut legs = Vec::new();
 
-        let id_mapping = self.id_mapping.read();
-        let mut best_scores: std::collections::HashMap<MemoryId, f32> =
-            std::collections::HashMap::new();
+        let aligned = self.embedder.alignment_snapshot().and_then(|map| {
+            let from = self.embedder.secondary_space()?;
+            let (_, query) = space_queries.iter().find(|(s, _)| *s == from)?;
+            Some(Leg {
+                space: self.index_space.clone(),
+                kind: LegKind::Aligned,
+                index: LegIndex::Primary {
+                    index: Arc::clone(&self.vector_index),
+                    mapping: Arc::clone(&self.id_mapping),
+                },
+                map: Some(map),
+                query: query.clone(),
+                limit: limit_for(&self.index_space),
+                fallback: false,
+            })
+        });
+        let fallback = aligned.is_some();
+        legs.extend(aligned);
 
-        for (vector_id, distance) in results {
-            // NormalizedDotProduct: similarity = -distance
-            let similarity = -distance;
-            if let Some(memory_id) = id_mapping.get_memory_id(vector_id) {
-                best_scores
-                    .entry(memory_id.clone())
-                    .and_modify(|score| {
-                        if similarity > *score {
-                            *score = similarity;
-                        }
-                    })
-                    .or_insert(similarity);
+        for (space, query) in space_queries {
+            if *space == self.index_space {
+                continue;
+            }
+            if let Some(index) = self.space_index(space) {
+                legs.push(Leg {
+                    space: space.clone(),
+                    kind: LegKind::Direct,
+                    index: LegIndex::Space {
+                        index,
+                        exact: self.exact_vectors(space.clone()),
+                    },
+                    map: None,
+                    query: query.clone(),
+                    limit: limit_for(space),
+                    fallback,
+                });
             }
         }
 
-        // Tie-break by MemoryId for deterministic rank order (RH-10).
-        let mut memory_ids: Vec<(MemoryId, f32)> = best_scores.into_iter().collect();
-        memory_ids.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        memory_ids.truncate(limit);
+        for (from, to, bridge) in self.embedder.bridges() {
+            if to == self.index_space || space_queries.iter().any(|(s, _)| *s == to) {
+                continue;
+            }
+            let query = if from == self.index_space {
+                Some(primary_query)
+            } else {
+                space_queries
+                    .iter()
+                    .find(|(s, _)| *s == from)
+                    .map(|(_, q)| q.as_slice())
+            };
+            let (Some(query), Some(index)) = (query, self.space_index(&to)) else {
+                continue;
+            };
+            legs.push(Leg {
+                limit: limit_for(&to),
+                index: LegIndex::Space {
+                    index,
+                    exact: self.exact_vectors(to.clone()),
+                },
+                space: to,
+                kind: LegKind::Bridged {
+                    from,
+                    confidence: bridge.confidence,
+                },
+                map: Some(bridge.alignment),
+                query: query.to_vec(),
+                fallback: false,
+            });
+        }
+        legs
+    }
 
-        Ok(memory_ids)
+    /// Reads a memory's exact vector in `space` from its record, as the space's index was built
+    /// from: what a quantized index reranks its candidates against.
+    fn exact_vectors(&self, space: SpaceId) -> ExactVectors {
+        let storage = Arc::clone(&self.storage);
+        let primary = self.index_space.clone();
+        let secondary = self.secondary_index_space.clone();
+        Arc::new(move |memory_id: &MemoryId| {
+            let memory = storage.get(memory_id).ok()?;
+            if memory.is_forgotten() {
+                return None;
+            }
+            memory
+                .experience
+                .vector_in(&space, Some(&primary), secondary.as_ref())
+                .cloned()
+        })
+    }
+
+    /// How each indexed space holds its vectors: the primary's in its graph, every other by the
+    /// configured codec.
+    pub fn index_codecs(&self) -> Vec<(SpaceId, &'static str)> {
+        std::iter::once((self.index_space.clone(), space::CODEC_F32))
+            .chain(
+                self.space_index_list()
+                    .iter()
+                    .map(|index| (index.space().clone(), index.codec().as_str())),
+            )
+            .collect()
+    }
+
+    /// Compact each space index whose deletions call for it, and rebuild from the records any
+    /// whose quantizer has fallen behind what it holds, or whose graph has taken too many
+    /// incremental inserts. For the heavy maintenance pass.
+    pub fn maintain_space_indexes(&self) -> Result<()> {
+        let mut to_rebuild = Vec::new();
+        for index in self.space_index_list() {
+            let health = index.health();
+            if health.needs_rebuild && index.codec() == SpaceCodec::Pq {
+                info!(
+                    space = %health.space,
+                    vectors = health.total_vectors,
+                    "Space index retrains its quantizer from the records"
+                );
+                to_rebuild.push(index);
+            } else if health.needs_compaction || health.needs_rebuild {
+                index.compact()?;
+            }
+        }
+        self.rebuild_space_indexes(to_rebuild)
+    }
+
+    /// The candidate factor `space`'s record supports.
+    pub fn candidate_factor(&self, space: &SpaceId) -> f32 {
+        self.leg_depths
+            .read()
+            .get(space)
+            .map_or(space_legs::DEFAULT_CANDIDATE_FACTOR, LegDepth::factor)
+    }
+
+    /// Each space's record of how deep into its legs the returned results lay.
+    pub fn leg_depths(&self) -> std::collections::HashMap<SpaceId, LegDepth> {
+        self.leg_depths.read().clone()
+    }
+
+    /// Record, for each leg, how deep into its list the `returned` results lay, out of the
+    /// `results` the recall asked for.
+    pub fn observe_leg_depths(
+        &self,
+        legs: &[(SpaceId, Vec<MemoryId>)],
+        returned: &[MemoryId],
+        results: usize,
+    ) {
+        if legs.is_empty() {
+            return;
+        }
+        let mut depths = self.leg_depths.write();
+        for (space, ranked) in legs {
+            depths
+                .entry(space.clone())
+                .or_default()
+                .observe(space_legs::returned_depth(ranked, returned, results));
+        }
+    }
+
+    /// Fold finished legs' best similarities into their spaces' score statistics. An aligned
+    /// leg's query is a mapped one, so its scores say nothing of the primary's own scale.
+    pub fn observe_leg_scores(&self, legs: &[LegHits]) {
+        for leg in legs {
+            if leg.kind != LegKind::Aligned {
+                self.observe_scores(&leg.space, &leg.hits);
+            }
+        }
+    }
+
+    /// A vector leg in similarity order, cut to `limit`. Equal similarities order by content
+    /// (RH-10, [`order_score_ties_by_content`]), so neither the ranks nor the cut depend on the
+    /// ids the memories were minted with.
+    fn rank_by_similarity(
+        &self,
+        mut ranked: Vec<(MemoryId, f32)>,
+        limit: usize,
+    ) -> Vec<(MemoryId, f32)> {
+        ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
+        self.order_ties_by_content(&mut ranked);
+        ranked.truncate(limit);
+        ranked
+    }
+
+    /// Reorder runs of equal scores in a ranked list by content (RH-10,
+    /// [`order_score_ties_by_content`]).
+    pub fn order_ties_by_content(&self, ranked: &mut [(MemoryId, f32)]) {
+        order_score_ties_by_content(ranked, &|id| {
+            self.storage
+                .get(id)
+                .ok()
+                .map(|memory| memory.experience.content)
+        });
     }
 
     /// Get memory from storage by ID
     pub fn get_from_storage(&self, id: &MemoryId) -> Result<Memory> {
         self.storage.get(id)
+    }
+
+    /// Read `ids` from storage, results in the same order. The one seam recall's candidate
+    /// projection reads through. `PrimaryMemoryStore` has no batch read, so today this is
+    /// one point read per id.
+    pub fn get_many_from_storage(&self, ids: &[MemoryId]) -> Vec<Result<Memory>> {
+        ids.iter().map(|id| self.storage.get(id)).collect()
     }
 
     /// Search for similar memories by embedding directly (SHO-106)
@@ -1613,13 +2380,7 @@ impl RetrievalEngine {
             }
         }
 
-        // Convert to vec and sort by similarity descending (highest first).
-        // Tie-break by MemoryId for deterministic rank order across runs/CPUs (RH-10).
-        let mut memory_ids: Vec<(MemoryId, f32)> = best_scores.into_iter().collect();
-        memory_ids.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        memory_ids.truncate(limit);
-
-        Ok(memory_ids)
+        Ok(self.rank_by_similarity(best_scores.into_iter().collect(), limit))
     }
 
     /// Search for memories using multiple retrieval modes (zero-copy with Arc)
@@ -1757,7 +2518,11 @@ impl RetrievalEngine {
             });
         } else {
             // Newest first; tie-break by MemoryId on identical timestamps (RH-10).
-            memories.sort_by(|a, b| b.created_at.cmp(&a.created_at).then_with(|| a.id.cmp(&b.id)));
+            memories.sort_by(|a, b| {
+                b.created_at
+                    .cmp(&a.created_at)
+                    .then_with(|| a.id.cmp(&b.id))
+            });
         }
 
         memories.truncate(limit);
@@ -1938,7 +2703,11 @@ impl RetrievalEngine {
         memories.retain(|m| self.matches_filters(m, query));
 
         // Sort by timestamp (chronological order for mission replay), tie-break by id (RH-10).
-        memories.sort_by(|a, b| a.created_at.cmp(&b.created_at).then_with(|| a.id.cmp(&b.id)));
+        memories.sort_by(|a, b| {
+            a.created_at
+                .cmp(&b.created_at)
+                .then_with(|| a.id.cmp(&b.id))
+        });
 
         memories.truncate(limit);
         Ok(memories)
@@ -2094,7 +2863,10 @@ impl RetrievalEngine {
             return Ok((0, 0));
         }
 
-        tracing::info!("Starting context-prefix re-embedding migration: {} memories", total);
+        tracing::info!(
+            "Starting context-prefix re-embedding migration: {} memories",
+            total
+        );
         let start_time = std::time::Instant::now();
         let mut reembedded = 0;
         let mut failed = 0;
@@ -2108,7 +2880,7 @@ impl RetrievalEngine {
 
                     // Clear pre-computed embedding to force re-generation
                     // through extract_searchable_text() → encode()
-                    memory.experience.embeddings = None;
+                    memory.experience.clear_primary_vector();
 
                     // Persist the cleared embedding so deferred path also re-generates
                     if let Err(e) = self.storage.update(&memory) {
@@ -2141,16 +2913,21 @@ impl RetrievalEngine {
                 };
                 tracing::info!(
                     "Re-embed progress: {}/{} ({:.1}%), {} done, {} failed, {:.0}/sec",
-                    i + 1, total,
+                    i + 1,
+                    total,
                     (i + 1) as f64 / total as f64 * 100.0,
-                    reembedded, failed, rate
+                    reembedded,
+                    failed,
+                    rate
                 );
             }
         }
 
         tracing::info!(
             "Re-embed migration complete: {} re-embedded, {} failed (total: {})",
-            reembedded, failed, total
+            reembedded,
+            failed,
+            total
         );
 
         Ok((reembedded, failed))
@@ -2198,20 +2975,9 @@ impl RetrievalEngine {
         }
     }
 
-    /// Check if vector index needs rebuild and rebuild if necessary
-    ///
-    /// Returns true if rebuild was performed.
-    ///
-    /// IMPORTANT: We perform a full rebuild from RocksDB rather than using
-    /// Vamana's internal `auto_rebuild_if_needed()`. The internal rebuild
-    /// extracts live vectors and assigns new sequential IDs (0, 1, 2, ...),
-    /// but does NOT update the RetrievalEngine's id_mapping. This would
-    /// silently corrupt all search results after compaction — searches
-    /// would return wrong memories because old vector_id→memory_id mappings
-    /// no longer match the new vector IDs.
-    ///
-    /// By rebuilding from RocksDB (the single source of truth), both the
-    /// vector index and the id_mapping are rebuilt atomically.
+    /// Compact the vector index when deletions or incremental inserts call for it; returns
+    /// whether it did. Compaction rewrites the id mapping with the index, never one without the
+    /// other, so it does not use Vamana's own `auto_rebuild_if_needed()`.
     pub fn auto_rebuild_index_if_needed(&self) -> Result<bool> {
         // Check if rebuild is needed (read lock only)
         {
@@ -2221,27 +2987,35 @@ impl RetrievalEngine {
             }
         }
 
-        // Full rebuild from RocksDB — rebuilds both vector index and id_mapping
-        info!("Index rebuild/compaction needed, performing full rebuild from RocksDB");
-        self.rebuild_from_rocksdb()?;
+        self.compact()?;
         Ok(true)
     }
 
     /// Get vector index degradation info
     pub fn index_health(&self) -> IndexHealth {
         let index = self.vector_index.read();
-        let secondary = self.secondary_vector_index.as_ref().map(|sec| {
-            let sec_idx = sec.read();
-            SecondaryIndexHealth {
-                total_vectors: sec_idx.len(),
-                incremental_inserts: sec_idx.incremental_insert_count(),
-                deleted_count: sec_idx.deleted_count(),
-                deletion_ratio: sec_idx.deletion_ratio(),
-                needs_rebuild: sec_idx.needs_rebuild(),
-                needs_compaction: sec_idx.needs_compaction(),
-            }
-        });
+        let secondary = self
+            .secondary_index_space
+            .as_ref()
+            .and_then(|space| self.space_index(space))
+            .map(|index| {
+                let h = index.health();
+                SecondaryIndexHealth {
+                    total_vectors: h.total_vectors,
+                    incremental_inserts: h.incremental_inserts,
+                    deleted_count: h.deleted_count,
+                    deletion_ratio: h.deletion_ratio,
+                    needs_rebuild: h.needs_rebuild,
+                    needs_compaction: h.needs_compaction,
+                }
+            });
+        let spaces = self
+            .space_index_list()
+            .iter()
+            .map(|index| index.health())
+            .collect();
         IndexHealth {
+            spaces,
             total_vectors: index.len(),
             incremental_inserts: index.incremental_insert_count(),
             deleted_count: index.deleted_count(),
@@ -2278,6 +3052,8 @@ pub struct IndexHealth {
     pub rebuild_threshold: usize,
     pub deletion_ratio_threshold: f32,
     pub secondary: Option<SecondaryIndexHealth>,
+    /// Every non-primary space's index, the secondary's included.
+    pub spaces: Vec<SpaceIndexHealth>,
 }
 
 // ============================================================================
@@ -2288,8 +3064,7 @@ pub struct IndexHealth {
 ///
 /// When memories are retrieved and used to complete a task, this feedback
 /// tells the system whether they were helpful, enabling adaptive learning.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[derive(Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum RetrievalOutcome {
     /// Memory helped complete the task successfully
     /// Triggers: +importance boost, +association strength, +access count
@@ -2301,6 +3076,15 @@ pub enum RetrievalOutcome {
     /// Triggers: +access count only (neutral)
     #[default]
     Neutral,
+    /// I8 (R2/LTR): the retrieval abstained — surfaced but the system declined to
+    /// act on it (e.g. confidence-gated below threshold). A negative training label
+    /// for the future learned ranker; behaviourally treated as Neutral by live
+    /// reinforcement (no importance change), captured only for the trace store.
+    Abstained,
+    /// I8 (R2/LTR): the memory was returned but the user/agent ignored it entirely.
+    /// Like `Abstained`, this is a negative label for the learned ranker captured to
+    /// the trace store; live reinforcement treats it as Neutral (no score change).
+    Ignored,
 }
 
 /// Result of a retrieval with tracking for feedback
@@ -2401,7 +3185,7 @@ impl RetrievalEngine {
                         // Increment access and apply importance boost
                         memory.record_access();
                         memory.boost_importance(0.05); // +5% importance
-                        // Bayesian confidence calibration
+                                                       // Bayesian confidence calibration
                         memory.update_confidence(true);
 
                         // PERSIST: Write updated memory back to durable storage
@@ -2417,7 +3201,7 @@ impl RetrievalEngine {
                     if let Ok(memory) = self.storage.get(id) {
                         memory.record_access();
                         memory.decay_importance(0.10); // -10% importance
-                        // Bayesian confidence calibration
+                                                       // Bayesian confidence calibration
                         memory.update_confidence(false);
 
                         // PERSIST: Write updated memory back to durable storage
@@ -2428,7 +3212,11 @@ impl RetrievalEngine {
                 }
                 // Don't strengthen associations for misleading memories
             }
-            RetrievalOutcome::Neutral => {
+            // I8 (R2/LTR): Abstained/Ignored are negative TRAINING labels for the
+            // future learned ranker, captured to the trace store elsewhere. For LIVE
+            // reinforcement they are SHADOW-neutral — same access-only behaviour as
+            // Neutral, so adding the labels changes no importance/confidence.
+            RetrievalOutcome::Neutral | RetrievalOutcome::Abstained | RetrievalOutcome::Ignored => {
                 // Just record access, mild reinforcement - PERSIST to storage
                 for id in memory_ids {
                     if let Ok(memory) = self.storage.get(id) {
@@ -2498,7 +3286,6 @@ pub struct ReinforcementStats {
     pub persist_failures: usize,
 }
 
-
 // NOTE: MemoryGraph has been consolidated into GraphMemory (src/graph_memory.rs)
 // which provides persistent storage in RocksDB and proper Hebbian learning.
 // All graph-based memory associations now go through GraphMemory at the API layer.
@@ -2541,6 +3328,12 @@ pub struct PrefetchContext {
     pub episode_id: Option<String>,
     /// Current emotional valence - for mood-congruent retrieval
     pub emotional_valence: Option<f32>,
+    /// The instant `hour_of_day` and `day_of_week` were read from. The temporal query takes
+    /// its date from the same instant; without it the date was the wall clock's while the hour
+    /// was the caller's, so a tick on a pinned scoring clock searched a day it never stored.
+    /// `None` (contexts built from a request's fields): the wall clock.
+    #[serde(default)]
+    pub at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 impl PrefetchContext {
@@ -2578,15 +3371,21 @@ impl PrefetchContext {
             } else {
                 None
             },
+            at: None,
         }
     }
 
     /// Create context from current system state
     pub fn from_current_time() -> Self {
-        let now = chrono::Utc::now();
+        Self::at(chrono::Utc::now())
+    }
+
+    /// Context for the hour and weekday of `now`.
+    pub fn at(now: chrono::DateTime<chrono::Utc>) -> Self {
         Self {
             hour_of_day: Some(now.hour()),
             day_of_week: Some(now.weekday().num_days_from_sunday()),
+            at: Some(now),
             ..Default::default()
         }
     }
@@ -2675,7 +3474,7 @@ impl AnticipatoryPrefetch {
 
         // Priority 4: Temporal pattern prefetch
         if let (Some(hour), Some(day)) = (context.hour_of_day, context.day_of_week) {
-            return Some(self.temporal_query(hour, day));
+            return Some(self.temporal_query(hour, day, context.at));
         }
 
         None
@@ -2719,8 +3518,13 @@ impl AnticipatoryPrefetch {
     }
 
     /// Generate query for temporal pattern matching
-    fn temporal_query(&self, hour: u32, _day: u32) -> Query {
-        let now = chrono::Utc::now();
+    fn temporal_query(
+        &self,
+        hour: u32,
+        _day: u32,
+        at: Option<chrono::DateTime<chrono::Utc>>,
+    ) -> Query {
+        let now = at.unwrap_or_else(chrono::Utc::now);
 
         // Find similar time window
         let start_hour = hour.saturating_sub(PREFETCH_TEMPORAL_WINDOW_HOURS as u32);
@@ -3010,6 +3814,18 @@ mod tests {
     }
 
     #[test]
+    fn a_temporal_query_searches_the_day_its_context_was_taken_at() {
+        let at = chrono::DateTime::parse_from_rfc3339("2025-03-04T12:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let query = AnticipatoryPrefetch::new()
+            .generate_prefetch_query(&PrefetchContext::at(at))
+            .expect("an hour and a weekday give a temporal query");
+        let (start, end) = query.time_range.expect("a temporal query has a range");
+        assert!(start <= at && at <= end, "{start}..{end} must contain {at}");
+    }
+
+    #[test]
     fn test_generate_prefetch_query_empty() {
         let prefetch = AnticipatoryPrefetch::new();
         let ctx = PrefetchContext::default();
@@ -3046,6 +3862,7 @@ mod tests {
             rebuild_threshold: 500,
             deletion_ratio_threshold: 0.2,
             secondary: None,
+            spaces: Vec::new(),
         };
 
         assert_eq!(health.total_vectors, 1000);
@@ -3114,5 +3931,614 @@ mod tests {
             2,
             "vector_to_memory should not grow on re-insert"
         );
+    }
+}
+
+#[cfg(test)]
+mod corpus_action_tests {
+    use super::{corpus_action, CorpusAction};
+
+    #[test]
+    fn the_case_that_was_broken_same_dimension_different_model() {
+        // THE defect. Both are 384, so the old check saw `recorded == target` and
+        // returned — over a corpus embedded by something else entirely. The length
+        // check downstream could not see it either: right shape, wrong content.
+        assert_eq!(
+            corpus_action(Some(384), Some("hash-bigram"), 384, "minilm"),
+            CorpusAction::MigrateAll,
+            "an embedder swap at one dimension must redo everything — length identifies nothing"
+        );
+    }
+
+    #[test]
+    fn a_matching_pair_is_up_to_date_and_costs_nothing() {
+        assert_eq!(
+            corpus_action(Some(384), Some("minilm"), 384, "minilm"),
+            CorpusAction::UpToDate
+        );
+    }
+
+    #[test]
+    fn a_dimension_change_uses_the_length_check() {
+        // Still the cheap path: a 768 corpus against a 384 embedder is identifiable
+        // per memory, so there is no reason to redo the ones already correct.
+        assert_eq!(
+            corpus_action(Some(768), Some("nomic"), 384, "minilm"),
+            CorpusAction::MigrateChangedLength
+        );
+        // And it wins even when the id also changed — length is the sharper signal.
+        assert_eq!(
+            corpus_action(Some(768), Some("hash-bigram"), 384, "minilm"),
+            CorpusAction::MigrateChangedLength
+        );
+    }
+
+    #[test]
+    fn an_unrecorded_embedder_is_neither_current_nor_wrong() {
+        // The corpus that exists today: dimension matches, nothing says what wrote it.
+        // Claiming UpToDate asserts a provenance nobody established; MigrateAll
+        // re-embeds thousands of vectors on a suspicion. It gets its own answer.
+        assert_eq!(
+            corpus_action(Some(384), None, 384, "minilm"),
+            CorpusAction::RecordUnverified
+        );
+    }
+
+    #[test]
+    fn unverified_does_not_read_as_current_on_the_next_startup() {
+        // The sentinel has to be a value that never equals a real id, or the next
+        // run reads it as a match and the unknown silently becomes a claim.
+        assert_eq!(
+            corpus_action(Some(384), Some("unverified:minilm"), 384, "minilm"),
+            CorpusAction::MigrateAll,
+            "an unverified marker must resolve, not persist as a permanent maybe"
+        );
+    }
+
+    #[test]
+    fn a_fresh_store_takes_the_migrate_path_and_the_caller_short_circuits_on_empty() {
+        // No markers at all. The decision is MigrateChangedLength; the caller then
+        // finds zero memories and records both markers without work. Asserted so a
+        // later reader does not "fix" this into UpToDate, which would record the
+        // markers for a corpus nobody looked at.
+        assert_eq!(
+            corpus_action(None, None, 384, "minilm"),
+            CorpusAction::MigrateChangedLength
+        );
+    }
+}
+
+#[cfg(all(test, feature = "storage-redb"))]
+mod space_tests {
+    use super::*;
+    use crate::memory::embedding_backlog::{BacklogKey, EmbeddingBacklogStore};
+    use crate::storage::PrimaryMemoryStore;
+
+    const DIM: usize = 8;
+
+    struct Stub {
+        id: String,
+        model: &'static str,
+        dim: usize,
+        fail: bool,
+    }
+
+    impl Stub {
+        fn new(model: &'static str, dim: usize) -> Arc<Self> {
+            Arc::new(Self {
+                id: format!("http://stub#{model}"),
+                model,
+                dim,
+                fail: false,
+            })
+        }
+
+        fn failing(model: &'static str, dim: usize) -> Arc<Self> {
+            Arc::new(Self {
+                id: format!("http://stub#{model}"),
+                model,
+                dim,
+                fail: true,
+            })
+        }
+    }
+
+    impl Embedder for Stub {
+        fn id(&self) -> &str {
+            &self.id
+        }
+        fn model_id(&self) -> &str {
+            self.model
+        }
+        fn dimension(&self) -> usize {
+            self.dim
+        }
+        fn encode(&self, text: &str) -> Result<Vec<f32>> {
+            if self.fail {
+                anyhow::bail!("stub embedder is down");
+            }
+            let seed = text
+                .bytes()
+                .fold(17u32, |h, b| h.wrapping_mul(31) ^ u32::from(b));
+            let mut v: Vec<f32> = (0..self.dim)
+                .map(|i| ((seed.wrapping_add(i as u32 * 7919) % 1000) as f32 / 1000.0) + 0.01)
+                .collect();
+            let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+            v.iter_mut().for_each(|x| *x /= norm);
+            Ok(v)
+        }
+    }
+
+    fn store(dir: &Path) -> Arc<dyn PrimaryMemoryStore> {
+        Arc::new(crate::storage::redb::RedbPrimaryMemoryStore::open(dir).expect("redb store"))
+    }
+
+    fn engine(
+        store: &Arc<dyn PrimaryMemoryStore>,
+        dir: &Path,
+        primary: Arc<Stub>,
+        secondary: Option<Arc<Stub>>,
+    ) -> RetrievalEngine {
+        let embedder = Arc::new(CompetitiveEmbedder::new(
+            primary,
+            secondary.map(|s| s as Arc<dyn Embedder>),
+        ));
+        RetrievalEngine::new(store.clone(), dir, embedder).expect("engine")
+    }
+
+    fn memory(content: &str, vector: Option<Vec<f32>>) -> Memory {
+        Memory::new(
+            MemoryId(uuid::Uuid::new_v4()),
+            Experience {
+                content: content.to_string(),
+                embeddings: vector,
+                ..Default::default()
+            },
+            0.5,
+            None,
+            None,
+            None,
+            None,
+        )
+    }
+
+    /// Run the space migration to its end, one batch of `batch` at a time.
+    fn migrate(engine: &RetrievalEngine, batch: usize) -> usize {
+        let mut ticks = 0;
+        while let Some(step) = engine.run_space_migration(batch).unwrap() {
+            ticks += 1;
+            if step.finished || step.stopped.is_some() {
+                break;
+            }
+        }
+        ticks
+    }
+
+    fn markers(dir: &Path, embedder_id: &str, dim: usize) {
+        std::fs::write(dir.join(space::EMBEDDER_MARKER), embedder_id).unwrap();
+        std::fs::write(dir.join(space::DIMENSION_MARKER), dim.to_string()).unwrap();
+    }
+
+    #[test]
+    fn the_stamp_pass_names_old_vectors_by_the_corpus_markers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = store(tmp.path());
+        let a = Stub::new("model-a", DIM);
+        let legacy = memory("written before spaces", Some(a.encode("x").unwrap()));
+        let narrow = memory("written by a narrower model", Some(vec![0.5; 4]));
+        store.store(&legacy).unwrap();
+        store.store(&narrow).unwrap();
+        markers(tmp.path(), &a.id, DIM);
+
+        let engine = engine(&store, tmp.path(), a, None);
+        assert!(
+            !tmp.path().join(space::STAMP_MARKER).exists(),
+            "an ordinary start rewrites nothing; the stamp runs in the drain"
+        );
+        assert!(
+            engine.is_indexed(&legacy.id),
+            "searchable before it is stamped"
+        );
+        migrate(&engine, 1);
+
+        let model_a = SpaceId::new("model-a", DIM);
+        assert_eq!(engine.index_space(), &model_a);
+        assert_eq!(
+            store.get(&legacy.id).unwrap().experience.embedding_space,
+            Some(model_a.clone())
+        );
+        assert_eq!(
+            store.get(&narrow.id).unwrap().experience.embedding_space,
+            Some(SpaceId::unrecorded(4)),
+            "a width the markers do not explain names no model"
+        );
+        assert!(tmp.path().join(space::STAMP_MARKER).exists());
+        assert!(engine.is_indexed(&legacy.id));
+        assert!(!engine.is_indexed(&narrow.id));
+    }
+
+    #[test]
+    fn an_embedder_change_keeps_the_old_space_on_what_it_could_not_re_embed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = store(tmp.path());
+        let a = Stub::new("model-a", DIM);
+        let mut written = memory("written under model a", None);
+        let v = a.encode(&written.experience.content).unwrap();
+        written
+            .experience
+            .set_primary_vector(v, SpaceId::new("model-a", DIM));
+        store.store(&written).unwrap();
+        markers(tmp.path(), &a.id, DIM);
+        drop(engine(&store, tmp.path(), a, None));
+
+        // Same width, another model, and down: the migration cannot re-embed.
+        let b = engine(&store, tmp.path(), Stub::failing("model-b", DIM), None);
+        let step = b
+            .run_space_migration(10)
+            .unwrap()
+            .expect("a migration is pending");
+        assert!(step.stopped.is_some(), "a down embedder stops the batch");
+        assert_eq!(
+            b.space_migration().unwrap().cursor,
+            None,
+            "and does not move the cursor"
+        );
+        let read = store.get(&written.id).unwrap();
+        assert_eq!(
+            read.experience.embedding_space,
+            Some(SpaceId::new("model-a", DIM)),
+            "the vector still says where it came from"
+        );
+        assert_eq!(b.index_space(), &SpaceId::new("model-b", DIM));
+
+        let err = b
+            .index_memory(&read)
+            .expect_err("a same-width foreign vector is refused");
+        assert!(is_space_mismatch(&err));
+        assert_eq!(b.vector_index_failure_count(), 0, "a refusal is not a loss");
+        let row = EmbeddingBacklogStore::with_kv(store.key_value_store())
+            .get(&written.id)
+            .unwrap()
+            .expect("the refusal is a backlog row");
+        assert_eq!(row.stored_space, Some(SpaceId::new("model-a", DIM)));
+        assert_eq!(row.target_space, Some(SpaceId::new("model-b", DIM)));
+        assert_eq!(
+            b.indexed_by_space(),
+            vec![(SpaceId::new("model-b", DIM), 0)]
+        );
+        assert_eq!(
+            std::fs::read_to_string(tmp.path().join(space::EMBEDDER_MARKER)).unwrap(),
+            "http://stub#model-b",
+            "the markers advance at once; the migration record says what is pending"
+        );
+    }
+
+    #[test]
+    fn a_vector_with_no_space_at_the_index_width_is_indexed_as_before() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = store(tmp.path());
+        let a = Stub::new("model-a", DIM);
+        let engine = engine(&store, tmp.path(), a.clone(), None);
+        let supplied = memory(
+            "a caller supplied this vector",
+            Some(a.encode("y").unwrap()),
+        );
+        store.store(&supplied).unwrap();
+        engine.index_memory(&supplied).unwrap();
+        assert!(engine.is_indexed(&supplied.id));
+    }
+
+    #[test]
+    fn a_secondary_space_index_reloads_with_its_mapping_and_is_searched_by_space() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = store(tmp.path());
+        let a = Stub::new("model-a", DIM);
+        let s = Stub::new("model-s", 6);
+        let model_s = SpaceId::new("model-s", 6);
+        let mut ids = Vec::new();
+        {
+            let engine = engine(&store, tmp.path(), a.clone(), Some(s.clone()));
+            for n in 0..12 {
+                let content = format!("memory number {n}");
+                let mut m = memory(&content, None);
+                m.experience
+                    .set_primary_vector(a.encode(&content).unwrap(), SpaceId::new("model-a", DIM));
+                m.experience
+                    .set_secondary_vector(s.encode(&content).unwrap(), model_s.clone());
+                store.store(&m).unwrap();
+                engine.index_memory(&m).unwrap();
+                ids.push((m.id.clone(), content));
+            }
+            assert!(engine.remove_memory(&ids[3].0));
+            engine.save().unwrap();
+        }
+        let engine = engine(&store, tmp.path(), a, Some(s.clone()));
+        assert_eq!(
+            engine.spaces(),
+            vec![SpaceId::new("model-a", DIM), model_s.clone()]
+        );
+        assert!(engine.is_indexed_in(&model_s, &ids[5].0));
+        assert!(
+            !engine.is_indexed_in(&model_s, &ids[3].0),
+            "a removal survives the reload"
+        );
+        let query = s.encode(&ids[7].1).unwrap();
+        let hits = engine.search_space(&model_s, &query, 3).unwrap();
+        assert_eq!(hits[0].0, ids[7].0);
+        assert!(
+            engine
+                .search_space(&SpaceId::new("model-z", 6), &query, 3)
+                .unwrap()
+                .is_empty(),
+            "a space no index holds has nothing to search"
+        );
+    }
+
+    #[test]
+    fn a_kept_vector_in_an_indexed_space_is_indexed_there() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = store(tmp.path());
+        let a = Stub::new("model-a", DIM);
+        let s = Stub::new("model-s", 6);
+        let model_s = SpaceId::new("model-s", 6);
+        let engine = engine(&store, tmp.path(), a.clone(), Some(s.clone()));
+        let mut m = memory("kept from another instance", None);
+        m.experience
+            .set_primary_vector(a.encode("k").unwrap(), SpaceId::new("model-a", DIM));
+        m.experience.keep_vector(
+            model_s.clone(),
+            s.encode("kept from another instance").unwrap(),
+        );
+        store.store(&m).unwrap();
+        engine.index_memory(&m).unwrap();
+        assert!(engine.is_indexed_in(&model_s, &m.id));
+    }
+
+    #[test]
+    fn a_re_embed_keeps_the_vector_it_replaced() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = store(tmp.path());
+        let a = Stub::new("model-a", DIM);
+        let mut written = memory("written under model a", None);
+        let old = a.encode(&written.experience.content).unwrap();
+        written
+            .experience
+            .set_primary_vector(old.clone(), SpaceId::new("model-a", DIM));
+        store.store(&written).unwrap();
+        markers(tmp.path(), &a.id, DIM);
+        drop(engine(&store, tmp.path(), a, None));
+
+        let b = engine(&store, tmp.path(), Stub::new("model-b", DIM), None);
+        assert!(
+            !b.is_indexed(&written.id),
+            "the start-up pass no longer re-embeds"
+        );
+        migrate(&b, 10);
+        assert!(b.space_migration().unwrap().is_finished());
+        let read = store.get(&written.id).unwrap();
+        assert_eq!(
+            read.experience.embedding_space,
+            Some(SpaceId::new("model-b", DIM))
+        );
+        assert_eq!(
+            read.experience
+                .vector_in(&SpaceId::new("model-a", DIM), None, None),
+            Some(&old),
+            "the stored vector in the old space stays until that space is retired"
+        );
+        assert!(b.is_indexed(&written.id));
+    }
+
+    /// The space a migration left behind, or another instance wrote: no embedder here writes it,
+    /// and queries reach it only through a fitted map.
+    #[test]
+    fn a_fitted_map_reaches_a_space_no_embedder_here_writes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = store(tmp.path());
+        let a = Stub::new("model-a", DIM);
+        let model_a = SpaceId::new("model-a", DIM);
+        let model_b = SpaceId::new("model-b", 6);
+        let truncated = |v: &[f32]| {
+            let head: Vec<f32> = v[..6].to_vec();
+            let n = head.iter().map(|x| x * x).sum::<f32>().sqrt();
+            head.into_iter().map(|x| x / n).collect::<Vec<f32>>()
+        };
+        let mut ids = Vec::new();
+        {
+            let engine = engine(&store, tmp.path(), a.clone(), None);
+            for n in 0..150 {
+                let content = format!("bridged memory {n} about topic {}", n % 11);
+                let va = a.encode(&content).unwrap();
+                let vb = truncated(&va);
+                let mut m = memory(&content, None);
+                m.experience.set_primary_vector(va, model_a.clone());
+                m.experience.keep_vector(model_b.clone(), vb);
+                store.store(&m).unwrap();
+                engine.index_memory(&m).unwrap();
+                ids.push((m.id.clone(), content));
+            }
+            assert!(!engine.spaces().contains(&model_b));
+            let report = engine.fit_bridge(&model_a, &model_b).unwrap();
+            assert!(
+                report.held_out_cosine > 0.9,
+                "held-out cosine {}",
+                report.held_out_cosine
+            );
+            assert!(
+                engine.spaces().contains(&model_b),
+                "the map's target got an index"
+            );
+            let (id, content) = &ids[42];
+            let legs = engine.space_legs(
+                &a.encode(content).unwrap(),
+                &[],
+                5,
+                &std::collections::BTreeMap::new(),
+            );
+            assert_eq!(legs.len(), 1, "one leg, through the map");
+            assert_eq!(legs[0].space, model_b);
+            assert_eq!(legs[0].limit, 40, "the default budget, 8 per result");
+            let finished = space_legs::PendingLegs::start(legs).finish();
+            let leg = &finished[0];
+            let LegKind::Bridged { from, confidence } = &leg.kind else {
+                panic!("{:?}", leg.kind);
+            };
+            assert_eq!(*from, model_a);
+            assert!((confidence - report.held_out_cosine).abs() < 1e-5);
+            assert!(leg.hits.iter().any(|(h, _)| h == id), "{:?}", leg.hits);
+
+            let ranked: Vec<MemoryId> = leg.hits.iter().map(|(h, _)| h.clone()).collect();
+            for _ in 0..space_legs::LegDepth::MIN_SAMPLES {
+                engine.observe_leg_depths(&[(model_b.clone(), ranked.clone())], &ranked[..1], 5);
+            }
+            assert_eq!(
+                engine.candidate_factor(&model_b),
+                space_legs::MIN_CANDIDATE_FACTOR,
+                "a leg whose returned results lie at its top asks for less"
+            );
+            let dial = std::collections::BTreeMap::from([(model_b.to_string(), 3.0)]);
+            let legs = engine.space_legs(&a.encode(content).unwrap(), &[], 5, &dial);
+            assert_eq!(legs[0].limit, 15, "the dial overrides the record");
+            assert!(crate::embeddings::alignment_spaces::corpus_alignment_path(
+                tmp.path(),
+                &model_a,
+                &model_b
+            )
+            .exists());
+            engine.save().unwrap();
+        }
+        let reopened = engine(&store, tmp.path(), a, None);
+        assert!(
+            reopened.spaces().contains(&model_b),
+            "the map survives a restart"
+        );
+        assert_eq!(reopened.bridges().len(), 1);
+        assert!(reopened.is_indexed_in(&model_b, &ids[7].0));
+    }
+
+    /// write-latch task 4: a kill mid-migration resumes at the cursor, not at the start.
+    #[test]
+    fn a_migration_killed_mid_way_resumes_at_its_cursor() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = store(tmp.path());
+        let a = Stub::new("model-a", DIM);
+        let mut ids = Vec::new();
+        for n in 0..9 {
+            let content = format!("memory {n} written under model a");
+            let mut m = memory(&content, None);
+            m.experience
+                .set_primary_vector(a.encode(&content).unwrap(), SpaceId::new("model-a", DIM));
+            store.store(&m).unwrap();
+            ids.push(m.id.clone());
+        }
+        markers(tmp.path(), &a.id, DIM);
+        drop(engine(&store, tmp.path(), a, None));
+
+        let b = engine(&store, tmp.path(), Stub::new("model-b", DIM), None);
+        let first = b.run_space_migration(4).unwrap().unwrap();
+        assert_eq!((first.walked, first.changed), (4, 4));
+        let cursor = b.space_migration().unwrap().cursor.expect("cursor saved");
+        drop(b);
+
+        let resumed = engine(&store, tmp.path(), Stub::new("model-b", DIM), None);
+        let migration = resumed.space_migration().unwrap();
+        assert_eq!(migration.cursor, Some(cursor), "a restart keeps the cursor");
+        assert_eq!(migration.walked, 4);
+        migrate(&resumed, 4);
+        let done = resumed.space_migration().unwrap();
+        assert!(done.is_finished());
+        assert_eq!(done.changed, 9, "each memory re-embedded once");
+        for id in &ids {
+            assert!(resumed.is_indexed(id));
+        }
+    }
+
+    #[test]
+    fn a_space_is_retired_only_when_no_memory_depends_on_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = store(tmp.path());
+        let a = Stub::new("model-a", DIM);
+        let engine = engine(&store, tmp.path(), a.clone(), None);
+        let old = SpaceId::new("model-old", 4);
+
+        let mut only_old = memory("held only in the old space", None);
+        only_old.experience.keep_vector(old.clone(), vec![0.5; 4]);
+        store.store(&only_old).unwrap();
+        let err = engine.retire_space(&old).unwrap_err();
+        assert!(format!("{err:#}").contains("only in"), "{err:#}");
+
+        let mut both = memory("held in both", None);
+        both.experience
+            .set_primary_vector(a.encode("both").unwrap(), SpaceId::new("model-a", DIM));
+        both.experience.keep_vector(old.clone(), vec![0.5; 4]);
+        store.store(&both).unwrap();
+        store.delete(&only_old.id).unwrap();
+
+        let report = engine.retire_space(&old).unwrap();
+        assert_eq!(report.vectors_dropped, 1);
+        assert!(store
+            .get(&both.id)
+            .unwrap()
+            .experience
+            .vector_in(&old, None, None)
+            .is_none());
+        assert!(
+            engine.retire_space(&SpaceId::new("model-a", DIM)).is_err(),
+            "the space this engine writes cannot be retired"
+        );
+    }
+
+    /// Mid-migration, the memories not yet re-embedded stay searchable: once enough hold both
+    /// vectors, the new space is mapped back into the old one.
+    #[test]
+    fn a_long_migration_maps_the_new_space_back_into_the_old() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = store(tmp.path());
+        let a = Stub::new("model-a", DIM);
+        for n in 0..300 {
+            let content = format!("long migration memory {n} about topic {}", n % 13);
+            let mut m = memory(&content, None);
+            m.experience
+                .set_primary_vector(a.encode(&content).unwrap(), SpaceId::new("model-a", DIM));
+            store.store(&m).unwrap();
+        }
+        markers(tmp.path(), &a.id, DIM);
+        drop(engine(&store, tmp.path(), a, None));
+
+        let b = engine(&store, tmp.path(), Stub::new("model-b", DIM), None);
+        migrate(&b, 64);
+        let back = b
+            .embedder
+            .alignment_between(&SpaceId::new("model-b", DIM), &SpaceId::new("model-a", DIM));
+        assert!(back.is_some(), "the map back was fitted");
+        assert!(b.space_migration().unwrap().bridge_tried);
+        assert!(b.spaces().contains(&SpaceId::new("model-a", DIM)));
+    }
+
+    #[test]
+    fn a_secondary_in_another_space_is_queued_and_the_primary_still_indexes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = store(tmp.path());
+        let a = Stub::new("model-a", DIM);
+        let s = Stub::new("model-s", 6);
+        let engine = engine(&store, tmp.path(), a.clone(), Some(s));
+        let model_s = SpaceId::new("model-s", 6);
+        assert_eq!(engine.secondary_index_space(), Some(&model_s));
+
+        let mut m = memory("two vectors, one foreign", None);
+        m.experience
+            .set_primary_vector(a.encode("z").unwrap(), SpaceId::new("model-a", DIM));
+        m.experience
+            .set_secondary_vector(vec![0.4; 6], SpaceId::new("model-t", 6));
+        store.store(&m).unwrap();
+        engine.index_memory(&m).unwrap();
+
+        assert!(engine.is_indexed(&m.id));
+        assert!(!engine.is_indexed_in(&model_s, &m.id));
+        let row = EmbeddingBacklogStore::with_kv(store.key_value_store())
+            .get_key(&BacklogKey::in_space(&m.id, &model_s))
+            .unwrap()
+            .expect("a space row for the secondary");
+        assert_eq!(row.stored_space, Some(SpaceId::new("model-t", 6)));
     }
 }

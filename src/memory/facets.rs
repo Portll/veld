@@ -48,9 +48,18 @@ use super::types::MemoryId;
 // the shape of bytes it produces, used by the migration layer when a
 // breaking change ships. Today every facet is at version 1.
 //
-// `#[serde(default)]` continues to handle additive forward-compat: when an
-// old wire shape decodes with missing fields, defaults fill them in.
-// [`note_facet_silent_upgrade`] emits one warning the first time such an
+// `#[serde(default)]` fills in a missing field ONLY on a self-describing
+// codec (JSON). The persisted path is bincode, which is positional: a record
+// on disk has no field names, so a field appended or inserted here is read
+// from the next field's bytes and everything after it misreads. Measured
+// 2026-09-16: 4a54053 appended two structs to `AgentSession` and edfb43f
+// inserted `persistent` into `MemoryFlat`, and every stored record with a
+// populated context became undecodable until a legacy arm was written
+// (memory/storage.rs, `recover_pre_writer_session`). Changing the shape of
+// anything reachable from `Memory` therefore needs a legacy decode arm for
+// the old bytes and a new golden fixture, in the same change; a JSON
+// round-trip proves nothing about the store.
+// [`note_facet_silent_upgrade`] emits one warning the first time a JSON
 // up-conversion happens per process, so operators see drift in the logs
 // without the warning storm a per-record log would produce.
 
@@ -84,9 +93,7 @@ pub enum FacetVersionError {
     /// The provided version is not in [`KNOWN_FACET_SCHEMA_VERSIONS`].
     /// The reader must either be upgraded or run a migration before it
     /// attempts to interpret the bytes.
-    #[error(
-        "unknown facet '{facet}' schema version {found} (this binary knows {known:?})"
-    )]
+    #[error("unknown facet '{facet}' schema version {found} (this binary knows {known:?})")]
     Unknown {
         facet: &'static str,
         found: u16,
@@ -203,8 +210,7 @@ pub struct WhereFacet {
 ///
 /// Serialized internally-tagged with `kind`, e.g.
 /// `{"kind": "repo", "slug": "Portll/veld", "branch": "main", ...}`.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Place {
     /// A version-control repository. Absorbs the first-pass `RepositoryContext`.
     Repo {
@@ -277,6 +283,130 @@ pub enum Place {
         /// When the fix was taken — distinct from `WhenFacet.encoded_at`.
         captured_at: Option<DateTime<Utc>>,
     },
+}
+
+// bincode cannot decode an internally tagged enum (it needs deserialize_any), so a
+// stored Place would write and never read back. JSON keeps the `kind` tag.
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "Place", tag = "kind", rename_all = "snake_case")]
+enum PlaceTagged {
+    Repo {
+        slug: String,
+        branch: Option<String>,
+        commit: Option<String>,
+        remote: Option<String>,
+        pull_request: Option<String>,
+        dirty: Option<bool>,
+    },
+    Module {
+        path: String,
+    },
+    File {
+        path: String,
+        symbol: Option<String>,
+    },
+    Geo {
+        lat: f64,
+        lon: f64,
+        alt: Option<f64>,
+    },
+    Host {
+        name: String,
+        environment: Option<String>,
+    },
+    Url {
+        href: String,
+    },
+    Named {
+        label: String,
+    },
+    LocalFrame {
+        frame: String,
+        x: f32,
+        y: f32,
+        z: f32,
+        orientation: Option<Orientation>,
+    },
+    GeoFix {
+        lat: f64,
+        lon: f64,
+        alt: Option<f64>,
+        accuracy_m: Option<f32>,
+        speed_m_s: Option<f32>,
+        course_deg: Option<f32>,
+        captured_at: Option<DateTime<Utc>>,
+    },
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "Place", rename_all = "snake_case")]
+enum PlaceBinary {
+    Repo {
+        slug: String,
+        branch: Option<String>,
+        commit: Option<String>,
+        remote: Option<String>,
+        pull_request: Option<String>,
+        dirty: Option<bool>,
+    },
+    Module {
+        path: String,
+    },
+    File {
+        path: String,
+        symbol: Option<String>,
+    },
+    Geo {
+        lat: f64,
+        lon: f64,
+        alt: Option<f64>,
+    },
+    Host {
+        name: String,
+        environment: Option<String>,
+    },
+    Url {
+        href: String,
+    },
+    Named {
+        label: String,
+    },
+    LocalFrame {
+        frame: String,
+        x: f32,
+        y: f32,
+        z: f32,
+        orientation: Option<Orientation>,
+    },
+    GeoFix {
+        lat: f64,
+        lon: f64,
+        alt: Option<f64>,
+        accuracy_m: Option<f32>,
+        speed_m_s: Option<f32>,
+        course_deg: Option<f32>,
+        captured_at: Option<DateTime<Utc>>,
+    },
+}
+
+impl Serialize for Place {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if serializer.is_human_readable() {
+            PlaceTagged::serialize(self, serializer)
+        } else {
+            PlaceBinary::serialize(self, serializer)
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Place {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        if deserializer.is_human_readable() {
+            PlaceTagged::deserialize(deserializer)
+        } else {
+            PlaceBinary::deserialize(deserializer)
+        }
+    }
 }
 
 /// Full 3-axis orientation in a [`Place::LocalFrame`]. Angles in degrees.
@@ -463,7 +593,7 @@ pub struct CausalLink {
     /// The other memory.
     pub other: MemoryId,
     /// The kind of causal relation.
-    pub relation: CausalRelation,
+    pub relation: CausalKind,
     /// Confidence in this link, 0.0–1.0.
     pub confidence: f32,
     /// Was this link observed or inferred? Inferred links are weaker evidence
@@ -475,7 +605,7 @@ pub struct CausalLink {
 /// Kinds of causal relation between memories.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
-pub enum CausalRelation {
+pub enum CausalKind {
     /// Strictly caused.
     #[default]
     Caused,
@@ -690,8 +820,9 @@ pub struct RecurrencePattern {
 /// detection helper that fails to identify the parent process still has a
 /// valid value to record instead of forcing `None` and losing the fact
 /// that the field was probed.
-pub const KNOWN_AGENT_BRANDS: &[&str] =
-    &["Claude", "Copilot", "Cursor", "Aider", "Continue", "unknown"];
+pub const KNOWN_AGENT_BRANDS: &[&str] = &[
+    "Claude", "Copilot", "Cursor", "Aider", "Continue", "unknown",
+];
 
 /// Validate an agent-brand identifier against [`KNOWN_AGENT_BRANDS`].
 ///
@@ -806,6 +937,101 @@ pub struct AgentSession {
     /// its parent so a branch-aware tool can group siblings.
     #[serde(default)]
     pub parent_repo: Option<PathBuf>,
+
+    /// What the CALLER said about itself — see [`DeclaredWriter`].
+    #[serde(default)]
+    pub declared: DeclaredWriter,
+
+    /// What the SERVER established — see [`VerifiedWriter`].
+    #[serde(default)]
+    pub verified: VerifiedWriter,
+}
+
+/// Writer identity AS CLAIMED BY THE CALLER. Every field is an assertion by
+/// whoever made the request: recorded because it is useful, trusted for nothing.
+///
+/// WHY THIS MUST COME FROM THE CLIENT, when the fields above look like they
+/// already answer it. They do not, and the reason belongs next to the fields:
+/// [`crate::memory::session_detect::build_session`] reads `current_dir()`, the
+/// git branch and the parent process OF THE VELD SERVER, then caches the result
+/// process-wide ("session identity does not change mid-process"). So every
+/// memory written over HTTP records veld's own worktree and branch — populated,
+/// plausible, non-null, and identical on every record for the life of the
+/// process. The existing comment says the facet records "the session identity
+/// of the process that recorded it", which is literally true and reads as the
+/// opposite of what it means: that process is the server.
+///
+/// A server receiving an HTTP request cannot detect who sent it. The choice is
+/// therefore not between verified and declared identity — it is between
+/// declared identity and none, and none is what a reader has had until now.
+///
+/// `agent_id` above is a chat BRAND constrained to `KNOWN_AGENT_BRANDS`. It
+/// answers what KIND of agent wrote a record and can never answer WHICH one:
+/// twenty-two Claude Code sessions produce twenty-two records reading
+/// `"Claude"`. `session_name` and `session_id` are the instance grain that
+/// attribution actually needs.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct DeclaredWriter {
+    /// The caller's own session identifier.
+    ///
+    /// NOT AN IDENTITY ON ITS OWN. A resumed session forks its id, so one id
+    /// can name two live processes at once; the id plus the process identity is
+    /// what disambiguates. Recorded here as one leg of that, never as the answer.
+    #[serde(default)]
+    pub session_id: Option<String>,
+
+    /// The id this session carried BEFORE a restart, where the caller knows it.
+    /// Without it, the records either side of a restart are two unrelated
+    /// writers; with it they are one thread a reader can follow backwards.
+    #[serde(default)]
+    pub previous_session_id: Option<String>,
+
+    /// Human-facing name the fleet addresses this session by, e.g.
+    /// `"commitwork-bb"`. Contended by construction — names get reassigned, and
+    /// two live sessions have been observed answering to one name — so it is a
+    /// label for reading, never a key.
+    #[serde(default)]
+    pub session_name: Option<String>,
+
+    /// Transcript the write happened in. A CORRELATION KEY, not an address: one
+    /// transcript can be held by two live processes at once, so it groups
+    /// records without identifying a writer.
+    #[serde(default)]
+    pub transcript_id: Option<String>,
+
+    /// Model that ran the command producing this record, e.g.
+    /// `"claude-opus-5[1m]"`. The field most likely to be wanted later and
+    /// impossible to recover afterwards: when a memory turns out to be wrong,
+    /// this decides whether it is one bad record or a class of them, and
+    /// nothing else in the record can answer that.
+    #[serde(default)]
+    pub model_id: Option<String>,
+
+    /// Workspace or repository root the CALLER was working in — as distinct
+    /// from `worktree_path` above, which is the server's.
+    #[serde(default)]
+    pub workspace: Option<PathBuf>,
+}
+
+/// Writer facts THE SERVER ESTABLISHED ITSELF. Kept structurally separate from
+/// [`DeclaredWriter`] rather than distinguished by naming convention, so that
+/// reading a claim as though it were evidence takes a deliberate act.
+///
+/// `None` here means "nothing was established", which is NOT the same as "the
+/// caller declared nothing". Collapsing those two is the failure this split
+/// exists to prevent.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct VerifiedWriter {
+    /// Principal resolved from the presented credential, where the deployment
+    /// binds keys to users. `None` when binding is not enabled: a valid key was
+    /// still presented, but it names nobody.
+    #[serde(default)]
+    pub principal: Option<String>,
+
+    /// Server clock at acceptance. Deliberately distinct from the record's
+    /// `created_at`, which a caller is allowed to override.
+    #[serde(default)]
+    pub received_at: Option<DateTime<Utc>>,
 }
 
 // =============================================================================
@@ -871,6 +1097,87 @@ impl FacetVersioned for AgentSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn every_place() -> Vec<Place> {
+        vec![
+            Place::Repo {
+                slug: "Portll/veld".into(),
+                branch: Some("main".into()),
+                commit: Some("abc".into()),
+                remote: None,
+                pull_request: Some("7".into()),
+                dirty: Some(false),
+            },
+            Place::Module {
+                path: "memory::facets".into(),
+            },
+            Place::File {
+                path: "src/lib.rs".into(),
+                symbol: None,
+            },
+            Place::Geo {
+                lat: 1.5,
+                lon: -2.25,
+                alt: None,
+            },
+            Place::Host {
+                name: "box".into(),
+                environment: Some("prod".into()),
+            },
+            Place::Url {
+                href: "https://example.com".into(),
+            },
+            Place::Named {
+                label: "terrain:gravel".into(),
+            },
+            Place::LocalFrame {
+                frame: "robot".into(),
+                x: 1.0,
+                y: 2.0,
+                z: 3.0,
+                orientation: None,
+            },
+            Place::GeoFix {
+                lat: 3.0,
+                lon: 4.0,
+                alt: Some(5.0),
+                accuracy_m: Some(1.0),
+                speed_m_s: None,
+                course_deg: None,
+                captured_at: None,
+            },
+        ]
+    }
+
+    #[test]
+    fn every_place_round_trips_through_bincode() {
+        let cfg = bincode::config::standard();
+        let facet = WhereFacet {
+            places: every_place(),
+            ..Default::default()
+        };
+        let bytes = bincode::serde::encode_to_vec(&facet, cfg).unwrap();
+        let (back, used): (WhereFacet, usize) =
+            bincode::serde::decode_from_slice(&bytes, cfg).unwrap();
+        assert_eq!(used, bytes.len());
+        assert_eq!(back.places, facet.places);
+    }
+
+    #[test]
+    fn place_json_keeps_its_kind_tag() {
+        let geo = serde_json::to_string(&Place::Geo {
+            lat: 1.5,
+            lon: -2.25,
+            alt: None,
+        })
+        .unwrap();
+        assert_eq!(geo, r#"{"kind":"geo","lat":1.5,"lon":-2.25,"alt":null}"#);
+        for place in every_place() {
+            let json = serde_json::to_value(&place).unwrap();
+            assert!(json.get("kind").is_some(), "{json}");
+            assert_eq!(serde_json::from_value::<Place>(json).unwrap(), place);
+        }
+    }
 
     #[test]
     fn record_kind_defaults_to_memory() {
@@ -999,7 +1306,7 @@ mod tests {
             }],
             causes: vec![CausalLink {
                 other,
-                relation: CausalRelation::Triggered,
+                relation: CausalKind::Triggered,
                 confidence: 0.8,
                 inferred: true,
             }],
@@ -1012,7 +1319,7 @@ mod tests {
         let back: WhyFacet = serde_json::from_str(&json).unwrap();
         assert_eq!(back.goal_stack.len(), 1);
         assert_eq!(back.causes.len(), 1);
-        assert_eq!(back.causes[0].relation, CausalRelation::Triggered);
+        assert_eq!(back.causes[0].relation, CausalKind::Triggered);
         assert!(back.causes[0].inferred);
         assert_eq!(back.boundary, Some(BoundaryCause::GoalChange));
     }
@@ -1102,8 +1409,7 @@ mod tests {
         // before any agent-identity probe has run. Must round-trip cleanly
         // through the project's chosen binary format.
         let session = AgentSession::default();
-        let bytes =
-            bincode::serde::encode_to_vec(&session, bincode::config::standard()).unwrap();
+        let bytes = bincode::serde::encode_to_vec(&session, bincode::config::standard()).unwrap();
         let (back, _): (AgentSession, usize) =
             bincode::serde::decode_from_slice(&bytes, bincode::config::standard()).unwrap();
         assert_eq!(back, session);
@@ -1123,13 +1429,18 @@ mod tests {
                 "/c/Repositories/Portll/veld/.claude/worktrees/agent-abc",
             )),
             branch: Some("feat/agent-session-facet".into()),
-            agent_id: Some("claude-code".into()),
+            // A BRAND, not a launcher slug. agent_id is whitelisted at deserialize
+            // time against KNOWN_AGENT_BRANDS, so "claude-code" round-tripped to None
+            // and this assertion failed from 2026-05-27 (ddc6e2d, which added the
+            // whitelist one commit after 8b82fda added this fixture) until 2026-08-20.
+            agent_id: Some("Claude".into()),
             vscode_window_id: Some("window-42".into()),
             started_at: Some(started_at),
             parent_repo: Some(PathBuf::from("/c/Repositories/Portll/veld")),
+            declared: Default::default(),
+            verified: Default::default(),
         };
-        let bytes =
-            bincode::serde::encode_to_vec(&session, bincode::config::standard()).unwrap();
+        let bytes = bincode::serde::encode_to_vec(&session, bincode::config::standard()).unwrap();
         let (back, _): (AgentSession, usize) =
             bincode::serde::decode_from_slice(&bytes, bincode::config::standard()).unwrap();
         assert_eq!(back, session);
@@ -1144,17 +1455,99 @@ mod tests {
         let session = AgentSession {
             worktree_path: Some(PathBuf::from("/repo/wt")),
             branch: Some("main".into()),
-            agent_id: Some("vscode-copilot".into()),
+            // A BRAND, not a launcher slug — see the bincode test above.
+            agent_id: Some("Copilot".into()),
             vscode_window_id: Some("vscode-1".into()),
             started_at: Some(started_at),
             parent_repo: Some(PathBuf::from("/repo")),
+            declared: DeclaredWriter {
+                session_id: Some("cfd2b753-1643-4ad0-874a-af251f2ce3e3".into()),
+                previous_session_id: Some("prior-id-before-restart".into()),
+                session_name: Some("commitwork-11".into()),
+                transcript_id: Some("cfd2b753-1643-4ad0-874a-af251f2ce3e3".into()),
+                model_id: Some("claude-opus-5".into()),
+                workspace: Some(PathBuf::from("/repo")),
+            },
+            verified: VerifiedWriter {
+                principal: Some("portll".into()),
+                received_at: Some(started_at),
+            },
         };
         let json = serde_json::to_string(&session).unwrap();
         assert!(json.contains("\"branch\":\"main\""));
-        assert!(json.contains("\"agent_id\":\"vscode-copilot\""));
+        assert!(json.contains("\"agent_id\":\"Copilot\""));
         assert!(json.contains("\"vscode_window_id\":\"vscode-1\""));
+        // The two halves must be VISIBLY separate on the wire. A consumer that
+        // has to consult documentation to learn which fields were verified will
+        // eventually read a claim as evidence, so the nesting carries that and
+        // the flat shape is what this pins against.
+        assert!(
+            json.contains("\"declared\":{"),
+            "declared half must be nested, not flattened"
+        );
+        assert!(
+            json.contains("\"verified\":{"),
+            "verified half must be nested, not flattened"
+        );
+        assert!(json.contains("\"model_id\":\"claude-opus-5\""));
+        assert!(json.contains("\"session_name\":\"commitwork-11\""));
         let back: AgentSession = serde_json::from_str(&json).unwrap();
         assert_eq!(back, session);
+    }
+
+    /// A RECORD WRITTEN BEFORE THE WRITER FIELDS EXISTED MUST STILL DECODE.
+    ///
+    /// This is the claim the whole change rests on, and it is the one that
+    /// would otherwise be checked by reasoning rather than by running anything.
+    /// The versioning contract at the top of this file permits an additive
+    /// change without a `FACET_SCHEMA_VERSION` bump *because* `#[serde(default)]`
+    /// fills missing fields — so the test that must exist is the one that feeds
+    /// the OLD shape to the NEW reader. Reading the contract is not evidence
+    /// that the code obeys it.
+    ///
+    /// The literal below is deliberately a hand-written old payload rather than
+    /// something re-serialised from the current struct: a fixture generated by
+    /// today's code cannot be missing today's fields, so it would prove nothing
+    /// and would keep passing forever.
+    #[test]
+    fn a_pre_writer_agent_session_decodes_with_empty_declared_and_verified() {
+        let old = r#"{
+            "worktree_path": "/repo/wt",
+            "branch": "main",
+            "agent_id": "Claude",
+            "vscode_window_id": "vscode-1",
+            "started_at": null,
+            "parent_repo": "/repo"
+        }"#;
+        let back: AgentSession = serde_json::from_str(old).expect("old records must still decode");
+        assert_eq!(back.branch.as_deref(), Some("main"));
+        assert_eq!(back.declared, DeclaredWriter::default());
+        assert_eq!(back.verified, VerifiedWriter::default());
+        // Absent is absent, and must not be dressed up as an answer. An empty
+        // string or a placeholder here would let a reader believe a writer was
+        // recorded as "unknown" when in fact nothing was ever asked.
+        assert!(back.declared.model_id.is_none());
+        assert!(back.declared.session_name.is_none());
+        assert!(back.verified.principal.is_none());
+    }
+
+    /// The declared half must survive a round trip WITHOUT leaking into the
+    /// verified half. Cheap to write, and it is the mistake that would make the
+    /// split cosmetic: a serde rename or a `flatten` added later would merge
+    /// them, and every other test here would still pass.
+    #[test]
+    fn a_declared_claim_never_lands_in_the_verified_half() {
+        let mut s = AgentSession::default();
+        s.declared.session_name = Some("commitwork-11".into());
+        s.declared.model_id = Some("claude-opus-5".into());
+        let json = serde_json::to_string(&s).unwrap();
+        let back: AgentSession = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.declared.session_name.as_deref(), Some("commitwork-11"));
+        assert_eq!(
+            back.verified,
+            VerifiedWriter::default(),
+            "a caller-declared value reached the verified half"
+        );
     }
 
     // ========================================================================
@@ -1201,7 +1594,11 @@ mod tests {
     fn unknown_facet_version_returns_structured_error() {
         let err = check_facet_version("where", Some(999)).unwrap_err();
         match err {
-            FacetVersionError::Unknown { facet, found, known } => {
+            FacetVersionError::Unknown {
+                facet,
+                found,
+                known,
+            } => {
                 assert_eq!(facet, "where");
                 assert_eq!(found, 999);
                 assert_eq!(known, KNOWN_FACET_SCHEMA_VERSIONS);

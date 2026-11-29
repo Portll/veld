@@ -26,7 +26,8 @@
 //! - Complexity reduction: O(b^d) → O(2 × b^(d/2)) for multi-entity queries
 
 use anyhow::Result;
-use std::collections::HashMap;
+use chrono::{DateTime, Utc};
+use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 use uuid::Uuid;
 
@@ -38,17 +39,20 @@ use crate::constants::{
     DENSITY_THRESHOLD_MIN, EDGE_TIER_TRUST_L1, EDGE_TIER_TRUST_L2, EDGE_TIER_TRUST_L3,
     EDGE_TIER_TRUST_LTP, HYBRID_GRAPH_WEIGHT, HYBRID_LINGUISTIC_WEIGHT, HYBRID_SEMANTIC_WEIGHT,
     IMPORTANCE_DECAY_MAX, IMPORTANCE_DECAY_MIN, MEMORY_TIER_GRAPH_MULT_ARCHIVE,
-    QUERY_TYPE_ATTRIBUTE_GRAPH, QUERY_TYPE_ATTRIBUTE_LINGUISTIC, QUERY_TYPE_ATTRIBUTE_SEMANTIC,
-    QUERY_TYPE_EXPLORATORY_GRAPH, QUERY_TYPE_EXPLORATORY_LINGUISTIC,
-    QUERY_TYPE_EXPLORATORY_SEMANTIC, QUERY_TYPE_TEMPORAL_GRAPH, QUERY_TYPE_TEMPORAL_LINGUISTIC,
-    QUERY_TYPE_TEMPORAL_SEMANTIC,
     MEMORY_TIER_GRAPH_MULT_LONGTERM, MEMORY_TIER_GRAPH_MULT_SESSION,
     MEMORY_TIER_GRAPH_MULT_WORKING, ONTOLOGICAL_DENSITY_THRESHOLD, ONTOLOGICAL_ENTITY_PENALTY,
-    ONTOLOGICAL_MIN_CONFIDENCE, ONTOLOGICAL_RELATION_PENALTY, SALIENCE_BOOST_FACTOR,
+    ONTOLOGICAL_MIN_CONFIDENCE, ONTOLOGICAL_RELATION_PENALTY, QUERY_TYPE_ATTRIBUTE_GRAPH,
+    QUERY_TYPE_ATTRIBUTE_LINGUISTIC, QUERY_TYPE_ATTRIBUTE_SEMANTIC, QUERY_TYPE_EXPLORATORY_GRAPH,
+    QUERY_TYPE_EXPLORATORY_LINGUISTIC, QUERY_TYPE_EXPLORATORY_SEMANTIC, QUERY_TYPE_TEMPORAL_GRAPH,
+    QUERY_TYPE_TEMPORAL_LINGUISTIC, QUERY_TYPE_TEMPORAL_SEMANTIC, RECALL_GRAPH_LEG_ENTITIES,
+    RECALL_GRAPH_LEG_EPISODES_PER_ENTITY, RECALL_GRAPH_LEG_EPISODE_READS, RECALL_GRAPH_LEG_POOL,
+    RECALL_PPR_EXPAND_HOPS, RECALL_PPR_MAX_EDGE_READS, RECALL_PPR_MAX_EXPANSIONS,
+    RECALL_PPR_MAX_ITERATIONS, RECALL_PPR_MAX_NODES, RECALL_PPR_POTENTIATION_MIN_FLOW,
+    RECALL_PPR_RESTART, RECALL_PPR_TOLERANCE, SALIENCE_BOOST_FACTOR, SEED_COVERAGE_BONUS,
     SPREADING_ACTIVATION_THRESHOLD, SPREADING_DEGREE_NORMALIZATION,
-    SPREADING_EARLY_TERMINATION_CANDIDATES, SPREADING_EARLY_TERMINATION_RATIO, SPREADING_MAX_HOPS,
-    SPREADING_MIN_CANDIDATES, SPREADING_MIN_HOPS, SPREADING_NORMALIZATION_FACTOR,
-    SPREADING_RELAXED_THRESHOLD,
+    SPREADING_EARLY_TERMINATION_CANDIDATES, SPREADING_EARLY_TERMINATION_RATIO,
+    SPREADING_FRONTIER_CAP, SPREADING_MAX_HOPS, SPREADING_MIN_CANDIDATES, SPREADING_MIN_HOPS,
+    SPREADING_NORMALIZATION_FACTOR, SPREADING_RELAXED_THRESHOLD,
 };
 use crate::embeddings::Embedder;
 use crate::graph_memory::{EdgeTier, EntityLabel, EpisodicNode, GraphMemory, RelationType};
@@ -83,6 +87,65 @@ pub struct ActivatedMemory {
 /// - in between: linear interpolation
 ///
 /// Reference: GraphRAG Survey (arXiv 2408.08921) + Hebbian learning insight
+/// How much of a memory's GRAPH evidence counts, given its memory tier (SHO-D2).
+///
+/// Working memories are dense and noisy, so their associations are discounted; `LongTerm`
+/// is the undiscounted reference. The value scales the graph activation ONLY — see
+/// [`fuse_hybrid_score`] for why that distinction is load-bearing.
+///
+/// The per-tier values are veld's own constants, unchanged by this port. Upstream
+/// (shodh-memory 653dc00) also held `Session` at the `Working` value and retired `Archive`
+/// after measuring both on its LoCoMo gate; veld has not yet produced a gate run of its own
+/// (docs/HANDOFF-2026-09-07.md §A3/A4), so those two ranking decisions are NOT imported here.
+/// Make them on a measured veld run, in this function.
+pub fn memory_tier_graph_trust(tier: MemoryTier) -> f32 {
+    match tier {
+        MemoryTier::Working => MEMORY_TIER_GRAPH_MULT_WORKING,
+        MemoryTier::Session => MEMORY_TIER_GRAPH_MULT_SESSION,
+        MemoryTier::LongTerm => MEMORY_TIER_GRAPH_MULT_LONGTERM,
+        MemoryTier::Archive => MEMORY_TIER_GRAPH_MULT_ARCHIVE,
+    }
+}
+
+/// Blend the three retrieval legs into one comparable score.
+///
+/// `semantic_weight`/`graph_weight`/`linguistic_weight` come from [`calculate_density_weights`]
+/// and are a property of the QUERY, identical for every candidate. `tier_graph_trust` is a
+/// property of the CANDIDATE and discounts its graph evidence.
+///
+/// # Why the trust factor multiplies the signal, not the weight
+///
+/// This used to fold the tier factor into the weight vector and renormalise per candidate:
+///
+/// ```text
+///   S' = w_sem + t·w_graph + w_ling
+///   score = sem·(w_sem/S') + graph·(t·w_graph/S') + ling·(w_ling/S')
+/// ```
+///
+/// `S'` depends on `t`, so every tier produced a DIFFERENT weight mix, and those scores were
+/// ranked against each other. Discounting a memory's graph leg silently INFLATED its semantic
+/// and linguistic legs: whenever semantic evidence dominated (the common case) the memory the
+/// system trusted LESS scored higher for that reason alone, inverting the ordering the tier
+/// ladder exists to express. Ported from shodh-memory 653dc00, where the change was a strict
+/// improvement on its gate (multi_hop ndcg 0.2516 → 0.2652, no category regressed).
+pub fn fuse_hybrid_score(
+    semantic_score: f32,
+    graph_activation: f32,
+    linguistic_score: f32,
+    semantic_weight: f32,
+    graph_weight: f32,
+    linguistic_weight: f32,
+    tier_graph_trust: f32,
+) -> f32 {
+    let weight_sum = semantic_weight + graph_weight + linguistic_weight;
+    if weight_sum <= 0.0 {
+        return 0.0;
+    }
+    semantic_score * (semantic_weight / weight_sum)
+        + graph_activation * tier_graph_trust * (graph_weight / weight_sum)
+        + linguistic_score * (linguistic_weight / weight_sum)
+}
+
 pub fn calculate_density_weights(graph_density: f32) -> (f32, f32, f32) {
     // INVERTED logic: sparse graphs have higher graph weight
     let graph_weight = if graph_density <= DENSITY_THRESHOLD_MIN {
@@ -235,10 +298,174 @@ pub fn calculate_adaptive_hops(graph_density: Option<f32>) -> usize {
     }
 }
 
+/// Edges read per entity expansion.
+const MAX_EDGES_PER_SPREAD: usize = 100;
+
+/// One edge as spreading activation reads it from a given source entity, with its
+/// strengths decayed to the query's clock once.
+struct SpreadEdge {
+    uuid: Uuid,
+    /// The endpoint that is not the source. Edges are indexed under both endpoints, so
+    /// `to_entity` is sometimes the source itself.
+    target: Uuid,
+    relation_type: RelationType,
+    tier_trust: f32,
+    /// Time-decayed undirected strength.
+    effective: f32,
+    /// `effective` blended with the directional strength from the source (A5 Max Sphere).
+    blended: f32,
+    invalidated: bool,
+}
+
+/// Per-query adjacency: each entity's edges are read and decayed once, however many hops,
+/// directions or threshold passes reach it, and each tie peer's name is read once.
+struct AdjacencyCache {
+    now: DateTime<Utc>,
+    edges: HashMap<Uuid, Vec<SpreadEdge>>,
+    peer_names: HashMap<Uuid, String>,
+    /// Edge records read so far.
+    decoded: usize,
+}
+
+impl AdjacencyCache {
+    fn new(now: DateTime<Utc>) -> Self {
+        Self {
+            now,
+            edges: HashMap::new(),
+            peer_names: HashMap::new(),
+            decoded: 0,
+        }
+    }
+
+    fn edges_of(&mut self, graph: &GraphMemory, entity: &Uuid) -> Result<&[SpreadEdge]> {
+        Ok(self
+            .edges_within(graph, entity, usize::MAX)?
+            .unwrap_or_default())
+    }
+
+    /// The entity's edges, or `None` when reading them would take more than `max_decodes`
+    /// edge records; then none is read.
+    fn edges_within(
+        &mut self,
+        graph: &GraphMemory,
+        entity: &Uuid,
+        max_decodes: usize,
+    ) -> Result<Option<&[SpreadEdge]>> {
+        if !self.edges.contains_key(entity) {
+            let now = self.now;
+            let Some((ranked, decoded)) = graph.entity_edges_with_strength_bounded(
+                entity,
+                Some(MAX_EDGES_PER_SPREAD),
+                now,
+                max_decodes,
+                &mut self.peer_names,
+            )?
+            else {
+                return Ok(None);
+            };
+            self.decoded += decoded;
+            let edges = ranked
+                .into_iter()
+                .map(|(edge, effective)| {
+                    // Edge-tier trust weight (SHO-D1, PIPE-4)
+                    let tier_trust = if edge.is_potentiated() {
+                        EDGE_TIER_TRUST_LTP
+                    } else {
+                        match edge.tier {
+                            EdgeTier::L3Semantic => EDGE_TIER_TRUST_L3,
+                            EdgeTier::L2Episodic => EDGE_TIER_TRUST_L2,
+                            EdgeTier::L1Working => EDGE_TIER_TRUST_L1,
+                        }
+                    };
+                    // Weight directional signal at 40%, undirected at 60%, so edges from
+                    // before directional tracking keep their signal.
+                    let directional = edge.directional_strength_at(entity, now);
+                    let blended =
+                        if directional > 0.0 && (directional - effective).abs() > f32::EPSILON {
+                            effective * 0.6 + directional * 0.4
+                        } else {
+                            effective
+                        };
+                    SpreadEdge {
+                        uuid: edge.uuid,
+                        target: edge.neighbor_of(entity),
+                        relation_type: edge.relation_type,
+                        tier_trust,
+                        effective,
+                        blended,
+                        invalidated: edge.invalidated_at.is_some(),
+                    }
+                })
+                .collect();
+            self.edges.insert(*entity, edges);
+        }
+        Ok(Some(&self.edges[entity]))
+    }
+}
+
+/// The entities a hop expands: not yet expanded, activation at or above `threshold`,
+/// strongest first (uuid breaks ties so the cut is repeatable), at most `cap`.
+fn select_frontier(
+    activation_map: &HashMap<Uuid, f32>,
+    expanded: &HashSet<Uuid>,
+    threshold: f32,
+    cap: usize,
+) -> Vec<(Uuid, f32)> {
+    let mut frontier: Vec<(Uuid, f32)> = activation_map
+        .iter()
+        .filter(|(id, act)| **act >= threshold && !expanded.contains(id))
+        .map(|(id, act)| (*id, *act))
+        .collect();
+    frontier.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    frontier.truncate(cap);
+    frontier
+}
+
+/// Ontological type penalty for spreading through `edge`: dampens wrong-type relations and
+/// targets. Generic relations ([`RelationType::is_generic`]) are bridges and never penalized.
+/// Target labels are read from storage at most once per query through `entity_label_cache`.
+fn ontological_penalty(
+    edge: &SpreadEdge,
+    intent: &OntologicalIntent,
+    graph: &GraphMemory,
+    entity_label_cache: &mut HashMap<Uuid, Option<Vec<EntityLabel>>>,
+) -> f32 {
+    let mut penalty = 1.0_f32;
+    if !intent.relation_types.is_empty()
+        && !edge.relation_type.is_generic()
+        && !intent.relation_types.contains(&edge.relation_type)
+    {
+        penalty *= ONTOLOGICAL_RELATION_PENALTY;
+    }
+    // Hierarchical matching: Team matches Organization, Service matches Technology.
+    if !intent.expected_labels.is_empty() {
+        let cached_labels = entity_label_cache.entry(edge.target).or_insert_with(|| {
+            graph
+                .get_entity(&edge.target)
+                .ok()
+                .flatten()
+                .map(|e| e.labels)
+        });
+        if let Some(labels) = cached_labels {
+            let type_match = labels.iter().any(|l| {
+                intent
+                    .expected_labels
+                    .iter()
+                    .any(|exp| l.matches_with_hierarchy(exp))
+            });
+            if !type_match {
+                penalty *= ONTOLOGICAL_ENTITY_PENALTY;
+            }
+        }
+    }
+    penalty
+}
+
 /// Spread activation from a set of seed entities for a fixed number of hops
 ///
-/// This is a single-direction spread used by bidirectional algorithm.
-/// Returns the activation map after spreading.
+/// This is a single-direction spread used by bidirectional algorithm. Each entity is
+/// expanded once, on the first hop it is in the frontier.
+/// Returns the activation map, traversed edge UUIDs, and path-credit contributions.
 fn spread_single_direction(
     seeds: &[(Uuid, f32)],
     graph: &GraphMemory,
@@ -246,22 +473,28 @@ fn spread_single_direction(
     threshold: f32,
     ontological_intent: Option<&OntologicalIntent>,
     entity_label_cache: &mut HashMap<Uuid, Option<Vec<EntityLabel>>>,
-) -> Result<(HashMap<Uuid, f32>, Vec<Uuid>)> {
+    adjacency: &mut AdjacencyCache,
+) -> Result<(HashMap<Uuid, f32>, Vec<Uuid>, Vec<(Uuid, f32)>)> {
     let mut activation_map: HashMap<Uuid, f32> = seeds.iter().cloned().collect();
+    let mut expanded: HashSet<Uuid> = HashSet::new();
     let mut traversed_edges: Vec<Uuid> = Vec::new();
+    // Path-credit: raw (edge_uuid, spread_amount) contributions across all hops.
+    let mut credit_edges: Vec<(Uuid, f32)> = Vec::new();
 
     for hop in 1..=max_hops {
-        let current_activated: Vec<(Uuid, f32)> =
-            activation_map.iter().map(|(id, act)| (*id, *act)).collect();
+        let frontier = select_frontier(
+            &activation_map,
+            &expanded,
+            threshold,
+            SPREADING_FRONTIER_CAP,
+        );
+        if frontier.is_empty() {
+            break;
+        }
 
-        for (entity_uuid, source_activation) in current_activated {
-            if source_activation < threshold {
-                continue;
-            }
-
-            const MAX_EDGES_PER_SPREAD: usize = 100;
-            let edges =
-                graph.get_entity_relationships_limited(&entity_uuid, Some(MAX_EDGES_PER_SPREAD))?;
+        for (entity_uuid, source_activation) in frontier {
+            expanded.insert(entity_uuid);
+            let edges = adjacency.edges_of(graph, &entity_uuid)?;
 
             // Degree normalization: prevent hub nodes from flooding the network.
             // Divides outgoing activation by sqrt(1 + degree), matching the fan effect
@@ -273,94 +506,25 @@ fn spread_single_direction(
             };
 
             for edge in edges {
-                // Resolve the actual neighbor (handles bidirectional edge indexing)
-                let target_uuid = edge.neighbor_of(&entity_uuid);
-
-                // Edge-tier trust weight
-                let tier_trust = if edge.is_potentiated() {
-                    EDGE_TIER_TRUST_LTP
-                } else {
-                    match edge.tier {
-                        EdgeTier::L3Semantic => EDGE_TIER_TRUST_L3,
-                        EdgeTier::L2Episodic => EDGE_TIER_TRUST_L2,
-                        EdgeTier::L1Working => EDGE_TIER_TRUST_L1,
-                    }
-                };
-
-                // Direction-aware strength: use the directional component
-                // matching the traversal direction (A5 Max Sphere)
-                let directional = edge.directional_strength(&entity_uuid);
-                let effective = edge.effective_strength();
-                // Blend: directional strength modulates the time-decayed undirected strength
-                // When directional data exists, it biases the effective strength
-                let blended = if directional > 0.0 && (directional - effective).abs() > f32::EPSILON
-                {
-                    // Weight directional signal at 40%, undirected at 60%
-                    // This prevents old edges (pre-directional) from losing signal
-                    effective * 0.6 + directional * 0.4
-                } else {
-                    effective
-                };
-
-                let decay_rate = calculate_importance_weighted_decay(blended);
+                let decay_rate = calculate_importance_weighted_decay(edge.blended);
                 let decay = (-decay_rate * hop as f32).exp();
 
-                let base_spread = source_activation * decay * effective * tier_trust * degree_norm;
-
-                // Ontological type penalty: dampen activation through wrong-type edges/entities.
-                // CoOccurs, RelatedTo, CoRetrieved are generic bridges — never penalized.
-                let spread_amount = if let Some(intent) = ontological_intent {
-                    let mut penalty = 1.0_f32;
-
-                    // Relation type penalty
-                    if !intent.relation_types.is_empty()
-                        && !matches!(
-                            edge.relation_type,
-                            RelationType::CoOccurs
-                                | RelationType::RelatedTo
-                                | RelationType::CoRetrieved
-                        )
-                        && !intent.relation_types.contains(&edge.relation_type)
-                    {
-                        penalty *= ONTOLOGICAL_RELATION_PENALTY;
+                let base_spread =
+                    source_activation * decay * edge.effective * edge.tier_trust * degree_norm;
+                let spread_amount = match ontological_intent {
+                    Some(intent) => {
+                        base_spread * ontological_penalty(edge, intent, graph, entity_label_cache)
                     }
-
-                    // Entity type penalty (target entity label mismatch)
-                    // Uses hierarchical matching: Team matches Organization, Service matches Technology
-                    // Cached: each entity is read from RocksDB at most once across all hops.
-                    if !intent.expected_labels.is_empty() {
-                        let cached_labels = entity_label_cache
-                            .entry(target_uuid)
-                            .or_insert_with(|| {
-                                graph
-                                    .get_entity(&target_uuid)
-                                    .ok()
-                                    .flatten()
-                                    .map(|e| e.labels)
-                            });
-                        if let Some(labels) = cached_labels {
-                            let type_match = labels.iter().any(|l| {
-                                intent
-                                    .expected_labels
-                                    .iter()
-                                    .any(|exp| l.matches_with_hierarchy(exp))
-                            });
-                            if !type_match {
-                                penalty *= ONTOLOGICAL_ENTITY_PENALTY;
-                            }
-                        }
-                    }
-
-                    base_spread * penalty
-                } else {
-                    base_spread
+                    None => base_spread,
                 };
 
-                let new_activation = activation_map.entry(target_uuid).or_insert(0.0);
+                let new_activation = activation_map.entry(edge.target).or_insert(0.0);
                 *new_activation += spread_amount;
 
                 if spread_amount > 0.01 {
                     traversed_edges.push(edge.uuid);
+                    // Record (edge, contribution) for path-credit normalisation.
+                    credit_edges.push((edge.uuid, spread_amount));
                 }
             }
         }
@@ -383,7 +547,7 @@ fn spread_single_direction(
         activation_map.retain(|_, activation| *activation > threshold);
     }
 
-    Ok((activation_map, traversed_edges))
+    Ok((activation_map, traversed_edges, credit_edges))
 }
 
 /// Bidirectional spreading activation with intersection boost (PIPE-7)
@@ -396,15 +560,17 @@ fn spread_single_direction(
 /// - `graph`: The knowledge graph
 /// - `total_salience`: Sum of entity saliences for normalization
 /// - `hops_per_direction`: Density-adaptive hop count (2-4)
+/// - `adjacency`: The query's adjacency cache, shared by both directions
 ///
-/// Returns: (combined_activation_map, traversed_edges, intersection_count)
+/// Returns: (combined_activation_map, traversed_edges, path_credit_edges, intersection_count)
 fn bidirectional_spread(
     entity_data: &[(Uuid, String, f32, f32)], // (uuid, name, ic_weight, salience)
     graph: &GraphMemory,
     total_salience: f32,
     hops_per_direction: usize,
     ontological_intent: Option<&OntologicalIntent>,
-) -> Result<(HashMap<Uuid, f32>, Vec<Uuid>, usize)> {
+    adjacency: &mut AdjacencyCache,
+) -> Result<(HashMap<Uuid, f32>, Vec<Uuid>, Vec<(Uuid, f32)>, usize)> {
     // Split entities into forward/backward sets (alternating assignment)
     // This distributes entities evenly regardless of count
     let mut forward_seeds: Vec<(Uuid, f32)> = Vec::new();
@@ -438,22 +604,24 @@ fn bidirectional_spread(
     // across both forward and backward passes.
     let mut entity_label_cache: HashMap<Uuid, Option<Vec<EntityLabel>>> = HashMap::new();
     let threshold = SPREADING_ACTIVATION_THRESHOLD;
-    let (forward_map, forward_edges) = spread_single_direction(
+    let (forward_map, forward_edges, forward_credit) = spread_single_direction(
         &forward_seeds,
         graph,
         hops_per_direction,
         threshold,
         ontological_intent,
         &mut entity_label_cache,
+        adjacency,
     )?;
 
-    let (backward_map, backward_edges) = spread_single_direction(
+    let (backward_map, backward_edges, backward_credit) = spread_single_direction(
         &backward_seeds,
         graph,
         hops_per_direction,
         threshold,
         ontological_intent,
         &mut entity_label_cache,
+        adjacency,
     )?;
 
     // Combine maps with intersection boost
@@ -487,9 +655,11 @@ fn bidirectional_spread(
         combined_map.insert(entity_uuid, combined_activation);
     }
 
-    // Combine traversed edges
+    // Combine traversed edges and path-credit contributions
     let mut all_edges = forward_edges;
     all_edges.extend(backward_edges);
+    let mut all_credit = forward_credit;
+    all_credit.extend(backward_credit);
 
     tracing::debug!(
         "🔀 Bidirectional result: {} entities ({} intersections), {} edges",
@@ -498,7 +668,342 @@ fn bidirectional_spread(
         all_edges.len()
     );
 
-    Ok((combined_map, all_edges, intersection_count))
+    Ok((combined_map, all_edges, all_credit, intersection_count))
+}
+
+// =============================================================================
+// PERSONALIZED PAGERANK: recall's default graph leg
+// =============================================================================
+//
+// Ported from shodh-memory #325 (`personalized_pagerank`, default on there since its
+// LoCoMo runs measured recall@10 +0.012 with no category traded away). Random walk with
+// restart over the entity subgraph around the query's seeds: the stationary distribution
+// replaces hand-tuned hop decay and threshold pruning, and normalising each node's out-flow
+// keeps a hub from flooding its neighbourhood.
+
+/// A query entity recall's graph leg seeds from.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct GraphSeed {
+    pub(crate) uuid: Uuid,
+    /// Information content of the query word that named the entity.
+    pub(crate) ic_weight: f32,
+    pub(crate) mention_count: usize,
+}
+
+/// Each seed's restart weight, in seed order: `ic / mention_count`.
+///
+/// Dividing by the mention count is HippoRAG's node specificity (shodh-memory #325,
+/// `SHODH_PPR_SPECIFICITY`): a seed named in most memories, such as a conversation's speaker,
+/// yields its restart mass to a rare one instead of spreading the walk over its whole
+/// neighbourhood. Upstream also scales by stored entity salience; veld does not, because
+/// ingest compounds salience on every mention, so on a populated store every frequent entity
+/// sits at the 1.0 ceiling and the factor carries no information.
+pub(crate) fn seed_restart_weights(seeds: &[GraphSeed]) -> Vec<(Uuid, f32)> {
+    seeds
+        .iter()
+        .map(|s| (s.uuid, s.ic_weight / s.mention_count.max(1) as f32))
+        .collect()
+}
+
+/// The weight the walk spreads along `edge`: its decayed strength times its tier trust,
+/// times the ontological penalty when the query carries an intent.
+///
+/// The penalty is soft. An edge whose relation type the query did not ask for keeps
+/// `ONTOLOGICAL_RELATION_PENALTY` of its weight and a generic edge keeps all of it, where
+/// `traverse_weighted`'s relation filter drops both: on a graph whose edges are mostly
+/// generic, a query verb that maps to a relation type left that filter nothing to walk.
+fn ppr_edge_weight(
+    edge: &SpreadEdge,
+    intent: Option<&OntologicalIntent>,
+    graph: &GraphMemory,
+    entity_label_cache: &mut HashMap<Uuid, Option<Vec<EntityLabel>>>,
+) -> f32 {
+    let weight = edge.effective * edge.tier_trust;
+    let weight = match intent {
+        Some(intent) => weight * ontological_penalty(edge, intent, graph, entity_label_cache),
+        None => weight,
+    };
+    weight.max(0.0)
+}
+
+/// The stationary distribution of recall's personalized PageRank.
+#[derive(Debug, Default)]
+pub(crate) struct PprActivation {
+    /// Entity to stationary mass, for entities holding more than 1e-9. The masses sum to at
+    /// most 1: mass reaching an entity the walk did not expand leaves the walk.
+    pub(crate) mass: HashMap<Uuid, f32>,
+    /// Edges that carried at least `RECALL_PPR_POTENTIATION_MIN_FLOW` of the mass at
+    /// convergence, each once: the edges a recall strengthens.
+    pub(crate) carrying_edges: Vec<Uuid>,
+    /// Entities whose edge index the walk read, those it then skipped as too large included.
+    pub(crate) expanded: usize,
+    /// Edge records the walk decoded.
+    pub(crate) edge_reads: usize,
+}
+
+/// The work one PPR walk may do.
+///
+/// Worst case per walk: `max_expansions` prefix scans of an entity's edge index;
+/// `max_edge_reads` edge records decoded, an entity with more stored edges than remain being
+/// skipped undecoded; at most as many entity reads to name equal-strength peers, each peer
+/// once per walk, and two per decayed edge for the prune check; with an ontological intent
+/// naming entity labels, one entity read per subgraph node, at most `max_nodes`; and power
+/// iteration over at most `max_expansions × 100` adjacency entries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PprLimits {
+    pub(crate) max_expansions: usize,
+    pub(crate) max_edge_reads: usize,
+    pub(crate) max_nodes: usize,
+}
+
+impl PprLimits {
+    /// The limits recall's graph leg walks under.
+    pub(crate) const RECALL: Self = Self {
+        max_expansions: RECALL_PPR_MAX_EXPANSIONS,
+        max_edge_reads: RECALL_PPR_MAX_EDGE_READS,
+        max_nodes: RECALL_PPR_MAX_NODES,
+    };
+}
+
+/// Intern `entity` into the walk's dense node index; true when it was not there yet.
+fn ppr_intern(
+    entity: Uuid,
+    nodes: &mut Vec<Uuid>,
+    index: &mut HashMap<Uuid, usize>,
+    adjacency: &mut Vec<Vec<(usize, f32, Uuid)>>,
+) -> (usize, bool) {
+    if let Some(&i) = index.get(&entity) {
+        return (i, false);
+    }
+    let i = nodes.len();
+    nodes.push(entity);
+    adjacency.push(Vec::new());
+    index.insert(entity, i);
+    (i, true)
+}
+
+/// Personalized PageRank from `seeds`, each `(entity, restart weight)`, under
+/// [`PprLimits::RECALL`].
+pub(crate) fn personalized_pagerank(
+    graph: &GraphMemory,
+    seeds: &[(Uuid, f32)],
+    intent: Option<&OntologicalIntent>,
+    now: DateTime<Utc>,
+) -> Result<PprActivation> {
+    personalized_pagerank_within(graph, seeds, intent, now, PprLimits::RECALL)
+}
+
+/// Personalized PageRank from `seeds`, each `(entity, restart weight)`.
+///
+/// The subgraph is expanded breadth-first from the seeds for `RECALL_PPR_EXPAND_HOPS` hops
+/// within `limits`, following each expanded entity's 100 strongest edges, decayed to `now`,
+/// to their true neighbour. Power iteration then solves `r = (1 − α)·Wᵀr + α·p`,
+/// α = `RECALL_PPR_RESTART`, `p` the L1-normalised restart weights, `W` each entity's edge
+/// weights normalised over its out-flow.
+///
+/// Expansion follows the seed order and each entity's edges strongest first, ties by peer
+/// name, so two stores ingested from the same content walk the same subgraph.
+pub(crate) fn personalized_pagerank_within(
+    graph: &GraphMemory,
+    seeds: &[(Uuid, f32)],
+    intent: Option<&OntologicalIntent>,
+    now: DateTime<Utc>,
+    limits: PprLimits,
+) -> Result<PprActivation> {
+    let mut edges = AdjacencyCache::new(now);
+    let mut label_cache: HashMap<Uuid, Option<Vec<EntityLabel>>> = HashMap::new();
+    let mut nodes: Vec<Uuid> = Vec::new();
+    let mut index: HashMap<Uuid, usize> = HashMap::new();
+    // Row u: (target node, weight, edge) for each edge the walk may take out of u.
+    let mut adjacency: Vec<Vec<(usize, f32, Uuid)>> = Vec::new();
+
+    let mut frontier: Vec<Uuid> = Vec::new();
+    for &(seed, _) in seeds {
+        if ppr_intern(seed, &mut nodes, &mut index, &mut adjacency).1 {
+            frontier.push(seed);
+        }
+    }
+    let mut expanded = 0usize;
+    'expand: for _hop in 0..RECALL_PPR_EXPAND_HOPS {
+        let mut next: Vec<Uuid> = Vec::new();
+        for &entity in &frontier {
+            if expanded >= limits.max_expansions
+                || edges.decoded >= limits.max_edge_reads
+                || nodes.len() >= limits.max_nodes
+            {
+                break 'expand;
+            }
+            expanded += 1;
+            let remaining = limits.max_edge_reads - edges.decoded;
+            let Some(entity_edges) = edges.edges_within(graph, &entity, remaining)? else {
+                continue;
+            };
+            let from = index[&entity];
+            for edge in entity_edges {
+                if edge.invalidated {
+                    continue;
+                }
+                let weight = ppr_edge_weight(edge, intent, graph, &mut label_cache);
+                if weight <= 0.0 {
+                    continue;
+                }
+                let to = match index.get(&edge.target) {
+                    Some(&to) => to,
+                    None if nodes.len() >= limits.max_nodes => continue,
+                    None => {
+                        next.push(edge.target);
+                        ppr_intern(edge.target, &mut nodes, &mut index, &mut adjacency).0
+                    }
+                };
+                adjacency[from].push((to, weight, edge.uuid));
+            }
+        }
+        if next.is_empty() {
+            break;
+        }
+        frontier = next;
+    }
+    let edge_reads = edges.decoded;
+
+    let n = nodes.len();
+    let restart_total: f32 = seeds.iter().map(|(_, w)| w.max(0.0)).sum();
+    if n == 0 || restart_total <= 0.0 {
+        return Ok(PprActivation {
+            expanded,
+            edge_reads,
+            ..Default::default()
+        });
+    }
+    let mut restart = vec![0.0_f32; n];
+    for &(seed, weight) in seeds {
+        restart[index[&seed]] += weight.max(0.0) / restart_total;
+    }
+    let out_weight: Vec<f32> = adjacency
+        .iter()
+        .map(|row| row.iter().map(|(_, w, _)| *w).sum())
+        .collect();
+
+    let mut rank = restart.clone();
+    for _ in 0..RECALL_PPR_MAX_ITERATIONS {
+        let mut next = vec![0.0_f32; n];
+        for (from, row) in adjacency.iter().enumerate() {
+            if rank[from] == 0.0 || out_weight[from] <= 0.0 {
+                continue;
+            }
+            let scale = (1.0 - RECALL_PPR_RESTART) * rank[from] / out_weight[from];
+            for &(to, weight, _) in row {
+                next[to] += scale * weight;
+            }
+        }
+        let mut delta = 0.0_f32;
+        for (i, value) in next.iter_mut().enumerate() {
+            *value += RECALL_PPR_RESTART * restart[i];
+            delta += (*value - rank[i]).abs();
+        }
+        rank = next;
+        if delta < RECALL_PPR_TOLERANCE {
+            break;
+        }
+    }
+
+    let mut carrying_edges: Vec<Uuid> = Vec::new();
+    for (from, row) in adjacency.iter().enumerate() {
+        if out_weight[from] <= 0.0 {
+            continue;
+        }
+        let scale = (1.0 - RECALL_PPR_RESTART) * rank[from] / out_weight[from];
+        carrying_edges.extend(
+            row.iter()
+                .filter(|(_, weight, _)| scale * weight >= RECALL_PPR_POTENTIATION_MIN_FLOW)
+                .map(|(_, _, edge)| *edge),
+        );
+    }
+    carrying_edges.sort_unstable();
+    carrying_edges.dedup();
+
+    let mass = nodes
+        .iter()
+        .zip(&rank)
+        .filter(|(_, r)| **r > 1e-9)
+        .map(|(entity, r)| (*entity, *r))
+        .collect();
+    Ok(PprActivation {
+        mass,
+        carrying_edges,
+        expanded,
+        edge_reads,
+    })
+}
+
+/// The episodes of the walk's strongest entities, each once, with its graph activation, in
+/// the order they were reached.
+///
+/// Entities are visited by mass, at most `RECALL_GRAPH_LEG_ENTITIES` of them; each gives its
+/// newest `RECALL_GRAPH_LEG_EPISODES_PER_ENTITY` episodes, and the pool stops at
+/// `RECALL_GRAPH_LEG_POOL` episodes or `RECALL_GRAPH_LEG_EPISODE_READS` episode reads.
+/// `admit` drops episodes outside the query's scope.
+///
+/// An episode's activation is the summed mass of every entity it names, plus the ones it was
+/// reached through, times `1 + SEED_COVERAGE_BONUS × (seeds named − 1)`.
+pub(crate) fn ppr_episode_pool(
+    graph: &GraphMemory,
+    ppr: &PprActivation,
+    seeds: &HashSet<Uuid>,
+    admit: impl Fn(&Uuid) -> bool,
+) -> Result<Vec<(Uuid, f32)>> {
+    let mut by_mass: Vec<(&Uuid, f32)> = ppr.mass.iter().map(|(e, m)| (e, *m)).collect();
+    by_mass.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+
+    // Per pooled episode, the entities whose mass it collects.
+    let mut pool: Vec<(Uuid, Vec<Uuid>)> = Vec::new();
+    let mut pooled: HashMap<Uuid, usize> = HashMap::new();
+    let mut reads_left = RECALL_GRAPH_LEG_EPISODE_READS;
+    'entities: for (entity, _) in by_mass.into_iter().take(RECALL_GRAPH_LEG_ENTITIES) {
+        let room = RECALL_GRAPH_LEG_POOL - pool.len();
+        if room == 0 || reads_left == 0 {
+            break;
+        }
+        let limit = RECALL_GRAPH_LEG_EPISODES_PER_ENTITY
+            .min(room)
+            .min(reads_left);
+        let episodes = graph.get_recent_episodes_by_entity(entity, limit)?;
+        reads_left = reads_left.saturating_sub(episodes.len());
+        for episode in episodes {
+            if let Some(&i) = pooled.get(&episode.uuid) {
+                pool[i].1.push(*entity);
+                continue;
+            }
+            if !admit(&episode.uuid) {
+                continue;
+            }
+            if pool.len() >= RECALL_GRAPH_LEG_POOL {
+                break 'entities;
+            }
+            let mut named = episode.entity_refs;
+            named.push(*entity);
+            pooled.insert(episode.uuid, pool.len());
+            pool.push((episode.uuid, named));
+        }
+    }
+
+    Ok(pool
+        .into_iter()
+        .map(|(episode, mut named)| {
+            named.sort_unstable();
+            named.dedup();
+            // Summed largest first: f32 addition is not associative, and this order is a
+            // function of the masses alone.
+            let mut masses: Vec<f32> = named
+                .iter()
+                .filter_map(|e| ppr.mass.get(e).copied())
+                .collect();
+            masses.sort_by(|a, b| b.total_cmp(a));
+            let coverage = named.iter().filter(|e| seeds.contains(e)).count();
+            let activation = masses.iter().sum::<f32>()
+                * (1.0 + SEED_COVERAGE_BONUS * coverage.saturating_sub(1) as f32);
+            (episode, activation)
+        })
+        .collect())
 }
 
 /// Spreading activation retrieval (legacy - uses fixed weights)
@@ -562,6 +1067,8 @@ pub fn spreading_activation_retrieve_with_stats(
 ) -> Result<(Vec<ActivatedMemory>, RetrievalStats)> {
     let start_time = Instant::now();
     let mut stats = RetrievalStats::default();
+    // One clock for the whole query: edge decay and recency scoring agree on "now".
+    let now = crate::memory::scoring_now();
 
     let computed_query_type;
     let resolved_query_type = match query_type {
@@ -703,19 +1210,23 @@ pub fn spreading_activation_retrieve_with_stats(
                 entity_node.salience,
             ));
             // FIX-09: Track entity resolution success
-            stats.entity_resolution.push(crate::memory::types::EntityResolution {
-                name: entity.text.clone(),
-                status: "found".to_string(),
-                resolved_to: Some(entity_node.uuid.to_string()),
-            });
+            stats
+                .entity_resolution
+                .push(crate::memory::types::EntityResolution {
+                    name: entity.text.clone(),
+                    status: "found".to_string(),
+                    resolved_to: Some(entity_node.uuid.to_string()),
+                });
         } else {
             tracing::debug!("  ✗ Entity '{}' not found in graph", entity.text);
             // FIX-09: Track entity resolution failure
-            stats.entity_resolution.push(crate::memory::types::EntityResolution {
-                name: entity.text.clone(),
-                status: "not_found".to_string(),
-                resolved_to: None,
-            });
+            stats
+                .entity_resolution
+                .push(crate::memory::types::EntityResolution {
+                    name: entity.text.clone(),
+                    status: "not_found".to_string(),
+                    resolved_to: None,
+                });
         }
     }
 
@@ -764,7 +1275,10 @@ pub fn spreading_activation_retrieve_with_stats(
     // Step 3: Spread activation through graph
     // PIPE-7: Use bidirectional spreading when 2+ focal entities, else unidirectional
     let graph_start = Instant::now();
+    let mut adjacency = AdjacencyCache::new(now);
     let mut traversed_edges: Vec<Uuid>;
+    // Path-credit raw contributions (edge_uuid, spread_amount) — normalised later.
+    let raw_credit_edges: Vec<(Uuid, f32)>;
 
     if entity_data.len() >= BIDIRECTIONAL_MIN_ENTITIES {
         // PIPE-7: Bidirectional spreading activation
@@ -779,16 +1293,18 @@ pub fn spreading_activation_retrieve_with_stats(
             graph_density.unwrap_or(0.0)
         );
 
-        let (bidirectional_map, edges, intersection_count) = bidirectional_spread(
+        let (bidirectional_map, edges, credit, intersection_count) = bidirectional_spread(
             &entity_data,
             graph,
             total_salience,
             adaptive_hops,
             intent_ref,
+            &mut adjacency,
         )?;
 
         activation_map = bidirectional_map;
         traversed_edges = edges;
+        raw_credit_edges = credit;
         stats.entities_activated = activation_map.len();
         stats.graph_hops = adaptive_hops * 2; // Effective depth (forward + backward)
 
@@ -806,9 +1322,12 @@ pub fn spreading_activation_retrieve_with_stats(
         );
 
         let mut edges_collected: Vec<Uuid> = Vec::new();
+        let mut credit_collected: Vec<(Uuid, f32)> = Vec::new();
         let mut current_threshold = SPREADING_ACTIVATION_THRESHOLD;
         // Entity label cache: each entity is read from RocksDB at most once across all hops.
         let mut entity_label_cache: HashMap<Uuid, Option<Vec<EntityLabel>>> = HashMap::new();
+        // Each entity spreads once, on the first hop it is in the frontier.
+        let mut expanded: HashSet<Uuid> = HashSet::new();
 
         for hop in 1..=SPREADING_MAX_HOPS {
             stats.graph_hops = hop;
@@ -821,89 +1340,48 @@ pub fn spreading_activation_retrieve_with_stats(
                 current_threshold
             );
 
-            // Clone to avoid borrow issues
-            let current_activated: Vec<(Uuid, f32)> =
-                activation_map.iter().map(|(id, act)| (*id, *act)).collect();
+            let frontier = select_frontier(
+                &activation_map,
+                &expanded,
+                current_threshold,
+                SPREADING_FRONTIER_CAP,
+            );
+            if frontier.is_empty() {
+                break;
+            }
 
-            for (entity_uuid, source_activation) in current_activated {
-                // Only spread from entities with sufficient activation
-                if source_activation < current_threshold {
-                    continue;
-                }
-
-                // Get relationships from this entity (limited to prevent blowup)
-                const MAX_EDGES_PER_SPREAD: usize = 100;
-                let edges = graph
-                    .get_entity_relationships_limited(&entity_uuid, Some(MAX_EDGES_PER_SPREAD))?;
+            for (entity_uuid, source_activation) in frontier {
+                expanded.insert(entity_uuid);
+                let edges = adjacency.edges_of(graph, &entity_uuid)?;
 
                 for edge in edges {
-                    // Spread activation to connected entity
-                    let target_uuid = edge.to_entity;
-
-                    // Edge-tier trust weight (SHO-D1, PIPE-4)
-                    let tier_trust = if edge.is_potentiated() {
-                        EDGE_TIER_TRUST_LTP
-                    } else {
-                        match edge.tier {
-                            EdgeTier::L3Semantic => EDGE_TIER_TRUST_L3,
-                            EdgeTier::L2Episodic => EDGE_TIER_TRUST_L2,
-                            EdgeTier::L1Working => EDGE_TIER_TRUST_L1,
-                        }
-                    };
-
-                    // SHO-26: Importance-weighted decay (using effective_strength for time-aware decay)
-                    let effective = edge.effective_strength();
-                    let decay_rate = calculate_importance_weighted_decay(effective);
+                    // Deliberately divergent from the bidirectional path: that path
+                    // decays by the directional blend (effective*0.6 + directional*0.4),
+                    // so learned edge direction affects scoring there and not here. That
+                    // is a scoring change rather than a correctness fix, so it is left
+                    // for a change that can be measured on its own.
+                    //
+                    // SHO-26: Importance-weighted decay (time-aware effective strength)
+                    let decay_rate = calculate_importance_weighted_decay(edge.effective);
                     let decay = (-decay_rate * hop as f32).exp();
 
-                    let base_spread = source_activation * decay * effective * tier_trust;
+                    let base_spread = source_activation * decay * edge.effective * edge.tier_trust;
 
-                    // Ontological type penalty (same as bidirectional path)
-                    let spread_amount = if let Some(intent) = intent_ref {
-                        let mut penalty = 1.0_f32;
-                        if !intent.relation_types.is_empty()
-                            && !matches!(
-                                edge.relation_type,
-                                RelationType::CoOccurs
-                                    | RelationType::RelatedTo
-                                    | RelationType::CoRetrieved
-                            )
-                            && !intent.relation_types.contains(&edge.relation_type)
-                        {
-                            penalty *= ONTOLOGICAL_RELATION_PENALTY;
+                    let spread_amount = match intent_ref {
+                        Some(intent) => {
+                            base_spread
+                                * ontological_penalty(edge, intent, graph, &mut entity_label_cache)
                         }
-                        if !intent.expected_labels.is_empty() {
-                            let cached_labels = entity_label_cache
-                                .entry(target_uuid)
-                                .or_insert_with(|| {
-                                    graph
-                                        .get_entity(&target_uuid)
-                                        .ok()
-                                        .flatten()
-                                        .map(|e| e.labels)
-                                });
-                            if let Some(labels) = cached_labels {
-                                let type_match = labels.iter().any(|l| {
-                                    intent
-                                        .expected_labels
-                                        .iter()
-                                        .any(|exp| l.matches_with_hierarchy(exp))
-                                });
-                                if !type_match {
-                                    penalty *= ONTOLOGICAL_ENTITY_PENALTY;
-                                }
-                            }
-                        }
-                        base_spread * penalty
-                    } else {
-                        base_spread
+                        None => base_spread,
                     };
 
-                    let new_activation = activation_map.entry(target_uuid).or_insert(0.0);
+                    let new_activation = activation_map.entry(edge.target).or_insert(0.0);
                     *new_activation += spread_amount;
 
                     if spread_amount > 0.01 {
                         edges_collected.push(edge.uuid);
+                        // Record contribution for path-credit normalisation (B10).
+                        credit_collected.push((edge.uuid, spread_amount));
                     }
 
                     if *new_activation >= current_threshold
@@ -979,6 +1457,7 @@ pub fn spreading_activation_retrieve_with_stats(
         }
 
         traversed_edges = edges_collected;
+        raw_credit_edges = credit_collected;
     }
 
     stats.graph_time_us = graph_start.elapsed().as_micros() as u64;
@@ -1018,8 +1497,6 @@ pub fn spreading_activation_retrieve_with_stats(
     let query_embedding = embedder.encode_for_query(query_text)?;
     stats.embedding_time_us = embedding_start.elapsed().as_micros() as u64;
 
-    let now = chrono::Utc::now();
-
     for (_episode_uuid, (graph_activation, episode)) in activated_memories {
         // Convert episode to memory
         if let Some(memory) = episode_to_memory_fn(&episode)? {
@@ -1034,33 +1511,29 @@ pub fn spreading_activation_retrieve_with_stats(
             let linguistic_raw = calculate_linguistic_match(&memory, &analysis);
             let linguistic_score = linguistic_raw; // Already normalized in calculate_linguistic_match
 
-            // Memory-tier graph weight multiplier (SHO-D2)
-            // Working memories are dense/noisy → lower graph trust
-            // LongTerm memories are sparse/proven → full graph trust
-            let tier_graph_mult = match memory.tier {
-                MemoryTier::Working => MEMORY_TIER_GRAPH_MULT_WORKING, // 0.3
-                MemoryTier::Session => MEMORY_TIER_GRAPH_MULT_SESSION, // 0.6
-                MemoryTier::LongTerm => MEMORY_TIER_GRAPH_MULT_LONGTERM, // 1.0
-                MemoryTier::Archive => MEMORY_TIER_GRAPH_MULT_ARCHIVE, // 1.2
-            };
-
-            // Unified scoring using density-dependent weights (calculated at function start)
-            // Graph weight is further adjusted by memory tier
-            // Weights are: semantic_weight, graph_weight * tier_mult, linguistic_weight
-            let tier_adjusted_graph_weight = graph_weight * tier_graph_mult;
-            // Renormalize weights to sum to 1.0
-            let weight_sum = semantic_weight + tier_adjusted_graph_weight + linguistic_weight;
-            let norm_semantic = semantic_weight / weight_sum;
-            let norm_graph = tier_adjusted_graph_weight / weight_sum;
-            let norm_linguistic = linguistic_weight / weight_sum;
-
-            let hybrid_score = semantic_score * norm_semantic
-                + graph_activation * norm_graph
-                + linguistic_score * norm_linguistic;
+            // Unified scoring using density-dependent weights (calculated at function start),
+            // with the memory-tier trust discount applied to the graph EVIDENCE and nothing
+            // else. See `memory_tier_graph_trust` / `fuse_hybrid_score`.
+            let tier_graph_trust = memory_tier_graph_trust(memory.tier);
+            let hybrid_score = fuse_hybrid_score(
+                semantic_score,
+                graph_activation,
+                linguistic_score,
+                semantic_weight,
+                graph_weight,
+                linguistic_weight,
+                tier_graph_trust,
+            );
 
             if hybrid_score > 0.0 {
+                // The weight mix is tier-independent; only the graph term carries the trust.
+                let weight_sum = semantic_weight + graph_weight + linguistic_weight;
+                let norm_semantic = semantic_weight / weight_sum;
+                let norm_graph = graph_weight / weight_sum;
+                let norm_linguistic = linguistic_weight / weight_sum;
                 total_semantic_contrib += (semantic_score * norm_semantic) / hybrid_score;
-                total_graph_contrib += (graph_activation * norm_graph) / hybrid_score;
+                total_graph_contrib +=
+                    (graph_activation * tier_graph_trust * norm_graph) / hybrid_score;
                 total_linguistic_contrib += (linguistic_score * norm_linguistic) / hybrid_score;
                 variance_sample_count += 1;
             }
@@ -1107,12 +1580,16 @@ pub fn spreading_activation_retrieve_with_stats(
 
         crate::metrics::RETRIEVAL_VARIANCE_SEMANTIC.observe(stats.semantic_variance_pct as f64);
         crate::metrics::RETRIEVAL_VARIANCE_GRAPH.observe(stats.graph_variance_pct as f64);
-        crate::metrics::RETRIEVAL_VARIANCE_LINGUISTIC
-            .observe(stats.linguistic_variance_pct as f64);
+        crate::metrics::RETRIEVAL_VARIANCE_LINGUISTIC.observe(stats.linguistic_variance_pct as f64);
     }
 
-    // Step 6: Sort by final score (descending)
-    scored_memories.sort_by(|a, b| b.final_score.total_cmp(&a.final_score));
+    // Step 6: Sort by final score (descending), memory id as the tie-break: the truncate below
+    // makes any tie a coin toss over WHICH memories are returned (shodh-memory 6272430).
+    scored_memories.sort_by(|a, b| {
+        b.final_score
+            .total_cmp(&a.final_score)
+            .then_with(|| a.memory.id.cmp(&b.memory.id))
+    });
 
     // Step 7: Apply limit
     scored_memories.truncate(query.max_results);
@@ -1123,6 +1600,17 @@ pub fn spreading_activation_retrieve_with_stats(
     traversed_edges.sort();
     traversed_edges.dedup();
     stats.traversed_edges = traversed_edges;
+
+    // Path-credit normalisation (B10): merge duplicate edge entries by summing their
+    // contributions, then store raw sums in stats.  GraphMemory::apply_path_credit will
+    // perform the final normalisation to 1.0 when called at feedback time.
+    {
+        let mut credit_map: std::collections::HashMap<Uuid, f32> = std::collections::HashMap::new();
+        for (edge_uuid, contrib) in raw_credit_edges {
+            *credit_map.entry(edge_uuid).or_insert(0.0) += contrib;
+        }
+        stats.path_credit_edges = credit_map.into_iter().collect();
+    }
 
     // FIX-08: Populate retrieval mode recommendation based on graph state
     let density = stats.graph_density;
@@ -1163,7 +1651,11 @@ pub fn spreading_activation_retrieve_with_stats(
 /// - Modifiers (adjectives): 0.5 points each
 /// - Relations (verbs): 0.2 points each
 fn calculate_linguistic_match(memory: &Memory, analysis: &QueryAnalysis) -> f32 {
-    let content_lower = memory.experience.content.to_lowercase();
+    linguistic_match(&memory.experience.content.to_lowercase(), analysis)
+}
+
+/// [`calculate_linguistic_match`] over content the caller already lowercased.
+pub(crate) fn linguistic_match(content_lower: &str, analysis: &QueryAnalysis) -> f32 {
     let mut score = 0.0;
 
     // Entity matches (nouns) - highest weight
@@ -1667,5 +2159,516 @@ mod tests {
         assert!(g >= 0.05, "Graph should not go below floor: got {g}");
         assert!(l >= 0.05, "Linguistic should not go below floor: got {l}");
         assert!(((s + g + l) - 1.0).abs() < 0.001);
+    }
+}
+
+#[cfg(test)]
+mod fusion_tests {
+    // Memory-tier graph trust must attenuate GRAPH EVIDENCE and nothing else. It used to be
+    // folded into the weight vector and renormalised per candidate, so a candidate's tier
+    // changed the weight on its SEMANTIC and LINGUISTIC legs too, and those scores were ranked
+    // against each other. Ported from shodh-memory 653dc00.
+    use super::{fuse_hybrid_score, memory_tier_graph_trust};
+    use crate::constants::MEMORY_TIER_GRAPH_MULT_LONGTERM;
+    use crate::memory::types::MemoryTier;
+
+    /// The shipped density weights at the sparse end: semantic 0.5, graph 0.3, linguistic 0.2.
+    const W_SEM: f32 = 0.5;
+    const W_GRAPH: f32 = 0.3;
+    const W_LING: f32 = 0.2;
+
+    #[test]
+    fn tier_trust_leaves_the_semantic_and_linguistic_legs_untouched() {
+        // Identical evidence, different trust, zero graph activation: no graph term, so the
+        // scores must be exactly equal. Under the renormalising form they were not
+        // (0.5·0.5/0.79 = 0.3165 vs 0.5·0.5/1.0 = 0.25, a 27% spread driven purely by tier).
+        let low = fuse_hybrid_score(0.5, 0.0, 0.4, W_SEM, W_GRAPH, W_LING, 0.3);
+        let high = fuse_hybrid_score(0.5, 0.0, 0.4, W_SEM, W_GRAPH, W_LING, 1.0);
+        assert_eq!(
+            low, high,
+            "with no graph evidence, tier trust must not move the score"
+        );
+        assert!((low - (0.5 * 0.5 + 0.4 * 0.2)).abs() < 1e-6, "got {low}");
+    }
+
+    #[test]
+    fn tier_trust_scales_the_graph_term_linearly() {
+        let base = fuse_hybrid_score(0.2, 0.0, 0.1, W_SEM, W_GRAPH, W_LING, 0.3);
+        let at_03 = fuse_hybrid_score(0.2, 0.8, 0.1, W_SEM, W_GRAPH, W_LING, 0.3);
+        let at_06 = fuse_hybrid_score(0.2, 0.8, 0.1, W_SEM, W_GRAPH, W_LING, 0.6);
+        let at_10 = fuse_hybrid_score(0.2, 0.8, 0.1, W_SEM, W_GRAPH, W_LING, 1.0);
+        assert!((at_03 - base - 0.8 * 0.3 * 0.3).abs() < 1e-6);
+        assert!(
+            ((at_06 - base) - 2.0 * (at_03 - base)).abs() < 1e-6,
+            "graph contribution must be linear in trust"
+        );
+        assert!(((at_10 - base) - 0.8 * 1.0 * 0.3).abs() < 1e-6);
+    }
+
+    #[test]
+    fn a_more_trusted_memory_is_never_outranked_on_identical_evidence() {
+        // The failure shape this fix exists to prevent: same evidence, one LongTerm, one
+        // Working. The renormalising form ranked the Working candidate ABOVE whenever
+        // semantic evidence dominated, because discounting its graph leg inflated its semantic leg.
+        let (sem, graph, ling) = (0.72_f32, 0.05_f32, 0.30_f32);
+        let working = fuse_hybrid_score(
+            sem,
+            graph,
+            ling,
+            W_SEM,
+            W_GRAPH,
+            W_LING,
+            memory_tier_graph_trust(MemoryTier::Working),
+        );
+        let longterm = fuse_hybrid_score(
+            sem,
+            graph,
+            ling,
+            W_SEM,
+            W_GRAPH,
+            W_LING,
+            memory_tier_graph_trust(MemoryTier::LongTerm),
+        );
+        assert!(
+            longterm >= working,
+            "equal evidence: longterm={longterm} working={working}"
+        );
+
+        // The old form really did invert it, so this pins a regression and not a tautology.
+        let legacy = |trust: f32| {
+            let sum = W_SEM + W_GRAPH * trust + W_LING;
+            sem * (W_SEM / sum) + graph * (W_GRAPH * trust / sum) + ling * (W_LING / sum)
+        };
+        assert!(
+            legacy(0.3) > legacy(1.0),
+            "the renormalising form is expected to invert the ordering here"
+        );
+    }
+
+    #[test]
+    fn longterm_is_the_undiscounted_reference() {
+        assert_eq!(
+            memory_tier_graph_trust(MemoryTier::LongTerm),
+            MEMORY_TIER_GRAPH_MULT_LONGTERM
+        );
+        assert!(
+            memory_tier_graph_trust(MemoryTier::Working)
+                < memory_tier_graph_trust(MemoryTier::LongTerm)
+        );
+    }
+
+    #[test]
+    fn degenerate_weights_do_not_produce_nan() {
+        // A NaN would poison the sort comparator rather than merely rank badly.
+        assert_eq!(fuse_hybrid_score(0.9, 0.9, 0.9, 0.0, 0.0, 0.0, 1.0), 0.0);
+    }
+}
+
+#[cfg(test)]
+mod spreading_frontier_tests {
+    use super::*;
+    use crate::graph_memory::{EntityNode, LtpStatus, PiiClassification, RelationshipEdge};
+
+    fn entity(name: &str) -> EntityNode {
+        EntityNode {
+            uuid: Uuid::new_v4(),
+            name: name.to_string(),
+            labels: vec![EntityLabel::Concept],
+            created_at: Utc::now(),
+            last_seen_at: Utc::now(),
+            mention_count: 1,
+            summary: String::new(),
+            attributes: HashMap::new(),
+            name_embedding: None,
+            salience: 0.5,
+            is_proper_noun: false,
+            pii_classification: PiiClassification::Clean,
+        }
+    }
+
+    #[test]
+    fn frontier_is_unexpanded_above_threshold_strongest_first_and_capped() {
+        let ids: Vec<Uuid> = (0..6).map(|_| Uuid::new_v4()).collect();
+        let activation: HashMap<Uuid, f32> = ids
+            .iter()
+            .zip([0.9, 0.5, 0.5, 0.004, 0.7, 0.2])
+            .map(|(id, act)| (*id, act))
+            .collect();
+        let expanded: HashSet<Uuid> = [ids[4]].into_iter().collect();
+
+        let frontier = select_frontier(&activation, &expanded, 0.005, 3);
+        let mut tied = [ids[1], ids[2]];
+        tied.sort();
+        assert_eq!(
+            frontier,
+            vec![(ids[0], 0.9), (tied[0], 0.5), (tied[1], 0.5)],
+            "expanded and below-threshold entities are out; ties order by uuid; cap holds"
+        );
+        assert_eq!(select_frontier(&activation, &expanded, 0.005, 10).len(), 4);
+    }
+
+    #[test]
+    fn spreading_expands_each_entity_once_and_caps_each_hop() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let graph = GraphMemory::new(temp_dir.path(), None).unwrap();
+        let origin = Utc::now();
+        let mut seeds = Vec::new();
+        for s in 0..3 {
+            let seed = graph.add_entity(entity(&format!("hub {s}"))).unwrap();
+            for l in 0..MAX_EDGES_PER_SPREAD {
+                let leaf = graph.add_entity(entity(&format!("leaf {s} {l}"))).unwrap();
+                let mut edge = RelationshipEdge::synthetic_for_sim(
+                    0.5,
+                    EdgeTier::L2Episodic,
+                    LtpStatus::None,
+                    origin,
+                );
+                edge.from_entity = seed;
+                edge.to_entity = leaf;
+                graph.add_relationship(edge).unwrap();
+            }
+            seeds.push((seed, 1.0_f32));
+        }
+
+        let mut labels = HashMap::new();
+        let mut adjacency = AdjacencyCache::new(Utc::now());
+        let (activation, traversed, _) = spread_single_direction(
+            &seeds,
+            &graph,
+            2,
+            SPREADING_ACTIVATION_THRESHOLD,
+            None,
+            &mut labels,
+            &mut adjacency,
+        )
+        .unwrap();
+
+        // Hop 1 expands the 3 hubs; hop 2's frontier is their 300 leaves, cut to the cap.
+        assert_eq!(adjacency.edges.len(), seeds.len() + SPREADING_FRONTIER_CAP);
+        assert_eq!(
+            activation.len(),
+            seeds.len() + seeds.len() * MAX_EDGES_PER_SPREAD
+        );
+        // Each hub spread once. Re-expanding the hubs on hop 2 would record their 300
+        // edges a second time; a leaf's spread back to its hub is below the record floor.
+        assert_eq!(traversed.len(), seeds.len() * MAX_EDGES_PER_SPREAD);
+        let distinct: HashSet<&Uuid> = traversed.iter().collect();
+        assert_eq!(distinct.len(), traversed.len());
+    }
+}
+
+#[cfg(test)]
+mod ppr_tests {
+    use super::*;
+    use crate::constants::ONTOLOGICAL_RELATION_PENALTY;
+    use crate::graph_memory::{
+        EntityNode, EpisodeSource, LtpStatus, PiiClassification, RelationshipEdge,
+    };
+
+    fn entity(graph: &GraphMemory, name: &str, mentions: usize) -> Uuid {
+        let node = EntityNode {
+            uuid: Uuid::new_v4(),
+            name: name.to_string(),
+            labels: vec![EntityLabel::Concept],
+            created_at: Utc::now(),
+            last_seen_at: Utc::now(),
+            mention_count: mentions,
+            summary: String::new(),
+            attributes: HashMap::new(),
+            name_embedding: None,
+            salience: 1.0,
+            is_proper_noun: false,
+            pii_classification: PiiClassification::Clean,
+        };
+        graph.put_entity_record(&node).unwrap();
+        node.uuid
+    }
+
+    fn link(graph: &GraphMemory, from: Uuid, to: Uuid, relation: RelationType) -> Uuid {
+        let mut edge = RelationshipEdge::synthetic_for_sim(
+            0.5,
+            EdgeTier::L2Episodic,
+            LtpStatus::None,
+            Utc::now(),
+        );
+        edge.from_entity = from;
+        edge.to_entity = to;
+        edge.relation_type = relation;
+        graph.add_relationship(edge).unwrap()
+    }
+
+    fn episode(graph: &GraphMemory, entity_refs: Vec<Uuid>, content: &str) -> Uuid {
+        graph
+            .add_episode(EpisodicNode {
+                uuid: Uuid::new_v4(),
+                name: content.to_string(),
+                content: content.to_string(),
+                valid_at: Utc::now(),
+                created_at: Utc::now(),
+                entity_refs,
+                source: EpisodeSource::Message,
+                metadata: HashMap::new(),
+            })
+            .unwrap()
+    }
+
+    fn intent(relation_types: Vec<RelationType>) -> OntologicalIntent {
+        OntologicalIntent {
+            expected_labels: Vec::new(),
+            relation_types,
+            confidence: 1.0,
+        }
+    }
+
+    fn walk(
+        graph: &GraphMemory,
+        seeds: &[(Uuid, f32)],
+        intent: Option<&OntologicalIntent>,
+    ) -> PprActivation {
+        personalized_pagerank(graph, seeds, intent, Utc::now()).unwrap()
+    }
+
+    fn mass(ppr: &PprActivation, entity: &Uuid) -> f32 {
+        ppr.mass.get(entity).copied().unwrap_or(0.0)
+    }
+
+    #[test]
+    fn seed_weight_is_information_content_over_mentions() {
+        let seed = |ic_weight: f32, mention_count: usize| GraphSeed {
+            uuid: Uuid::new_v4(),
+            ic_weight,
+            mention_count,
+        };
+        let (rare, speaker, compound, unmentioned) =
+            (seed(2.3, 1), seed(2.3, 300), seed(3.45, 1), seed(2.3, 0));
+        let weights = seed_restart_weights(&[rare, speaker, compound, unmentioned]);
+
+        let order: Vec<Uuid> = weights.iter().map(|(u, _)| *u).collect();
+        assert_eq!(
+            order,
+            [rare.uuid, speaker.uuid, compound.uuid, unmentioned.uuid]
+        );
+        assert!(
+            (weights[0].1 / weights[1].1 - 300.0).abs() < 1e-3,
+            "{weights:?}"
+        );
+        assert!(
+            (weights[2].1 / weights[0].1 - 1.5).abs() < 1e-6,
+            "{weights:?}"
+        );
+        assert_eq!(weights[3].1, weights[0].1, "no mentions counts as one");
+    }
+
+    #[test]
+    fn a_rare_seed_holds_the_walk_and_a_speaker_seed_does_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let graph = GraphMemory::new(dir.path(), None).unwrap();
+        let speaker = entity(&graph, "joanna", 300);
+        let rare = entity(&graph, "kestrel", 1);
+        let speaker_leaf = entity(&graph, "speaker leaf", 1);
+        let rare_leaf = entity(&graph, "rare leaf", 1);
+        link(&graph, speaker, speaker_leaf, RelationType::CoOccurs);
+        link(&graph, rare, rare_leaf, RelationType::CoOccurs);
+
+        let restart = seed_restart_weights(&[
+            GraphSeed {
+                uuid: speaker,
+                ic_weight: 2.3,
+                mention_count: 300,
+            },
+            GraphSeed {
+                uuid: rare,
+                ic_weight: 2.3,
+                mention_count: 1,
+            },
+        ]);
+        let ppr = walk(&graph, &restart, None);
+
+        let total: f32 = ppr.mass.values().sum();
+        assert!(total <= 1.0 + 1e-4, "mass is a distribution: {total}");
+        assert!(mass(&ppr, &rare) > mass(&ppr, &rare_leaf));
+        let ratio = mass(&ppr, &rare_leaf) / mass(&ppr, &speaker_leaf);
+        assert!(
+            (ratio - 300.0).abs() < 1.0,
+            "leaf mass follows seed specificity: {ratio}"
+        );
+    }
+
+    #[test]
+    fn another_relation_type_is_dampened_not_dropped_and_generic_ones_are_spared() {
+        let dir = tempfile::tempdir().unwrap();
+        let graph = GraphMemory::new(dir.path(), None).unwrap();
+        let seed = entity(&graph, "nate", 1);
+        let typed = entity(&graph, "employer", 1);
+        let related = entity(&graph, "related", 1);
+        let associated = entity(&graph, "associated", 1);
+        let co_occurring = entity(&graph, "co occurring", 1);
+        let wanted = entity(&graph, "tool", 1);
+        link(&graph, seed, typed, RelationType::WorksAt);
+        link(&graph, seed, related, RelationType::RelatedTo);
+        link(&graph, seed, associated, RelationType::AssociatedWith);
+        link(&graph, seed, co_occurring, RelationType::CoOccurs);
+        link(&graph, seed, wanted, RelationType::Uses);
+        let uses = intent(vec![RelationType::Uses]);
+
+        let mut adjacency = AdjacencyCache::new(Utc::now());
+        let mut labels = HashMap::new();
+        let edges = adjacency.edges_of(&graph, &seed).unwrap();
+        let weight_to = |target: Uuid, intent: Option<&OntologicalIntent>, labels: &mut _| {
+            let edge = edges.iter().find(|e| e.target == target).unwrap();
+            ppr_edge_weight(edge, intent, &graph, labels)
+        };
+        let plain = weight_to(typed, None, &mut labels);
+        assert!(plain > 0.0);
+        let dampened = weight_to(typed, Some(&uses), &mut labels);
+        assert!((dampened - plain * ONTOLOGICAL_RELATION_PENALTY).abs() < 1e-6);
+        for spared in [related, associated, co_occurring, wanted] {
+            assert_eq!(weight_to(spared, Some(&uses), &mut labels), plain);
+        }
+
+        let ppr = walk(&graph, &[(seed, 1.0)], Some(&uses));
+        assert!(
+            mass(&ppr, &typed) > 0.0,
+            "a mismatched relation still carries mass"
+        );
+        assert!(mass(&ppr, &typed) < mass(&ppr, &related));
+        for spared in [associated, co_occurring, wanted] {
+            assert!((mass(&ppr, &spared) - mass(&ppr, &related)).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn the_walk_crosses_an_edge_from_either_end_and_skips_an_invalidated_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let graph = GraphMemory::new(dir.path(), None).unwrap();
+        let seed = entity(&graph, "seed", 1);
+        let incoming = entity(&graph, "incoming", 1);
+        let retired = entity(&graph, "retired", 1);
+        link(&graph, incoming, seed, RelationType::CoOccurs);
+        let edge = link(&graph, seed, retired, RelationType::CoOccurs);
+        graph.invalidate_relationship(&edge).unwrap();
+
+        let ppr = walk(&graph, &[(seed, 1.0)], None);
+        assert!(
+            mass(&ppr, &incoming) > 0.0,
+            "an edge stored toward the seed is walked"
+        );
+        assert_eq!(
+            mass(&ppr, &retired),
+            0.0,
+            "an invalidated edge is not walked"
+        );
+    }
+
+    #[test]
+    fn only_edges_carrying_flow_are_strengthened() {
+        let dir = tempfile::tempdir().unwrap();
+        let graph = GraphMemory::new(dir.path(), None).unwrap();
+        let hub = entity(&graph, "hub", 1);
+        for leaf in 0..100 {
+            let leaf = entity(&graph, &format!("leaf {leaf}"), 1);
+            link(&graph, hub, leaf, RelationType::CoOccurs);
+        }
+        let ppr = walk(&graph, &[(hub, 1.0)], None);
+        assert!(
+            ppr.carrying_edges.is_empty(),
+            "a hub's flow splits below the floor"
+        );
+
+        let pair_seed = entity(&graph, "pair seed", 1);
+        let pair_peer = entity(&graph, "pair peer", 1);
+        let edge = link(&graph, pair_seed, pair_peer, RelationType::CoOccurs);
+        let ppr = walk(&graph, &[(pair_seed, 1.0)], None);
+        assert_eq!(ppr.carrying_edges, vec![edge]);
+
+        let bound = ((1.0 - RECALL_PPR_RESTART) / RECALL_PPR_POTENTIATION_MIN_FLOW) as usize;
+        let ppr = walk(&graph, &[(hub, 1.0), (pair_seed, 1.0)], None);
+        assert!(ppr.carrying_edges.len() <= bound);
+    }
+
+    #[test]
+    fn the_walk_stays_inside_its_edge_and_node_budgets() {
+        let dir = tempfile::tempdir().unwrap();
+        let graph = GraphMemory::new(dir.path(), None).unwrap();
+        let seed = entity(&graph, "seed", 1);
+        let hub = entity(&graph, "hub", 1);
+        link(&graph, seed, hub, RelationType::CoOccurs);
+        let mut spokes = Vec::new();
+        for i in 0..40 {
+            let spoke = entity(&graph, &format!("spoke {i}"), 1);
+            link(&graph, hub, spoke, RelationType::CoOccurs);
+            spokes.push(spoke);
+        }
+        let near: Vec<Uuid> = (0..3)
+            .map(|i| {
+                let near = entity(&graph, &format!("near {i}"), 1);
+                link(&graph, seed, near, RelationType::CoOccurs);
+                near
+            })
+            .collect();
+        let limits = |max_edge_reads, max_nodes| PprLimits {
+            max_expansions: 500,
+            max_edge_reads,
+            max_nodes,
+        };
+        let run =
+            |l| personalized_pagerank_within(&graph, &[(seed, 1.0)], None, Utc::now(), l).unwrap();
+
+        let open = run(limits(10_000, 10_000));
+        assert!(
+            spokes.iter().all(|s| mass(&open, s) > 0.0),
+            "unbounded, the hub spreads"
+        );
+        assert_eq!(
+            open.edge_reads,
+            4 + 41 + 3 + 40,
+            "seed, then hub and near, then spokes"
+        );
+
+        // The hub's 41 edges do not fit after the seed's 4: it is skipped, undecoded, and
+        // the near entities still expand.
+        let tight = run(limits(10, 10_000));
+        assert!(tight.edge_reads <= 10, "{}", tight.edge_reads);
+        assert_eq!(tight.edge_reads, 4 + 3);
+        assert!(mass(&tight, &hub) > 0.0, "the hub is reached, not expanded");
+        assert!(spokes.iter().all(|s| mass(&tight, s) == 0.0));
+        assert!(near.iter().all(|n| mass(&tight, n) > 0.0));
+
+        let capped = run(limits(10_000, 10));
+        assert!(capped.mass.len() <= 10, "{} nodes", capped.mass.len());
+    }
+
+    #[test]
+    fn an_episode_naming_two_seeds_outranks_one_naming_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let graph = GraphMemory::new(dir.path(), None).unwrap();
+        let speaker = entity(&graph, "melanie", 1);
+        let topic = entity(&graph, "sunrise", 1);
+        let neighbour = entity(&graph, "painting", 1);
+        let unreached = entity(&graph, "unreached", 1);
+        link(&graph, speaker, neighbour, RelationType::CoOccurs);
+        let both = episode(&graph, vec![speaker, topic], "Melanie painted a sunrise");
+        let one = episode(&graph, vec![speaker], "Melanie went running");
+        let near = episode(&graph, vec![neighbour], "a painting class");
+        let excluded = episode(&graph, vec![speaker], "out of scope");
+        let far = episode(&graph, vec![unreached], "never reached");
+
+        let seeds: HashSet<Uuid> = [speaker, topic].into_iter().collect();
+        let ppr = walk(&graph, &[(speaker, 1.0), (topic, 1.0)], None);
+        let pool: HashMap<Uuid, f32> = ppr_episode_pool(&graph, &ppr, &seeds, |e| *e != excluded)
+            .unwrap()
+            .into_iter()
+            .collect();
+
+        assert_eq!(pool.len(), 3, "{pool:?}");
+        assert!(!pool.contains_key(&excluded) && !pool.contains_key(&far));
+        let expected = (mass(&ppr, &speaker) + mass(&ppr, &topic)) * (1.0 + SEED_COVERAGE_BONUS);
+        assert!(
+            (pool[&both] - expected).abs() < 1e-6,
+            "{} vs {expected}",
+            pool[&both]
+        );
+        assert!((pool[&one] - mass(&ppr, &speaker)).abs() < 1e-6);
+        assert!(pool[&both] > pool[&one] && pool[&one] > pool[&near] && pool[&near] > 0.0);
     }
 }

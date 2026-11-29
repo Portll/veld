@@ -7,8 +7,9 @@ default values are sensible, but specific workloads benefit from tuning.
 
 | Parameter | Default | When to change |
 |---|---|---|
-| Cross-encoder budget (top-K reranked) | 20 | Increase for accuracy-critical workloads; decrease for latency |
-| Cross-encoder blend weight | 18% | Increase if cross-encoder consistently helps; decrease if it adds noise |
+| Cross-encoder rerank (`use_reranking`) | Off | Turn on for accuracy-critical workloads that can pay 30 forward passes per recall |
+| Cross-encoder budget (top-K reranked) | 30 | Increase for accuracy-critical workloads; decrease for latency |
+| Cross-encoder blend weight | 50% (0 for identifier queries) | Increase if cross-encoder consistently helps; decrease if it adds noise |
 | Embedder secondary | Nomic 768d | Disable if memory-constrained — primary embedder alone works |
 | Calibrated confidence gate | 0.85 | Lower if too few memories surface; raise to suppress low-confidence noise |
 | Decay factor | from `decay_scales.rs` | Per-memory-type; Fourier-learned during consolidation |
@@ -50,12 +51,13 @@ feedback via `POST /api/reinforce`:
 A few well-placed reinforce calls per session shape the next session's
 retrieval significantly.
 
-## External Sleight dimensions
+## External Spine dimensions
 
 If you run [Sleight](https://github.com/Portll/sleight) alongside veld,
-push topological-health scores via `POST /api/sleight/dimensions`. The
+push topological-health scores via `POST /api/spine/dimensions`
+(`/api/sleight/dimensions` is a retained alias). The
 five scores (density, coherence, closure, confidence, isotropy) modulate
-retrieval rank when fresh. Sleight effectively becomes the 20th retrieval
+retrieval rank when fresh. Spine effectively becomes the 20th retrieval
 signal.
 
 ## Anchor for invariants

@@ -81,12 +81,24 @@ pub struct PromptGenRequest {
     pub mode: String,
 }
 
-fn default_max_memories() -> usize { 10 }
-fn default_max_facts() -> usize { 10 }
-fn default_max_entities() -> usize { 15 }
-fn default_max_todos() -> usize { 5 }
-fn default_true() -> bool { true }
-fn default_mode() -> String { "hybrid".to_string() }
+fn default_max_memories() -> usize {
+    10
+}
+fn default_max_facts() -> usize {
+    10
+}
+fn default_max_entities() -> usize {
+    15
+}
+fn default_max_todos() -> usize {
+    5
+}
+fn default_true() -> bool {
+    true
+}
+fn default_mode() -> String {
+    "hybrid".to_string()
+}
 
 // ─── Response ───────────────────────────────────────────────────────────────
 
@@ -172,11 +184,13 @@ pub async fn prompt_gen(
     let op_start = std::time::Instant::now();
 
     let memory_system = state
-        .get_user_earth(&req.user_id)
+        .get_user_memory_async(&req.user_id)
+        .await
         .map_err(AppError::Internal)?;
 
     let graph_memory = state
-        .get_user_graph(&req.user_id)
+        .get_user_graph_async(&req.user_id)
+        .await
         .map_err(AppError::Internal)?;
 
     let todo_store = state.todo_store.clone();
@@ -227,9 +241,7 @@ pub async fn prompt_gen(
             ..Default::default()
         };
 
-        let memories = memory_guard
-            .recall(&query)
-            .unwrap_or_default();
+        let memories = memory_guard.recall(&query).unwrap_or_default();
 
         if !memories.is_empty() {
             let mut memory_lines = Vec::new();
@@ -270,10 +282,8 @@ pub async fn prompt_gen(
         // We look up each memory's associated entity episodes through the
         // entity graph, finding entities that appear in those episodes.
         if include_graph {
-            let mut seen_uuids: std::collections::HashSet<String> = all_entities
-                .iter()
-                .map(|e| e.id.clone())
-                .collect();
+            let mut seen_uuids: std::collections::HashSet<String> =
+                all_entities.iter().map(|e| e.id.clone()).collect();
 
             for mem in &memories {
                 // Try to find entities mentioned in this memory by searching the
@@ -281,7 +291,9 @@ pub async fn prompt_gen(
                 // that could be entity names extracted from the memory content.
                 // This is a lightweight approach — full NER extraction would
                 // require the NER extractor which lives outside GraphMemory.
-                let content_words: Vec<&str> = mem.experience.content
+                let content_words: Vec<&str> = mem
+                    .experience
+                    .content
                     .split_whitespace()
                     .filter(|w| w.len() > 2 && w.chars().next().is_some_and(|c| c.is_uppercase()))
                     .collect();
@@ -348,10 +360,7 @@ pub async fn prompt_gen(
         if !all_entities.is_empty() {
             let mut entity_lines = Vec::new();
             for entity in &all_entities {
-                let mut line = format!(
-                    "- **{}** [{}]",
-                    entity.canonical_name, entity.entity_type
-                );
+                let mut line = format!("- **{}** [{}]", entity.canonical_name, entity.entity_type);
                 if !entity.aliases.is_empty() {
                     line.push_str(&format!(" (aka: {})", entity.aliases.join(", ")));
                 }
@@ -433,7 +442,11 @@ pub async fn prompt_gen(
         // ── 6. Fetch active todos ──────────────────────────────────
 
         if include_todos {
-            let active_statuses = [TodoStatus::Todo, TodoStatus::InProgress, TodoStatus::Blocked];
+            let active_statuses = [
+                TodoStatus::Todo,
+                TodoStatus::InProgress,
+                TodoStatus::Blocked,
+            ];
             let todos = todo_store
                 .list_todos_for_user(&user_id, Some(&active_statuses))
                 .unwrap_or_default();
@@ -547,7 +560,8 @@ pub async fn resolve_entity(
     validation::validate_entities(&req.names).map_validation_err("names")?;
 
     let graph_memory = state
-        .get_user_graph(&req.user_id)
+        .get_user_graph_async(&req.user_id)
+        .await
         .map_err(AppError::Internal)?;
 
     let names = req.names.clone();
@@ -588,6 +602,17 @@ pub struct EntityResolveResponse {
     pub unresolved: Vec<String>,
 }
 
+/// Reply of `POST /api/entity/attribute`.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct SetAttributeResponse {
+    /// The canonical entity name.
+    pub entity: String,
+    pub attribute: String,
+    pub value: String,
+    /// Always `set`.
+    pub status: String,
+}
+
 /// POST /api/entity/set-attribute — Set a structured attribute on an entity.
 /// This is how you make entities "exact" — store DOB, email, coordinates, etc.
 ///
@@ -597,14 +622,15 @@ pub struct EntityResolveResponse {
 pub async fn set_entity_attribute(
     State(state): State<AppState>,
     Json(req): Json<SetAttributeRequest>,
-) -> Result<Json<serde_json::Value>, AppError> {
+) -> Result<Json<SetAttributeResponse>, AppError> {
     validation::validate_user_id(&req.user_id).map_validation_err("user_id")?;
     validation::validate_entity(&req.entity_name).map_validation_err("entity_name")?;
     validation::validate_content(&req.key, false).map_validation_err("key")?;
     validation::validate_content(&req.value, false).map_validation_err("value")?;
 
     let graph_memory = state
-        .get_user_graph(&req.user_id)
+        .get_user_graph_async(&req.user_id)
+        .await
         .map_err(AppError::Internal)?;
 
     let entity_name = req.entity_name.clone();
@@ -617,12 +643,10 @@ pub async fn set_entity_attribute(
         // Find entity by name (handles exact, case-insensitive, stemmed, substring)
         let node = graph_guard
             .find_entity_by_name(&entity_name)
-            .map_err(|e| AppError::Internal(e))?
-            .ok_or_else(|| {
-                AppError::InvalidInput {
-                    field: "entity_name".to_string(),
-                    reason: format!("Entity not found: {}", entity_name),
-                }
+            .map_err(AppError::Internal)?
+            .ok_or_else(|| AppError::InvalidInput {
+                field: "entity_name".to_string(),
+                reason: format!("Entity not found: {}", entity_name),
             })?;
 
         // Re-add with the attribute set. add_entity merges into existing entities
@@ -630,15 +654,16 @@ pub async fn set_entity_attribute(
         // the stored data. The attribute we set here will be part of the merged entity.
         let mut updated = node.clone();
         updated.attributes.insert(key.clone(), value.clone());
-        graph_guard.add_entity(updated)
-            .map_err(|e| AppError::Internal(e))?;
+        graph_guard
+            .add_entity(updated)
+            .map_err(AppError::Internal)?;
 
-        Ok::<_, AppError>(serde_json::json!({
-            "entity": node.name,
-            "attribute": key,
-            "value": value,
-            "status": "set"
-        }))
+        Ok::<_, AppError>(SetAttributeResponse {
+            entity: node.name,
+            attribute: key,
+            value,
+            status: "set".to_string(),
+        })
     })
     .await
     .map_err(|e| AppError::Internal(anyhow::anyhow!("Set attribute task panicked: {e}")))?
@@ -653,18 +678,31 @@ pub struct SetAttributeRequest {
     pub value: String,
 }
 
+/// Reply of `POST /api/entity/merge`.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct MergeEntitiesResponse {
+    /// The entity deleted.
+    pub source: String,
+    /// The entity its edges now point at.
+    pub target: String,
+    pub edges_moved: usize,
+    /// Always `merged`.
+    pub status: String,
+}
+
 /// POST /api/entity/merge — Merge two entities into one canonical entity.
 /// All edges from the source are redirected to the target, then the source is deleted.
 pub async fn merge_entities(
     State(state): State<AppState>,
     Json(req): Json<MergeEntitiesRequest>,
-) -> Result<Json<serde_json::Value>, AppError> {
+) -> Result<Json<MergeEntitiesResponse>, AppError> {
     validation::validate_user_id(&req.user_id).map_validation_err("user_id")?;
     validation::validate_entity(&req.source_name).map_validation_err("source_name")?;
     validation::validate_entity(&req.target_name).map_validation_err("target_name")?;
 
     let graph_memory = state
-        .get_user_graph(&req.user_id)
+        .get_user_graph_async(&req.user_id)
+        .await
         .map_err(AppError::Internal)?;
 
     let source_name = req.source_name.clone();
@@ -675,22 +713,18 @@ pub async fn merge_entities(
 
         let source = graph_guard
             .find_entity_by_name(&source_name)
-            .map_err(|e| AppError::Internal(e))?
-            .ok_or_else(|| {
-                AppError::InvalidInput {
-                    field: "source_name".to_string(),
-                    reason: format!("Source entity not found: {}", source_name),
-                }
+            .map_err(AppError::Internal)?
+            .ok_or_else(|| AppError::InvalidInput {
+                field: "source_name".to_string(),
+                reason: format!("Source entity not found: {}", source_name),
             })?;
 
         let target = graph_guard
             .find_entity_by_name(&target_name)
-            .map_err(|e| AppError::Internal(e))?
-            .ok_or_else(|| {
-                AppError::InvalidInput {
-                    field: "target_name".to_string(),
-                    reason: format!("Target entity not found: {}", target_name),
-                }
+            .map_err(AppError::Internal)?
+            .ok_or_else(|| AppError::InvalidInput {
+                field: "target_name".to_string(),
+                reason: format!("Target entity not found: {}", target_name),
             })?;
 
         if source.uuid == target.uuid {
@@ -705,13 +739,21 @@ pub async fn merge_entities(
         // edges pointing to/from the target instead.
         let source_edges = graph_guard
             .get_entity_relationships(&source.uuid)
-            .map_err(|e| AppError::Internal(e))?;
+            .map_err(AppError::Internal)?;
 
         let mut edges_moved: usize = 0;
         for edge in &source_edges {
             // Skip self-referential edges that would become after redirect
-            let new_from = if edge.from_entity == source.uuid { target.uuid } else { edge.from_entity };
-            let new_to = if edge.to_entity == source.uuid { target.uuid } else { edge.to_entity };
+            let new_from = if edge.from_entity == source.uuid {
+                target.uuid
+            } else {
+                edge.from_entity
+            };
+            let new_to = if edge.to_entity == source.uuid {
+                target.uuid
+            } else {
+                edge.to_entity
+            };
             if new_from == new_to {
                 continue;
             }
@@ -719,7 +761,7 @@ pub async fn merge_entities(
             // Check if an equivalent relationship already exists between these entities
             if graph_guard
                 .find_relationship_between(&new_from, &new_to)
-                .map_err(|e| AppError::Internal(e))?
+                .map_err(AppError::Internal)?
                 .is_some()
             {
                 // Relationship already exists, skip to avoid duplicates
@@ -732,7 +774,7 @@ pub async fn merge_entities(
             redirected.to_entity = new_to;
             graph_guard
                 .add_relationship(redirected)
-                .map_err(|e| AppError::Internal(e))?;
+                .map_err(AppError::Internal)?;
             edges_moved += 1;
         }
 
@@ -752,24 +794,27 @@ pub async fn merge_entities(
         }
         for (k, v) in &source.attributes {
             if k != "merged_into" {
-                target_updated.attributes.entry(k.clone()).or_insert_with(|| v.clone());
+                target_updated
+                    .attributes
+                    .entry(k.clone())
+                    .or_insert_with(|| v.clone());
             }
         }
         graph_guard
             .add_entity(target_updated)
-            .map_err(|e| AppError::Internal(e))?;
+            .map_err(AppError::Internal)?;
 
         // Delete the source entity now that all edges have been redirected to target.
         graph_guard
             .delete_entity(&source.uuid)
-            .map_err(|e| AppError::Internal(e))?;
+            .map_err(AppError::Internal)?;
 
-        Ok::<_, AppError>(serde_json::json!({
-            "source": source_name,
-            "target": target_name,
-            "edges_moved": edges_moved,
-            "status": "merged"
-        }))
+        Ok::<_, AppError>(MergeEntitiesResponse {
+            source: source_name,
+            target: target_name,
+            edges_moved,
+            status: "merged".to_string(),
+        })
     })
     .await
     .map_err(|e| AppError::Internal(anyhow::anyhow!("Merge task panicked: {e}")))?;
@@ -784,6 +829,16 @@ pub struct MergeEntitiesRequest {
     pub target_name: String,
 }
 
+/// Reply of `POST /api/entity/alias`.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct AddAliasResponse {
+    /// The canonical entity name the alias now resolves to.
+    pub entity: String,
+    pub alias: String,
+    /// Always `added`.
+    pub status: String,
+}
+
 /// POST /api/entity/alias — Add an alias for an entity.
 /// The alias is stored in the entity's `aliases` attribute and is used by
 /// `find_entity_by_name`'s fuzzy/substring matching to surface the canonical entity.
@@ -792,13 +847,14 @@ pub struct MergeEntitiesRequest {
 pub async fn add_entity_alias(
     State(state): State<AppState>,
     Json(req): Json<AddAliasRequest>,
-) -> Result<Json<serde_json::Value>, AppError> {
+) -> Result<Json<AddAliasResponse>, AppError> {
     validation::validate_user_id(&req.user_id).map_validation_err("user_id")?;
     validation::validate_entity(&req.entity_name).map_validation_err("entity_name")?;
     validation::validate_entity(&req.alias).map_validation_err("alias")?;
 
     let graph_memory = state
-        .get_user_graph(&req.user_id)
+        .get_user_graph_async(&req.user_id)
+        .await
         .map_err(AppError::Internal)?;
 
     let entity_name = req.entity_name.clone();
@@ -809,12 +865,10 @@ pub async fn add_entity_alias(
 
         let node = graph_guard
             .find_entity_by_name(&entity_name)
-            .map_err(|e| AppError::Internal(e))?
-            .ok_or_else(|| {
-                AppError::InvalidInput {
-                    field: "entity_name".to_string(),
-                    reason: format!("Entity not found: {}", entity_name),
-                }
+            .map_err(AppError::Internal)?
+            .ok_or_else(|| AppError::InvalidInput {
+                field: "entity_name".to_string(),
+                reason: format!("Entity not found: {}", entity_name),
             })?;
 
         // Add alias to attributes and re-add via add_entity to persist
@@ -831,13 +885,13 @@ pub async fn add_entity_alias(
 
         graph_guard
             .add_entity(updated)
-            .map_err(|e| AppError::Internal(e))?;
+            .map_err(AppError::Internal)?;
 
-        Ok::<_, AppError>(serde_json::json!({
-            "entity": entity_name,
-            "alias": alias,
-            "status": "added"
-        }))
+        Ok::<_, AppError>(AddAliasResponse {
+            entity: entity_name,
+            alias,
+            status: "added".to_string(),
+        })
     })
     .await
     .map_err(|e| AppError::Internal(anyhow::anyhow!("Add alias task panicked: {e}")))?;
@@ -870,11 +924,7 @@ fn resolve_entity_by_name(
 
 /// Convert a raw EntityNode into a ResolvedEntity with aliases.
 fn entity_node_to_resolved(node: &EntityNode) -> ResolvedEntity {
-    let aliases_str = node
-        .attributes
-        .get("aliases")
-        .cloned()
-        .unwrap_or_default();
+    let aliases_str = node.attributes.get("aliases").cloned().unwrap_or_default();
     let aliases: Vec<String> = if aliases_str.is_empty() {
         Vec::new()
     } else {

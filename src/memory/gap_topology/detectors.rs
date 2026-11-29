@@ -6,11 +6,12 @@
 use anyhow::Result;
 use std::collections::{HashMap, HashSet};
 
-
+use crate::memory::pacing;
 use crate::similarity::cosine_similarity;
 
 use super::{
-    GapDetectionConfig, GapEntity, GapRole, GapStore, GapTopology, GapType, MissingLink, ShapeSignature,
+    GapDetectionConfig, GapEntity, GapRole, GapStore, GapTopology, GapType, MissingLink,
+    ShapeSignature,
 };
 
 /// Detect open triads (U-shapes) and score by embedding similarity.
@@ -49,8 +50,8 @@ pub fn detect_open_triads(
         let edge_confidence = (triad.ab_strength + triad.bc_strength) / 2.0;
         let emb_confidence = emb_sim.unwrap_or(0.5);
         let salience_factor = (triad.a_salience + triad.c_salience) / 2.0;
-        let confidence = (edge_confidence * 0.4 + emb_confidence * 0.4 + salience_factor * 0.2)
-            .clamp(0.0, 1.0);
+        let confidence =
+            (edge_confidence * 0.4 + emb_confidence * 0.4 + salience_factor * 0.2).clamp(0.0, 1.0);
 
         let gap_id = format!(
             "triad:{}:{}:{}",
@@ -122,7 +123,10 @@ pub fn detect_diamond_gaps(
 
     let mut gaps = Vec::new();
     for diamond in &raw_diamonds {
-        let emb_sim = match (embeddings.get(&diamond.left), embeddings.get(&diamond.right)) {
+        let emb_sim = match (
+            embeddings.get(&diamond.left),
+            embeddings.get(&diamond.right),
+        ) {
             (Some(l), Some(r)) => Some(cosine_similarity(l, r)),
             _ => None,
         };
@@ -201,8 +205,9 @@ pub fn detect_star_gaps(
 
     let mut gaps = Vec::new();
     for star in &raw_stars {
-        let confidence = (1.0 - (star.possible_edges as f32 - star.missing_edges as f32)
-            / star.possible_edges.max(1) as f32)
+        let confidence = (1.0
+            - (star.possible_edges as f32 - star.missing_edges as f32)
+                / star.possible_edges.max(1) as f32)
             * star.avg_hub_strength;
 
         let gap_id = format!(
@@ -289,131 +294,136 @@ pub fn detect_orbit_gaps(
         return Ok(Vec::new());
     }
 
-    // Build cluster membership lookup
-    let mut entity_cluster: HashMap<&str, usize> = HashMap::new();
-    for (cluster_id, members) in &meaningful_clusters {
-        for member in members {
-            entity_cluster.insert(member.as_str(), *cluster_id);
+    // Cluster pairs that share attractors but have few or no cross-links; the
+    // most confident `max_gaps_per_type` become gaps.
+    let links = cluster_links(&adj, &meaningful_clusters);
+    let mut candidates: Vec<(usize, usize, usize, usize, f32)> = Vec::new();
+    for (&(i, j), &(shared_attractors, cross_links)) in &links {
+        pacing::tick(1);
+        if shared_attractors == 0 {
+            continue;
+        }
+        let (size_a, size_b) = (
+            meaningful_clusters[i].1.len(),
+            meaningful_clusters[j].1.len(),
+        );
+        let cross_ratio = cross_links as f32 / (size_a * size_b).max(1) as f32;
+        if cross_ratio < 0.1 {
+            let confidence = (shared_attractors as f32 / 5.0).clamp(0.0, 1.0) * (1.0 - cross_ratio);
+            candidates.push((i, j, shared_attractors, cross_links, confidence));
         }
     }
+    candidates.sort_by(|a, b| b.4.total_cmp(&a.4).then((a.0, a.1).cmp(&(b.0, b.1))));
+    candidates.truncate(config.max_gaps_per_type);
 
-    // Find cluster pairs that share attractors but have no direct cross-links
     let mut gaps = Vec::new();
-    for i in 0..meaningful_clusters.len() {
-        for j in (i + 1)..meaningful_clusters.len() {
-            let (id_a, members_a) = &meaningful_clusters[i];
-            let (id_b, members_b) = &meaningful_clusters[j];
+    for (i, j, shared_attractors, cross_links, confidence) in candidates {
+        let (id_a, members_a) = &meaningful_clusters[i];
+        let (id_b, members_b) = &meaningful_clusters[j];
+        let gap_id = format!("orbit:{}:{}", id_a, id_b);
 
-            // Find shared attractors: entities outside both clusters
-            // that have neighbors in both
-            let set_a: HashSet<&str> = members_a.iter().map(|s| s.as_str()).collect();
-            let set_b: HashSet<&str> = members_b.iter().map(|s| s.as_str()).collect();
+        // Get names for entities
+        let all_uuids: Vec<&str> = members_a
+            .iter()
+            .chain(members_b.iter())
+            .map(|s| s.as_str())
+            .take(20) // limit for name lookup
+            .collect();
+        let names = store.get_entity_names(&all_uuids).unwrap_or_default();
 
-            let mut shared_attractors: HashSet<&str> = HashSet::new();
-            for (entity, neighbors) in &adj {
-                if set_a.contains(entity.as_str()) || set_b.contains(entity.as_str()) {
-                    continue;
-                }
-                let has_a_neighbor = neighbors.iter().any(|n| set_a.contains(n.as_str()));
-                let has_b_neighbor = neighbors.iter().any(|n| set_b.contains(n.as_str()));
-                if has_a_neighbor && has_b_neighbor {
-                    shared_attractors.insert(entity.as_str());
-                }
-            }
+        let entities: Vec<GapEntity> = members_a
+            .iter()
+            .take(5)
+            .chain(members_b.iter().take(5))
+            .map(|uuid| GapEntity {
+                uuid: uuid.clone(),
+                name: names
+                    .get(uuid.as_str())
+                    .cloned()
+                    .unwrap_or_else(|| uuid[..8.min(uuid.len())].to_string()),
+                role: GapRole::ClusterMember,
+            })
+            .collect();
 
-            if shared_attractors.is_empty() {
-                continue;
-            }
-
-            // Check for direct cross-links
-            let mut cross_links = 0usize;
-            for member_a in members_a {
-                if let Some(neighbors) = adj.get(member_a.as_str()) {
-                    for neighbor in neighbors {
-                        if set_b.contains(neighbor.as_str()) {
-                            cross_links += 1;
-                        }
-                    }
-                }
-            }
-
-            // If few or no cross-links relative to shared attractors, it's an orbit gap
-            let cross_ratio = cross_links as f32
-                / (members_a.len() * members_b.len()).max(1) as f32;
-            if cross_ratio < 0.1 {
-                let confidence = (shared_attractors.len() as f32 / 5.0).clamp(0.0, 1.0)
-                    * (1.0 - cross_ratio);
-
-                let gap_id = format!("orbit:{}:{}", id_a, id_b);
-
-                // Get names for entities
-                let all_uuids: Vec<&str> = members_a
-                    .iter()
-                    .chain(members_b.iter())
-                    .map(|s| s.as_str())
-                    .take(20) // limit for name lookup
-                    .collect();
-                let names = store.get_entity_names(&all_uuids).unwrap_or_default();
-
-                let entities: Vec<GapEntity> = members_a
-                    .iter()
-                    .take(5)
-                    .chain(members_b.iter().take(5))
-                    .map(|uuid| GapEntity {
-                        uuid: uuid.clone(),
-                        name: names
-                            .get(uuid.as_str())
-                            .cloned()
-                            .unwrap_or_else(|| uuid[..8.min(uuid.len())].to_string()),
-                        role: GapRole::ClusterMember,
-                    })
-                    .collect();
-
-                // Sample missing links
-                let mut missing_links = Vec::new();
-                for a in members_a.iter().take(3) {
-                    for b in members_b.iter().take(3) {
-                        let a_name = names
-                            .get(a.as_str())
-                            .cloned()
-                            .unwrap_or_else(|| a[..8.min(a.len())].to_string());
-                        let b_name = names
-                            .get(b.as_str())
-                            .cloned()
-                            .unwrap_or_else(|| b[..8.min(b.len())].to_string());
-                        missing_links.push(MissingLink {
-                            from_uuid: a.clone(),
-                            from_name: a_name,
-                            to_uuid: b.clone(),
-                            to_name: b_name,
-                            evidence: format!(
-                                "Clusters share {} attractor(s) but have only {} cross-link(s)",
-                                shared_attractors.len(),
-                                cross_links
-                            ),
-                        });
-                    }
-                }
-
-                gaps.push(GapTopology {
-                    id: gap_id,
-                    gap_type: GapType::OrbitGap,
-                    shape: ShapeSignature::orbit(
-                        members_a.len(),
-                        members_b.len(),
-                        shared_attractors.len(),
+        // Sample missing links
+        let mut missing_links = Vec::new();
+        for a in members_a.iter().take(3) {
+            for b in members_b.iter().take(3) {
+                let a_name = names
+                    .get(a.as_str())
+                    .cloned()
+                    .unwrap_or_else(|| a[..8.min(a.len())].to_string());
+                let b_name = names
+                    .get(b.as_str())
+                    .cloned()
+                    .unwrap_or_else(|| b[..8.min(b.len())].to_string());
+                missing_links.push(MissingLink {
+                    from_uuid: a.clone(),
+                    from_name: a_name,
+                    to_uuid: b.clone(),
+                    to_name: b_name,
+                    evidence: format!(
+                        "Clusters share {} attractor(s) but have only {} cross-link(s)",
+                        shared_attractors, cross_links
                     ),
-                            entities,
-                    missing_links,
-                    confidence,
-                    embedding_similarity: None,
-                    impact_score: 0.0,
                 });
             }
         }
+
+        gaps.push(GapTopology {
+            id: gap_id,
+            gap_type: GapType::OrbitGap,
+            shape: ShapeSignature::orbit(members_a.len(), members_b.len(), shared_attractors),
+            entities,
+            missing_links,
+            confidence,
+            embedding_similarity: None,
+            impact_score: 0.0,
+        });
     }
 
     Ok(gaps)
+}
+
+/// For each pair of clusters `(i, j)`, `i < j` by position: how many entities
+/// outside both have a neighbor in each (shared attractors), and how many
+/// adjacency entries run from cluster `i` into cluster `j` (cross-links). One
+/// pass over the adjacency; testing every pair against every entity took a pass
+/// per pair.
+fn cluster_links(
+    adj: &HashMap<String, Vec<String>>,
+    clusters: &[(usize, Vec<String>)],
+) -> HashMap<(usize, usize), (usize, usize)> {
+    let cluster_of: HashMap<&str, usize> = clusters
+        .iter()
+        .enumerate()
+        .flat_map(|(i, (_, members))| members.iter().map(move |m| (m.as_str(), i)))
+        .collect();
+    let mut links: HashMap<(usize, usize), (usize, usize)> = HashMap::new();
+    for (entity, neighbors) in adj {
+        pacing::tick(1);
+        let own = cluster_of.get(entity.as_str()).copied();
+        let mut near: Vec<usize> = neighbors
+            .iter()
+            .filter_map(|n| cluster_of.get(n.as_str()).copied())
+            .collect();
+        if let Some(p) = own {
+            for &q in &near {
+                if p < q {
+                    links.entry((p, q)).or_default().1 += 1;
+                }
+            }
+        }
+        near.sort_unstable();
+        near.dedup();
+        near.retain(|&c| Some(c) != own);
+        for (k, &p) in near.iter().enumerate() {
+            for &q in &near[k + 1..] {
+                links.entry((p, q)).or_default().0 += 1;
+            }
+        }
+    }
+    links
 }
 
 /// Simple label propagation for community detection.
@@ -433,6 +443,7 @@ pub fn label_propagation(
     for _ in 0..max_iterations {
         let mut changed = false;
         for node in &nodes {
+            pacing::tick(1);
             if let Some(neighbors) = adj.get(node.as_str()) {
                 if neighbors.is_empty() {
                     continue;
@@ -445,8 +456,7 @@ pub fn label_propagation(
                     }
                 }
                 // Adopt most common neighbor label
-                if let Some((&best_label, _)) =
-                    label_counts.iter().max_by_key(|(_, count)| *count)
+                if let Some((&best_label, _)) = label_counts.iter().max_by_key(|(_, count)| *count)
                 {
                     let current = labels.get(node.as_str()).copied().unwrap_or(0);
                     if best_label != current {
@@ -464,11 +474,66 @@ pub fn label_propagation(
     // Group by label
     let mut clusters: HashMap<usize, Vec<String>> = HashMap::new();
     for (node, label) in &labels {
-        clusters
-            .entry(*label)
-            .or_default()
-            .push(node.to_string());
+        clusters.entry(*label).or_default().push(node.to_string());
     }
 
     clusters.into_iter().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cluster_links_counts_what_the_per_pair_scan_counted() {
+        for seed in 1..=20u64 {
+            let mut state = seed | 1;
+            let mut next = move |n: usize| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state % n as u64) as usize
+            };
+            let names: Vec<String> = (0..60).map(|i| format!("n{i}")).collect();
+            let mut adj: HashMap<String, Vec<String>> = HashMap::new();
+            for _ in 0..180 {
+                let (a, b) = (&names[next(60)], &names[next(60)]);
+                adj.entry(a.clone()).or_default().push(b.clone());
+                adj.entry(b.clone()).or_default().push(a.clone());
+            }
+            let mut clusters: Vec<(usize, Vec<String>)> =
+                (0..5).map(|c| (c * 7, Vec::new())).collect();
+            for name in adj.keys() {
+                // Some entities stay outside every cluster, as small clusters are dropped.
+                if let Some(c) = Some(next(7)).filter(|&c| c < 5) {
+                    clusters[c].1.push(name.clone());
+                }
+            }
+
+            let links = cluster_links(&adj, &clusters);
+            for i in 0..clusters.len() {
+                for j in (i + 1)..clusters.len() {
+                    let set_a: HashSet<&str> = clusters[i].1.iter().map(String::as_str).collect();
+                    let set_b: HashSet<&str> = clusters[j].1.iter().map(String::as_str).collect();
+                    let shared = adj
+                        .iter()
+                        .filter(|(e, n)| {
+                            !set_a.contains(e.as_str())
+                                && !set_b.contains(e.as_str())
+                                && n.iter().any(|x| set_a.contains(x.as_str()))
+                                && n.iter().any(|x| set_b.contains(x.as_str()))
+                        })
+                        .count();
+                    let cross: usize = clusters[i]
+                        .1
+                        .iter()
+                        .filter_map(|m| adj.get(m))
+                        .map(|n| n.iter().filter(|x| set_b.contains(x.as_str())).count())
+                        .sum();
+                    let got = links.get(&(i, j)).copied().unwrap_or((0, 0));
+                    assert_eq!(got, (shared, cross), "seed {seed} pair {i},{j}");
+                }
+            }
+        }
+    }
 }

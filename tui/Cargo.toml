@@ -4,7 +4,7 @@ version = "0.1.91"
 edition = "2021"
 description = "Terminal UI for Veld - real-time visualization"
 authors = ["Veld"]
-license = "BUSL-1.1"
+license = "LicenseRef-Veld-Evaluation-1.0"
 
 [[bin]]
 name = "veld-tui"
@@ -12,8 +12,8 @@ path = "src/main.rs"
 
 [dependencies]
 # TUI framework
-ratatui = "0.28"
-crossterm = "0.28"
+ratatui = "0.30"
+crossterm = "0.29"
 
 # Async runtime
 tokio = { version = "1.40", features = ["full"] }
@@ -37,7 +37,7 @@ dirs = "6.0"
 # Git read-only operations for the in-TUI git viewer tab
 # vendored-libgit2 keeps the build self-contained on Windows/macOS/Linux
 # without requiring a system libgit2 install.
-git2 = { version = "0.19", default-features = false, features = ["vendored-libgit2"] }
+git2 = { version = "0.21", default-features = false, features = ["vendored-libgit2"] }
 
 # Cross-platform browser launcher — used by the `?` / F1 keybinding to open
 # the embedded docs site (served by `veld server` at `/docs/`) in the user's

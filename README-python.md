@@ -8,7 +8,7 @@
 
 [![PyPI](https://img.shields.io/pypi/v/veld.svg)](https://pypi.org/project/veld/)
 [![Downloads](https://static.pepy.tech/badge/veld)](https://pepy.tech/project/veld)
-[![License](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](LICENSE)
+[![License](https://img.shields.io/badge/license-Evaluation-blue.svg)](LICENSE)
 
 ---
 
@@ -228,6 +228,18 @@ from veld.integrations.llamaindex import VeldLlamaMemory
 memory = VeldLlamaMemory(storage_path="./llamaindex_data")
 ```
 
+### CrewAI
+
+```python
+from crewai import Crew
+from veld.integrations.crewai import VeldCrewMemory
+
+# Use as the memory of a crew (or of one agent: Agent(memory=memory)).
+# Needs pip install veld[crewai] and a veld server; the API key comes from VELD_API_KEY.
+memory = VeldCrewMemory(server_url="http://127.0.0.1:3030", user_id="my-crew")
+crew = Crew(agents=[researcher], tasks=[task], memory=memory)
+```
+
 ## Performance
 
 Measured on Intel i7-1355U (10 cores, 1.7GHz):
@@ -268,10 +280,17 @@ Working Memory ──overflow──> Session Memory ──importance──> Long
 ## Links
 
 - [GitHub](https://github.com/Portll/veld)
-- [Documentation](https://www.veld-rag.com/memory)
+- [Documentation](https://github.com/Portll/veld)
 - [npm (MCP Server)](https://www.npmjs.com/package/@veld/memory-mcp)
 - [crates.io (Rust)](https://crates.io/crates/veld)
 
 ## License
 
-Apache 2.0
+veld is published under the **Veld Evaluation Licence** (see [LICENSE](LICENSE)): install,
+run, read and assess it on your own hardware, nothing more. Internal business use is licensed
+under the **PolyForm Internal Use License 1.0.0** by written agreement. Portll intends to
+release veld 2.0 under **AGPL-3.0-or-later**; that is a stated intention, not a grant. See
+[LICENSING.md](LICENSING.md).
+
+A derivative work of [shodh-memory](https://github.com/varun29ankuS/shodh-memory)
+(Apache-2.0); upstream portions remain under Apache-2.0 — see [NOTICE](NOTICE).

@@ -59,7 +59,8 @@ pub async fn list_facts(
     validation::validate_user_id(&req.user_id).map_validation_err("user_id")?;
 
     let memory = state
-        .get_user_earth(&req.user_id)
+        .get_user_memory_async(&req.user_id)
+        .await
         .map_err(AppError::Internal)?;
 
     let user_id = req.user_id.clone();
@@ -86,7 +87,8 @@ pub async fn search_facts(
     validation::validate_user_id(&req.user_id).map_validation_err("user_id")?;
 
     let memory = state
-        .get_user_earth(&req.user_id)
+        .get_user_memory_async(&req.user_id)
+        .await
         .map_err(AppError::Internal)?;
 
     let user_id = req.user_id.clone();
@@ -114,7 +116,8 @@ pub async fn facts_by_entity(
     validation::validate_user_id(&req.user_id).map_validation_err("user_id")?;
 
     let memory = state
-        .get_user_earth(&req.user_id)
+        .get_user_memory_async(&req.user_id)
+        .await
         .map_err(AppError::Internal)?;
 
     let user_id = req.user_id.clone();
@@ -142,7 +145,8 @@ pub async fn get_facts_stats(
     validation::validate_user_id(&req.user_id).map_validation_err("user_id")?;
 
     let memory = state
-        .get_user_earth(&req.user_id)
+        .get_user_memory_async(&req.user_id)
+        .await
         .map_err(AppError::Internal)?;
 
     let user_id = req.user_id.clone();
@@ -215,7 +219,9 @@ pub struct TemporalFactsResponse {
 
 fn temporal_fact_to_entry(fact: &TemporalFact) -> TemporalFactEntry {
     let is_valid = fact.valid_until.is_none()
-        || fact.valid_until.is_some_and(|until| until >= chrono::Utc::now());
+        || fact
+            .valid_until
+            .is_some_and(|until| until >= chrono::Utc::now());
     TemporalFactEntry {
         entity: fact.entity.clone(),
         event: fact.event.clone(),
@@ -239,7 +245,8 @@ pub async fn list_temporal_facts(
     validation::validate_user_id(&req.user_id).map_validation_err("user_id")?;
 
     let memory = state
-        .get_user_earth(&req.user_id)
+        .get_user_memory_async(&req.user_id)
+        .await
         .map_err(AppError::Internal)?;
 
     let user_id = req.user_id.clone();
@@ -299,7 +306,8 @@ pub async fn search_temporal_facts(
     validation::validate_user_id(&req.user_id).map_validation_err("user_id")?;
 
     let memory = state
-        .get_user_earth(&req.user_id)
+        .get_user_memory_async(&req.user_id)
+        .await
         .map_err(AppError::Internal)?;
 
     let user_id = req.user_id.clone();
@@ -342,10 +350,7 @@ pub async fn search_temporal_facts(
                     fact.event.to_lowercase(),
                     fact.source_text.to_lowercase()
                 );
-                keywords
-                    .iter()
-                    .filter(|kw| combined.contains(*kw))
-                    .count()
+                keywords.iter().filter(|kw| combined.contains(*kw)).count()
             };
             score(b).cmp(&score(a))
         });
@@ -469,7 +474,8 @@ pub async fn facts_purge(
     let _guard = lock.lock().await;
 
     let memory = state
-        .get_user_earth(&req.user_id)
+        .get_user_memory_async(&req.user_id)
+        .await
         .map_err(AppError::Internal)?;
     let user_id = req.user_id.clone();
     let pattern_lower = req.pattern.to_lowercase();
@@ -700,7 +706,8 @@ pub async fn facts_preview_purge(
     }
 
     let memory = state
-        .get_user_earth(&req.user_id)
+        .get_user_memory_async(&req.user_id)
+        .await
         .map_err(AppError::Internal)?;
     let user_id = req.user_id.clone();
     let pattern_lower = req.pattern.to_lowercase();
@@ -794,12 +801,13 @@ pub async fn fact_narratives(
     validation::validate_user_id(&req.user_id).map_validation_err("user_id")?;
 
     let memory = state
-        .get_user_earth(&req.user_id)
+        .get_user_memory_async(&req.user_id)
+        .await
         .map_err(AppError::Internal)?;
 
     let user_id = req.user_id.clone();
     // Clamp to [1, 50]: zero is treated as 1; values above 50 cap at 50.
-    let limit = req.limit.max(1).min(50);
+    let limit = req.limit.clamp(1, 50);
     let entity_filter = req
         .entity_filter
         .as_deref()

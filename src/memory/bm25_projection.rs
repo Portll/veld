@@ -38,6 +38,11 @@
 //! - `tags`    — `Memory::experience::tags`, space-joined,
 //! - `entities` — `Memory::experience::entities`, space-joined.
 //!
+//! A conversation turn with the `turn_context` dial on gets its contextualised
+//! text instead (`memory::index_text`): the date and the entities of the turn
+//! its `preceding_memory_id` names, through the tenant's
+//! [`Bm25DocumentSource`].
+//!
 //! These mirror what the existing
 //! [`crate::memory::HybridSearchEngine::index_memory`] backfill writes, so
 //! a projection-driven rebuild and a backfill-driven rebuild produce the
@@ -51,7 +56,14 @@
 //! (each commit fsyncs the segment + bumps the meta), so the projection
 //! commits in batches.
 //!
-//! The cadence is owned in one place — [`COMMIT_EVERY`] — and the replay
+//! On the live-write path a batch closes at whichever comes first:
+//! [`COMMIT_EVERY`] applies, or an apply arriving when the index's last
+//! commit is older than [`COMMIT_INTERVAL`]. There is no timer thread; a
+//! quiet tenant's tail stays buffered until the next apply or until a search
+//! calls [`crate::memory::HybridSearchEngine::commit_pending`], which is how a
+//! recall sees a memory written just before it.
+//!
+//! The batch size is owned in one place — [`COMMIT_EVERY`] — and the replay
 //! driver is told to persist the projection checkpoint with the same
 //! period via `replay(..., Some(COMMIT_EVERY))`. This means the
 //! on-disk BM25 segments and the persisted intent-log checkpoint advance
@@ -76,6 +88,7 @@
 
 use std::error::Error;
 use std::sync::Arc;
+use std::time::Duration;
 
 use parking_lot::Mutex;
 
@@ -85,7 +98,35 @@ use crate::intent_log::{
 };
 
 use super::hybrid_search::BM25Index;
+use super::index_text::TurnIndexText;
 use super::types::{Memory, MemoryId};
+
+/// Supplies the contextualised BM25 text of a stored record (a conversation turn's date
+/// and the entities of the turn it follows, `memory::index_text`). `None` indexes the
+/// record's own content, tags and entities.
+pub trait Bm25DocumentSource: Send + Sync {
+    fn turn_text(&self, memory: &Memory) -> Option<TurnIndexText>;
+}
+
+/// A tenant's [`Bm25DocumentSource`], bound once its memory system opens.
+///
+/// The writer (and with it this projection) and the memory system open on separate
+/// paths, so the projection holds the slot rather than the source. Every live write
+/// goes through an open memory system, which binds the slot before the store↔log
+/// reconcile opens the writer, so live applies and the replay at writer open both see
+/// the bound source.
+#[derive(Default)]
+pub struct Bm25DocumentSlot(parking_lot::RwLock<Option<Arc<dyn Bm25DocumentSource>>>);
+
+impl Bm25DocumentSlot {
+    pub fn bind(&self, source: Arc<dyn Bm25DocumentSource>) {
+        *self.0.write() = Some(source);
+    }
+
+    fn turn_text(&self, memory: &Memory) -> Option<TurnIndexText> {
+        self.0.read().as_ref()?.turn_text(memory)
+    }
+}
 
 /// Errors raised by [`Bm25Projection`]. Distinct from `anyhow::Error`
 /// because [`Projection::Error`] requires `std::error::Error` and
@@ -133,6 +174,12 @@ pub const PROJECTION_NAME: &str = "bm25";
 /// the next replay will re-apply.
 pub const COMMIT_EVERY: u64 = 100;
 
+/// Age of the index's last commit past which the next live apply commits,
+/// whatever the batch size. Bounds how long a journaled write stays invisible
+/// to a reader that does not itself flush (searches flush via
+/// [`crate::memory::HybridSearchEngine::commit_pending`]).
+pub const COMMIT_INTERVAL: std::time::Duration = std::time::Duration::from_millis(200);
+
 /// Bridge between the intent log and the BM25 inverted index.
 ///
 /// One per tenant. Owns an `Arc<BM25Index>` (the tantivy handle shared
@@ -149,23 +196,55 @@ pub struct Bm25Projection {
     /// commit. Lets the dyn-`TypedProjection` arm batch commits without
     /// the replay driver's `persist_every` ceremony.
     applies_since_commit: u64,
+    /// Live-path time trigger; [`COMMIT_INTERVAL`] unless overridden.
+    commit_interval: Duration,
+    /// Where a record's contextualised text comes from; empty indexes every record bare.
+    documents: Arc<Bm25DocumentSlot>,
 }
 
 impl Bm25Projection {
     /// Construct a projection around an open BM25 index. Reads the
     /// last-persisted checkpoint from `checkpoint_store` so subsequent
     /// `replay` / live `apply` calls resume from the right LSN.
-    pub fn new(
-        index: Arc<BM25Index>,
-        checkpoint_store: Arc<Mutex<CheckpointStore>>,
-    ) -> Self {
+    pub fn new(index: Arc<BM25Index>, checkpoint_store: Arc<Mutex<CheckpointStore>>) -> Self {
         let checkpoint = checkpoint_store.lock().get(PROJECTION_NAME);
         Self {
             index,
             checkpoint_store,
             checkpoint,
             applies_since_commit: 0,
+            commit_interval: COMMIT_INTERVAL,
+            documents: Arc::default(),
         }
+    }
+
+    /// A projection over an index that starts empty every time (held in memory for
+    /// an encrypted tenant): it ignores the persisted checkpoint and replays the
+    /// whole log, because the checkpoint describes an index that no longer exists.
+    pub fn new_from_start(
+        index: Arc<BM25Index>,
+        checkpoint_store: Arc<Mutex<CheckpointStore>>,
+    ) -> Self {
+        Self {
+            index,
+            checkpoint_store,
+            checkpoint: None,
+            applies_since_commit: 0,
+            commit_interval: COMMIT_INTERVAL,
+            documents: Arc::default(),
+        }
+    }
+
+    /// Replace the live-path time trigger (default [`COMMIT_INTERVAL`]).
+    pub fn with_commit_interval(mut self, interval: Duration) -> Self {
+        self.commit_interval = interval;
+        self
+    }
+
+    /// Read contextualised record text from `slot` (default: every record bare).
+    pub fn with_document_slot(mut self, slot: Arc<Bm25DocumentSlot>) -> Self {
+        self.documents = slot;
+        self
     }
 
     /// Borrow the underlying index. Used by tests and admin tooling that
@@ -196,12 +275,25 @@ impl Bm25Projection {
             } => {
                 let mid = parse_memory_id(memory_id)?;
                 let memory = decode_memory(memory_bincode)?;
-                let content = memory.experience.content.as_str();
-                let tags = memory.experience.tags.as_slice();
-                let entities = memory.experience.entities.as_slice();
-                self.index
-                    .upsert(&mid, content, tags, entities)
-                    .map_err(|e| Bm25ProjectionError::Bm25(e.to_string()))?;
+                // A soft-forgotten record stays in the store (the write gate keeps an
+                // absorbed memory that way) but leaves the keyword index.
+                if memory.is_forgotten() {
+                    self.index
+                        .delete(&mid)
+                        .map_err(|e| Bm25ProjectionError::Bm25(e.to_string()))?;
+                } else {
+                    let turn = self.documents.turn_text(&memory);
+                    let (content, entities) = match &turn {
+                        Some(turn) => (turn.bm25_content.as_str(), turn.bm25_entities.as_slice()),
+                        None => (
+                            memory.experience.content.as_str(),
+                            memory.experience.entities.as_slice(),
+                        ),
+                    };
+                    self.index
+                        .upsert(&mid, content, memory.experience.tags.as_slice(), entities)
+                        .map_err(|e| Bm25ProjectionError::Bm25(e.to_string()))?;
+                }
             }
             IntentPayload::Forget { memory_id, .. } => {
                 let mid = parse_memory_id(memory_id)?;
@@ -209,7 +301,7 @@ impl Bm25Projection {
                     .delete(&mid)
                     .map_err(|e| Bm25ProjectionError::Bm25(e.to_string()))?;
             }
-            IntentPayload::Anchor { .. } => {
+            IntentPayload::Anchor { .. } | IntentPayload::SetAnchored { .. } => {
                 // Anchoring changes importance / decay resistance only.
                 // The BM25 corpus has no concept of importance, so the
                 // text index is unaffected. We still advance the
@@ -223,24 +315,23 @@ impl Bm25Projection {
         Ok(())
     }
 
-    /// Commit the underlying tantivy writer if at least one record has
-    /// been applied since the last commit. Reloads the reader so reads
-    /// see the freshly-committed segments without an external nudge.
+    /// Commit the underlying tantivy writer if it holds buffered documents,
+    /// and reload the reader so a hybrid search engine sharing this
+    /// `Arc<BM25Index>` sees them. The index, not `applies_since_commit`,
+    /// decides: a search may already have committed this batch through
+    /// `commit_pending`, and committing again would be an empty fsync.
     fn commit_index(&mut self) -> Result<(), Bm25ProjectionError> {
-        if self.applies_since_commit == 0 {
-            return Ok(());
-        }
         self.index
-            .commit()
-            .map_err(|e| Bm25ProjectionError::Bm25(e.to_string()))?;
-        // Reload the reader so any read-side hybrid search engine sharing
-        // this `Arc<BM25Index>` sees the new documents immediately. The
-        // reload is cheap — it just re-mmaps the segment files.
-        self.index
-            .reload()
+            .commit_pending()
             .map_err(|e| Bm25ProjectionError::Bm25(e.to_string()))?;
         self.applies_since_commit = 0;
         Ok(())
+    }
+
+    /// Whether the live path should close the current batch now.
+    fn commit_due(&self) -> bool {
+        self.applies_since_commit >= COMMIT_EVERY
+            || self.index.since_last_commit() >= self.commit_interval
     }
 
     /// Persist the in-memory checkpoint to the shared checkpoint store.
@@ -265,21 +356,19 @@ fn parse_memory_id(s: &str) -> Result<MemoryId, Bm25ProjectionError> {
         .map_err(|e| Bm25ProjectionError::InvalidMemoryId(format!("{s}: {e}")))
 }
 
-/// Decode a bincoded `Memory` snapshot off an `IntentPayload`. Bincode
-/// configuration mirrors what `handlers/remember.rs` uses when it encodes
-/// the snapshot — `bincode::config::standard()` — so a snapshot written
-/// by the live-write path round-trips here without a config mismatch.
+/// Decode a bincoded `Memory` snapshot off an `IntentPayload`. Goes through the store's
+/// decoder, legacy arms included: a snapshot journaled before a positional
+/// layout change is the old wire, exactly as a stored record would be.
 fn decode_memory(bytes: &[u8]) -> Result<Memory, Bm25ProjectionError> {
-    let (memory, _consumed): (Memory, usize) =
-        bincode::serde::decode_from_slice(bytes, bincode::config::standard())
-            .map_err(|e| Bm25ProjectionError::MemoryDecode(e.to_string()))?;
-    Ok(memory)
+    crate::memory::storage::decode_memory_snapshot(bytes)
+        .map_err(|e| Bm25ProjectionError::MemoryDecode(e.to_string()))
 }
 
 /// Dyn-friendly arm: the [`crate::intent_log::JournaledWriter`] hands us
 /// typed payloads at live-write time. We batch commits via
-/// [`COMMIT_EVERY`] and persist the checkpoint every time we commit so a
-/// crash never leaves the BM25 segments and the checkpoint out of sync.
+/// [`COMMIT_EVERY`] / [`COMMIT_INTERVAL`] and persist the checkpoint every
+/// time we commit, never before, so the checkpoint can trail the segments
+/// (replay re-applies idempotently) but never lead them.
 impl TypedProjection for Bm25Projection {
     fn name(&self) -> &str {
         PROJECTION_NAME
@@ -293,7 +382,7 @@ impl TypedProjection for Bm25Projection {
         self.apply_typed(lsn, payload)
             .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?;
         self.applies_since_commit += 1;
-        if self.applies_since_commit >= COMMIT_EVERY {
+        if self.commit_due() {
             self.commit_index()
                 .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?;
             self.persist()
@@ -345,9 +434,27 @@ impl Projection for Bm25Projection {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::intent_log::{
-        payload::CURRENT_PAYLOAD_SCHEMA_VERSION, replay, IntentLog,
-    };
+    use crate::intent_log::{payload::CURRENT_PAYLOAD_SCHEMA_VERSION, replay, IntentLog};
+
+    /// A payload journaled before 4a54053 carries the old session layout; the projection must
+    /// read it the way the store does, or replay stalls at that lsn forever (lsn 12753,
+    /// 2026-09-03 to 2026-09-16).
+    #[test]
+    fn a_pre_writer_snapshot_decodes_through_the_store_arms() {
+        use crate::memory::storage::wire_fixtures::{
+            encode, memory_with_session, strip_writer_structs,
+        };
+        let original = memory_with_session("journaled before the writer structs existed");
+        let old_wire = strip_writer_structs(&encode(&original));
+        assert!(bincode::serde::decode_from_slice::<Memory, _>(
+            &old_wire,
+            bincode::config::standard()
+        )
+        .is_err());
+        let back = decode_memory(&old_wire).expect("legacy arm through the store decoder");
+        assert_eq!(back.id, original.id);
+        assert_eq!(back.experience.content, original.experience.content);
+    }
     use crate::memory::types::{Experience, ExperienceType, Memory, MemoryId};
     use std::path::{Path, PathBuf};
     use uuid::Uuid;
@@ -358,8 +465,7 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let base = std::env::temp_dir()
-            .join(format!("veld-bm25-proj-{stem}-{pid}-{stamp}"));
+        let base = std::env::temp_dir().join(format!("veld-bm25-proj-{stem}-{pid}-{stamp}"));
         std::fs::create_dir_all(&base).unwrap();
         (
             base.join("bm25_index"),
@@ -374,9 +480,7 @@ mod tests {
     ) -> (Arc<BM25Index>, Arc<Mutex<CheckpointStore>>, Bm25Projection) {
         std::fs::create_dir_all(bm25_path).unwrap();
         let index = Arc::new(BM25Index::new(bm25_path).unwrap());
-        let ckpt = Arc::new(Mutex::new(
-            CheckpointStore::open(checkpoint_path).unwrap(),
-        ));
+        let ckpt = Arc::new(Mutex::new(CheckpointStore::open(checkpoint_path).unwrap()));
         let proj = Bm25Projection::new(index.clone(), ckpt.clone());
         (index, ckpt, proj)
     }
@@ -393,14 +497,69 @@ mod tests {
     }
 
     fn remember_payload(memory: &Memory) -> IntentPayload {
-        let bytes =
-            bincode::serde::encode_to_vec(memory, bincode::config::standard()).unwrap();
+        let bytes = bincode::serde::encode_to_vec(memory, bincode::config::standard()).unwrap();
         IntentPayload::Remember {
             user_id: "alice".into(),
             memory_id: memory.id.0.to_string(),
             memory_bincode: bytes,
             schema_version: Some(CURRENT_PAYLOAD_SCHEMA_VERSION),
         }
+    }
+
+    struct FixedTurnText(MemoryId, TurnIndexText);
+
+    impl Bm25DocumentSource for FixedTurnText {
+        fn turn_text(&self, memory: &Memory) -> Option<TurnIndexText> {
+            (memory.id == self.0).then(|| self.1.clone())
+        }
+    }
+
+    /// A journaled turn reaches the index with the text its tenant's source derives: an
+    /// empty slot indexes the bare content, a bound one the date and the prior turn's
+    /// entities, and replaying the same frame re-derives the same document.
+    #[test]
+    fn a_bound_document_source_supplies_the_indexed_text() {
+        let (bm25_path, _, checkpoint_path) = tmp_paths("document_source");
+        let (index, _ckpt, proj) = open_projection(&bm25_path, &checkpoint_path);
+        let slot = Arc::new(Bm25DocumentSlot::default());
+        let mut proj = proj.with_document_slot(slot.clone());
+
+        let reply = mk_memory(
+            Uuid::new_v4(),
+            "Nate: I've had them for 3 years now!",
+            &[],
+            &[],
+        );
+        TypedProjection::apply(&mut proj, Lsn(0), &remember_payload(&reply)).unwrap();
+        Projection::persist_checkpoint(&mut proj).unwrap();
+        assert!(
+            index.search("turtles", 10).unwrap().is_empty(),
+            "an empty slot indexes the bare content"
+        );
+
+        slot.bind(Arc::new(FixedTurnText(
+            reply.id.clone(),
+            TurnIndexText {
+                embedding: String::new(),
+                bm25_content: "[2023-05-20] 20 May 2023 Nate: I've had them for 3 years now!"
+                    .to_string(),
+                bm25_entities: vec!["turtles".to_string()],
+            },
+        )));
+        for lsn in [1, 2] {
+            TypedProjection::apply(&mut proj, Lsn(lsn), &remember_payload(&reply)).unwrap();
+        }
+        Projection::persist_checkpoint(&mut proj).unwrap();
+        let ids = |query: &str| -> Vec<MemoryId> {
+            index
+                .search(query, 10)
+                .unwrap()
+                .into_iter()
+                .map(|(id, _)| id)
+                .collect()
+        };
+        assert_eq!(ids("turtles"), vec![reply.id.clone()]);
+        assert_eq!(ids("May 2023"), vec![reply.id]);
     }
 
     /// Round-trip: three memories remembered through `TypedProjection::apply`
@@ -525,14 +684,9 @@ mod tests {
             for i in 0..5 {
                 let id = Uuid::new_v4();
                 ids.push(id);
-                let memory = mk_memory(
-                    id,
-                    &format!("replay body {i}"),
-                    &[&format!("tag-{i}")],
-                    &[],
-                );
-                crate::intent_log::payload::append(&mut log, &remember_payload(&memory))
-                    .unwrap();
+                let memory =
+                    mk_memory(id, &format!("replay body {i}"), &[&format!("tag-{i}")], &[]);
+                crate::intent_log::payload::append(&mut log, &remember_payload(&memory)).unwrap();
             }
             log.sync().unwrap();
         }
@@ -547,12 +701,56 @@ mod tests {
         assert_eq!(index.len(), 5);
 
         for (i, id) in ids.iter().enumerate() {
-            let hits = index
-                .search(&format!("replay body {i}"), 10)
-                .unwrap();
+            let hits = index.search(&format!("replay body {i}"), 10).unwrap();
             assert!(!hits.is_empty(), "expected hit for memory {i}");
             assert_eq!(hits[0].0, MemoryId(*id), "memory {i} ranked first");
         }
+    }
+
+    /// An encrypted tenant's index lives in memory and starts empty on every open,
+    /// so its projection must replay the whole log even though the checkpoint says
+    /// every frame was applied. Resuming from the checkpoint would leave it empty.
+    #[test]
+    fn an_in_memory_index_replays_the_whole_log_whatever_the_checkpoint_says() {
+        let (bm25_path, log_path, checkpoint_path) = tmp_paths("in_memory_replay");
+        {
+            let mut log = IntentLog::open(&log_path).unwrap();
+            for i in 0..3 {
+                let memory = mk_memory(Uuid::new_v4(), &format!("sealed body {i}"), &[], &[]);
+                crate::intent_log::payload::append(&mut log, &remember_payload(&memory)).unwrap();
+            }
+            log.sync().unwrap();
+        }
+        let log = IntentLog::open(&log_path).unwrap();
+        {
+            let (_index, _ckpt, mut proj) = open_projection(&bm25_path, &checkpoint_path);
+            assert_eq!(replay(&log, &mut proj, Some(1)).unwrap(), 3);
+        }
+        assert!(
+            bm25_path.exists(),
+            "precondition: an on-disk index and a checkpoint at the head"
+        );
+
+        let index = Arc::new(BM25Index::in_memory(&bm25_path).unwrap());
+        assert!(
+            !bm25_path.exists(),
+            "the plaintext on-disk index is removed"
+        );
+        let ckpt = Arc::new(Mutex::new(CheckpointStore::open(&checkpoint_path).unwrap()));
+        let mut resumed = Bm25Projection::new(index.clone(), ckpt.clone());
+        assert_eq!(
+            replay(&log, &mut resumed, Some(1)).unwrap(),
+            0,
+            "the checkpoint is at the head"
+        );
+
+        let mut from_start = Bm25Projection::new_from_start(index.clone(), ckpt);
+        assert_eq!(replay(&log, &mut from_start, Some(1)).unwrap(), 3);
+        assert_eq!(index.len(), 3);
+        assert!(
+            !bm25_path.exists(),
+            "replaying into it wrote nothing to disk"
+        );
     }
 
     /// Restart resumes from the persisted checkpoint: a projection that
@@ -569,16 +767,14 @@ mod tests {
                 let id = Uuid::new_v4();
                 ids.push(id);
                 let memory = mk_memory(id, &format!("body-{i}"), &[], &[]);
-                crate::intent_log::payload::append(&mut log, &remember_payload(&memory))
-                    .unwrap();
+                crate::intent_log::payload::append(&mut log, &remember_payload(&memory)).unwrap();
             }
             log.sync().unwrap();
         }
 
         {
             let log = IntentLog::open(&log_path).unwrap();
-            let (_index, _ckpt, mut proj) =
-                open_projection(&bm25_path, &checkpoint_path);
+            let (_index, _ckpt, mut proj) = open_projection(&bm25_path, &checkpoint_path);
             let records: Vec<_> = log
                 .iter()
                 .unwrap()
@@ -595,8 +791,7 @@ mod tests {
         // Reopen — checkpoint must be recovered, replay applies only the
         // tail (lsn 3..=5).
         let log = IntentLog::open(&log_path).unwrap();
-        let (index, _ckpt, mut proj) =
-            open_projection(&bm25_path, &checkpoint_path);
+        let (index, _ckpt, mut proj) = open_projection(&bm25_path, &checkpoint_path);
         assert_eq!(proj.checkpoint(), Some(Lsn(2)));
         let applied = replay(&log, &mut proj, None).unwrap();
         assert_eq!(applied, 3);
@@ -614,8 +809,7 @@ mod tests {
     #[test]
     fn anchor_is_a_noop_but_advances_checkpoint() {
         let (bm25_path, _, checkpoint_path) = tmp_paths("anchor");
-        let (index, _ckpt, mut proj) =
-            open_projection(&bm25_path, &checkpoint_path);
+        let (index, _ckpt, mut proj) = open_projection(&bm25_path, &checkpoint_path);
 
         let id = Uuid::new_v4();
         let memory = mk_memory(id, "body before anchor", &[], &[]);
@@ -640,18 +834,72 @@ mod tests {
         assert_eq!(proj.checkpoint(), Some(Lsn(1)));
     }
 
+    /// Below the batch size, the live path commits on the first apply that
+    /// arrives once the last commit is older than the interval; until then
+    /// the documents stay buffered.
+    #[test]
+    fn an_apply_after_the_commit_interval_commits_the_batch() {
+        let (bm25_path, _, checkpoint_path) = tmp_paths("commit_interval");
+        let (index, ckpt, proj) = open_projection(&bm25_path, &checkpoint_path);
+        let interval = std::time::Duration::from_millis(500);
+        let mut proj = proj.with_commit_interval(interval);
+        index.commit().unwrap();
+
+        let first = mk_memory(Uuid::new_v4(), "buffered tamarind entry", &[], &[]);
+        TypedProjection::apply(&mut proj, Lsn(0), &remember_payload(&first)).unwrap();
+        assert!(
+            index.has_uncommitted(),
+            "inside the interval nothing commits"
+        );
+        assert!(index.search("tamarind", 10).unwrap().is_empty());
+        assert_eq!(ckpt.lock().get(PROJECTION_NAME), None);
+
+        std::thread::sleep(interval + std::time::Duration::from_millis(100));
+        let second = mk_memory(Uuid::new_v4(), "late tamarind entry", &[], &[]);
+        TypedProjection::apply(&mut proj, Lsn(1), &remember_payload(&second)).unwrap();
+
+        assert!(!index.has_uncommitted(), "the late apply closed the batch");
+        assert_eq!(index.search("tamarind", 10).unwrap().len(), 2);
+        assert_eq!(
+            ckpt.lock().get(PROJECTION_NAME),
+            Some(Lsn(1)),
+            "the checkpoint is persisted with the commit"
+        );
+    }
+
+    /// A search-side `commit_pending` commits what the projection buffered;
+    /// the projection's next batch close finds nothing to commit and still
+    /// persists its checkpoint.
+    #[test]
+    fn a_reader_flush_and_the_projection_batch_share_one_commit() {
+        let (bm25_path, _, checkpoint_path) = tmp_paths("reader_flush");
+        let (index, ckpt, proj) = open_projection(&bm25_path, &checkpoint_path);
+        let mut proj = proj.with_commit_interval(std::time::Duration::from_secs(3600));
+        index.commit().unwrap();
+
+        let memory = mk_memory(Uuid::new_v4(), "flushed by the reader", &[], &[]);
+        TypedProjection::apply(&mut proj, Lsn(0), &remember_payload(&memory)).unwrap();
+        assert!(
+            index.commit_pending().unwrap(),
+            "buffered work is committed"
+        );
+        assert!(!index.commit_pending().unwrap(), "and only once");
+        assert_eq!(index.search("flushed reader", 10).unwrap().len(), 1);
+
+        Projection::persist_checkpoint(&mut proj).unwrap();
+        assert_eq!(ckpt.lock().get(PROJECTION_NAME), Some(Lsn(0)));
+    }
+
     /// Malformed memory_id in the payload returns a structured error
     /// instead of panicking — the journaled writer surfaces it via
     /// `WriteOutcome.apply_errors` without failing the write.
     #[test]
     fn malformed_memory_id_produces_structured_error() {
         let (bm25_path, _, checkpoint_path) = tmp_paths("bad_uuid");
-        let (_index, _ckpt, mut proj) =
-            open_projection(&bm25_path, &checkpoint_path);
+        let (_index, _ckpt, mut proj) = open_projection(&bm25_path, &checkpoint_path);
 
         let memory = mk_memory(Uuid::new_v4(), "doesn't matter", &[], &[]);
-        let bytes = bincode::serde::encode_to_vec(&memory, bincode::config::standard())
-            .unwrap();
+        let bytes = bincode::serde::encode_to_vec(&memory, bincode::config::standard()).unwrap();
         let payload = IntentPayload::Remember {
             user_id: "alice".into(),
             memory_id: "not-a-uuid".into(),
@@ -685,6 +933,10 @@ mod tests {
     struct NoopEmbedder;
 
     impl crate::embeddings::Embedder for NoopEmbedder {
+        fn id(&self) -> &str {
+            "stub-noop"
+        }
+
         fn encode(&self, _text: &str) -> anyhow::Result<Vec<f32>> {
             // Reranking is disabled in these tests, so this is never invoked.
             // Returning a fixed zero vector keeps the implementation total
@@ -792,8 +1044,7 @@ mod tests {
         let unified_index_dir = tenant.join(crate::memory::BM25_INDEX_DIR);
         let legacy_index_dir = tenant.join("bm25_index");
 
-        let (_index, _ckpt, mut proj) =
-            open_projection(&unified_index_dir, &checkpoint_path);
+        let (_index, _ckpt, mut proj) = open_projection(&unified_index_dir, &checkpoint_path);
 
         let id = Uuid::new_v4();
         let memory = mk_memory(id, "tenant body", &[], &[]);

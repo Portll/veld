@@ -26,7 +26,10 @@
 //! - Based on TEMPR approach (Hindsight paper achieving 89.6% on LoCoMo)
 
 use crate::constants::{IC_ADJECTIVE, IC_NOUN, IC_VERB};
-use chrono::{DateTime, Datelike, NaiveDate, Utc};
+use crate::memory::temporal_facts::{
+    last_weekday, next_weekday, resolve_relative_time, TemporalBound,
+};
+use chrono::{DateTime, Datelike, Duration, NaiveDate, Utc, Weekday};
 use rust_stemmers::{Algorithm, Stemmer};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -208,6 +211,16 @@ pub struct TemporalExtraction {
     pub earliest: Option<NaiveDate>,
     /// Latest date mentioned
     pub latest: Option<NaiveDate>,
+    /// Query-side temporal bounds resolved from relative expressions.
+    ///
+    /// Populated by the relative pre-pass in `extract_temporal_refs` when the
+    /// query contains phrases like "yesterday", "last week", "next month", etc.
+    /// Each entry corresponds to one matched relative phrase, in text order.
+    ///
+    /// Callers should treat these as opaque — do NOT match on specific
+    /// `TemporalBound` variants here; a later pass (R4) will add After/Before/Fuzzy
+    /// variants that must flow through transparently.
+    pub query_bounds: Vec<TemporalBound>,
 }
 
 impl TemporalExtraction {
@@ -225,6 +238,15 @@ impl TemporalExtraction {
             (None, None) => None,
         }
     }
+
+    /// Return the query-side `TemporalBound`s resolved from relative phrases.
+    ///
+    /// Returns an empty slice when no relative expressions were found (the
+    /// behaviour is identical to pre-R1: callers that do not use bounds
+    /// are unaffected).
+    pub fn bounds(&self) -> &[TemporalBound] {
+        &self.query_bounds
+    }
 }
 
 /// Extract temporal references from text
@@ -235,11 +257,365 @@ impl TemporalExtraction {
 /// - Relative dates: "yesterday", "last week", "3 days ago"
 /// - Day of week: "on Monday", "last Tuesday"
 /// - Month/year: "in May", "last year", "2023"
+/// Ordered list of relative-time phrase patterns that `resolve_relative_time`
+/// handles.  Listed longest-first so substring matches don't shadow longer
+/// ones (e.g. "the day before yesterday" before "yesterday").
+///
+/// Phrases are lower-cased; callers pass `text.to_lowercase()` for matching.
+const RELATIVE_PHRASES: &[&str] = &[
+    // Multi-word — must come before any substring they contain.
+    "the day before yesterday",
+    "the day after tomorrow",
+    "last weekend",
+    "next weekend",
+    "this weekend",
+    "this morning",
+    "this afternoon",
+    "this evening",
+    "next month",
+    "last month",
+    "this month",
+    "next year",
+    "last year",
+    "this year",
+    "next week",
+    "last week",
+    "this week",
+    // Single-word / short phrases.
+    "yesterday",
+    "tomorrow",
+    "today",
+    // "N units ago" — matched by a trailing-" ago" scan below; not listed here.
+    // Day-of-week compounds are also handled in the scan loop below.
+];
+
+/// Extract temporal references from text
+///
+/// Uses date_time_parser crate for natural language date parsing.
+/// Handles:
+/// - Absolute dates: "May 7, 2023", "2023-05-07", "07/05/2023"
+/// - Relative dates: "yesterday", "last week", "3 days ago"
+/// - Day of week: "on Monday", "last Tuesday"
+/// - Month/year: "in May", "last year", "2023"
 pub fn extract_temporal_refs(text: &str) -> TemporalExtraction {
-    let now = Utc::now();
+    extract_temporal_refs_at(text, crate::memory::scoring_now())
+}
+
+/// [`extract_temporal_refs`] with relative phrases resolved against `now`. A write passes the
+/// memory's own timestamp: a backdated memory's "yesterday" is the day before it was written,
+/// not the day before it was imported.
+pub fn extract_temporal_refs_at(text: &str, now: DateTime<Utc>) -> TemporalExtraction {
     let mut refs = Vec::new();
     let mut earliest: Option<NaiveDate> = None;
     let mut latest: Option<NaiveDate> = None;
+
+    // -----------------------------------------------------------------------
+    // Relative-date pre-pass (F6 fix)
+    //
+    // `dateparser` is absolute-date oriented and returns Err for all relative
+    // phrases like "yesterday", "last week", "next month".  This pre-pass
+    // detects the same vocabulary handled by `resolve_relative_time` (the
+    // write-side resolver), calls it with the current wall-clock time, and
+    // stores the resulting `TemporalBound` in `query_bounds`.
+    //
+    // CRITICAL: results are forwarded OPAQUELY — we never match on specific
+    // TemporalBound variants here so that After/Before/Fuzzy added in R4 pass
+    // through without any change to this function.
+    // -----------------------------------------------------------------------
+    let text_lower = text.to_lowercase();
+    let mut query_bounds: Vec<TemporalBound> = Vec::new();
+
+    // -----------------------------------------------------------------------
+    // Pass 0: anchor-relative expressions (B1).
+    //
+    // Handles patterns of the form:
+    //   "the <weekday> before <anchor-date>"
+    //   "the <weekday> after <anchor-date>"
+    //   "the day before <anchor-date>" / "the day after <anchor-date>"
+    //   "<N> day|days|week|weeks before|after <anchor-date>"
+    //
+    // The anchor must be an absolute date resolvable by `try_parse_anchor_date`.
+    // If the anchor cannot be resolved (e.g. it is a named event — B2's scope),
+    // this pass silently skips and the query falls through to later passes.
+    //
+    // Results are emitted as TemporalBound::Point + a synthesised TemporalRef
+    // so that `refs`/`earliest`/`latest`/`query_bounds` are all populated,
+    // matching the additive contract of the existing relative pre-pass.
+    // -----------------------------------------------------------------------
+    {
+        use regex::Regex;
+        use std::sync::LazyLock;
+
+        /// Parse an anchor string into a `NaiveDate` by reusing the existing
+        /// `extract_explicit_dates` path (which handles "25 May 2023",
+        /// "2023-05-25", "May 25, 2023") and falling back to `dateparser`.
+        fn try_parse_anchor_date(anchor: &str) -> Option<NaiveDate> {
+            let anchor = anchor.trim();
+            // Reuse the explicit-date regex extractor.
+            let explicit = extract_explicit_dates(anchor);
+            if let Some((d, _, _)) = explicit.into_iter().next() {
+                return Some(d);
+            }
+            // Fallback: dateparser for ISO strings, etc.
+            if let Ok(parsed) = dateparser::parse(anchor) {
+                let d = parsed.date_naive();
+                if (1900..=2100).contains(&d.year()) {
+                    return Some(d);
+                }
+            }
+            None
+        }
+
+        /// Map a lower-cased weekday name to a `chrono::Weekday`.
+        fn parse_weekday(s: &str) -> Option<Weekday> {
+            match s {
+                "monday" => Some(Weekday::Mon),
+                "tuesday" => Some(Weekday::Tue),
+                "wednesday" => Some(Weekday::Wed),
+                "thursday" => Some(Weekday::Thu),
+                "friday" => Some(Weekday::Fri),
+                "saturday" => Some(Weekday::Sat),
+                "sunday" => Some(Weekday::Sun),
+                _ => None,
+            }
+        }
+
+        // Patterns — ordered most-specific first so longer phrases are not
+        // shadowed by shorter ones.  All patterns share the same named group
+        // `anchor` for the tail date string.
+
+        // 1. "the <weekday> before|after <anchor>"
+        static WEEKDAY_REL: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(
+                r"(?i)\bthe\s+(monday|tuesday|wednesday|thursday|friday|saturday|sunday)\s+(before|after)\s+(.+)",
+            )
+            .unwrap()
+        });
+
+        // 2. "the day before|after <anchor>"
+        static DAY_REL: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r"(?i)\bthe\s+day\s+(before|after)\s+(.+)").unwrap());
+
+        // 3. "<N> day|days|week|weeks before|after <anchor>"
+        static N_UNIT_REL: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(r"(?i)\b(\d+)\s+(days?|weeks?)\s+(before|after)\s+(.+)").unwrap()
+        });
+
+        // Helper: emit one anchor-relative result.
+        // Emits the derived date into both `query_bounds` (for B3 boost path)
+        // AND `refs`/`earliest`/`latest` (for Layer 0.6 temporal-fact boost via
+        // `filter_facts_by_time_window`).  Both signals are needed: query_bounds
+        // drives session-level scoring boosts; refs/earliest/latest allow Layer 0.6
+        // to surface the temporal facts closest to the derived date.
+        let mut emit_anchor_result = |computed: NaiveDate, matched_text: &str, pos: usize| {
+            let bound = TemporalBound::Point(computed);
+            if !query_bounds
+                .iter()
+                .any(|b| matches!(b, TemporalBound::Point(p) if *p == computed))
+            {
+                query_bounds.push(bound);
+            }
+            if !refs.iter().any(|r: &TemporalRef| r.date == computed) {
+                refs.push(TemporalRef {
+                    date: computed,
+                    original_text: matched_text.to_string(),
+                    confidence: 0.92,
+                    position: pos,
+                    ref_type: TemporalRefType::Relative,
+                });
+                update_bounds(&mut earliest, &mut latest, computed);
+            }
+        };
+
+        // Check pattern 1: "the <weekday> before|after <anchor>"
+        if let Some(caps) = WEEKDAY_REL.captures(&text_lower) {
+            let wday_str = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+            let direction = caps.get(2).map(|m| m.as_str()).unwrap_or("");
+            let anchor_str = caps.get(3).map(|m| m.as_str()).unwrap_or("");
+            if let (Some(weekday), Some(anchor_date)) =
+                (parse_weekday(wday_str), try_parse_anchor_date(anchor_str))
+            {
+                let computed = if direction == "before" {
+                    last_weekday(anchor_date, weekday)
+                } else {
+                    next_weekday(anchor_date, weekday)
+                };
+                let pos = caps.get(0).map(|m| m.start()).unwrap_or(0);
+                let matched = caps.get(0).map(|m| m.as_str()).unwrap_or("");
+                emit_anchor_result(computed, matched, pos);
+            }
+        }
+        // Check pattern 2: "the day before|after <anchor>"
+        else if let Some(caps) = DAY_REL.captures(&text_lower) {
+            let direction = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+            let anchor_str = caps.get(2).map(|m| m.as_str()).unwrap_or("");
+            if let Some(anchor_date) = try_parse_anchor_date(anchor_str) {
+                let computed = if direction == "before" {
+                    anchor_date - Duration::days(1)
+                } else {
+                    anchor_date + Duration::days(1)
+                };
+                let pos = caps.get(0).map(|m| m.start()).unwrap_or(0);
+                let matched = caps.get(0).map(|m| m.as_str()).unwrap_or("");
+                emit_anchor_result(computed, matched, pos);
+            }
+        }
+        // Check pattern 3: "<N> day|days|week|weeks before|after <anchor>"
+        else if let Some(caps) = N_UNIT_REL.captures(&text_lower) {
+            let n: i64 = caps
+                .get(1)
+                .and_then(|m| m.as_str().parse().ok())
+                .unwrap_or(0);
+            let unit = caps.get(2).map(|m| m.as_str()).unwrap_or("");
+            let direction = caps.get(3).map(|m| m.as_str()).unwrap_or("");
+            let anchor_str = caps.get(4).map(|m| m.as_str()).unwrap_or("");
+            if n > 0 {
+                if let Some(anchor_date) = try_parse_anchor_date(anchor_str) {
+                    let days = if unit.starts_with("week") { n * 7 } else { n };
+                    let computed = if direction == "before" {
+                        anchor_date - Duration::days(days)
+                    } else {
+                        anchor_date + Duration::days(days)
+                    };
+                    let pos = caps.get(0).map(|m| m.start()).unwrap_or(0);
+                    let matched = caps.get(0).map(|m| m.as_str()).unwrap_or("");
+                    emit_anchor_result(computed, matched, pos);
+                }
+            }
+        }
+    }
+
+    // Pass 1: fixed-phrase matches.
+    for &phrase in RELATIVE_PHRASES {
+        if text_lower.contains(phrase) {
+            let resolved = resolve_relative_time(phrase, now);
+            let bound = resolved.to_bound();
+            query_bounds.push(bound);
+
+            // Also synthesise a TemporalRef so existing callers that inspect
+            // `refs`/`earliest`/`latest` benefit from the resolved date.
+            if let crate::memory::temporal_facts::ResolvedTime::ExactDate(d) = resolved {
+                let pos = text_lower.find(phrase).unwrap_or(0);
+                if !refs.iter().any(|r: &TemporalRef| r.date == d) {
+                    refs.push(TemporalRef {
+                        date: d,
+                        original_text: phrase.to_string(),
+                        confidence: 0.9,
+                        position: pos,
+                        ref_type: TemporalRefType::Relative,
+                    });
+                    update_bounds(&mut earliest, &mut latest, d);
+                }
+            } else if let crate::memory::temporal_facts::ResolvedTime::MonthYear { month, year } =
+                resolve_relative_time(phrase, now)
+            {
+                // Use the first day of the month as the representative date.
+                if let Some(d) = NaiveDate::from_ymd_opt(year, month, 1) {
+                    let pos = text_lower.find(phrase).unwrap_or(0);
+                    if !refs.iter().any(|r: &TemporalRef| r.date == d) {
+                        refs.push(TemporalRef {
+                            date: d,
+                            original_text: phrase.to_string(),
+                            confidence: 0.85,
+                            position: pos,
+                            ref_type: TemporalRefType::Relative,
+                        });
+                        update_bounds(&mut earliest, &mut latest, d);
+                    }
+                }
+            } else if let crate::memory::temporal_facts::ResolvedTime::Year(year) =
+                resolve_relative_time(phrase, now)
+            {
+                if let Some(d) = NaiveDate::from_ymd_opt(year, 1, 1) {
+                    let pos = text_lower.find(phrase).unwrap_or(0);
+                    if !refs.iter().any(|r: &TemporalRef| r.date == d) {
+                        refs.push(TemporalRef {
+                            date: d,
+                            original_text: phrase.to_string(),
+                            confidence: 0.8,
+                            position: pos,
+                            ref_type: TemporalRefType::Relative,
+                        });
+                        update_bounds(&mut earliest, &mut latest, d);
+                    }
+                }
+            }
+        }
+    }
+
+    // Pass 2: "N days/weeks/months ago" — scan for " ago" suffix.
+    if text_lower.contains(" ago") {
+        // Try to resolve the entire text as an "ago" expression.
+        let resolved = resolve_relative_time(&text_lower, now);
+        if let crate::memory::temporal_facts::ResolvedTime::ExactDate(d) = resolved {
+            let bound = crate::memory::temporal_facts::ResolvedTime::ExactDate(d).to_bound();
+            if !query_bounds
+                .iter()
+                .any(|b| matches!(b, TemporalBound::Point(p) if *p == d))
+            {
+                query_bounds.push(bound);
+                if !refs.iter().any(|r: &TemporalRef| r.date == d) {
+                    refs.push(TemporalRef {
+                        date: d,
+                        original_text: text.to_string(),
+                        confidence: 0.85,
+                        position: 0,
+                        ref_type: TemporalRefType::Relative,
+                    });
+                    update_bounds(&mut earliest, &mut latest, d);
+                }
+            }
+        }
+    }
+
+    // Pass 3: "last/next <weekday>" compounds.
+    let weekday_names = [
+        "sunday",
+        "monday",
+        "tuesday",
+        "wednesday",
+        "thursday",
+        "friday",
+        "saturday",
+    ];
+    for day in weekday_names {
+        for prefix in ["last ", "next ", "this "] {
+            let phrase = format!("{}{}", prefix, day);
+            if text_lower.contains(&phrase) {
+                let resolved = resolve_relative_time(&phrase, now);
+                if let crate::memory::temporal_facts::ResolvedTime::ExactDate(d) = resolved {
+                    let bound =
+                        crate::memory::temporal_facts::ResolvedTime::ExactDate(d).to_bound();
+                    if !query_bounds
+                        .iter()
+                        .any(|b| matches!(b, TemporalBound::Point(p) if *p == d))
+                    {
+                        query_bounds.push(bound);
+                        if !refs.iter().any(|r: &TemporalRef| r.date == d) {
+                            let pos = text_lower.find(&phrase).unwrap_or(0);
+                            refs.push(TemporalRef {
+                                date: d,
+                                original_text: phrase.clone(),
+                                confidence: 0.9,
+                                position: pos,
+                                ref_type: TemporalRefType::Relative,
+                            });
+                            update_bounds(&mut earliest, &mut latest, d);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Emit a debug trace when no temporal window was resolved — this is the
+    // silent no-op where the retrieval gate returns all facts unfiltered.
+    if query_bounds.is_empty() {
+        tracing::debug!(
+            query = %text,
+            "temporal pre-pass: no relative phrases matched; query temporal window is unresolved"
+        );
+    }
 
     // Helper to validate date is in reasonable range (1900-2100)
     let is_valid_date = |date: &NaiveDate| -> bool {
@@ -309,6 +685,577 @@ pub fn extract_temporal_refs(text: &str) -> TemporalExtraction {
         refs,
         earliest,
         latest,
+        query_bounds,
+    }
+}
+
+/// Extract temporal references from text, with an optional named-event resolver
+/// for query-time anchor resolution (B2).
+///
+/// Behaves identically to `extract_temporal_refs` except that when Pass 0 finds
+/// an anchor-relative pattern ("the Sunday before the wedding") but
+/// `try_parse_anchor_date` fails (because the anchor is a named event, not a
+/// calendar date), it calls `event_resolver(anchor_str)` to look up the event's
+/// stored date from the `TemporalFactStore`.
+///
+/// **Plumbing note**: `extract_temporal_refs` is a free function called from
+/// `detect_temporal_intent` / `requires_temporal_filtering` without store access;
+/// those callers are unaffected.  `recall.rs` calls this variant so that the
+/// store is available for event lookup.
+///
+/// The `event_resolver` closure is called at most once per query (one anchor
+/// phrase per Pass 0 pattern match).  Returning `None` from the closure leaves
+/// the anchor unresolved and Pass 0 emits nothing — later passes still run.
+pub fn extract_temporal_refs_with_events(
+    text: &str,
+    event_resolver: Option<&dyn Fn(&str) -> Option<NaiveDate>>,
+) -> TemporalExtraction {
+    use regex::Regex;
+    use std::sync::LazyLock;
+
+    // Run the standard extractor first — covers absolute-date anchors (B1) and
+    // all existing passes (relative, "N ago", weekdays).
+    let base = extract_temporal_refs(text);
+
+    // If Pass 0 already emitted at least one bound, or there is no event
+    // resolver, return the base result unchanged.
+    let resolver = match event_resolver {
+        Some(r) => r,
+        None => return base,
+    };
+
+    // Re-check Pass 0 patterns: if any matched and the anchor was NOT resolved
+    // by `try_parse_anchor_date` (i.e. no bound was emitted yet from Pass 0),
+    // try the event resolver as a fallback.
+    //
+    // We detect "Pass 0 would have matched but didn't" by checking whether the
+    // text matches one of the three regexes AND the base result has no bounds
+    // that could have come from that match (i.e. base.query_bounds is empty or
+    // only contains non-Point bounds from later passes).
+    //
+    // For simplicity we re-run the regexes and, if try_parse_anchor_date returns
+    // None, call the event resolver.  This is intentionally additive: existing
+    // bounds from base are preserved.
+
+    fn try_parse_anchor_date(anchor: &str) -> Option<NaiveDate> {
+        let anchor = anchor.trim();
+        let explicit = extract_explicit_dates(anchor);
+        if let Some((d, _, _)) = explicit.into_iter().next() {
+            return Some(d);
+        }
+        if let Ok(parsed) = dateparser::parse(anchor) {
+            let d = parsed.date_naive();
+            if (1900..=2100).contains(&d.year()) {
+                return Some(d);
+            }
+        }
+        None
+    }
+
+    fn parse_weekday_b2(s: &str) -> Option<Weekday> {
+        match s {
+            "monday" => Some(Weekday::Mon),
+            "tuesday" => Some(Weekday::Tue),
+            "wednesday" => Some(Weekday::Wed),
+            "thursday" => Some(Weekday::Thu),
+            "friday" => Some(Weekday::Fri),
+            "saturday" => Some(Weekday::Sat),
+            "sunday" => Some(Weekday::Sun),
+            _ => None,
+        }
+    }
+
+    static WEEKDAY_REL_B2: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"(?i)\bthe\s+(monday|tuesday|wednesday|thursday|friday|saturday|sunday)\s+(before|after)\s+(.+)",
+        )
+        .unwrap()
+    });
+    static DAY_REL_B2: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?i)\bthe\s+day\s+(before|after)\s+(.+)").unwrap());
+    static N_UNIT_REL_B2: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)\b(\d+)\s+(days?|weeks?)\s+(before|after)\s+(.+)").unwrap()
+    });
+
+    let text_lower = text.to_lowercase();
+
+    // Determine which pattern matched and extract the anchor string.
+    // If try_parse_anchor_date succeeds on the anchor, base already handled it.
+    // We only call the event resolver when try_parse_anchor_date returns None.
+
+    struct AnchorHit {
+        anchor_str: String,
+        kind: AnchorKind,
+        matched_text: String,
+        pos: usize,
+    }
+    enum AnchorKind {
+        Weekday { weekday: Weekday, direction: String },
+        Day { direction: String },
+        NUnit { n: i64, direction: String },
+    }
+
+    let hit: Option<AnchorHit> = if let Some(caps) = WEEKDAY_REL_B2.captures(&text_lower) {
+        let wday_str = caps.get(1).map(|m| m.as_str()).unwrap_or("").to_string();
+        let direction = caps.get(2).map(|m| m.as_str()).unwrap_or("").to_string();
+        let anchor_str = caps.get(3).map(|m| m.as_str()).unwrap_or("").to_string();
+        let matched_text = caps.get(0).map(|m| m.as_str()).unwrap_or("").to_string();
+        let pos = caps.get(0).map(|m| m.start()).unwrap_or(0);
+        if try_parse_anchor_date(&anchor_str).is_none() {
+            parse_weekday_b2(&wday_str).map(|weekday| AnchorHit {
+                anchor_str,
+                kind: AnchorKind::Weekday { weekday, direction },
+                matched_text,
+                pos,
+            })
+        } else {
+            None
+        }
+    } else if let Some(caps) = DAY_REL_B2.captures(&text_lower) {
+        let direction = caps.get(1).map(|m| m.as_str()).unwrap_or("").to_string();
+        let anchor_str = caps.get(2).map(|m| m.as_str()).unwrap_or("").to_string();
+        let matched_text = caps.get(0).map(|m| m.as_str()).unwrap_or("").to_string();
+        let pos = caps.get(0).map(|m| m.start()).unwrap_or(0);
+        if try_parse_anchor_date(&anchor_str).is_none() {
+            Some(AnchorHit {
+                anchor_str,
+                kind: AnchorKind::Day { direction },
+                matched_text,
+                pos,
+            })
+        } else {
+            None
+        }
+    } else if let Some(caps) = N_UNIT_REL_B2.captures(&text_lower) {
+        let n: i64 = caps
+            .get(1)
+            .and_then(|m| m.as_str().parse().ok())
+            .unwrap_or(0);
+        let unit = caps.get(2).map(|m| m.as_str()).unwrap_or("").to_string();
+        let direction = caps.get(3).map(|m| m.as_str()).unwrap_or("").to_string();
+        let anchor_str = caps.get(4).map(|m| m.as_str()).unwrap_or("").to_string();
+        let matched_text = caps.get(0).map(|m| m.as_str()).unwrap_or("").to_string();
+        let pos = caps.get(0).map(|m| m.start()).unwrap_or(0);
+        if n > 0 && try_parse_anchor_date(&anchor_str).is_none() {
+            Some(AnchorHit {
+                anchor_str,
+                kind: AnchorKind::NUnit {
+                    n,
+                    direction: format!("{}:{}", direction, unit),
+                },
+                matched_text,
+                pos,
+            })
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let hit = match hit {
+        Some(h) => h,
+        None => return base,
+    };
+
+    // Call the event resolver with the anchor phrase.
+    let anchor_date = match resolver(&hit.anchor_str) {
+        Some(d) => d,
+        None => return base,
+    };
+
+    // Compute the target date using B1's existing helpers.
+    let computed = match &hit.kind {
+        AnchorKind::Weekday { weekday, direction } => {
+            if direction == "before" {
+                crate::memory::temporal_facts::last_weekday(anchor_date, *weekday)
+            } else {
+                crate::memory::temporal_facts::next_weekday(anchor_date, *weekday)
+            }
+        }
+        AnchorKind::Day { direction } => {
+            if direction == "before" {
+                anchor_date - Duration::days(1)
+            } else {
+                anchor_date + Duration::days(1)
+            }
+        }
+        AnchorKind::NUnit { n, direction } => {
+            // direction is encoded as "before:days?" or "after:weeks?"
+            let parts: Vec<&str> = direction.splitn(2, ':').collect();
+            let dir = parts.first().copied().unwrap_or("");
+            let unit = parts.get(1).copied().unwrap_or("");
+            let days = if unit.starts_with("week") { n * 7 } else { *n };
+            if dir == "before" {
+                anchor_date - Duration::days(days)
+            } else {
+                anchor_date + Duration::days(days)
+            }
+        }
+    };
+
+    // Build the augmented extraction from the base, adding the newly resolved bound.
+    let mut augmented = base;
+
+    // Emit into query_bounds (for B3 session-level boost) and refs/earliest/latest
+    // (for Layer 0.6 temporal-fact boost via filter_facts_by_time_window).
+    if !augmented
+        .query_bounds
+        .iter()
+        .any(|b| matches!(b, TemporalBound::Point(p) if *p == computed))
+    {
+        augmented.query_bounds.push(TemporalBound::Point(computed));
+    }
+    if !augmented.refs.iter().any(|r| r.date == computed) {
+        augmented.refs.push(TemporalRef {
+            date: computed,
+            original_text: hit.matched_text,
+            confidence: 0.88,
+            position: hit.pos,
+            ref_type: TemporalRefType::Relative,
+        });
+        let mut e = augmented.earliest;
+        let mut l = augmented.latest;
+        update_bounds(&mut e, &mut l, computed);
+        augmented.earliest = e;
+        augmented.latest = l;
+    }
+
+    augmented
+}
+
+// ============================================================================
+// Calendar windows named in a query
+// ============================================================================
+// `extract_temporal_refs` resolves every date it finds to one `NaiveDate` and
+// cannot say whether "May 2022" meant the month or its first day. The date
+// window leg in recall needs that distinction: it fetches memories by
+// `created_at`, so a month must widen to the whole month and a year must not
+// fire at all (a year of memories is not a candidate list). This extractor
+// reads the calendar granularity straight off the text.
+
+/// How much of the calendar a [`DateWindow`] covers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DateWindowGranularity {
+    /// One calendar day: "1 May, 2022", "May 1, 2022", "2022-05-01", "05/01/2022".
+    Day,
+    /// One calendar month: "May 2022", "in April of 2022".
+    Month,
+}
+
+/// A calendar span a query names explicitly, with its year.
+///
+/// `end` is exclusive, so a day is `[d, d+1)` and a month is `[1st, 1st of next month)`.
+/// Year-only mentions ("in 2022") are not windows: they stay with the temporal boost.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DateWindow {
+    /// First day covered.
+    pub start: NaiveDate,
+    /// First day NOT covered.
+    pub end: NaiveDate,
+    /// Day or month.
+    pub granularity: DateWindowGranularity,
+    /// The text the window was read from, as written.
+    pub original_text: String,
+}
+
+impl DateWindow {
+    /// The window for one calendar day.
+    pub fn day(date: NaiveDate, original_text: &str) -> Self {
+        Self {
+            start: date,
+            end: date + Duration::days(1),
+            granularity: DateWindowGranularity::Day,
+            original_text: original_text.to_string(),
+        }
+    }
+
+    /// The window for one calendar month. `None` when `month` is not 1..=12.
+    pub fn month(year: i32, month: u32, original_text: &str) -> Option<Self> {
+        let start = NaiveDate::from_ymd_opt(year, month, 1)?;
+        let end = if month == 12 {
+            NaiveDate::from_ymd_opt(year + 1, 1, 1)?
+        } else {
+            NaiveDate::from_ymd_opt(year, month + 1, 1)?
+        };
+        Some(Self {
+            start,
+            end,
+            granularity: DateWindowGranularity::Month,
+            original_text: original_text.to_string(),
+        })
+    }
+
+    /// Whether `date` falls inside the window.
+    pub fn contains(&self, date: NaiveDate) -> bool {
+        date >= self.start && date < self.end
+    }
+}
+
+/// The calendar days and month-years a query names explicitly, in text order.
+///
+/// Recognised day forms: "May 7, 2023", "May 7th 2023", "7 May, 2023", "7th of May 2023",
+/// "2023-05-07" and "05/07/2023" (month first, as `extract_explicit_dates` reads it).
+/// Recognised month forms: "May 2023", "May, 2023", "May of 2023", with month names
+/// spelt out or abbreviated. A month-year that is part of a day form ("7 May, 2023")
+/// is reported once, as the day. Years outside 1900..=2100 are not dates. Two mentions
+/// of the same window are reported once.
+pub fn extract_date_windows(text: &str) -> Vec<DateWindow> {
+    use regex::Regex;
+    use std::sync::LazyLock;
+
+    const MONTH: &str = r"(january|february|march|april|may|june|july|august|september|october|november|december|jan|feb|mar|apr|jun|jul|aug|sept|sep|oct|nov|dec)";
+
+    // "May 7, 2023", "May 7th 2023", "Sept. 7, 2023"
+    static MONTH_DAY_YEAR: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(&format!(
+            r"(?i)\b{MONTH}\.?\s+(\d{{1,2}})(?:st|nd|rd|th)?,?\s+(\d{{4}})\b"
+        ))
+        .expect("month-day-year regex")
+    });
+    // "7 May, 2023", "7th of May 2023"
+    static DAY_MONTH_YEAR: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(&format!(
+            r"(?i)\b(\d{{1,2}})(?:st|nd|rd|th)?\s+(?:of\s+)?{MONTH}\.?,?\s+(\d{{4}})\b"
+        ))
+        .expect("day-month-year regex")
+    });
+    // "2023-05-07"
+    static ISO_DAY: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\b(\d{4})-(\d{2})-(\d{2})\b").expect("iso-day regex"));
+    // "05/07/2023", month first.
+    static SLASH_DAY: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\b(\d{1,2})/(\d{1,2})/(\d{4})\b").expect("slash-day regex"));
+    // "May 2023", "May, 2023", "May of 2023"
+    static MONTH_YEAR: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(&format!(r"(?i)\b{MONTH}\.?,?\s+(?:of\s+)?(\d{{4}})\b"))
+            .expect("month-year regex")
+    });
+
+    fn year_in_range(year: i32) -> bool {
+        (1900..=2100).contains(&year)
+    }
+
+    // (start offset, end offset, window)
+    let mut found: Vec<(usize, usize, DateWindow)> = Vec::new();
+    // Every day form's span, recorded whether or not its window is new: a repeated day
+    // still contains a month-year that must not surface as a month on its own.
+    let mut day_spans: Vec<(usize, usize)> = Vec::new();
+    fn push(
+        found: &mut Vec<(usize, usize, DateWindow)>,
+        start: usize,
+        end: usize,
+        window: DateWindow,
+    ) {
+        if !found
+            .iter()
+            .any(|(_, _, w)| w.start == window.start && w.end == window.end)
+        {
+            found.push((start, end, window));
+        }
+    }
+
+    for cap in MONTH_DAY_YEAR.captures_iter(text) {
+        let whole = cap.get(0).expect("whole match");
+        let month = month_to_num(&cap[1]);
+        let (Ok(day), Ok(year)) = (cap[2].parse::<u32>(), cap[3].parse::<i32>()) else {
+            continue;
+        };
+        if !year_in_range(year) {
+            continue;
+        }
+        if let Some(date) = NaiveDate::from_ymd_opt(year, month, day) {
+            day_spans.push((whole.start(), whole.end()));
+            push(
+                &mut found,
+                whole.start(),
+                whole.end(),
+                DateWindow::day(date, whole.as_str()),
+            );
+        }
+    }
+    for cap in DAY_MONTH_YEAR.captures_iter(text) {
+        let whole = cap.get(0).expect("whole match");
+        let (Ok(day), Ok(year)) = (cap[1].parse::<u32>(), cap[3].parse::<i32>()) else {
+            continue;
+        };
+        let month = month_to_num(&cap[2]);
+        if !year_in_range(year) {
+            continue;
+        }
+        if let Some(date) = NaiveDate::from_ymd_opt(year, month, day) {
+            day_spans.push((whole.start(), whole.end()));
+            push(
+                &mut found,
+                whole.start(),
+                whole.end(),
+                DateWindow::day(date, whole.as_str()),
+            );
+        }
+    }
+    for cap in ISO_DAY.captures_iter(text) {
+        let whole = cap.get(0).expect("whole match");
+        let (Ok(year), Ok(month), Ok(day)) = (
+            cap[1].parse::<i32>(),
+            cap[2].parse::<u32>(),
+            cap[3].parse::<u32>(),
+        ) else {
+            continue;
+        };
+        if !year_in_range(year) {
+            continue;
+        }
+        if let Some(date) = NaiveDate::from_ymd_opt(year, month, day) {
+            day_spans.push((whole.start(), whole.end()));
+            push(
+                &mut found,
+                whole.start(),
+                whole.end(),
+                DateWindow::day(date, whole.as_str()),
+            );
+        }
+    }
+    for cap in SLASH_DAY.captures_iter(text) {
+        let whole = cap.get(0).expect("whole match");
+        let (Ok(month), Ok(day), Ok(year)) = (
+            cap[1].parse::<u32>(),
+            cap[2].parse::<u32>(),
+            cap[3].parse::<i32>(),
+        ) else {
+            continue;
+        };
+        if !year_in_range(year) {
+            continue;
+        }
+        if let Some(date) = NaiveDate::from_ymd_opt(year, month, day) {
+            day_spans.push((whole.start(), whole.end()));
+            push(
+                &mut found,
+                whole.start(),
+                whole.end(),
+                DateWindow::day(date, whole.as_str()),
+            );
+        }
+    }
+    // A month-year inside a day form is that day, already recorded.
+    for cap in MONTH_YEAR.captures_iter(text) {
+        let whole = cap.get(0).expect("whole match");
+        let inside_day = day_spans
+            .iter()
+            .any(|(s, e)| whole.start() >= *s && whole.end() <= *e);
+        if inside_day {
+            continue;
+        }
+        let Ok(year) = cap[2].parse::<i32>() else {
+            continue;
+        };
+        if !year_in_range(year) {
+            continue;
+        }
+        let month = month_to_num(&cap[1]);
+        if let Some(window) = DateWindow::month(year, month, whole.as_str()) {
+            push(&mut found, whole.start(), whole.end(), window);
+        }
+    }
+
+    found.sort_by_key(|(start, _, _)| *start);
+    found.into_iter().map(|(_, _, w)| w).collect()
+}
+
+#[cfg(test)]
+mod date_window_tests {
+    use super::{extract_date_windows, DateWindow, DateWindowGranularity};
+    use chrono::NaiveDate;
+
+    fn d(y: i32, m: u32, day: u32) -> NaiveDate {
+        NaiveDate::from_ymd_opt(y, m, day).unwrap()
+    }
+
+    #[test]
+    fn a_day_month_year_is_one_day() {
+        let w = extract_date_windows("What movie did Joanna watch on 1 May, 2022?");
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert_eq!(w[0].granularity, DateWindowGranularity::Day);
+        assert_eq!(w[0].start, d(2022, 5, 1));
+        assert_eq!(w[0].end, d(2022, 5, 2));
+        assert_eq!(w[0].original_text, "1 May, 2022");
+    }
+
+    #[test]
+    fn every_day_form_reads_as_that_day() {
+        for text in [
+            "on February 7, 2022",
+            "on February 7th, 2022",
+            "on 7 February 2022",
+            "on the 7th of February 2022",
+            "on 2022-02-07",
+            "on 02/07/2022",
+            "on Feb. 7, 2022",
+        ] {
+            let w = extract_date_windows(text);
+            assert_eq!(w.len(), 1, "{text}: {w:?}");
+            assert_eq!(
+                w[0],
+                DateWindow::day(d(2022, 2, 7), &w[0].original_text),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_month_year_is_the_whole_month() {
+        let w =
+            extract_date_windows("What physical transformation did Nate undergo in April 2022?");
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert_eq!(w[0].granularity, DateWindowGranularity::Month);
+        assert_eq!(w[0].start, d(2022, 4, 1));
+        assert_eq!(w[0].end, d(2022, 5, 1));
+        assert!(w[0].contains(d(2022, 4, 30)));
+        assert!(!w[0].contains(d(2022, 5, 1)));
+    }
+
+    #[test]
+    fn december_rolls_into_the_next_year() {
+        let w = extract_date_windows("in December of 2021");
+        assert_eq!(w.len(), 1);
+        assert_eq!(w[0].start, d(2021, 12, 1));
+        assert_eq!(w[0].end, d(2022, 1, 1));
+    }
+
+    #[test]
+    fn a_year_alone_is_not_a_window() {
+        assert!(extract_date_windows("What state did Joanna visit in 2021?").is_empty());
+        assert!(extract_date_windows("in summer 2021").is_empty());
+    }
+
+    #[test]
+    fn a_month_inside_a_day_form_is_reported_once_as_the_day() {
+        let w = extract_date_windows("on 25 February, 2022");
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert_eq!(w[0].granularity, DateWindowGranularity::Day);
+    }
+
+    #[test]
+    fn a_month_without_a_year_is_not_a_window() {
+        assert!(extract_date_windows("What happened in May?").is_empty());
+        assert!(extract_date_windows("last May").is_empty());
+    }
+
+    #[test]
+    fn impossible_dates_and_out_of_range_years_are_skipped() {
+        assert!(extract_date_windows("on February 30, 2022").is_empty());
+        assert!(extract_date_windows("on May 1, 1066").is_empty());
+        assert!(extract_date_windows("in May 3000").is_empty());
+    }
+
+    #[test]
+    fn windows_come_in_text_order_and_repeats_collapse() {
+        let w = extract_date_windows("between June 2022 and 3 May, 2022, or May 3, 2022");
+        assert_eq!(w.len(), 2, "{w:?}");
+        assert_eq!(w[0].granularity, DateWindowGranularity::Month);
+        assert_eq!(w[0].start, d(2022, 6, 1));
+        assert_eq!(w[1].granularity, DateWindowGranularity::Day);
+        assert_eq!(w[1].start, d(2022, 5, 3));
     }
 }
 
@@ -653,6 +1600,213 @@ pub fn asks_for_temporal_answer(query: &str) -> bool {
     matches!(detect_temporal_intent(query), TemporalIntent::WhenQuestion)
 }
 
+/// Whether the query asks for the newest state of something ("what is X using now?",
+/// "the latest release"), where a newer memory on the same topic supersedes an older one.
+/// "When did X happen?" is not recency intent: it asks for the memory where X happened.
+pub fn has_recency_intent(query: &str) -> bool {
+    const PHRASES: &[&str] = &["most recent", "these days", "the last time", "as of now"];
+    const WORDS: &[&str] = &[
+        "latest",
+        "lately",
+        "recent",
+        "recently",
+        "current",
+        "currently",
+        "now",
+        "nowadays",
+        "still",
+        "anymore",
+    ];
+    let lower = query.to_lowercase();
+    PHRASES.iter().any(|p| lower.contains(p))
+        || lower
+            .split(|c: char| !c.is_alphanumeric())
+            .any(|w| WORDS.contains(&w))
+}
+
+// ============================================================================
+// B4: TEMPORAL ANSWER-DERIVATION
+// ============================================================================
+// The answer-side complement to B1/B2. B1/B2 *parse* a derived date out of a
+// query so retrieval can FILTER by it. B4 answers "when did/is X?" questions
+// directly: when the query asks FOR a date and veld can compute it, we surface
+// the computed date plus the supporting facts/source memories that justify it.
+//
+// This is strictly additive: it never touches retrieval or ranking. The HTTP
+// surface (`handlers::query`) calls `derive_temporal_answer` and attaches the
+// result to a NEW optional response field; when no date is derivable the result
+// is `None` and the response is byte-identical to today.
+
+/// How a temporal answer's date was derived. Priority order, highest first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DerivationMethod {
+    /// "the Sunday before 2023-05-25" — anchor is a literal calendar date (B1
+    /// path). The date is computed purely from the query, no store lookup.
+    AnchorRelative,
+    /// "the Monday after the wedding" — anchor is a named event resolved to a
+    /// date via the event resolver / `TemporalFactStore` (B2 path).
+    EventAnchor,
+    /// "when did X do Y" — a stored temporal fact for (entity, event) carries
+    /// the answer in its `resolved_time`.
+    TemporalFact,
+}
+
+impl DerivationMethod {
+    /// Stable wire token. Matches the spec strings exactly.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            DerivationMethod::AnchorRelative => "anchor_relative",
+            DerivationMethod::EventAnchor => "event_anchor",
+            DerivationMethod::TemporalFact => "temporal_fact",
+        }
+    }
+}
+
+/// A derived answer to a temporal question.
+///
+/// `derived_date` is an ISO `YYYY-MM-DD` string for `AnchorRelative`/`EventAnchor`
+/// (always a `TemporalBound::Point`) or the fact's `ResolvedTime` sortable
+/// representation for `TemporalFact` (which may be coarser, e.g. `2023-06` for a
+/// MonthYear fact). `supporting_facts` and `source_memories` are empty for the
+/// pure query-computed paths (anchor-relative) and populated when a stored fact
+/// justified the answer.
+#[derive(Debug, Clone)]
+pub struct DerivedTemporalAnswer {
+    pub derived_date: String,
+    pub method: DerivationMethod,
+    pub supporting_facts: Vec<crate::memory::temporal_facts::TemporalFact>,
+    pub source_memories: Vec<crate::memory::types::MemoryId>,
+}
+
+/// Re-run the B1/B2 anchor regexes to classify whether the matched anchor is a
+/// literal calendar date (→ `AnchorRelative`) or a named event (→ `EventAnchor`).
+///
+/// Returns `None` when no anchor pattern matched at all. Mirrors the regexes in
+/// `extract_temporal_refs` / `extract_temporal_refs_with_events` so the
+/// classification cannot drift from the resolver that produced the bound.
+fn classify_anchor_relative(query: &str) -> Option<DerivationMethod> {
+    use regex::Regex;
+    use std::sync::LazyLock;
+
+    static WEEKDAY_REL_B4: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"(?i)\bthe\s+(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)\s+(?:before|after)\s+(.+)",
+        )
+        .unwrap()
+    });
+    static DAY_REL_B4: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?i)\bthe\s+day\s+(?:before|after)\s+(.+)").unwrap());
+    static N_UNIT_REL_B4: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)\b\d+\s+(?:days?|weeks?)\s+(?:before|after)\s+(.+)").unwrap()
+    });
+
+    fn anchor_is_literal_date(anchor: &str) -> bool {
+        let anchor = anchor.trim();
+        if extract_explicit_dates(anchor).into_iter().next().is_some() {
+            return true;
+        }
+        if let Ok(parsed) = dateparser::parse(anchor) {
+            let d = parsed.date_naive();
+            if (1900..=2100).contains(&d.year()) {
+                return true;
+            }
+        }
+        false
+    }
+
+    let lower = query.to_lowercase();
+    let anchor = WEEKDAY_REL_B4
+        .captures(&lower)
+        .and_then(|c| c.get(1))
+        .or_else(|| DAY_REL_B4.captures(&lower).and_then(|c| c.get(1)))
+        .or_else(|| N_UNIT_REL_B4.captures(&lower).and_then(|c| c.get(1)))
+        .map(|m| m.as_str().to_string())?;
+
+    Some(if anchor_is_literal_date(&anchor) {
+        DerivationMethod::AnchorRelative
+    } else {
+        DerivationMethod::EventAnchor
+    })
+}
+
+/// Derive the answer date for a temporal "when did/is X?" question.
+///
+/// Returns `None` unless [`asks_for_temporal_answer`] is true AND a date can be
+/// computed. Tries, in priority order:
+///
+/// 1. **Anchor-relative / event-anchor** — reuse [`extract_temporal_refs_with_events`].
+///    If it resolves a `TemporalBound::Point`, that Point IS the answer date.
+///    The anchor is classified as literal-date (`AnchorRelative`) or named-event
+///    (`EventAnchor`).
+/// 2. **Matching temporal fact** — `fact_lookup(query)` returns stored facts for
+///    the query's (entity, event). The most recent fact's `resolved_time` is the
+///    answer; the fact is a supporting fact and its `source_memory_id` a source
+///    memory.
+///
+/// Both closures are injected so this function is pure and unit-testable without
+/// a live `TemporalFactStore`. `event_resolver` resolves a named-event anchor
+/// phrase to a date (the same closure `recall.rs` builds over the store).
+/// `fact_lookup` returns candidate facts for the whole query string.
+pub fn derive_temporal_answer(
+    query: &str,
+    event_resolver: Option<&dyn Fn(&str) -> Option<NaiveDate>>,
+    fact_lookup: Option<&dyn Fn(&str) -> Vec<crate::memory::temporal_facts::TemporalFact>>,
+) -> Option<DerivedTemporalAnswer> {
+    // Reversion guard: only fire for "when/what-date" questions.
+    if !asks_for_temporal_answer(query) {
+        return None;
+    }
+
+    // --- Priority 1: anchor-relative / event-anchor → a Point bound. ---
+    let extraction = extract_temporal_refs_with_events(query, event_resolver);
+    let point = extraction.query_bounds.iter().find_map(|b| match b {
+        TemporalBound::Point(p) => Some(*p),
+        _ => None,
+    });
+    if let Some(date) = point {
+        // Classify which sub-path produced the Point. Default to AnchorRelative
+        // when the regex classifier can't see an anchor (e.g. a bare relative
+        // pre-pass like "yesterday") — that date is still query-computed.
+        let method = classify_anchor_relative(query).unwrap_or(DerivationMethod::AnchorRelative);
+        return Some(DerivedTemporalAnswer {
+            derived_date: date.format("%Y-%m-%d").to_string(),
+            method,
+            supporting_facts: Vec::new(),
+            source_memories: Vec::new(),
+        });
+    }
+
+    // --- Priority 2: a stored temporal fact answers the (entity, event). ---
+    if let Some(lookup) = fact_lookup {
+        let facts = lookup(query);
+        // Choose the most recent NON-Unknown-dated fact (by conversation_date);
+        // an Unknown resolved_time carries no answer.
+        let chosen = facts
+            .iter()
+            .filter(|f| {
+                !matches!(
+                    f.resolved_time,
+                    crate::memory::temporal_facts::ResolvedTime::Unknown
+                        | crate::memory::temporal_facts::ResolvedTime::RelativeDescription(_)
+                )
+            })
+            .max_by_key(|f| f.conversation_date)
+            .cloned();
+        if let Some(fact) = chosen {
+            let derived_date = fact.resolved_time.to_sortable_string();
+            let source_memories = vec![fact.source_memory_id.clone()];
+            return Some(DerivedTemporalAnswer {
+                derived_date,
+                method: DerivationMethod::TemporalFact,
+                supporting_facts: vec![fact],
+                source_memories,
+            });
+        }
+    }
+
+    None
+}
+
 // ============================================================================
 // ATTRIBUTE QUERY DETECTION
 // ============================================================================
@@ -702,6 +1856,291 @@ pub fn classify_query(query: &str) -> QueryType {
 
     // Default to exploratory
     QueryType::Exploratory
+}
+
+/// The shape of a query as far as the Layer 5.3 cross-encoder blend is concerned. Each
+/// shape has its own share in `constants::CE_BLEND_*` and its own dial.
+///
+/// - Grounding shapes (`Identifier`, `Ordinal`, `Keyword`) describe questions whose answer
+///   is decided by exact tokens or position in time, where the reranker adds nothing. They
+///   take precedence over everything else, lowest share first.
+/// - Reasoning shapes (`Attribute`, `Relational`, `Abstract`) describe questions whose
+///   answer needs query-to-passage reading.
+/// - Labels (`Temporal`, `People`) mark a plain question of that kind so its share can be
+///   tuned on its own. They apply only when no other shape does: a date in "what filling
+///   did she use in the cake she made in May 2022" filters, it does not answer, and the
+///   reranker still has to match "filling" to "cake".
+///
+/// Declaration order is default-share order, lowest first; [`classify_rerank_shape`] takes
+/// the minimum among grounding shapes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum RerankShape {
+    Identifier,
+    Ordinal,
+    Keyword,
+    Temporal,
+    People,
+    Exploratory,
+    Attribute,
+    Relational,
+    Abstract,
+}
+
+impl RerankShape {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Identifier => "identifier",
+            Self::Ordinal => "ordinal",
+            Self::Temporal => "temporal",
+            Self::People => "people",
+            Self::Keyword => "keyword",
+            Self::Exploratory => "exploratory",
+            Self::Attribute => "attribute",
+            Self::Relational => "relational",
+            Self::Abstract => "abstract",
+        }
+    }
+}
+
+/// A "who" / "whom" / "who's" question. "Whose" is not one: "whose config file" asks
+/// about a thing.
+pub fn is_people_question(query: &str) -> bool {
+    let lower = query.trim_start().to_lowercase();
+    ["who ", "whom ", "who's ", "who\u{2019}s ", "who're "]
+        .iter()
+        .any(|p| lower.starts_with(p))
+}
+
+/// How strongly a query asks about people, in `[0, 1]`. A who-question or an explicit
+/// ownership phrase is 1.0; a whole-word people noun ("people", "colleagues") is 0.6. Whole
+/// words only: "owner" and "contact" were left out because "file owner" and "contact form"
+/// are technical, and substring matching is how "recent" inside "recently" once amplified
+/// recency fivefold.
+pub fn people_intent(query: &str) -> f32 {
+    if is_people_question(query) {
+        return 1.0;
+    }
+    let lower = query.to_lowercase();
+    if [
+        "who is responsible",
+        "who owns",
+        "who worked on",
+        "assigned to",
+        "point of contact",
+    ]
+    .iter()
+    .any(|p| lower.contains(p))
+    {
+        return 1.0;
+    }
+    let words: Vec<&str> = lower
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+    let has_word = |w: &str| words.contains(&w);
+    let has_pair = |a: &str, b: &str| words.windows(2).any(|p| p[0] == a && p[1] == b);
+    if ["people", "colleagues", "stakeholders", "teammates", "staff"]
+        .iter()
+        .any(|w| has_word(w))
+        || has_pair("team", "members")
+    {
+        return 0.6;
+    }
+    0.0
+}
+
+/// Words that shape a question rather than name its topic: quantity, duration, reason,
+/// likelihood, recency, kind. An answer almost never repeats them ("How long has she been
+/// doing yoga?" is answered by "about 3 years now"), so query-term coverage must not count
+/// them. On the full 1,531-question LoCoMo suite (2026-10-20) they were behind most of the
+/// coverage layer's lost cases.
+pub const QUESTION_FRAME_WORDS: &[&str] = &[
+    "many",
+    "much",
+    "long",
+    "often",
+    "time",
+    "times",
+    "period",
+    "reason",
+    "reasons",
+    "cause",
+    "likely",
+    "probably",
+    "possibly",
+    "related",
+    "recent",
+    "recently",
+    "kind",
+    "kinds",
+    "type",
+    "types",
+    "sort",
+    "sorts",
+    "way",
+    "ways",
+    "aspect",
+    "aspects",
+    "example",
+    "examples",
+    "specific",
+    "particular",
+    "exactly",
+    "usually",
+    "usual",
+    "currently",
+    "lately",
+];
+
+/// Whether `word` (any case) is in [`QUESTION_FRAME_WORDS`].
+pub fn is_question_frame_word(word: &str) -> bool {
+    let lower = word.to_lowercase();
+    QUESTION_FRAME_WORDS.contains(&lower.as_str())
+}
+
+/// English stems of the non-stopword tokens in `text`, for query-term coverage.
+pub fn content_stems(text: &str) -> HashSet<String> {
+    let stemmer = Stemmer::create(Algorithm::English);
+    tokenize(text)
+        .into_iter()
+        .filter(|w| !is_stop_word(w))
+        .map(|w| stemmer.stem(&w).into_owned())
+        .collect()
+}
+
+/// Pseudo-relevance feedback terms: words shared by at least two of the first pass's top
+/// documents (all of them when only one is given), not stopwords, not already in the query
+/// by stem, alphabetic and at least four letters. Ranked by how many documents share them,
+/// then by total frequency, then alphabetically so the choice is deterministic. Requiring
+/// two documents keeps one off-topic hit from steering the expansion.
+pub fn prf_terms(docs: &[&str], query: &str, n: usize) -> Vec<String> {
+    if docs.is_empty() || n == 0 {
+        return Vec::new();
+    }
+    let stemmer = Stemmer::create(Algorithm::English);
+    let query_stems = content_stems(query);
+    let mut doc_freq: std::collections::HashMap<String, (usize, usize)> =
+        std::collections::HashMap::new();
+    for doc in docs {
+        let mut seen_here: HashSet<String> = HashSet::new();
+        for word in tokenize(doc) {
+            if word.len() < 4 || !word.chars().all(char::is_alphabetic) || is_stop_word(&word) {
+                continue;
+            }
+            if query_stems.contains(stemmer.stem(&word).as_ref()) {
+                continue;
+            }
+            let entry = doc_freq.entry(word.clone()).or_insert((0, 0));
+            entry.1 += 1;
+            if seen_here.insert(word) {
+                entry.0 += 1;
+            }
+        }
+    }
+    let min_docs = docs.len().min(2);
+    let mut ranked: Vec<(String, usize, usize)> = doc_freq
+        .into_iter()
+        .filter(|(_, (df, _))| *df >= min_docs)
+        .map(|(w, (df, tf))| (w, df, tf))
+        .collect();
+    ranked.sort_by(|a, b| b.1.cmp(&a.1).then(b.2.cmp(&a.2)).then(a.0.cmp(&b.0)));
+    ranked.into_iter().take(n).map(|(w, _, _)| w).collect()
+}
+
+/// Classify a query for the cross-encoder blend. Grounding shapes win, lowest share first;
+/// then reasoning shapes; then the `Temporal` and `People` labels; then `Exploratory`.
+/// `decomposed` is Layer 2's multi-query flag; `query_type` is [`classify_query`]'s result.
+pub fn classify_rerank_shape(query: &str, decomposed: bool, query_type: &QueryType) -> RerankShape {
+    let lower = query.to_lowercase();
+    let mut shapes: Vec<RerankShape> = Vec::with_capacity(3);
+
+    if has_structured_identifier(query)
+        || query
+            .split_whitespace()
+            .any(|w| w.contains('/') || w.contains("::") || w.contains('_'))
+    {
+        shapes.push(RerankShape::Identifier);
+    }
+    // Same trigger as Layer 5.9's ordinal pin, so the share follows what the pipeline does.
+    if lower.contains("first ")
+        || lower.contains("most recent")
+        || lower.contains("latest")
+        || lower.contains("last ")
+    {
+        shapes.push(RerankShape::Ordinal);
+    }
+    let content_tokens = lower
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty() && !is_stop_word(w))
+        .count();
+    if content_tokens < 3 {
+        shapes.push(RerankShape::Keyword);
+    }
+    if let Some(grounding) = shapes.iter().min() {
+        return *grounding;
+    }
+
+    if decomposed {
+        return RerankShape::Abstract;
+    }
+    let trimmed = lower.trim_start();
+    if trimmed.starts_with("how did ")
+        || trimmed.starts_with("how does ")
+        || trimmed.starts_with("how do ")
+        || trimmed.starts_with("how was ")
+        || trimmed.starts_with("why ")
+    {
+        return RerankShape::Relational;
+    }
+    if matches!(query_type, QueryType::Attribute(_)) {
+        return RerankShape::Attribute;
+    }
+    // Labels, not grounding shapes. Measured 2026-10-19: as grounding shapes at 0.10, the
+    // temporal share cost the recall gate a gold document on a dated content question and
+    // the people share overrode the abstract share on decomposed who-questions (LOCOMO-20
+    // Q20 lost a top-5 answer, gate q121 lost rank).
+    if [
+        "last week",
+        "last month",
+        "yesterday",
+        "today",
+        "recently",
+        "recent ",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
+        || matches!(
+            detect_temporal_intent(query),
+            TemporalIntent::SpecificTime | TemporalIntent::Ordering
+        )
+    {
+        return RerankShape::Temporal;
+    }
+    if is_people_question(query) {
+        return RerankShape::People;
+    }
+    RerankShape::Exploratory
+}
+
+/// Like [`has_lexical_identifiers`], but a bare all-caps word counts only when it carries a
+/// digit (`E0308`) or is long enough to be a code constant (`ECONNREFUSED`, eight or more
+/// letters). A short acronym in a question (`LGBTQ`, `HTTPS`) names a topic, and treating the
+/// question as an identifier lookup switched its reranker off: on the five LoCoMo questions
+/// with a bare acronym, MRR fell from 0.767 to 0.600.
+pub fn has_structured_identifier(query: &str) -> bool {
+    static STRUCTURED: LazyLock<Vec<regex::Regex>> = LazyLock::new(|| {
+        vec![
+            regex::Regex::new(r"\b[A-Z]{2,10}-\d{1,6}\b").unwrap(),
+            regex::Regex::new(r"\bv?\d+\.\d+(?:\.\d+)?\b").unwrap(),
+            regex::Regex::new(r"\b[A-Z][A-Z0-9]*\d[A-Z0-9]*\b").unwrap(),
+            regex::Regex::new(r"\b[A-Z]{8,}\b").unwrap(),
+            regex::Regex::new(r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b")
+                .unwrap(),
+            regex::Regex::new(r"\b[0-9a-f]{7,40}\b").unwrap(),
+            regex::Regex::new(r"#\d{1,6}\b").unwrap(),
+        ]
+    });
+    STRUCTURED.iter().any(|p| p.is_match(query))
 }
 
 /// Detect whether a query contains lexical identifiers that score poorly on
@@ -930,9 +2369,7 @@ fn extract_entity_after_verb(query: &str) -> Option<String> {
 
 /// Normalize an attribute name (e.g., "relationship status" → "relationship_status")
 fn normalize_attribute(attr: &str) -> String {
-    attr.trim()
-        .to_lowercase()
-        .replace([' ', '-'], "_")
+    attr.trim().to_lowercase().replace([' ', '-'], "_")
 }
 
 /// Get synonyms for common attributes
@@ -1890,8 +3327,7 @@ pub struct Relation {
 /// - Needle: Looking for specific facts → favor BM25/Vector (high precision)
 /// - Exploratory: Seeking related concepts → favor Graph (high recall)
 /// - Hybrid: Balanced query → use all retrieval methods equally
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[derive(Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum QueryIntent {
     /// Needle query: Seeking specific information
     /// Examples: "What is John's email?", "When did we deploy v2.0?"
@@ -1909,7 +3345,6 @@ pub enum QueryIntent {
     #[default]
     Hybrid,
 }
-
 
 /// Complete linguistic analysis of a query
 #[derive(Debug, Clone)]
@@ -3509,7 +4944,15 @@ fn verb_stem_to_relation_types(stem: &str) -> Vec<RelationType> {
         }
 
         // Causal relationships
-        "caus" | "result" | "lead" => vec![RelationType::Causes, RelationType::ResultsIn],
+        // Triggers is the type the causal cue extractor gives "caused", "led to" and
+        // "because of"; outside this set the ontology penalty would dampen those edges.
+        "caus" | "result" | "lead" => {
+            vec![
+                RelationType::Causes,
+                RelationType::ResultsIn,
+                RelationType::Triggers,
+            ]
+        }
 
         // Ownership / structural
         "own" | "belong" | "possess" => vec![RelationType::OwnedBy, RelationType::PartOf],
@@ -4008,31 +5451,76 @@ pub fn expand_abstract_terms_for_bm25(query: &str) -> Option<String> {
     // overwhelming the original query terms.
     const EXPANSION_BOOST: &str = "^0.3";
     static EXPANSIONS: &[(&str, &[&str])] = &[
-        ("pattern", &["decisions", "choices", "recurring", "repeated", "trend"]),
-        ("prioriti", &["goals", "focus", "important", "urgent", "next"]),
-        ("risk", &["concerns", "issues", "problems", "challenges", "threats"]),
+        (
+            "pattern",
+            &["decisions", "choices", "recurring", "repeated", "trend"],
+        ),
+        (
+            "prioriti",
+            &["goals", "focus", "important", "urgent", "next"],
+        ),
+        (
+            "risk",
+            &["concerns", "issues", "problems", "challenges", "threats"],
+        ),
         ("strategi", &["plan", "approach", "direction", "roadmap"]),
         ("lesson", &["learned", "mistakes", "insights", "takeaways"]),
-        ("progress", &["status", "milestone", "completed", "remaining"]),
+        (
+            "progress",
+            &["status", "milestone", "completed", "remaining"],
+        ),
         ("impact", &["effect", "consequence", "result", "outcome"]),
         ("blocker", &["obstacle", "impediment", "stuck", "waiting"]),
         ("tradeoff", &["compromise", "versus", "cost", "benefit"]),
-        ("retrospect", &["review", "reflection", "improvement", "feedback"]),
+        (
+            "retrospect",
+            &["review", "reflection", "improvement", "feedback"],
+        ),
         ("evolv", &["changed", "grew", "adapted", "shifted"]),
         ("evolut", &["changed", "grew", "adapted", "shifted"]),
         ("theme", &["recurring", "common", "trend", "motif"]),
         // Open-domain / aggregative vocabulary (v0.7.1)
-        ("perform", &["speed", "latency", "throughput", "faster", "optimized"]),
-        ("improv", &["better", "faster", "fixed", "enhanced", "upgraded"]),
-        ("achiev", &["completed", "accomplished", "reached", "delivered"]),
-        ("key", &["important", "critical", "main", "primary", "essential"]),
-        ("peopl", &["team", "member", "responsible", "leading", "working"]),
-        ("person", &["team", "member", "responsible", "leading", "working"]),
-        ("infrastructur", &["deploy", "server", "cloud", "hosting", "kubernetes"]),
-        ("decis", &["chose", "decided", "selected", "picked", "adopted"]),
-        ("deploy", &["infrastructure", "kubernetes", "server", "hosting", "cloud"]),
+        (
+            "perform",
+            &["speed", "latency", "throughput", "faster", "optimized"],
+        ),
+        (
+            "improv",
+            &["better", "faster", "fixed", "enhanced", "upgraded"],
+        ),
+        (
+            "achiev",
+            &["completed", "accomplished", "reached", "delivered"],
+        ),
+        (
+            "key",
+            &["important", "critical", "main", "primary", "essential"],
+        ),
+        (
+            "peopl",
+            &["team", "member", "responsible", "leading", "working"],
+        ),
+        (
+            "person",
+            &["team", "member", "responsible", "leading", "working"],
+        ),
+        (
+            "infrastructur",
+            &["deploy", "server", "cloud", "hosting", "kubernetes"],
+        ),
+        (
+            "decis",
+            &["chose", "decided", "selected", "picked", "adopted"],
+        ),
+        (
+            "deploy",
+            &["infrastructure", "kubernetes", "server", "hosting", "cloud"],
+        ),
         ("moral", &["team", "mood", "happy", "celebrate", "social"]),
-        ("dynamic", &["interaction", "relationship", "team", "collaboration"]),
+        (
+            "dynamic",
+            &["interaction", "relationship", "team", "collaboration"],
+        ),
     ];
 
     let stemmer = Stemmer::create(Algorithm::English);
@@ -4103,18 +5591,20 @@ fn has_relationship_signal(query: &str) -> bool {
     let query_lower = query.to_lowercase();
 
     let relationship_patterns = [
-        "from ", " to ",   // "switch from X to Y"
-        "between ",        // "between X and Y"
-        "switch",          // "switch from X to Y"
-        "change",          // "changed from X to Y"
-        "compare",         // "compare X and Y"
-        "replace",         // "replaced X with Y"
-        "migrat",          // "migrate/migration from X to Y"
-        "convert",         // "converted from X to Y"
-        "transition",      // "transition from X to Y"
-        "moved from",      // "moved from X to Y"
-        "versus", " vs ",  // "X versus Y"
-        "differ",          // "difference between X and Y"
+        "from ",
+        " to ",       // "switch from X to Y"
+        "between ",   // "between X and Y"
+        "switch",     // "switch from X to Y"
+        "change",     // "changed from X to Y"
+        "compare",    // "compare X and Y"
+        "replace",    // "replaced X with Y"
+        "migrat",     // "migrate/migration from X to Y"
+        "convert",    // "converted from X to Y"
+        "transition", // "transition from X to Y"
+        "moved from", // "moved from X to Y"
+        "versus",
+        " vs ",   // "X versus Y"
+        "differ", // "difference between X and Y"
     ];
 
     // Require at least one relationship pattern
@@ -4143,6 +5633,30 @@ fn clean_sub_query(part: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recency_intent_is_a_question_about_the_newest_state_not_any_when() {
+        for q in [
+            "What is Caroline's latest painting?",
+            "Is Melanie still running?",
+            "Which database are we using now?",
+            "What has Jon been doing lately?",
+            "When was the last time Gina went to Paris?",
+            "Does Nate play the guitar anymore?",
+        ] {
+            assert!(has_recency_intent(q), "{q}");
+        }
+        for q in [
+            "When did Caroline go to the LGBTQ support group?",
+            "When is Melanie planning on going camping?",
+            "What did Jon do in May 2023?",
+            "How long has Gina known her friends?",
+            "Who knows the stillwater trail?",
+            "What did John know about the recentering exercise?",
+        ] {
+            assert!(!has_recency_intent(q), "{q}");
+        }
+    }
 
     #[test]
     fn test_noun_detection() {
@@ -4414,7 +5928,11 @@ mod tests {
         let query = "Why did we change the database AND what was the impact on the timeline?";
         let analysis = analyze_query(query);
         let subs = decompose_query(query, &analysis);
-        assert!(subs.len() >= 3, "Should produce original + 2 parts, got {:?}", subs);
+        assert!(
+            subs.len() >= 3,
+            "Should produce original + 2 parts, got {:?}",
+            subs
+        );
         assert_eq!(subs[0], query); // original always first
     }
 
@@ -4423,7 +5941,11 @@ mod tests {
         let query = "What framework did we pick and also what ORM are we using?";
         let analysis = analyze_query(query);
         let subs = decompose_query(query, &analysis);
-        assert!(subs.len() >= 3, "Should split on 'and also', got {:?}", subs);
+        assert!(
+            subs.len() >= 3,
+            "Should split on 'and also', got {:?}",
+            subs
+        );
     }
 
     #[test]
@@ -4432,7 +5954,11 @@ mod tests {
         let analysis = analyze_query(query);
         let subs = decompose_query(query, &analysis);
         // Should produce original + entity sub-queries
-        assert!(subs.len() >= 2, "Should decompose multi-entity query, got {:?}", subs);
+        assert!(
+            subs.len() >= 2,
+            "Should decompose multi-entity query, got {:?}",
+            subs
+        );
         assert_eq!(subs[0], query);
     }
 
@@ -4441,7 +5967,12 @@ mod tests {
         let query = "What programming language did we choose?";
         let analysis = analyze_query(query);
         let subs = decompose_query(query, &analysis);
-        assert_eq!(subs.len(), 1, "Simple query should not decompose: {:?}", subs);
+        assert_eq!(
+            subs.len(),
+            1,
+            "Simple query should not decompose: {:?}",
+            subs
+        );
         assert_eq!(subs[0], query);
     }
 
@@ -4471,6 +6002,874 @@ mod tests {
         let query = "Compare the performance of React versus Vue";
         let analysis = analyze_query(query);
         let subs = decompose_query(query, &analysis);
-        assert!(subs.len() >= 2, "Should decompose comparison query, got {:?}", subs);
+        assert!(
+            subs.len() >= 2,
+            "Should decompose comparison query, got {:?}",
+            subs
+        );
+    }
+
+    // =====================================================================
+    // RELATIVE-DATE PRE-PASS TESTS (R1 / F6)
+    // =====================================================================
+
+    /// Verify that dateparser alone cannot resolve relative expressions —
+    /// confirms F6 gap is real and the pre-pass is necessary.
+    #[test]
+    fn probe_dateparser_relative_expressions() {
+        // Record which inputs dateparser resolves vs. fails.
+        // All five should return Err; any Ok would reduce the scope of the fix.
+        let cases = [
+            "next month",
+            "yesterday",
+            "last week",
+            "3 days ago",
+            "tomorrow",
+        ];
+        for input in cases {
+            let result = dateparser::parse(input);
+            assert!(
+                result.is_err(),
+                "dateparser unexpectedly resolved {:?} — F6 gap may be narrower than assumed",
+                input
+            );
+        }
+    }
+
+    /// "yesterday" query must yield at least one resolved TemporalBound via bounds().
+    #[test]
+    fn test_relative_prepass_yesterday_produces_bound() {
+        let extraction = extract_temporal_refs("what did she do yesterday");
+        let bounds = extraction.bounds();
+        assert!(
+            !bounds.is_empty(),
+            "Expected at least one TemporalBound for 'yesterday' query, got none"
+        );
+        // The bound must be a resolved Point (not Unknown), but we deliberately
+        // avoid matching on the variant name to stay R4-transparent.
+        let has_resolved = bounds
+            .iter()
+            .any(|b| !matches!(b, crate::memory::temporal_facts::TemporalBound::Unknown));
+        assert!(
+            has_resolved,
+            "Expected a non-Unknown TemporalBound for 'yesterday', got: {:?}",
+            bounds
+        );
+    }
+
+    /// "next month" query must yield at least one resolved TemporalBound.
+    #[test]
+    fn test_relative_prepass_next_month_produces_bound() {
+        let extraction = extract_temporal_refs("what are we planning next month");
+        let bounds = extraction.bounds();
+        assert!(
+            !bounds.is_empty(),
+            "Expected at least one TemporalBound for 'next month' query, got none"
+        );
+        let has_resolved = bounds
+            .iter()
+            .any(|b| !matches!(b, crate::memory::temporal_facts::TemporalBound::Unknown));
+        assert!(
+            has_resolved,
+            "Expected a non-Unknown TemporalBound for 'next month', got: {:?}",
+            bounds
+        );
+    }
+
+    /// A query with no relative phrases must produce no query_bounds and still
+    /// behave exactly as before — regression guard for the additive contract.
+    #[test]
+    fn test_relative_prepass_no_false_positives_for_absolute_query() {
+        let extraction = extract_temporal_refs("robot detected obstacle");
+        assert!(
+            extraction.bounds().is_empty(),
+            "Non-temporal query should produce zero query_bounds, got: {:?}",
+            extraction.bounds()
+        );
+    }
+
+    /// "last week" query must produce a bound and also populate refs/earliest/latest
+    /// — the additive guarantee (existing fields are still updated).
+    #[test]
+    fn test_relative_prepass_last_week_populates_refs_and_bounds() {
+        let extraction = extract_temporal_refs("what happened last week");
+        assert!(
+            !extraction.bounds().is_empty(),
+            "Expected bounds for 'last week'"
+        );
+        assert!(
+            extraction.has_temporal_refs(),
+            "Expected refs to be populated for 'last week'"
+        );
+        assert!(
+            extraction.earliest.is_some(),
+            "Expected earliest to be set for 'last week'"
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // B1: anchor-relative date resolution tests
+    // -------------------------------------------------------------------------
+
+    /// "the Sunday before 2023-05-25" → 2023-05-21
+    /// 25 May 2023 is a Thursday; the Sunday *before* it is 21 May 2023.
+    ///
+    /// Post fix-A contract: the derived date (2023-05-21) lands in bounds() only,
+    /// NOT in refs or earliest/latest.  The anchor date (2023-05-25) may still
+    /// appear in refs from the later passes (dateparser / explicit_dates).
+    #[test]
+    fn test_anchor_relative_sunday_before_iso() {
+        let extraction = extract_temporal_refs("the Sunday before 2023-05-25");
+        let expected = chrono::NaiveDate::from_ymd_opt(2023, 5, 21).unwrap();
+        // bounds() must contain the derived date (B3 boost signal).
+        let bound_has_expected = extraction
+            .bounds()
+            .iter()
+            .any(|b| matches!(b, crate::memory::temporal_facts::TemporalBound::Point(p) if *p == expected));
+        assert!(
+            bound_has_expected,
+            "Expected TemporalBound::Point(2023-05-21) in bounds, got: {:?}",
+            extraction.bounds()
+        );
+        // refs must also contain the derived date (Layer 0.6 temporal-fact boost).
+        let ref_has_derived = extraction.refs.iter().any(|r| r.date == expected);
+        assert!(
+            ref_has_derived,
+            "Derived date 2023-05-21 must appear in refs (Layer 0.6 boost); got: {:?}",
+            extraction.refs.iter().map(|r| r.date).collect::<Vec<_>>()
+        );
+    }
+
+    /// "the Monday after 2023-05-25" → 2023-05-29
+    /// 25 May 2023 is a Thursday; the Monday *after* it is 29 May 2023.
+    #[test]
+    fn test_anchor_relative_monday_after_iso() {
+        let extraction = extract_temporal_refs("the Monday after 2023-05-25");
+        let expected = chrono::NaiveDate::from_ymd_opt(2023, 5, 29).unwrap();
+        let bound_has_expected = extraction
+            .bounds()
+            .iter()
+            .any(|b| matches!(b, crate::memory::temporal_facts::TemporalBound::Point(p) if *p == expected));
+        assert!(
+            bound_has_expected,
+            "Expected TemporalBound::Point(2023-05-29) in bounds, got: {:?}",
+            extraction.bounds()
+        );
+        // refs must also contain the derived date (Layer 0.6 boost).
+        let ref_has_derived = extraction.refs.iter().any(|r| r.date == expected);
+        assert!(
+            ref_has_derived,
+            "Derived date 2023-05-29 must appear in refs (Layer 0.6 boost); got: {:?}",
+            extraction.refs.iter().map(|r| r.date).collect::<Vec<_>>()
+        );
+    }
+
+    /// "3 days before 2023-05-25" → 2023-05-22
+    #[test]
+    fn test_anchor_relative_n_days_before() {
+        let extraction = extract_temporal_refs("3 days before 2023-05-25");
+        let expected = chrono::NaiveDate::from_ymd_opt(2023, 5, 22).unwrap();
+        let bound_has_expected = extraction
+            .bounds()
+            .iter()
+            .any(|b| matches!(b, crate::memory::temporal_facts::TemporalBound::Point(p) if *p == expected));
+        assert!(
+            bound_has_expected,
+            "Expected TemporalBound::Point(2023-05-22) in bounds, got: {:?}",
+            extraction.bounds()
+        );
+        // refs must also contain the derived date (Layer 0.6 boost).
+        let ref_has_derived = extraction.refs.iter().any(|r| r.date == expected);
+        assert!(
+            ref_has_derived,
+            "Derived date 2023-05-22 must appear in refs (Layer 0.6 boost); got: {:?}",
+            extraction.refs.iter().map(|r| r.date).collect::<Vec<_>>()
+        );
+    }
+
+    /// "the Sunday before 25 May 2023" — text-form anchor → same result 2023-05-21
+    #[test]
+    fn test_anchor_relative_sunday_before_text_form() {
+        let extraction = extract_temporal_refs("the Sunday before 25 May 2023");
+        let expected = chrono::NaiveDate::from_ymd_opt(2023, 5, 21).unwrap();
+        let bound_has_expected = extraction
+            .bounds()
+            .iter()
+            .any(|b| matches!(b, crate::memory::temporal_facts::TemporalBound::Point(p) if *p == expected));
+        assert!(
+            bound_has_expected,
+            "Expected TemporalBound::Point(2023-05-21) in bounds for text-form anchor, got: {:?}",
+            extraction.bounds()
+        );
+        // refs must also contain the derived date.
+        let ref_has_derived = extraction.refs.iter().any(|r| r.date == expected);
+        assert!(
+            ref_has_derived,
+            "Derived date 2023-05-21 must appear in refs (Layer 0.6 boost); got: {:?}",
+            extraction.refs.iter().map(|r| r.date).collect::<Vec<_>>()
+        );
+    }
+
+    /// Non-anchor-relative query must be unchanged — no spurious bounds.
+    #[test]
+    fn test_non_anchor_relative_query_unchanged() {
+        let extraction = extract_temporal_refs("robot detected obstacle");
+        // Additive contract: existing behaviour is preserved.
+        assert!(
+            extraction.bounds().is_empty(),
+            "Non-temporal query should produce zero query_bounds, got: {:?}",
+            extraction.bounds()
+        );
+        assert!(
+            extraction.refs.is_empty(),
+            "Non-temporal query should produce zero refs, got: {:?}",
+            extraction.refs.iter().map(|r| r.date).collect::<Vec<_>>()
+        );
+    }
+
+    /// "yesterday" still works — existing relative pass not broken by B1 pass.
+    #[test]
+    fn test_b1_does_not_break_existing_relative_pass() {
+        let extraction = extract_temporal_refs("what did she do yesterday");
+        assert!(
+            !extraction.bounds().is_empty(),
+            "Expected bounds for 'yesterday' after B1 pass added"
+        );
+    }
+
+    #[test]
+    fn relative_phrases_resolve_against_the_given_anchor() {
+        let written = chrono::DateTime::parse_from_rfc3339("2023-05-08T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let extraction = extract_temporal_refs_at("I went to the support group yesterday", written);
+        let dates: Vec<NaiveDate> = extraction.refs.iter().map(|r| r.date).collect();
+        assert_eq!(dates, vec![NaiveDate::from_ymd_opt(2023, 5, 7).unwrap()]);
+    }
+
+    // -------------------------------------------------------------------------
+    // B2: named-event anchor resolution tests
+    // -------------------------------------------------------------------------
+
+    /// "the Sunday before the wedding" with a resolver that returns wedding = 2023-05-25
+    /// (Thursday) → Sunday before = 2023-05-21.
+    ///
+    /// Post fix-A contract: 2023-05-21 appears in bounds() (boost signal) but NOT
+    /// in refs or earliest/latest (no filter narrowing).
+    #[test]
+    fn test_b2_sunday_before_named_event() {
+        use crate::memory::temporal_facts::TemporalBound;
+
+        let wedding_date = chrono::NaiveDate::from_ymd_opt(2023, 5, 25).unwrap();
+        let resolver = |phrase: &str| -> Option<chrono::NaiveDate> {
+            if phrase.contains("wedding") {
+                Some(wedding_date)
+            } else {
+                None
+            }
+        };
+
+        let extraction =
+            extract_temporal_refs_with_events("the Sunday before the wedding", Some(&resolver));
+        let expected = chrono::NaiveDate::from_ymd_opt(2023, 5, 21).unwrap();
+
+        // bounds() must contain the derived date (for B3 boost).
+        let has_bound = extraction
+            .bounds()
+            .iter()
+            .any(|b| matches!(b, TemporalBound::Point(p) if *p == expected));
+        assert!(
+            has_bound,
+            "Expected TemporalBound::Point(2023-05-21) in bounds, got: {:?}",
+            extraction.bounds()
+        );
+
+        // refs must also contain the derived date (Layer 0.6 temporal-fact boost).
+        let has_ref = extraction.refs.iter().any(|r| r.date == expected);
+        assert!(
+            has_ref,
+            "Derived date 2023-05-21 must appear in refs (Layer 0.6 boost); got: {:?}",
+            extraction.refs.iter().map(|r| r.date).collect::<Vec<_>>()
+        );
+    }
+
+    /// B2: forward ref — no event stored → resolver returns None → no bounds emitted.
+    #[test]
+    fn test_b2_forward_ref_no_bound_emitted() {
+        let resolver = |_phrase: &str| -> Option<chrono::NaiveDate> { None };
+        let extraction =
+            extract_temporal_refs_with_events("the Sunday before the wedding", Some(&resolver));
+        assert!(
+            extraction.bounds().is_empty(),
+            "Forward ref with None resolver must emit no bounds, got: {:?}",
+            extraction.bounds()
+        );
+    }
+
+    /// B2: absolute-date anchor still works unchanged (reversion guard).
+    /// When the anchor is a parseable date, the B1 pass handles it and the B2
+    /// resolver must NOT be called.
+    #[test]
+    fn test_b2_absolute_anchor_unchanged() {
+        use std::cell::Cell;
+        // Resolver is present but should NOT be called for an absolute-date anchor.
+        let called = Cell::new(false);
+        let resolver = |_phrase: &str| -> Option<chrono::NaiveDate> {
+            called.set(true);
+            None
+        };
+        let extraction =
+            extract_temporal_refs_with_events("the Sunday before 2023-05-25", Some(&resolver));
+        // B1 already resolved this; resolver must not have been called.
+        assert!(
+            !called.get(),
+            "Resolver must NOT be called when anchor is an absolute date"
+        );
+        let expected = chrono::NaiveDate::from_ymd_opt(2023, 5, 21).unwrap();
+        // bounds() must contain derived date (boost signal).
+        let has_bound = extraction
+            .bounds()
+            .iter()
+            .any(|b| matches!(b, crate::memory::temporal_facts::TemporalBound::Point(p) if *p == expected));
+        assert!(
+            has_bound,
+            "Absolute-date anchor path must produce TemporalBound::Point(2023-05-21) in bounds, got: {:?}",
+            extraction.bounds()
+        );
+        // refs must also contain the derived date (Layer 0.6 boost).
+        let has_ref = extraction.refs.iter().any(|r| r.date == expected);
+        assert!(
+            has_ref,
+            "Derived date 2023-05-21 must appear in refs (Layer 0.6 boost); got: {:?}",
+            extraction.refs.iter().map(|r| r.date).collect::<Vec<_>>()
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // DIAGNOSTIC: q53/q63 regression investigation
+    // -------------------------------------------------------------------------
+
+    /// q53: "When did John help renovate his hometown community center?"
+    /// Pass 0 should NOT fire (no anchor-relative pattern).
+    /// dateparser + split_temporal_phrases may or may not emit refs.
+    /// This test records what ACTUALLY fires so we can confirm the mechanism.
+    #[test]
+    fn test_q53_no_spurious_bounds() {
+        let q53 = "When did John help renovate his hometown community center?";
+        let extraction = extract_temporal_refs(q53);
+        // This is a WhenQuestion — asks FOR a date. No anchor-relative pattern.
+        // Pass 0 must not emit anything. query_bounds must be empty.
+        assert!(
+            extraction.query_bounds.is_empty(),
+            "q53: Pass 0 must emit no query_bounds; got: {:?}",
+            extraction.query_bounds
+        );
+        // Also record what refs/earliest/latest dateparser emitted (can be noise)
+        // This is informational — we don't assert on refs here.
+        eprintln!(
+            "q53 refs: {:?}",
+            extraction
+                .refs
+                .iter()
+                .map(|r| (r.date, r.original_text.clone()))
+                .collect::<Vec<_>>()
+        );
+        eprintln!(
+            "q53 earliest: {:?}, latest: {:?}",
+            extraction.earliest, extraction.latest
+        );
+    }
+
+    /// q63: "How many weeks passed between Maria adopting Coco and Shadow?"
+    /// Duration question. Pass 0 must NOT fire (no before|after, no anchor).
+    /// No absolute date in the text → no spurious refs/earliest/latest.
+    #[test]
+    fn test_q63_no_spurious_bounds_or_date_range() {
+        let q63 = "How many weeks passed between Maria adopting Coco and Shadow?";
+        let extraction = extract_temporal_refs(q63);
+        // Pass 0 must not fire.
+        assert!(
+            extraction.query_bounds.is_empty(),
+            "q63: Pass 0 must emit no query_bounds; got: {:?}",
+            extraction.query_bounds
+        );
+        // No absolute date in query → no refs → date_range() must be None.
+        // If date_range() is Some(), filter_facts_by_time_window fires and may
+        // drop the right answer (the 2022 conversation).
+        assert!(
+            extraction.date_range().is_none(),
+            "q63: duration question with no date must produce no date_range; got: {:?}",
+            extraction.date_range()
+        );
+        eprintln!(
+            "q63 refs: {:?}",
+            extraction
+                .refs
+                .iter()
+                .map(|r| (r.date, r.original_text.clone()))
+                .collect::<Vec<_>>()
+        );
+        eprintln!(
+            "q63 earliest: {:?}, latest: {:?}",
+            extraction.earliest, extraction.latest
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // Regression tests: Pass 0 dual-path contract
+    // -------------------------------------------------------------------------
+
+    /// Anchor-relative derived date must appear in BOTH bounds() (B3 boost path)
+    /// AND refs/earliest (Layer 0.6 temporal-fact boost).
+    #[test]
+    fn test_anchor_relative_boost_and_ref_contract() {
+        use crate::memory::temporal_facts::TemporalBound;
+        // "the Sunday before 2023-05-25" derives 2023-05-21.
+        let q = "the Sunday before 2023-05-25";
+        let extraction = extract_temporal_refs(q);
+        let derived = chrono::NaiveDate::from_ymd_opt(2023, 5, 21).unwrap();
+
+        // Derived date must be in bounds() for the B3 boost path.
+        assert!(
+            extraction
+                .bounds()
+                .iter()
+                .any(|b| matches!(b, TemporalBound::Point(p) if *p == derived)),
+            "derived date must be in bounds(); got: {:?}",
+            extraction.bounds()
+        );
+        // Derived date must also be in refs for the Layer 0.6 temporal-fact boost.
+        assert!(
+            extraction.refs.iter().any(|r| r.date == derived),
+            "derived date must be in refs (Layer 0.6 boost); got: {:?}",
+            extraction.refs.iter().map(|r| r.date).collect::<Vec<_>>()
+        );
+        // earliest must be the derived date (or earlier if other dates are present).
+        assert!(
+            extraction.earliest.map(|e| e <= derived).unwrap_or(false),
+            "earliest must be set from the derived date; got: {:?}",
+            extraction.earliest
+        );
+    }
+
+    /// "How many weeks passed between A and B?" — duration counting question.
+    /// No anchor-relative pattern, no date in text → query_bounds and date_range
+    /// must both be empty so filter_facts_by_time_window is a no-op.
+    #[test]
+    fn test_duration_counting_no_filter_bounds() {
+        let q = "How many weeks passed between Maria adopting Coco and Shadow?";
+        let extraction = extract_temporal_refs(q);
+        assert!(
+            extraction.query_bounds.is_empty(),
+            "Duration counting question must produce no query_bounds; got: {:?}",
+            extraction.query_bounds
+        );
+        assert!(
+            extraction.date_range().is_none(),
+            "Duration counting question with no date must produce no date_range; got: {:?}",
+            extraction.date_range()
+        );
+    }
+
+    /// "When did X verb noun?" — WhenQuestion with no date in text → no filtering bounds.
+    #[test]
+    fn test_when_question_no_filter_bounds() {
+        let q = "When did John help renovate his hometown community center?";
+        let extraction = extract_temporal_refs(q);
+        assert!(
+            extraction.query_bounds.is_empty(),
+            "WhenQuestion with no date must produce no query_bounds; got: {:?}",
+            extraction.query_bounds
+        );
+        assert!(
+            extraction.date_range().is_none(),
+            "WhenQuestion with no date must produce no date_range; got: {:?}",
+            extraction.date_range()
+        );
+    }
+
+    /// B2: "3 days before the graduation" with event resolver → correct offset.
+    #[test]
+    fn test_b2_n_days_before_named_event() {
+        use crate::memory::temporal_facts::TemporalBound;
+
+        let grad_date = chrono::NaiveDate::from_ymd_opt(2023, 6, 15).unwrap();
+        let resolver = |phrase: &str| -> Option<chrono::NaiveDate> {
+            if phrase.contains("graduation") {
+                Some(grad_date)
+            } else {
+                None
+            }
+        };
+
+        let extraction =
+            extract_temporal_refs_with_events("3 days before the graduation", Some(&resolver));
+        let expected = chrono::NaiveDate::from_ymd_opt(2023, 6, 12).unwrap();
+
+        let has_bound = extraction
+            .bounds()
+            .iter()
+            .any(|b| matches!(b, TemporalBound::Point(p) if *p == expected));
+        assert!(
+            has_bound,
+            "Expected TemporalBound::Point(2023-06-12) for '3 days before graduation', got: {:?}",
+            extraction.bounds()
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // B4: temporal answer-derivation tests
+    // -------------------------------------------------------------------------
+
+    use crate::memory::temporal_facts::{ResolvedTime, TemporalFact};
+    use crate::memory::types::MemoryId;
+
+    fn b4_fact(
+        entity: &str,
+        event: &str,
+        stems: &[&str],
+        resolved_time: ResolvedTime,
+        conv: chrono::DateTime<chrono::Utc>,
+        mem_uuid: uuid::Uuid,
+    ) -> TemporalFact {
+        TemporalFact {
+            id: format!("{entity}:{event}"),
+            entity: entity.to_string(),
+            event: event.to_string(),
+            event_stems: stems.iter().map(|s| s.to_string()).collect(),
+            event_type: crate::memory::temporal_facts::EventType::Occurred,
+            relative_time: None,
+            resolved_time,
+            source_memory_id: MemoryId(mem_uuid),
+            conversation_date: conv,
+            confidence: 0.9,
+            source_text: format!("{entity} did {event}"),
+            valid_from: None,
+            valid_until: None,
+        }
+    }
+
+    /// (a) Literal-date anchor: "when is the Sunday before 2023-05-25?"
+    ///     → derived_date 2023-05-21, method anchor_relative. No store touched.
+    #[test]
+    fn test_b4_anchor_relative_literal_date() {
+        // Resolver present but must not be needed for a literal-date anchor.
+        let resolver = |_p: &str| -> Option<chrono::NaiveDate> { None };
+        let answer = derive_temporal_answer(
+            "when is the Sunday before 2023-05-25?",
+            Some(&resolver),
+            None,
+        )
+        .expect("literal-date anchor must derive an answer");
+        assert_eq!(
+            answer.derived_date, "2023-05-21",
+            "Sunday before Thu 2023-05-25 must be 2023-05-21"
+        );
+        assert_eq!(answer.method, DerivationMethod::AnchorRelative);
+        assert!(answer.supporting_facts.is_empty());
+        assert!(answer.source_memories.is_empty());
+    }
+
+    /// (b) Event-anchor: "when was the Monday after the wedding?" with a resolver
+    ///     mapping wedding → 2023-05-25 (Thu) → Monday after = 2023-05-29,
+    ///     method event_anchor.
+    #[test]
+    fn test_b4_event_anchor_resolver() {
+        let wedding = chrono::NaiveDate::from_ymd_opt(2023, 5, 25).unwrap();
+        let resolver = |phrase: &str| -> Option<chrono::NaiveDate> {
+            phrase.contains("wedding").then_some(wedding)
+        };
+        let answer = derive_temporal_answer(
+            "when was the Monday after the wedding?",
+            Some(&resolver),
+            None,
+        )
+        .expect("event-anchor must derive an answer");
+        assert_eq!(
+            answer.derived_date, "2023-05-29",
+            "Monday after Thu 2023-05-25 must be 2023-05-29"
+        );
+        assert_eq!(answer.method, DerivationMethod::EventAnchor);
+    }
+
+    /// (c) Temporal-fact: "when did Melanie go camping?" with a stored fact for
+    ///     (Melanie, camping) resolving to 2023-07-04 → derived_date is the
+    ///     fact's resolved_time, method temporal_fact, supporting fact + source
+    ///     memory surfaced.
+    #[test]
+    fn test_b4_temporal_fact_lookup() {
+        let camp_date = chrono::NaiveDate::from_ymd_opt(2023, 7, 4).unwrap();
+        let conv = chrono::DateTime::parse_from_rfc3339("2023-06-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let mem_uuid = uuid::Uuid::from_u128(0xC0FFEE);
+        let fact = b4_fact(
+            "Melanie",
+            "camping",
+            &["camp"],
+            ResolvedTime::ExactDate(camp_date),
+            conv,
+            mem_uuid,
+        );
+        let lookup = move |_q: &str| -> Vec<TemporalFact> { vec![fact.clone()] };
+        // No anchor pattern in this query, so priority-1 yields nothing and we
+        // fall through to the fact lookup.
+        let answer = derive_temporal_answer("when did Melanie go camping?", None, Some(&lookup))
+            .expect("stored temporal fact must derive an answer");
+        assert_eq!(
+            answer.derived_date, "2023-07-04",
+            "derived_date must equal the fact's resolved_time"
+        );
+        assert_eq!(answer.method, DerivationMethod::TemporalFact);
+        assert_eq!(answer.supporting_facts.len(), 1);
+        assert_eq!(answer.supporting_facts[0].entity, "Melanie");
+        assert_eq!(answer.source_memories.len(), 1);
+        assert_eq!(answer.source_memories[0], MemoryId(mem_uuid));
+    }
+
+    /// (d) Reversion guard: a non-temporal query derives nothing — even with both
+    ///     closures present and a matching fact available.
+    #[test]
+    fn test_b4_non_temporal_query_is_none() {
+        let resolver = |_p: &str| -> Option<chrono::NaiveDate> {
+            Some(chrono::NaiveDate::from_ymd_opt(2023, 5, 25).unwrap())
+        };
+        let conv = chrono::Utc::now();
+        let fact = b4_fact(
+            "Melanie",
+            "camping",
+            &["camp"],
+            ResolvedTime::ExactDate(chrono::NaiveDate::from_ymd_opt(2023, 7, 4).unwrap()),
+            conv,
+            uuid::Uuid::nil(),
+        );
+        let lookup = move |_q: &str| -> Vec<TemporalFact> { vec![fact.clone()] };
+        let answer = derive_temporal_answer(
+            "What did Melanie think about camping?",
+            Some(&resolver),
+            Some(&lookup),
+        );
+        assert!(
+            answer.is_none(),
+            "Non-temporal query must derive no answer (got {answer:?})"
+        );
+        // Sanity: it is genuinely classified as non-temporal-answer.
+        assert!(!asks_for_temporal_answer(
+            "What did Melanie think about camping?"
+        ));
+    }
+
+    fn shape(q: &str, decomposed: bool) -> RerankShape {
+        classify_rerank_shape(q, decomposed, &classify_query(q))
+    }
+
+    #[test]
+    fn rerank_shape_grounding_shapes_win() {
+        assert_eq!(
+            shape("where is admin/serve.mjs loaded", false),
+            RerankShape::Identifier
+        );
+        assert_eq!(
+            shape("what was the first bug we hit", false),
+            RerankShape::Ordinal
+        );
+        assert_eq!(shape("redis cache", false), RerankShape::Keyword);
+        assert_eq!(
+            shape("who fixed the EU checkout last week", false),
+            RerankShape::Ordinal
+        );
+        assert_eq!(
+            shape("how did we fix the latest checkout bug", false),
+            RerankShape::Ordinal
+        );
+        assert_eq!(
+            shape("what was the first bug we hit", true),
+            RerankShape::Ordinal
+        );
+    }
+
+    #[test]
+    fn rerank_shape_labels_apply_only_when_nothing_else_does() {
+        assert_eq!(
+            shape("what did we decide recently about the API", false),
+            RerankShape::Temporal
+        );
+        assert_eq!(
+            shape("who fixed the EU checkout yesterday", false),
+            RerankShape::Temporal
+        );
+        assert_eq!(
+            shape("who are the key people on the team", false),
+            RerankShape::People
+        );
+        assert_eq!(
+            shape("who are the key people on the team", true),
+            RerankShape::Abstract
+        );
+        assert_eq!(
+            shape(
+                "what filling did Joanna use in the cake she made recently",
+                true
+            ),
+            RerankShape::Abstract
+        );
+        assert_eq!(
+            shape(
+                "how did the migration recently change checkout latency",
+                false
+            ),
+            RerankShape::Relational
+        );
+    }
+
+    #[test]
+    fn rerank_shape_reasoning_shapes_only_without_grounding() {
+        assert_eq!(
+            shape(
+                "how did Sarah's Stripe migration fix the EU checkout delay",
+                false
+            ),
+            RerankShape::Relational
+        );
+        assert_eq!(
+            shape(
+                "why did the analytics database run out of disk space",
+                false
+            ),
+            RerankShape::Relational
+        );
+        assert_eq!(
+            shape(
+                "what performance improvements have we achieved across the product",
+                true
+            ),
+            RerankShape::Abstract
+        );
+        assert_eq!(
+            shape(
+                "what caching problems did we have and how were they resolved",
+                false
+            ),
+            RerankShape::Exploratory
+        );
+        assert_eq!(
+            shape("how did we deploy SHO-72 to staging", false),
+            RerankShape::Identifier
+        );
+    }
+
+    #[test]
+    fn structured_identifiers_exclude_short_acronyms() {
+        assert!(!has_structured_identifier(
+            "What LGBTQ+ events has Caroline participated in?"
+        ));
+        assert!(!has_structured_identifier("Did the HTTPS rollout finish?"));
+        assert!(has_structured_identifier(
+            "why does ECONNREFUSED happen on startup"
+        ));
+        assert!(has_structured_identifier("rustc E0308 mismatched types"));
+        assert!(has_structured_identifier("status of SHO-72"));
+        assert!(has_structured_identifier("what changed in v0.8.3"));
+        assert_eq!(
+            shape("What LGBTQ+ events has Caroline participated in?", false),
+            RerankShape::Exploratory
+        );
+    }
+
+    #[test]
+    fn question_frame_words_are_not_topic_words() {
+        for w in ["many", "Long", "reason", "recently", "kind"] {
+            assert!(is_question_frame_word(w), "{w}");
+        }
+        for w in ["yoga", "screenplay", "favorite", "picture"] {
+            assert!(!is_question_frame_word(w), "{w}");
+        }
+    }
+
+    #[test]
+    fn people_intent_grades_and_rejects_technical_words() {
+        assert_eq!(people_intent("Who are the key people on the team?"), 1.0);
+        assert_eq!(
+            people_intent("which tasks are assigned to the platform group"),
+            1.0
+        );
+        assert_eq!(people_intent("what did the team members decide"), 0.6);
+        assert_eq!(people_intent("what happened to the people counter"), 0.6);
+        assert_eq!(people_intent("whose fault was the outage"), 0.0);
+        assert_eq!(people_intent("who's on call this week"), 1.0);
+        assert_eq!(
+            people_intent("change the file owner and the contact form"),
+            0.0
+        );
+    }
+
+    #[test]
+    fn content_stems_match_across_inflections() {
+        let query = content_stems("what caching problems did we have");
+        let memory = content_stems("Raj found the Redis cache invalidation bug");
+        assert!(query.contains("cach"));
+        assert!(memory.contains("cach"));
+        assert!(!query.contains("what"));
+    }
+
+    #[test]
+    fn prf_terms_need_two_documents_and_skip_query_words() {
+        let docs = [
+            "Redis cache invalidation race in the pub/sub listener",
+            "Added distributed locking with Redlock to the Redis listener",
+            "Team lunch at Sakura Sushi",
+        ];
+        let terms = prf_terms(&docs, "what caching problems did we have", 5);
+        assert!(terms.contains(&"redis".to_string()));
+        assert!(terms.contains(&"listener".to_string()));
+        assert!(!terms.contains(&"sushi".to_string()));
+        assert!(!terms.iter().any(|t| t.starts_with("cach")));
+        assert_eq!(prf_terms(&docs, "q", 5), prf_terms(&docs, "q", 5));
+    }
+
+    #[test]
+    fn rerank_shape_is_ordered_by_default_share() {
+        use crate::constants as c;
+        let shares = [
+            (RerankShape::Identifier, c::CE_BLEND_IDENTIFIER),
+            (RerankShape::Ordinal, c::CE_BLEND_ORDINAL),
+            (RerankShape::Keyword, c::CE_BLEND_KEYWORD),
+            (RerankShape::Temporal, c::CE_BLEND_TEMPORAL),
+            (RerankShape::People, c::CE_BLEND_PEOPLE),
+            (RerankShape::Exploratory, c::CE_BLEND_EXPLORATORY),
+            (RerankShape::Attribute, c::CE_BLEND_ATTRIBUTE),
+            (RerankShape::Relational, c::CE_BLEND_RELATIONAL),
+            (RerankShape::Abstract, c::CE_BLEND_ABSTRACT),
+        ];
+        for pair in shares.windows(2) {
+            assert!(pair[0].0 < pair[1].0);
+            assert!(
+                pair[0].1 <= pair[1].1,
+                "{:?} share above {:?}",
+                pair[0].0,
+                pair[1].0
+            );
+        }
+    }
+
+    #[test]
+    fn a_causal_verb_asks_for_every_relation_the_cue_extractor_writes() {
+        for stem in ["caus", "lead", "result"] {
+            let wanted = verb_stem_to_relation_types(stem);
+            for causal in [
+                RelationType::Causes,
+                RelationType::ResultsIn,
+                RelationType::Triggers,
+            ] {
+                assert!(wanted.contains(&causal), "{stem} misses {causal:?}");
+            }
+        }
+        let (relation, _) = crate::graph_memory::extract_directed_predicate(
+            "The storm caused the outage.",
+            "storm",
+            "outage",
+        )
+        .expect("a causal cue");
+        assert!(verb_stem_to_relation_types("caus").contains(&relation));
     }
 }

@@ -7,6 +7,14 @@
     <link rel="stylesheet" href="style.css" />
   </head>
   <body>
+    <div id="titlebar" data-tauri-drag-region>
+      <span class="tb-title" data-tauri-drag-region>Veld Monitor</span>
+      <div class="tb-controls">
+        <button class="tb-btn" id="win-min" type="button" aria-label="Minimize" title="Minimize"><span class="tb-ico tb-min"></span></button>
+        <button class="tb-btn" id="win-max" type="button" aria-label="Maximize" title="Maximize"><span class="tb-ico tb-max"></span></button>
+        <button class="tb-btn tb-close" id="win-close" type="button" aria-label="Close to tray" title="Close to tray"><span class="tb-ico tb-x"></span></button>
+      </div>
+    </div>
     <pre id="debug" style="color:#dc5a5a;font-family:monospace;font-size:11px;padding:8px;margin:0;border-bottom:1px solid #2b2d3c;display:none;white-space:pre-wrap;"></pre>
     <header id="header">
       <span id="dot" class="dot unknown"></span>
@@ -14,9 +22,14 @@
       <span id="base-url" class="muted"></span>
       <span class="spacer"></span>
       <span id="rtt" class="muted">— ms</span>
-      <span id="uptime" class="muted">—</span>
+      <span id="server-uptime" class="muted">up —</span>
+      <span id="uptime" class="muted" title="Time since this monitor first reached the server">watching —</span>
       <span id="version" class="muted">—</span>
+      <button id="open-graph" class="header-btn" title="Open the knowledge-graph viewer">🧠 Graph</button>
+      <button id="open-security" class="header-btn" title="Keys, recovery and logins">🔐 Security</button>
+      <button id="open-data" class="header-btn" title="Backups, export / import and the storage backend">💾 Data</button>
     </header>
+    <nav id="tabs" class="tabs hidden"></nav>
     <main>
       <section class="card" id="card-memory">
         <h2>Memory</h2>
@@ -39,7 +52,79 @@
           <li class="muted">waiting for events…</li>
         </ul>
       </section>
+      <section class="card wide" id="card-dials">
+        <h2>
+          Dials
+          <button id="dials-refresh" type="button" class="dials-btn">refresh</button>
+          <span id="dials-status" class="muted"></span>
+        </h2>
+        <div class="dials" id="dials-body">
+          <p class="muted">loading dials…</p>
+        </div>
+      </section>
     </main>
+    <div id="graph-overlay" class="hidden">
+      <div id="graph-bar">
+        <span>🧠 Veld Memory Graph</span>
+        <span class="graph-bar-actions">
+          <button id="graph-reload" type="button" title="Reload the graph">↻ Reload</button>
+          <button id="graph-close" type="button" title="Back to monitor">✕ Close</button>
+        </span>
+      </div>
+      <iframe id="graph-frame" title="Veld Memory Graph"></iframe>
+    </div>
+    <div id="security-overlay" class="hidden">
+      <div id="security-bar">
+        <span>🔐 Security <span id="sec-where" class="muted"></span></span>
+        <nav id="sec-nav"></nav>
+        <button id="security-close" type="button" title="Back to monitor">✕ Close</button>
+      </div>
+      <p id="sec-flash" class="sec-flash hidden" role="status"></p>
+      <div id="sec-body"></div>
+      <div id="sec-modal" class="hidden"></div>
+    </div>
+    <div id="data-overlay" class="hidden">
+      <div id="data-bar">
+        <span>💾 Data <span id="data-where" class="muted"></span></span>
+        <nav id="data-nav"></nav>
+        <button id="data-close" type="button" title="Back to monitor">✕ Close</button>
+      </div>
+      <p id="data-flash" class="sec-flash hidden" role="status"></p>
+      <div id="data-body"></div>
+      <div id="data-modal" class="hidden"></div>
+    </div>
+    <div id="first-run" class="hidden">
+      <div id="first-run-card">
+        <h2>Welcome to Veld Monitor</h2>
+        <p class="fr-sub">First-run setup — optional. You can do this later from a fresh install marker.</p>
+
+        <section class="fr-section">
+          <h3>Seed a project</h3>
+          <p class="fr-desc">Scan a project directory into the active instance's memory (paths must be under your home dir or /tmp).</p>
+          <div class="fr-row">
+            <input id="fr-seed-path" type="text" placeholder="C:\\path\\to\\project" />
+            <button id="fr-seed-browse" type="button" class="fr-browse">Browse…</button>
+            <button id="fr-seed-btn" type="button">Seed</button>
+          </div>
+          <p id="fr-seed-status" class="fr-status"></p>
+        </section>
+
+        <section class="fr-section">
+          <h3>Claude Code hooks</h3>
+          <p class="fr-desc">Check whether a project has the veld hooks wired (so Claude sessions feed memory + show in the Sessions card). Read-only — this never edits your settings.</p>
+          <div class="fr-row">
+            <input id="fr-hook-path" type="text" placeholder="C:\\path\\to\\project" />
+            <button id="fr-hook-browse" type="button" class="fr-browse">Browse…</button>
+            <button id="fr-hook-btn" type="button">Check</button>
+          </div>
+          <p id="fr-hook-status" class="fr-status"></p>
+        </section>
+
+        <div class="fr-actions">
+          <button id="fr-done" type="button">Done — don't show again</button>
+        </div>
+      </div>
+    </div>
     <script type="module" src="main.js"></script>
   </body>
 </html>

@@ -6,7 +6,7 @@
 use anyhow::Result;
 use rmcp::{
     handler::server::wrapper::Parameters,
-    model::{CallToolResult, Content, ErrorCode},
+    model::{CallToolResult, ContentBlock, ErrorCode},
     tool, tool_router, ErrorData as McpError,
 };
 use std::borrow::Cow;
@@ -19,7 +19,9 @@ use super::VeldMcpServer;
 impl VeldMcpServer {
     pub(crate) fn create(api_url: String, api_key: String, user_id: String) -> Self {
         Self {
-            client: Arc::new(super::client::AsyncApiClient::new(api_url, api_key, user_id)),
+            client: Arc::new(super::client::AsyncApiClient::new(
+                api_url, api_key, user_id,
+            )),
             tool_router: Self::tool_router(),
         }
     }
@@ -45,9 +47,98 @@ impl VeldMcpServer {
             .await;
 
         match result {
-            Ok(resp) => Ok(CallToolResult::success(vec![Content::text(format!(
-                "Stored memory: {} ({})",
-                resp.id, resp.message
+            Ok(resp) => Ok(CallToolResult::success(vec![ContentBlock::text(
+                if resp.success {
+                    format!("Stored memory: {}", resp.id)
+                } else {
+                    format!("Memory {} was not stored", resp.id)
+                },
+            )])),
+            Err(e) => Err(McpError {
+                code: ErrorCode::INTERNAL_ERROR,
+                message: Cow::from(e.to_string()),
+                data: None,
+            }),
+        }
+    }
+
+    #[tool(
+        description = "Read the current cognitive dials for this user: reconsolidation plasticity toggles (window close + graph/entity/embedding re-encode) and retrieval fast/accurate overrides."
+    )]
+    async fn get_dials(&self) -> Result<CallToolResult, McpError> {
+        let path = format!("/api/dials?user_id={}", self.client.user_id);
+        let result: Result<crate::memory::CognitiveDials> = self.client.get(&path).await;
+        match result {
+            Ok(d) => Ok(CallToolResult::success(vec![ContentBlock::text(
+                format_dials(&d),
+            )])),
+            Err(e) => Err(McpError {
+                code: ErrorCode::INTERNAL_ERROR,
+                message: Cow::from(e.to_string()),
+                data: None,
+            }),
+        }
+    }
+
+    #[tool(
+        description = "Tune the cognitive dials for this user. Only the fields you set change; unset fields keep their current value. Reconsolidation re-encode runs in background maintenance (off the recall hot path); retrieval overrides take effect per query."
+    )]
+    async fn set_dials(
+        &self,
+        Parameters(params): Parameters<SetDialsParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let path = format!("/api/dials?user_id={}", self.client.user_id);
+        let mut d: crate::memory::CognitiveDials = match self.client.get(&path).await {
+            Ok(d) => d,
+            Err(e) => {
+                return Err(McpError {
+                    code: ErrorCode::INTERNAL_ERROR,
+                    message: Cow::from(e.to_string()),
+                    data: None,
+                })
+            }
+        };
+        if let Some(v) = params.reconsolidation_enabled {
+            d.reconsolidation_enabled = v;
+        }
+        if let Some(v) = params.reconsolidation_window_secs {
+            d.reconsolidation_window_secs = v;
+        }
+        if let Some(v) = params.re_encode_graph_strengthen {
+            d.re_encode_graph_strengthen = v;
+        }
+        if let Some(v) = params.graph_boost_scale {
+            d.graph_boost_scale = v;
+        }
+        if let Some(v) = params.re_encode_entity_enrich {
+            d.re_encode_entity_enrich = v;
+        }
+        if let Some(v) = params.re_encode_embedding_nudge {
+            d.re_encode_embedding_nudge = v;
+        }
+        if let Some(v) = params.embedding_blend {
+            d.embedding_blend = v;
+        }
+        if let Some(v) = params.candidate_count {
+            d.candidate_count = Some(v);
+        }
+        if let Some(v) = params.rerank_count {
+            d.rerank_count = Some(v);
+        }
+        if let Some(v) = params.use_reranking {
+            d.use_reranking = Some(v);
+        }
+
+        let body = SetDialsBody {
+            user_id: self.client.user_id.clone(),
+            dials: d,
+        };
+        let result: Result<crate::memory::CognitiveDials> =
+            self.client.put("/api/dials", &body).await;
+        match result {
+            Ok(d) => Ok(CallToolResult::success(vec![ContentBlock::text(format!(
+                "Dials updated.\n{}",
+                format_dials(&d)
             ))])),
             Err(e) => Err(McpError {
                 code: ErrorCode::INTERNAL_ERROR,
@@ -81,15 +172,21 @@ impl VeldMcpServer {
             Ok(resp) => {
                 let mut output = format!("Found {} memories:\n\n", resp.memories.len());
                 for mem in resp.memories {
+                    let tier = if mem.tier.is_empty() {
+                        String::new()
+                    } else {
+                        format!(", {}", mem.tier)
+                    };
                     output.push_str(&format!(
-                        "**[{}]** {} (similarity: {:.0}%)\n{}\n\n",
-                        mem.memory_type,
+                        "**[{}]** {} (score: {:.0}%{})\n{}\n\n",
+                        mem.experience.memory_type.as_deref().unwrap_or("Memory"),
                         &mem.id[..8.min(mem.id.len())],
-                        mem.similarity * 100.0,
-                        mem.content
+                        mem.score * 100.0,
+                        tier,
+                        mem.experience.content
                     ));
                 }
-                Ok(CallToolResult::success(vec![Content::text(output)]))
+                Ok(CallToolResult::success(vec![ContentBlock::text(output)]))
             }
             Err(e) => Err(McpError {
                 code: ErrorCode::INTERNAL_ERROR,
@@ -100,7 +197,7 @@ impl VeldMcpServer {
     }
 
     #[tool(
-        description = "REQUIRED: Call this to surface relevant memories based on current context. Enables automatic memory surfacing and implicit feedback learning."
+        description = "Surface memories relevant to the current task or question. Call it when the task turns to something past sessions may have covered; it takes one to several seconds, so not on every message. Set auto_ingest to true only when the context itself is worth remembering."
     )]
     async fn proactive_context(
         &self,
@@ -114,7 +211,7 @@ impl VeldMcpServer {
                     user_id: self.client.user_id.clone(),
                     context: params.context,
                     max_results: params.max_results.unwrap_or(5),
-                    auto_ingest: params.auto_ingest.unwrap_or(true),
+                    auto_ingest: params.auto_ingest.unwrap_or(false),
                 },
             )
             .await;
@@ -125,12 +222,12 @@ impl VeldMcpServer {
                 for mem in resp.memories {
                     output.push_str(&format!(
                         "- [{}%] **{}**: {}\n",
-                        (mem.relevance_score * 100.0) as u32,
+                        (mem.score * 100.0) as u32,
                         mem.memory_type,
                         mem.content.chars().take(200).collect::<String>()
                     ));
                 }
-                Ok(CallToolResult::success(vec![Content::text(output)]))
+                Ok(CallToolResult::success(vec![ContentBlock::text(output)]))
             }
             Err(e) => Err(McpError {
                 code: ErrorCode::INTERNAL_ERROR,
@@ -164,7 +261,7 @@ impl VeldMcpServer {
             .await;
 
         match result {
-            Ok(resp) => Ok(CallToolResult::success(vec![Content::text(format!(
+            Ok(resp) => Ok(CallToolResult::success(vec![ContentBlock::text(format!(
                 "Pinned memory {} (anchored={})",
                 resp.memory_id, resp.anchored
             ))])),
@@ -196,7 +293,7 @@ impl VeldMcpServer {
             .await;
 
         match result {
-            Ok(resp) => Ok(CallToolResult::success(vec![Content::text(format!(
+            Ok(resp) => Ok(CallToolResult::success(vec![ContentBlock::text(format!(
                 "Unpinned memory {} (anchored={})",
                 resp.memory_id, resp.anchored
             ))])),
@@ -228,7 +325,7 @@ impl VeldMcpServer {
             .await;
 
         match result {
-            Ok(resp) => Ok(CallToolResult::success(vec![Content::text(format!(
+            Ok(resp) => Ok(CallToolResult::success(vec![ContentBlock::text(format!(
                 "Promoted memory {} from {} to {}",
                 resp.memory_id, resp.previous_tier, resp.current_tier
             ))])),
@@ -260,7 +357,7 @@ impl VeldMcpServer {
             .await;
 
         match result {
-            Ok(resp) => Ok(CallToolResult::success(vec![Content::text(format!(
+            Ok(resp) => Ok(CallToolResult::success(vec![ContentBlock::text(format!(
                 "Demoted memory {} from {} to {}",
                 resp.memory_id, resp.previous_tier, resp.current_tier
             ))])),
@@ -292,7 +389,7 @@ impl VeldMcpServer {
             .await;
 
         match result {
-            Ok(resp) => Ok(CallToolResult::success(vec![Content::text(format!(
+            Ok(resp) => Ok(CallToolResult::success(vec![ContentBlock::text(format!(
                 "Reinforced {} memories — {} boosts, {} decays, {} associations strengthened",
                 resp.memories_processed,
                 resp.importance_boosts,
@@ -327,7 +424,7 @@ impl VeldMcpServer {
             .await;
 
         match result {
-            Ok(resp) => Ok(CallToolResult::success(vec![Content::text(format!(
+            Ok(resp) => Ok(CallToolResult::success(vec![ContentBlock::text(format!(
                 "Moved memory {} from {} to {}",
                 resp.memory_id, resp.previous_tier, resp.current_tier
             ))])),
@@ -394,7 +491,7 @@ impl VeldMcpServer {
                     output.push_str(&format!("\n**Path:** {}\n", resp.path.join(" → ")));
                 }
 
-                Ok(CallToolResult::success(vec![Content::text(output)]))
+                Ok(CallToolResult::success(vec![ContentBlock::text(output)]))
             }
             Err(e) => Err(McpError {
                 code: ErrorCode::INTERNAL_ERROR,
@@ -411,6 +508,7 @@ impl VeldMcpServer {
         &self,
         Parameters(params): Parameters<LineageConfirmParams>,
     ) -> Result<CallToolResult, McpError> {
+        let edge_id = params.edge_id.clone();
         let result: Result<LineageConfirmResponse> = self
             .client
             .post(
@@ -423,10 +521,13 @@ impl VeldMcpServer {
             .await;
 
         match result {
-            Ok(resp) => Ok(CallToolResult::success(vec![Content::text(format!(
-                "✓ Confirmed edge: {} - {}",
-                resp.edge_id, resp.message
-            ))])),
+            Ok(resp) => Ok(CallToolResult::success(vec![ContentBlock::text(
+                if resp.confirmed {
+                    format!("✓ Confirmed edge {edge_id}")
+                } else {
+                    format!("Edge {edge_id} was not an inferred edge awaiting confirmation")
+                },
+            )])),
             Err(e) => Err(McpError {
                 code: ErrorCode::INTERNAL_ERROR,
                 message: Cow::from(e.to_string()),
@@ -442,6 +543,7 @@ impl VeldMcpServer {
         &self,
         Parameters(params): Parameters<LineageRejectParams>,
     ) -> Result<CallToolResult, McpError> {
+        let edge_id = params.edge_id.clone();
         let result: Result<LineageRejectResponse> = self
             .client
             .post(
@@ -454,10 +556,13 @@ impl VeldMcpServer {
             .await;
 
         match result {
-            Ok(resp) => Ok(CallToolResult::success(vec![Content::text(format!(
-                "✗ Rejected edge: {}",
-                resp.message
-            ))])),
+            Ok(resp) => Ok(CallToolResult::success(vec![ContentBlock::text(
+                if resp.rejected {
+                    format!("✗ Rejected edge {edge_id}")
+                } else {
+                    format!("Edge {edge_id} was not an inferred edge, nothing rejected")
+                },
+            )])),
             Err(e) => Err(McpError {
                 code: ErrorCode::INTERNAL_ERROR,
                 message: Cow::from(e.to_string()),
@@ -487,9 +592,9 @@ impl VeldMcpServer {
             .await;
 
         match result {
-            Ok(resp) => Ok(CallToolResult::success(vec![Content::text(format!(
-                "⚡ Created link: {} - {}",
-                resp.edge_id, resp.message
+            Ok(resp) => Ok(CallToolResult::success(vec![ContentBlock::text(format!(
+                "⚡ Created link {}: {} --[{}]--> {}",
+                resp.id, resp.from, resp.relation, resp.to
             ))])),
             Err(e) => Err(McpError {
                 code: ErrorCode::INTERNAL_ERROR,
@@ -541,7 +646,7 @@ impl VeldMcpServer {
                     }
                 }
 
-                Ok(CallToolResult::success(vec![Content::text(output)]))
+                Ok(CallToolResult::success(vec![ContentBlock::text(output)]))
             }
             Err(e) => Err(McpError {
                 code: ErrorCode::INTERNAL_ERROR,
@@ -566,12 +671,20 @@ impl VeldMcpServer {
             .await;
 
         match result {
+            Ok(resp) if resp.status.as_deref() == Some("running") => {
+                Ok(CallToolResult::success(vec![ContentBlock::text(
+                    "**Structural Gap Analysis** is still running for this graph; ask again shortly.\n",
+                )]))
+            }
             Ok(resp) => {
                 let mut output = format!(
                     "**Structural Gap Analysis** ({} gaps, {}ms)\n\n",
                     resp.gaps.len(),
                     resp.duration_ms
                 );
+                if let (Some("stale"), Some(at)) = (resp.status.as_deref(), &resp.computed_at) {
+                    output.push_str(&format!("Computed at {at}; a newer analysis is running.\n\n"));
+                }
 
                 for (gap_type, count) in &resp.type_counts {
                     output.push_str(&format!("- {}: {}\n", gap_type, count));
@@ -593,7 +706,7 @@ impl VeldMcpServer {
                     output.push_str("No structural gaps detected.\n");
                 }
 
-                Ok(CallToolResult::success(vec![Content::text(output)]))
+                Ok(CallToolResult::success(vec![ContentBlock::text(output)]))
             }
             Err(e) => Err(McpError {
                 code: ErrorCode::INTERNAL_ERROR,
@@ -668,7 +781,7 @@ impl VeldMcpServer {
                     output.push_str("No clusters found. The knowledge graph may be too sparse for Mapper analysis.\n");
                 }
 
-                Ok(CallToolResult::success(vec![Content::text(output)]))
+                Ok(CallToolResult::success(vec![ContentBlock::text(output)]))
             }
             Err(e) => Err(McpError {
                 code: ErrorCode::INTERNAL_ERROR,
@@ -677,4 +790,183 @@ impl VeldMcpServer {
             }),
         }
     }
+
+    // =========================================================================
+    // W7 DATASET TOOLS - relational tabular storage
+    // =========================================================================
+
+    #[tool(
+        description = "Create a relational dataset (table) for tabular data. `schema` is a JSON object { name, columns: [{ name, ty, nullable }], primary_key: [..] }, where ty is one of Bool|I64|F64|Text|Bytes|Timestamp|Json. Requires a configured relational backend."
+    )]
+    async fn dataset_create(
+        &self,
+        Parameters(params): Parameters<DatasetCreateParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let result: Result<DatasetCreateResponse> = self
+            .client
+            .post(
+                "/api/datasets",
+                &DatasetCreateRequest {
+                    user_id: self.client.user_id.clone(),
+                    schema: params.schema,
+                },
+            )
+            .await;
+        match result {
+            Ok(resp) => Ok(CallToolResult::success(vec![ContentBlock::text(format!(
+                "Created dataset '{}' (table {})",
+                resp.dataset.name, resp.dataset.table
+            ))])),
+            Err(e) => Err(McpError {
+                code: ErrorCode::INTERNAL_ERROR,
+                message: Cow::from(e.to_string()),
+                data: None,
+            }),
+        }
+    }
+
+    #[tool(description = "List the datasets you own, with row counts.")]
+    async fn dataset_list(
+        &self,
+        Parameters(_params): Parameters<DatasetListParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let endpoint = format!(
+            "/api/datasets?user_id={}",
+            url_encode_component(&self.client.user_id)
+        );
+        let result: Result<DatasetListResponse> = self.client.get(&endpoint).await;
+        match result {
+            Ok(resp) => {
+                let mut output = format!("{} dataset(s):\n", resp.total);
+                for d in resp.datasets {
+                    output.push_str(&format!("- {} ({} rows)\n", d.name, d.row_count));
+                }
+                Ok(CallToolResult::success(vec![ContentBlock::text(output)]))
+            }
+            Err(e) => Err(McpError {
+                code: ErrorCode::INTERNAL_ERROR,
+                message: Cow::from(e.to_string()),
+                data: None,
+            }),
+        }
+    }
+
+    #[tool(
+        description = "Run a parametrised SELECT over a dataset. Optional `where_clause` is a SQL fragment (no WHERE keyword) with `?` placeholders bound by `params` in order. Returns columns + rows (first 50 shown)."
+    )]
+    async fn dataset_query(
+        &self,
+        Parameters(params): Parameters<DatasetQueryParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let endpoint = format!("/api/datasets/{}/query", url_encode_component(&params.name));
+        let result: Result<DatasetQueryResponse> = self
+            .client
+            .post(
+                &endpoint,
+                &DatasetQueryRequest {
+                    user_id: self.client.user_id.clone(),
+                    where_clause: params.where_clause,
+                    params: params.params,
+                },
+            )
+            .await;
+        match result {
+            Ok(resp) => {
+                let mut output =
+                    format!("{} | {} row(s)\n", resp.columns.join(", "), resp.rows.len());
+                for row in resp.rows.iter().take(50) {
+                    let cells: Vec<String> = row.iter().map(render_query_cell).collect();
+                    output.push_str(&cells.join(", "));
+                    output.push('\n');
+                }
+                Ok(CallToolResult::success(vec![ContentBlock::text(output)]))
+            }
+            Err(e) => Err(McpError {
+                code: ErrorCode::INTERNAL_ERROR,
+                message: Cow::from(e.to_string()),
+                data: None,
+            }),
+        }
+    }
+
+    #[tool(
+        description = "Link a dataset row to a knowledge-graph entity or a memory. `row_pk` is { columns: { <pk_col>: <value> } }, `kind` is 'entity' or 'memory', `target_id` is the entity/memory id."
+    )]
+    async fn dataset_link(
+        &self,
+        Parameters(params): Parameters<DatasetLinkParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let endpoint = format!("/api/datasets/{}/link", url_encode_component(&params.name));
+        let result: Result<DatasetLinkResponse> = self
+            .client
+            .post(
+                &endpoint,
+                &DatasetLinkRequest {
+                    user_id: self.client.user_id.clone(),
+                    row_pk: params.row_pk,
+                    kind: params.kind,
+                    target_id: params.target_id,
+                },
+            )
+            .await;
+        match result {
+            Ok(resp) => Ok(CallToolResult::success(vec![ContentBlock::text(
+                if resp.linked {
+                    "Linked.".to_string()
+                } else {
+                    "Link not created.".to_string()
+                },
+            )])),
+            Err(e) => Err(McpError {
+                code: ErrorCode::INTERNAL_ERROR,
+                message: Cow::from(e.to_string()),
+                data: None,
+            }),
+        }
+    }
+}
+
+/// Percent-encode a single URL path/query component (RFC 3986 unreserved
+/// set passes through; everything else escapes), so dataset names and user
+/// ids with reserved characters don't corrupt the request URL.
+fn url_encode_component(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for &b in s.as_bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                out.push(b as char)
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+/// Render a query result cell for the text view: strings unquoted, other
+/// JSON values via their compact form.
+fn render_query_cell(v: &serde_json::Value) -> String {
+    match v {
+        serde_json::Value::String(s) => s.clone(),
+        serde_json::Value::Null => "NULL".to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// Render `CognitiveDials` as a short human-readable summary for MCP tool output.
+fn format_dials(d: &crate::memory::CognitiveDials) -> String {
+    format!(
+        "Cognitive dials:\n  reconsolidation_enabled: {}\n  window_secs: {}\n  graph_strengthen: {} (scale {:.2})\n  entity_enrich: {}\n  embedding_nudge: {} (blend {:.2})\n  retrieval: candidate_count={:?} rerank_count={:?} use_reranking={:?} refiner_mode={:?} rrf_weights={:?}",
+        d.reconsolidation_enabled,
+        d.reconsolidation_window_secs,
+        d.re_encode_graph_strengthen,
+        d.graph_boost_scale,
+        d.re_encode_entity_enrich,
+        d.re_encode_embedding_nudge,
+        d.embedding_blend,
+        d.candidate_count,
+        d.rerank_count,
+        d.use_reranking,
+        d.refiner_mode,
+        d.rrf_weights,
+    )
 }

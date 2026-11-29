@@ -48,6 +48,7 @@ use crate::intent_log::{
     Projection, TypedProjection,
 };
 
+use super::relational_adapter::RelationalSlowStoreAdapter;
 use super::SlowStore;
 
 /// Errors raised by [`SqliteProjection`]. Distinct from `anyhow::Error`
@@ -82,6 +83,14 @@ pub enum SqliteProjectionError {
 /// migration.
 pub const PROJECTION_NAME: &str = "slow_store.sqlite";
 
+/// Live applies between forced checkpoint fsyncs on the [`TypedProjection`] arm.
+///
+/// Each apply already commits its data durably (every SQLite upsert is its own
+/// transaction), so the checkpoint is only the *replay cursor*. Amortizing its
+/// fsync over a batch trades at most this many idempotent, LSN-gated re-applies
+/// on restart for far fewer fsyncs on the hot live-write path.
+const LIVE_CHECKPOINT_PERSIST_INTERVAL: usize = 32;
+
 /// Bridge between the intent log and the SQLite slow store.
 ///
 /// One per tenant. Holds an `Arc<SlowStore>` (the SQLite handle), a
@@ -93,21 +102,62 @@ pub struct SqliteProjection {
     /// LSN of the last record this projection successfully applied. Lives
     /// in memory; `persist_checkpoint` synchronises it to disk.
     checkpoint: Option<Lsn>,
+    /// Optional relational sink for the `memories` projection. When `Some`,
+    /// memory-row writes (`Remember`/`Update`/`Forget`/`Anchor`) go through
+    /// the W4 `RelationalStore` trait — bridged sync→async via
+    /// [`crate::storage::relational::blocking`] — instead of the rusqlite
+    /// [`SlowStore`], so the projection can target Postgres / Supabase.
+    /// `None` (the default, via [`Self::new`]) preserves the original
+    /// rusqlite path byte-for-byte.
+    relational: Option<RelationalSlowStoreAdapter>,
+    /// Live applies since the last durable checkpoint flush. The live arm
+    /// amortizes the checkpoint fsync over [`LIVE_CHECKPOINT_PERSIST_INTERVAL`]
+    /// applies; the replay arm is unaffected (it batches via the driver).
+    applies_since_persist: usize,
+    /// Lowest LSN whose deferred live apply failed. The persisted checkpoint
+    /// is kept strictly below it so replay on the next open retries it, even
+    /// though later records keep applying and advance the in-memory cursor.
+    checkpoint_hold: Option<Lsn>,
 }
 
 impl SqliteProjection {
     /// Construct a projection around an open `SlowStore`. Reads the
     /// last-persisted checkpoint from `checkpoint_store` so subsequent
     /// `replay` / live `apply` calls resume from the right LSN.
-    pub fn new(
+    pub fn new(store: Arc<SlowStore>, checkpoint_store: Arc<Mutex<CheckpointStore>>) -> Self {
+        let checkpoint = checkpoint_store.lock().get(PROJECTION_NAME);
+        Self {
+            store,
+            checkpoint_store,
+            checkpoint,
+            relational: None,
+            applies_since_persist: 0,
+            checkpoint_hold: None,
+        }
+    }
+
+    /// Construct a projection whose `memories` writes are routed through a
+    /// [`RelationalSlowStoreAdapter`] (the W4 trait surface) instead of the
+    /// rusqlite [`SlowStore`]. The `store` is still required — it backs the
+    /// checkpoint bookkeeping and keeps the type identical to [`Self::new`]
+    /// — but memory-row writes bypass it entirely while `relational` is set.
+    ///
+    /// This is the slow-store cutover seam: production wiring selects this
+    /// constructor when a relational backend is configured; everything else
+    /// continues to call [`Self::new`].
+    pub fn with_relational(
         store: Arc<SlowStore>,
         checkpoint_store: Arc<Mutex<CheckpointStore>>,
+        relational: RelationalSlowStoreAdapter,
     ) -> Self {
         let checkpoint = checkpoint_store.lock().get(PROJECTION_NAME);
         Self {
             store,
             checkpoint_store,
             checkpoint,
+            relational: Some(relational),
+            applies_since_persist: 0,
+            checkpoint_hold: None,
         }
     }
 
@@ -143,48 +193,88 @@ impl SqliteProjection {
                 // (the bincoded Memory holds it). We persist a neutral
                 // 0.5 so the importance column has a defined value;
                 // callers that need the precise number decode the blob.
-                self.store
-                    .upsert_memory(user_id, memory_id, lsn.0, memory_bincode, 0.5)
-                    .map_err(|e| SqliteProjectionError::Storage(e.to_string()))?;
+                if let Some(rel) = &self.relational {
+                    rel.upsert_memory_blocking(user_id, memory_id, lsn.0, memory_bincode, 0.5)
+                        .map_err(|e| SqliteProjectionError::Storage(e.to_string()))?;
+                } else {
+                    self.store
+                        .upsert_memory(user_id, memory_id, lsn.0, memory_bincode, 0.5)
+                        .map_err(|e| SqliteProjectionError::Storage(e.to_string()))?;
+                }
             }
             IntentPayload::Forget {
-                user_id,
-                memory_id,
-                ..
+                user_id, memory_id, ..
             } => {
-                self.store
-                    .delete_memory(user_id, memory_id)
-                    .map_err(|e| SqliteProjectionError::Storage(e.to_string()))?;
+                if let Some(rel) = &self.relational {
+                    rel.delete_memory_blocking(user_id, memory_id)
+                        .map_err(|e| SqliteProjectionError::Storage(e.to_string()))?;
+                } else {
+                    self.store
+                        .delete_memory(user_id, memory_id)
+                        .map_err(|e| SqliteProjectionError::Storage(e.to_string()))?;
+                }
             }
             IntentPayload::Anchor {
                 user_id,
                 memory_id,
                 importance,
                 ..
+            }
+            | IntentPayload::SetAnchored {
+                user_id,
+                memory_id,
+                importance,
+                ..
             } => {
-                self.store
-                    .anchor_memory_importance(user_id, memory_id, lsn.0, *importance)
-                    .map_err(|e| SqliteProjectionError::Storage(e.to_string()))?;
+                if let Some(rel) = &self.relational {
+                    rel.anchor_memory_importance_blocking(user_id, memory_id, lsn.0, *importance)
+                        .map_err(|e| SqliteProjectionError::Storage(e.to_string()))?;
+                } else {
+                    self.store
+                        .anchor_memory_importance(user_id, memory_id, lsn.0, *importance)
+                        .map_err(|e| SqliteProjectionError::Storage(e.to_string()))?;
+                }
             }
         }
         self.checkpoint = Some(lsn);
         Ok(())
     }
 
+    /// Checkpoint that may be made durable: the in-memory cursor, clamped
+    /// below any held (failed) LSN.
+    fn durable_checkpoint(&self) -> Option<Lsn> {
+        match (self.checkpoint, self.checkpoint_hold) {
+            (cursor, None) => cursor,
+            (_, Some(Lsn(0))) => None,
+            (cursor, Some(held)) => cursor.map(|c| c.min(Lsn(held.0 - 1))),
+        }
+    }
+
     fn persist(&mut self) -> Result<(), SqliteProjectionError> {
-        if let Some(lsn) = self.checkpoint {
+        if let Some(lsn) = self.durable_checkpoint() {
             let mut store = self.checkpoint_store.lock();
             store.set(PROJECTION_NAME, lsn)?;
             store.sync()?;
         }
         Ok(())
     }
+
+    /// Force any pending checkpoint to disk and reset the amortization counter.
+    ///
+    /// Call on graceful shutdown so the amortized tail isn't re-applied on the
+    /// next boot. Crash safety does not depend on this — replay recovers the
+    /// tail idempotently either way — it's purely a restart-cost optimization.
+    pub fn flush_checkpoint(&mut self) -> Result<(), SqliteProjectionError> {
+        self.persist()?;
+        self.applies_since_persist = 0;
+        Ok(())
+    }
 }
 
 /// Dyn-friendly arm: the [`JournaledWriter`] hands us typed payloads at
-/// live-write time. We immediately persist the checkpoint so a crash
-/// after one successful apply doesn't silently roll back to the start of
-/// the log.
+/// live-write time, from its deferred worker (this projection is registered
+/// with `add_deferred_projection`). The checkpoint is persisted on an
+/// amortized cadence; see [`LIVE_CHECKPOINT_PERSIST_INTERVAL`].
 impl TypedProjection for SqliteProjection {
     fn name(&self) -> &str {
         PROJECTION_NAME
@@ -197,16 +287,31 @@ impl TypedProjection for SqliteProjection {
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
         self.apply_typed(lsn, payload)
             .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?;
-        // Live-write path persists every step. Replay batches use the
-        // static `Projection` arm below which can amortise via
-        // `persist_every`.
-        self.persist()
-            .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?;
+        // The apply above already committed the data durably. The checkpoint is
+        // only the replay cursor, so its fsync is amortized over a batch: a
+        // crash before the next flush merely re-applies the un-checkpointed tail
+        // on restart (idempotent, LSN-gated) instead of fsyncing every write.
+        // `flush_checkpoint` forces it out on graceful shutdown.
+        self.applies_since_persist += 1;
+        if self.applies_since_persist >= LIVE_CHECKPOINT_PERSIST_INTERVAL {
+            self.persist()
+                .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?;
+            self.applies_since_persist = 0;
+        }
         Ok(())
     }
 
     fn as_any(&self) -> &dyn std::any::Any {
         self
+    }
+
+    fn hold_checkpoint_below(&mut self, lsn: Lsn) {
+        self.checkpoint_hold = Some(self.checkpoint_hold.map_or(lsn, |held| held.min(lsn)));
+    }
+
+    fn flush_checkpoint(&mut self) -> Result<(), Box<dyn Error + Send + Sync>> {
+        SqliteProjection::flush_checkpoint(self)
+            .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)
     }
 }
 
@@ -237,9 +342,7 @@ impl Projection for SqliteProjection {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::intent_log::{
-        payload::CURRENT_PAYLOAD_SCHEMA_VERSION, replay, IntentLog,
-    };
+    use crate::intent_log::{payload::CURRENT_PAYLOAD_SCHEMA_VERSION, replay, IntentLog};
     use std::path::PathBuf;
 
     fn tmp_paths(stem: &str) -> (PathBuf, PathBuf, PathBuf) {
@@ -260,7 +363,11 @@ mod tests {
     fn open_projection(
         sqlite_path: &std::path::Path,
         checkpoint_path: &std::path::Path,
-    ) -> (Arc<SlowStore>, Arc<Mutex<CheckpointStore>>, SqliteProjection) {
+    ) -> (
+        Arc<SlowStore>,
+        Arc<Mutex<CheckpointStore>>,
+        SqliteProjection,
+    ) {
         let store = Arc::new(SlowStore::open(sqlite_path).unwrap());
         let ckpt = Arc::new(Mutex::new(CheckpointStore::open(checkpoint_path).unwrap()));
         let proj = SqliteProjection::new(store.clone(), ckpt.clone());
@@ -282,24 +389,9 @@ mod tests {
         let (store, _ckpt, mut proj) = open_projection(&sqlite_path, &checkpoint_path);
 
         // Three live writes through the TypedProjection arm.
-        TypedProjection::apply(
-            &mut proj,
-            Lsn(0),
-            &mk_remember("alice", "m-1", b"first"),
-        )
-        .unwrap();
-        TypedProjection::apply(
-            &mut proj,
-            Lsn(1),
-            &mk_remember("alice", "m-2", b"second"),
-        )
-        .unwrap();
-        TypedProjection::apply(
-            &mut proj,
-            Lsn(2),
-            &mk_remember("alice", "m-3", b"third"),
-        )
-        .unwrap();
+        TypedProjection::apply(&mut proj, Lsn(0), &mk_remember("alice", "m-1", b"first")).unwrap();
+        TypedProjection::apply(&mut proj, Lsn(1), &mk_remember("alice", "m-2", b"second")).unwrap();
+        TypedProjection::apply(&mut proj, Lsn(2), &mk_remember("alice", "m-3", b"third")).unwrap();
 
         // All three present in the SQLite memories table.
         assert_eq!(store.count_memories("alice").unwrap(), 3);
@@ -396,7 +488,12 @@ mod tests {
             // Manually apply first three records to simulate a partial
             // batch — we use the static Projection trait so we can call
             // replay with a checkpoint-style early stop.
-            let records: Vec<_> = log.iter().unwrap().take(3).collect::<Result<_, _>>().unwrap();
+            let records: Vec<_> = log
+                .iter()
+                .unwrap()
+                .take(3)
+                .collect::<Result<_, _>>()
+                .unwrap();
             for r in &records {
                 Projection::apply(&mut proj, r).unwrap();
             }
@@ -415,7 +512,10 @@ mod tests {
         assert_eq!(store.count_memories("u").unwrap(), 6);
         // All six bodies present.
         for i in 0..6 {
-            let r = store.get_memory_blob("u", &format!("m-{i}")).unwrap().unwrap();
+            let r = store
+                .get_memory_blob("u", &format!("m-{i}"))
+                .unwrap()
+                .unwrap();
             assert_eq!(r.memory_bincode, format!("v-{i}").into_bytes());
         }
     }
@@ -428,19 +528,9 @@ mod tests {
         let (sqlite_path, _, checkpoint_path) = tmp_paths("higher_wins");
         let (store, _ckpt, mut proj) = open_projection(&sqlite_path, &checkpoint_path);
 
-        TypedProjection::apply(
-            &mut proj,
-            Lsn(5),
-            &mk_remember("u", "m", b"newer"),
-        )
-        .unwrap();
+        TypedProjection::apply(&mut proj, Lsn(5), &mk_remember("u", "m", b"newer")).unwrap();
         // Stale re-apply at LSN 1 — must not overwrite the newer body.
-        TypedProjection::apply(
-            &mut proj,
-            Lsn(1),
-            &mk_remember("u", "m", b"older"),
-        )
-        .unwrap();
+        TypedProjection::apply(&mut proj, Lsn(1), &mk_remember("u", "m", b"older")).unwrap();
 
         let r = store.get_memory_blob("u", "m").unwrap().unwrap();
         assert_eq!(r.memory_bincode, b"newer");
@@ -452,12 +542,7 @@ mod tests {
         let (sqlite_path, _, checkpoint_path) = tmp_paths("anchor");
         let (store, _ckpt, mut proj) = open_projection(&sqlite_path, &checkpoint_path);
 
-        TypedProjection::apply(
-            &mut proj,
-            Lsn(0),
-            &mk_remember("u", "m", b"body-bytes"),
-        )
-        .unwrap();
+        TypedProjection::apply(&mut proj, Lsn(0), &mk_remember("u", "m", b"body-bytes")).unwrap();
         TypedProjection::apply(
             &mut proj,
             Lsn(1),
@@ -474,5 +559,148 @@ mod tests {
         assert!((r.importance - 0.93).abs() < 1e-6);
         assert_eq!(r.memory_bincode, b"body-bytes");
         assert_eq!(r.lsn, 1);
+    }
+
+    /// End-to-end cutover proof: a projection constructed with a relational
+    /// sink routes its synchronous `apply` writes through the async
+    /// `RelationalStore` trait (bridged), landing rows in the relational
+    /// backend and bypassing the rusqlite `SlowStore` entirely.
+    #[tokio::test]
+    async fn relational_sink_routes_memory_writes_through_the_trait() {
+        use crate::storage::relational::{
+            BoxError, Param, RelationalStore, Row, SqliteRelationalStore,
+        };
+        use async_trait::async_trait;
+
+        // BoxError-erased in-memory relational backend + adapter w/ schema.
+        struct BoxErrorSqlite(SqliteRelationalStore);
+        #[async_trait]
+        impl RelationalStore for BoxErrorSqlite {
+            type Error = BoxError;
+            async fn execute(&self, sql: &str, params: &[Param<'_>]) -> Result<u64, BoxError> {
+                self.0.execute(sql, params).await.map_err(BoxError::new)
+            }
+            async fn query(&self, sql: &str, params: &[Param<'_>]) -> Result<Vec<Row>, BoxError> {
+                self.0.query(sql, params).await.map_err(BoxError::new)
+            }
+            fn backend(&self) -> crate::storage::relational::RelationalBackend {
+                self.0.backend()
+            }
+        }
+
+        let sqlite = SqliteRelationalStore::in_memory()
+            .await
+            .expect("in-memory sqlite");
+        let erased: Arc<dyn RelationalStore<Error = BoxError>> = Arc::new(BoxErrorSqlite(sqlite));
+        let adapter = RelationalSlowStoreAdapter::new(erased);
+        adapter.init_schema().await.expect("init schema");
+
+        // The projection still holds a rusqlite SlowStore (for the type and
+        // checkpoint bookkeeping), but memory writes must bypass it while
+        // the relational sink is set.
+        let (sqlite_path, _, checkpoint_path) = tmp_paths("relational_sink");
+        let store = Arc::new(SlowStore::open(&sqlite_path).unwrap());
+        let ckpt = Arc::new(Mutex::new(CheckpointStore::open(&checkpoint_path).unwrap()));
+        let mut proj = SqliteProjection::with_relational(store.clone(), ckpt, adapter.clone());
+
+        // Synchronous applies on a runtime worker — the real apply shape —
+        // bridged through to the async trait.
+        TypedProjection::apply(&mut proj, Lsn(1), &mk_remember("alice", "m-1", b"hello")).unwrap();
+        TypedProjection::apply(
+            &mut proj,
+            Lsn(2),
+            &IntentPayload::Anchor {
+                user_id: "alice".into(),
+                memory_id: "m-1".into(),
+                importance: 0.9,
+                schema_version: Some(CURRENT_PAYLOAD_SCHEMA_VERSION),
+            },
+        )
+        .unwrap();
+
+        // Rows landed in the RELATIONAL store…
+        let row = adapter
+            .get_memory_blob("alice", "m-1")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.memory_bincode, b"hello");
+        assert_eq!(row.lsn, 2, "anchor stamped the newer lsn");
+        assert!((row.importance - 0.9).abs() < 1e-5);
+        assert_eq!(adapter.count_memories("alice").await.unwrap(), 1);
+        // …and the rusqlite SlowStore was bypassed entirely.
+        assert_eq!(store.count_memories("alice").unwrap(), 0);
+
+        // Forget routes through the trait too.
+        TypedProjection::apply(
+            &mut proj,
+            Lsn(3),
+            &IntentPayload::Forget {
+                user_id: "alice".into(),
+                memory_id: "m-1".into(),
+                schema_version: Some(CURRENT_PAYLOAD_SCHEMA_VERSION),
+            },
+        )
+        .unwrap();
+        assert_eq!(adapter.count_memories("alice").await.unwrap(), 0);
+        assert_eq!(store.count_memories("alice").unwrap(), 0);
+    }
+
+    #[test]
+    fn live_apply_amortizes_checkpoint_persist() {
+        let (sqlite_path, _, checkpoint_path) = tmp_paths("amortize");
+        let (store, ckpt, mut proj) = open_projection(&sqlite_path, &checkpoint_path);
+
+        // Fewer applies than the interval: data lands durably, but the
+        // checkpoint is not fsync'd yet (amortized).
+        for i in 0..5u64 {
+            TypedProjection::apply(&mut proj, Lsn(i), &mk_remember("u", &format!("m{i}"), b"x"))
+                .unwrap();
+        }
+        assert_eq!(store.count_memories("u").unwrap(), 5);
+        assert!(
+            ckpt.lock().get(PROJECTION_NAME).is_none(),
+            "checkpoint must not be fsync'd before the interval"
+        );
+
+        // Cross the interval: the checkpoint flushes to disk.
+        for i in 5..LIVE_CHECKPOINT_PERSIST_INTERVAL as u64 {
+            TypedProjection::apply(&mut proj, Lsn(i), &mk_remember("u", &format!("m{i}"), b"x"))
+                .unwrap();
+        }
+        assert_eq!(
+            ckpt.lock().get(PROJECTION_NAME),
+            Some(Lsn(LIVE_CHECKPOINT_PERSIST_INTERVAL as u64 - 1)),
+            "checkpoint flushes once the interval is reached"
+        );
+
+        // flush_checkpoint forces the un-checkpointed tail out explicitly.
+        TypedProjection::apply(&mut proj, Lsn(100), &mk_remember("u", "m100", b"x")).unwrap();
+        proj.flush_checkpoint().unwrap();
+        assert_eq!(ckpt.lock().get(PROJECTION_NAME), Some(Lsn(100)));
+    }
+
+    #[test]
+    fn held_checkpoint_stays_below_a_failed_lsn() {
+        let (sqlite_path, _, checkpoint_path) = tmp_paths("hold");
+        let (store, ckpt, mut proj) = open_projection(&sqlite_path, &checkpoint_path);
+
+        TypedProjection::apply(&mut proj, Lsn(0), &mk_remember("u", "m0", b"x")).unwrap();
+        TypedProjection::apply(&mut proj, Lsn(1), &mk_remember("u", "m1", b"x")).unwrap();
+        // The apply at lsn 2 failed on the deferred worker; later ones succeed.
+        TypedProjection::hold_checkpoint_below(&mut proj, Lsn(2));
+        TypedProjection::apply(&mut proj, Lsn(3), &mk_remember("u", "m3", b"x")).unwrap();
+        TypedProjection::flush_checkpoint(&mut proj).unwrap();
+
+        assert_eq!(store.count_memories("u").unwrap(), 3);
+        assert_eq!(ckpt.lock().get(PROJECTION_NAME), Some(Lsn(1)));
+
+        // A failure at lsn 0 leaves nothing durable to resume from.
+        let (_, _, ckpt0_path) = tmp_paths("hold0");
+        let (_store0, ckpt0, mut proj0) = open_projection(&sqlite_path, &ckpt0_path);
+        TypedProjection::hold_checkpoint_below(&mut proj0, Lsn(0));
+        TypedProjection::apply(&mut proj0, Lsn(1), &mk_remember("u", "m1", b"x")).unwrap();
+        TypedProjection::flush_checkpoint(&mut proj0).unwrap();
+        assert_eq!(ckpt0.lock().get(PROJECTION_NAME), None);
     }
 }

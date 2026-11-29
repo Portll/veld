@@ -4,12 +4,14 @@
 //! Includes live browser-based graph visualization with SSE updates.
 
 use axum::{
-    extract::{Path, Query, State},
-    response::{Html, Json},
+    extract::{Extension, Path, Query, State},
+    response::{Html, IntoResponse, Json},
 };
 use serde::{Deserialize, Serialize};
 
 use super::state::MultiUserMemoryManager;
+use super::utils::resolve_request_user_id;
+use crate::auth::AuthenticatedUser;
 use crate::errors::{AppError, ValidationErrorExt};
 use crate::memory::GraphStats as VisualizationStats;
 use crate::validation;
@@ -52,12 +54,19 @@ pub struct BrainStats {
 /// GET /api/brain/{user_id} - Get brain state visualization
 pub async fn get_brain_state(
     State(state): State<AppState>,
+    authenticated_user: Option<Extension<AuthenticatedUser>>,
     Path(user_id): Path<String>,
 ) -> Result<Json<BrainStateResponse>, AppError> {
+    // SEC: the path names a user; a tenant-bound key may only name its own.
+    let user_id = resolve_request_user_id(
+        Some(&user_id),
+        authenticated_user.as_ref().map(|extension| &extension.0),
+    )?;
     validation::validate_user_id(&user_id).map_validation_err("user_id")?;
 
     let memory = state
-        .get_user_earth(&user_id)
+        .get_user_memory_async(&user_id)
+        .await
         .map_err(AppError::Internal)?;
 
     let memory_guard = memory.read();
@@ -146,12 +155,18 @@ pub async fn get_brain_state(
 /// GET /api/visualization/{user_id}/stats - Get visualization statistics
 pub async fn get_visualization_stats(
     State(state): State<AppState>,
+    authenticated_user: Option<Extension<AuthenticatedUser>>,
     Path(user_id): Path<String>,
 ) -> Result<Json<VisualizationStats>, AppError> {
+    let user_id = resolve_request_user_id(
+        Some(&user_id),
+        authenticated_user.as_ref().map(|extension| &extension.0),
+    )?;
     validation::validate_user_id(&user_id).map_validation_err("user_id")?;
 
     let memory = state
-        .get_user_earth(&user_id)
+        .get_user_memory_async(&user_id)
+        .await
         .map_err(AppError::Internal)?;
 
     let memory_guard = memory.read();
@@ -163,12 +178,18 @@ pub async fn get_visualization_stats(
 /// GET /api/visualization/{user_id}/dot - Export graph as DOT format
 pub async fn get_visualization_dot(
     State(state): State<AppState>,
+    authenticated_user: Option<Extension<AuthenticatedUser>>,
     Path(user_id): Path<String>,
 ) -> Result<String, AppError> {
+    let user_id = resolve_request_user_id(
+        Some(&user_id),
+        authenticated_user.as_ref().map(|extension| &extension.0),
+    )?;
     validation::validate_user_id(&user_id).map_validation_err("user_id")?;
 
     let memory = state
-        .get_user_earth(&user_id)
+        .get_user_memory_async(&user_id)
+        .await
         .map_err(AppError::Internal)?;
 
     let memory_guard = memory.read();
@@ -191,7 +212,8 @@ pub async fn build_visualization(
     validation::validate_user_id(&req.user_id).map_validation_err("user_id")?;
 
     let memory = state
-        .get_user_earth(&req.user_id)
+        .get_user_memory_async(&req.user_id)
+        .await
         .map_err(AppError::Internal)?;
 
     let memory_guard = memory.read();
@@ -227,6 +249,10 @@ pub struct GraphEdge {
     pub edge_type: String,
     pub tier: String, // "L1", "L2", "L3"
     pub strength: f32,
+    /// Distinct sources whose strengthening this edge rests on.
+    pub distinct_sources: usize,
+    /// When a source new to this edge last strengthened it.
+    pub last_corroborated: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 /// Graph data response for d3.js
@@ -248,20 +274,47 @@ pub struct GraphDataStats {
 }
 
 /// GET /graph/view - Serve interactive graph visualization HTML
-pub async fn graph_view(Query(params): Query<GraphViewParams>) -> Html<String> {
+pub async fn graph_view(Query(params): Query<GraphViewParams>) -> impl IntoResponse {
     let user_id = params.user_id.unwrap_or_else(|| "default".to_string());
-    Html(generate_graph_html(&user_id))
+    let nonce = fresh_csp_nonce();
+    (
+        [(
+            "Content-Security-Policy",
+            format!(
+                "default-src 'none'; script-src 'nonce-{nonce}' \
+                 https://cdnjs.cloudflare.com https://cdn.jsdelivr.net; \
+                 style-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; \
+                 base-uri 'none'; form-action 'none'"
+            ),
+        )],
+        Html(generate_graph_html(&user_id, &nonce)),
+    )
+}
+
+/// Per-response nonce; 128 bits from the OS RNG.
+fn fresh_csp_nonce() -> String {
+    use base64::Engine;
+    let mut bytes = [0u8; 16];
+    rand::Rng::fill(&mut rand::thread_rng(), &mut bytes[..]);
+    base64::engine::general_purpose::STANDARD_NO_PAD.encode(bytes)
 }
 
 /// GET /api/graph/data/{user_id} - Get graph data as JSON for d3.js
 pub async fn get_graph_data(
     State(state): State<AppState>,
+    authenticated_user: Option<Extension<AuthenticatedUser>>,
     Path(user_id): Path<String>,
 ) -> Result<Json<GraphDataResponse>, AppError> {
+    // SEC: the path names a user; a tenant-bound key may only name its own.
+    let user_id = resolve_request_user_id(
+        Some(&user_id),
+        authenticated_user.as_ref().map(|extension| &extension.0),
+    )?;
     validation::validate_user_id(&user_id).map_validation_err("user_id")?;
 
     let memory = state
-        .get_user_earth(&user_id)
+        .get_user_memory_async(&user_id)
+        .await
         .map_err(AppError::Internal)?;
 
     let memory_guard = memory.read();
@@ -343,6 +396,8 @@ pub async fn get_graph_data(
                 edge_type: rel.relation_type.as_str().to_string(),
                 tier: tier_str.to_string(),
                 strength: rel.effective_strength(),
+                distinct_sources: rel.distinct_sources(),
+                last_corroborated: rel.last_corroborated,
             });
         }
     }
@@ -373,6 +428,8 @@ pub async fn get_graph_data(
                     edge_type: "mentions".to_string(),
                     tier: "L2".to_string(),
                     strength: 0.5,
+                    distinct_sources: 0,
+                    last_corroborated: None,
                 });
             }
         }
@@ -392,14 +449,27 @@ pub async fn get_graph_data(
 }
 
 /// Generate the HTML page for graph visualization (includes 2D/3D toggle)
-fn generate_graph_html(user_id: &str) -> String {
+fn generate_graph_html(user_id: &str, nonce: &str) -> String {
     let html = include_str!("graph_view.html");
-    // HTML-escape user_id to prevent reflected XSS via query parameter injection
-    let escaped = user_id
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&#x27;");
-    html.replace("{{USER_ID}}", &escaped)
+    // The value lands inside an inline <script>; a literal `</script>` in it would close the
+    // element and render whatever follows as markup on this public page.
+    let user_id_json = serde_json::to_string(user_id)
+        .unwrap_or_else(|_| "\"default\"".to_string())
+        .replace('<', "\\u003c")
+        .replace('>', "\\u003e")
+        .replace('&', "\\u0026");
+    html.replace("{{USER_ID_JSON}}", &user_id_json)
+        .replace("{{CSP_NONCE}}", nonce)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::generate_graph_html;
+
+    #[test]
+    fn a_user_id_cannot_close_the_inline_script() {
+        let html = generate_graph_html("</script><meta http-equiv=refresh content=0>&", "n");
+        assert!(!html.contains("</script><meta"));
+        assert!(html.contains("\\u003c/script\\u003e\\u003cmeta"));
+    }
 }

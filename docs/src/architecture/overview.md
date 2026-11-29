@@ -38,7 +38,7 @@ Retrieval is the hot path. The pipeline is multi-layer hybrid search — no sing
 | 4.527 | BM25 specificity discount (high BM25, zero entity overlap → 5% penalty) | Modifier |
 | 4.92 | Interference detection (pairwise semantic opposition, demote older) | Modifier |
 | 5 | 20-signal composite score | Final ranking |
-| 5.3 | Cross-encoder reranker | 18% blend, top-20 budget |
+| 5.3 | Cross-encoder reranker | Off by default; opted in, a 50% blend, top-30 budget from a 50-candidate pool |
 | 5.9 | Focal-entity recency scan | Fallback for entity queries |
 
 ### 20 scoring signals (overview)
@@ -55,7 +55,7 @@ The composite score is built from 20 signals per memory. Categories:
 | **Graph** | Graph edge strength / Hebbian (8), episode coherence (16) |
 | **Confidence** | Calibrated confidence (9), confidence observations (10) |
 | **Rerank** | Cross-encoder (12) |
-| **External** | Sleight dimension aggregate (20) |
+| **External** | Spine dimension aggregate (20) |
 
 For per-signal definitions, computation, and blend weights, see
 [Retrieval pipeline → The 20 scoring signals](retrieval.md#the-20-scoring-signals).

@@ -22,6 +22,12 @@ pub struct AuthenticatedUser {
     pub user_id: String,
 }
 
+/// Marks a request whose API key [`auth_middleware`] verified. The paths it lets
+/// through on other grounds (webhooks, the session-authenticated user-auth surface)
+/// carry none, so a layer below can tell the two apart.
+#[derive(Clone, Copy, Debug)]
+pub struct ApiKeyVerified;
+
 /// Auto-generated dev API key, created at startup. Not hardcoded — each
 /// server instance gets a unique key. Logged to stderr so the user can copy it.
 pub(crate) fn default_dev_api_key() -> String {
@@ -59,19 +65,36 @@ fn should_hide_dev_key() -> bool {
         .unwrap_or(false)
 }
 
+/// The keys `VELD_API_KEYS` (comma-separated), else `VELD_API_KEY`, names when one of
+/// them is non-blank. Either outranks `VELD_DEV_API_KEY`.
+fn configured_api_keys() -> Option<String> {
+    ["VELD_API_KEYS", "VELD_API_KEY"]
+        .into_iter()
+        .filter_map(|name| env::var(name).ok())
+        .find(|keys| !keys.trim().is_empty())
+}
+
+/// Which key a development-mode server checks, in [`validate_api_key`]'s order.
+#[derive(Debug, PartialEq, Eq)]
+enum DevKeySource {
+    ApiKeys { dev_key_unused: bool },
+    DevKey,
+    Generated,
+}
+
+fn dev_key_source() -> DevKeySource {
+    let has_dev_key = env::var("VELD_DEV_API_KEY").is_ok_and(|k| !k.trim().is_empty());
+    match (configured_api_keys().is_some(), has_dev_key) {
+        (true, dev_key_unused) => DevKeySource::ApiKeys { dev_key_unused },
+        (false, true) => DevKeySource::DevKey,
+        (false, false) => DevKeySource::Generated,
+    }
+}
+
 /// Log security warnings at startup based on environment configuration
 pub fn log_security_status() {
-    let has_api_keys = env::var("VELD_API_KEYS")
-        .or_else(|_| env::var("VELD_API_KEY"))
-        .map(|k| !k.trim().is_empty())
-        .unwrap_or(false);
-    let has_dev_key = env::var("VELD_DEV_API_KEY")
-        .map(|k| !k.trim().is_empty())
-        .unwrap_or(false);
-    let is_prod = is_production_mode();
-
-    if is_prod {
-        if has_api_keys {
+    if is_production_mode() {
+        if configured_api_keys().is_some() {
             tracing::info!("Running in PRODUCTION mode with API key authentication");
         } else {
             tracing::error!(
@@ -82,13 +105,31 @@ pub fn log_security_status() {
         tracing::warn!("╔════════════════════════════════════════════════════════════════╗");
         tracing::warn!("║  SECURITY WARNING: Running in DEVELOPMENT mode                 ║");
         tracing::warn!("║                                                                ║");
-        if has_dev_key {
-            tracing::warn!("║  Using VELD_DEV_API_KEY for authentication.                  ║");
-            tracing::warn!("║  DO NOT use this configuration in production!                 ║");
-        } else if !has_api_keys {
-            tracing::warn!("║  No API keys configured. Using default dev key.              ║");
-            tracing::warn!("║  DEPRECATION: Default dev key will be removed in v0.2.0.     ║");
-            tracing::warn!("║  Set VELD_DEV_API_KEY or VELD_API_KEYS to override.        ║");
+        match dev_key_source() {
+            // config.toml's api_key arrives as VELD_API_KEY, so a second instance given
+            // only VELD_DEV_API_KEY still answers to the first one's key.
+            DevKeySource::ApiKeys {
+                dev_key_unused: true,
+            } => {
+                tracing::warn!(
+                    "║  VELD_DEV_API_KEY is unused: VELD_API_KEYS or VELD_API_KEY     ║"
+                );
+                tracing::warn!(
+                    "║  outranks it (config.toml's api_key is read as VELD_API_KEY).  ║"
+                );
+            }
+            DevKeySource::ApiKeys {
+                dev_key_unused: false,
+            } => {}
+            DevKeySource::DevKey => {
+                tracing::warn!("║  Using VELD_DEV_API_KEY for authentication.                  ║");
+                tracing::warn!("║  DO NOT use this configuration in production!                 ║");
+            }
+            DevKeySource::Generated => {
+                tracing::warn!("║  No API keys configured. Using default dev key.              ║");
+                tracing::warn!("║  DEPRECATION: Default dev key will be removed in v0.2.0.     ║");
+                tracing::warn!("║  Set VELD_DEV_API_KEY or VELD_API_KEYS to override.        ║");
+            }
         }
         tracing::warn!("║                                                                ║");
         tracing::warn!("║  For production, set:                                          ║");
@@ -200,39 +241,30 @@ pub fn validate_api_key(provided_key: &str) -> Result<(), AuthError> {
     // Get API keys from environment.
     // Resolution order: VELD_API_KEYS (plural, comma-separated) → VELD_API_KEY (singular)
     //                 → VELD_DEV_API_KEY (dev mode) → built-in default (dev mode only)
-    let valid_keys = match env::var("VELD_API_KEYS") {
-        Ok(keys) if !keys.trim().is_empty() => keys,
-        _ => match env::var("VELD_API_KEY") {
-            Ok(key) if !key.trim().is_empty() => key,
-            _ => {
-                // In production, refuse to start without API keys
-                let is_production = env::var("VELD_ENV")
-                    .map(|v| v.to_lowercase() == "production" || v.to_lowercase() == "prod")
-                    .unwrap_or(false);
+    let valid_keys = match configured_api_keys() {
+        Some(keys) => keys,
+        None => {
+            // In production, refuse to start without API keys
+            if is_production_mode() {
+                tracing::error!("VELD_API_KEYS not set in production mode");
+                return Err(AuthError::NotConfigured);
+            }
 
-                if is_production {
-                    tracing::error!("VELD_API_KEYS not set in production mode");
-                    return Err(AuthError::NotConfigured);
+            // Development mode: use VELD_DEV_API_KEY, or fall back to built-in default
+            match env::var("VELD_DEV_API_KEY") {
+                Ok(key) if !key.trim().is_empty() => {
+                    tracing::warn!("Using VELD_DEV_API_KEY for development (not for production!)");
+                    key
                 }
-
-                // Development mode: use VELD_DEV_API_KEY, or fall back to built-in default
-                match env::var("VELD_DEV_API_KEY") {
-                    Ok(key) if !key.trim().is_empty() => {
-                        tracing::warn!(
-                            "Using VELD_DEV_API_KEY for development (not for production!)"
-                        );
-                        key
-                    }
-                    _ => {
-                        tracing::warn!(
-                            "No API key configured. Falling back to default dev key. \
-                             Set VELD_DEV_API_KEY to override."
-                        );
-                        default_dev_api_key()
-                    }
+                _ => {
+                    tracing::warn!(
+                        "No API key configured. Falling back to default dev key. \
+                         Set VELD_DEV_API_KEY to override."
+                    );
+                    default_dev_api_key()
                 }
             }
-        },
+        }
     };
 
     let keys: Vec<&str> = valid_keys.split(',').map(|k| k.trim()).collect();
@@ -283,7 +315,9 @@ fn key_user_bindings_path() -> Option<std::path::PathBuf> {
 }
 
 #[cfg(feature = "multi-tenant")]
-fn validate_api_key_with_optional_binding(plaintext_key: &str) -> Result<Option<String>, AuthError> {
+fn validate_api_key_with_optional_binding(
+    plaintext_key: &str,
+) -> Result<Option<String>, AuthError> {
     if !multi_tenant_auth_enabled() {
         validate_api_key(plaintext_key)?;
         return Ok(None);
@@ -320,6 +354,22 @@ fn bound_user_mismatch_response() -> Response {
     (StatusCode::FORBIDDEN, Json(body)).into_response()
 }
 
+/// The binding must cover every body a handler's `Json` extractor will parse, and axum accepts
+/// `application/*+json` as well as `application/json`, case-insensitively.
+#[cfg(feature = "multi-tenant")]
+fn is_json_content_type(value: &str) -> bool {
+    let essence = value
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    match essence.split_once('/') {
+        Some(("application", subtype)) => subtype == "json" || subtype.ends_with("+json"),
+        _ => false,
+    }
+}
+
 #[cfg(feature = "multi-tenant")]
 async fn attach_bound_user_to_request(
     request: Request,
@@ -329,7 +379,7 @@ async fn attach_bound_user_to_request(
         .headers()
         .get(axum::http::header::CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
-        .map(|value| value.starts_with("application/json"))
+        .map(is_json_content_type)
         .unwrap_or(false);
 
     let (parts, body) = request.into_parts();
@@ -472,6 +522,8 @@ pub async fn auth_middleware(request: Request, next: Next) -> Response {
         None => request,
     };
 
+    let mut request = request;
+    request.extensions_mut().insert(ApiKeyVerified);
     next.run(request).await
 }
 
@@ -487,16 +539,57 @@ mod tests {
     /// that touch auth env vars must hold this lock for the duration of the test.
     static ENV_LOCK: Mutex<()> = Mutex::new(());
 
+    /// Every `VELD_*` variable the auth path reads.
+    const AUTH_ENV_VARS: &[&str] = &[
+        // singular form; its absence here broke the seam
+        "VELD_API_KEY",
+        "VELD_API_KEYS",
+        "VELD_DEV_API_KEY",
+        "VELD_ENV",
+        "VELD_HIDE_DEV_KEY",
+        "VELD_MULTI_TENANT",
+        KEY_USER_BINDINGS_PATH_ENV,
+        "VELD_COLLECTIVE_STORE_DIR",
+    ];
+
     /// Clear all auth-related env vars to isolate tests.
     /// Caller MUST hold `ENV_LOCK` — this is not enforced at compile time.
     fn clear_auth_env() {
-        env::remove_var("VELD_API_KEYS");
-        env::remove_var("VELD_DEV_API_KEY");
-        env::remove_var("VELD_ENV");
-        env::remove_var("VELD_HIDE_DEV_KEY");
-        env::remove_var("VELD_MULTI_TENANT");
-        env::remove_var(KEY_USER_BINDINGS_PATH_ENV);
-        env::remove_var("VELD_COLLECTIVE_STORE_DIR");
+        for name in AUTH_ENV_VARS {
+            env::remove_var(name);
+        }
+    }
+
+    /// Derives the var list from this module's source, so a name added later
+    /// cannot silently fall outside the seam.
+    #[test]
+    fn every_auth_env_var_is_isolated() {
+        let source = include_str!("auth.rs");
+        let mut referenced: std::collections::BTreeSet<String> = Default::default();
+        let bytes = source.as_bytes();
+        for (i, _) in source.match_indices("VELD_") {
+            let mut end = i + "VELD_".len();
+            while end < bytes.len()
+                && (bytes[end].is_ascii_uppercase()
+                    || bytes[end] == b'_'
+                    || bytes[end].is_ascii_digit())
+            {
+                end += 1;
+            }
+            // skip the bare prefix this scanner matches on
+            if end > i + "VELD_".len() {
+                referenced.insert(source[i..end].to_string());
+            }
+        }
+
+        let cleared: std::collections::BTreeSet<String> =
+            AUTH_ENV_VARS.iter().map(|s| s.to_string()).collect();
+
+        let missing: Vec<&String> = referenced.difference(&cleared).collect();
+        assert!(
+            missing.is_empty(),
+            "clear_auth_env() does not clear: {missing:?} — add them to AUTH_ENV_VARS"
+        );
     }
 
     // ── constant_time_compare ──
@@ -611,6 +704,49 @@ mod tests {
         env::set_var("VELD_DEV_API_KEY", "dev-key-123");
         assert!(validate_api_key("dev-key-123").is_ok());
         assert!(validate_api_key("wrong").is_err());
+        clear_auth_env();
+    }
+
+    #[test]
+    fn a_configured_key_outranks_the_dev_key_and_the_banner_says_so() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        clear_auth_env();
+        env::set_var("VELD_DEV_API_KEY", "dev-key-123");
+        env::set_var("VELD_API_KEY", "config-toml-key");
+        assert_eq!(
+            dev_key_source(),
+            DevKeySource::ApiKeys {
+                dev_key_unused: true
+            }
+        );
+        assert!(validate_api_key("config-toml-key").is_ok());
+        assert!(validate_api_key("dev-key-123").is_err());
+        clear_auth_env();
+    }
+
+    #[test]
+    fn the_banner_reads_keys_in_the_order_validation_does() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        clear_auth_env();
+        assert_eq!(dev_key_source(), DevKeySource::Generated);
+        env::set_var("VELD_DEV_API_KEY", "dev-key-123");
+        assert_eq!(dev_key_source(), DevKeySource::DevKey);
+        env::set_var("VELD_API_KEYS", "  ");
+        env::set_var("VELD_API_KEY", "singular-key");
+        assert_eq!(
+            dev_key_source(),
+            DevKeySource::ApiKeys {
+                dev_key_unused: true
+            }
+        );
+        assert!(validate_api_key("singular-key").is_ok());
+        env::remove_var("VELD_DEV_API_KEY");
+        assert_eq!(
+            dev_key_source(),
+            DevKeySource::ApiKeys {
+                dev_key_unused: false
+            }
+        );
         clear_auth_env();
     }
 
@@ -1010,7 +1146,9 @@ mod tests {
 
         let bindings_file = NamedTempFile::new().unwrap();
         let bindings = KeyUserBindings::open(bindings_file.path()).unwrap();
-        bindings.register("bound-key", "alice", Some("test")).unwrap();
+        bindings
+            .register("bound-key", "alice", Some("test"))
+            .unwrap();
         env::set_var(KEY_USER_BINDINGS_PATH_ENV, bindings_file.path());
 
         let app = Router::new()
@@ -1063,7 +1201,9 @@ mod tests {
 
         let bindings_file = NamedTempFile::new().unwrap();
         let bindings = KeyUserBindings::open(bindings_file.path()).unwrap();
-        bindings.register("bound-key", "alice", Some("test")).unwrap();
+        bindings
+            .register("bound-key", "alice", Some("test"))
+            .unwrap();
         env::set_var(KEY_USER_BINDINGS_PATH_ENV, bindings_file.path());
 
         let app = Router::new()
@@ -1129,5 +1269,28 @@ mod tests {
         );
 
         clear_auth_env();
+    }
+
+    #[cfg(feature = "multi-tenant")]
+    #[test]
+    fn the_binding_rewrite_covers_every_json_body_axum_parses() {
+        for json in [
+            "application/json",
+            "application/json; charset=utf-8",
+            "Application/JSON",
+            "application/cloudevents+json",
+            "application/vnd.api+json; charset=utf-8",
+        ] {
+            assert!(is_json_content_type(json), "{json}");
+        }
+        for other in [
+            "text/plain",
+            "application/x-www-form-urlencoded",
+            "application/jsonp",
+            "text/json",
+            "",
+        ] {
+            assert!(!is_json_content_type(other), "{other}");
+        }
     }
 }

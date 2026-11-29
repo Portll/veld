@@ -6,19 +6,22 @@
 //! type-dependent inertia to prevent noise from destabilizing useful memories.
 
 use chrono::{DateTime, Duration, Timelike, Utc};
-use rocksdb::{ColumnFamily, ColumnFamilyDescriptor, IteratorMode, Options, WriteBatch, DB};
+#[cfg(feature = "rocksdb")]
+use rocksdb::{ColumnFamilyDescriptor, Options, DB};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::sync::Arc;
 
 use crate::memory::types::{ExperienceType, MemoryId};
+use crate::similarity::bars::SimilarityBar;
 
 // =============================================================================
 // CONSTANTS
 // =============================================================================
 
 /// Column family name for feedback data in the shared RocksDB instance
+#[cfg_attr(not(feature = "rocksdb"), allow(dead_code))]
 pub(crate) const CF_FEEDBACK: &str = "feedback";
 
 /// Maximum number of recent signals to keep for trend detection
@@ -1343,15 +1346,15 @@ impl RetrievalQualityTracker {
 
         // Update per-entity stats
         for entity in entity_names {
-            let stats = self
-                .entity_stats
-                .entry(entity.clone())
-                .or_insert_with(|| EntityRetrievalStats {
-                    retrieval_count: 0,
-                    success_count: 0,
-                    avg_signal: 0.0,
-                    last_retrieval: now,
-                });
+            let stats =
+                self.entity_stats
+                    .entry(entity.clone())
+                    .or_insert_with(|| EntityRetrievalStats {
+                        retrieval_count: 0,
+                        success_count: 0,
+                        avg_signal: 0.0,
+                        last_retrieval: now,
+                    });
             stats.retrieval_count += 1;
             if is_success {
                 stats.success_count += 1;
@@ -1456,7 +1459,22 @@ pub struct FeedbackStore {
     previous_context: HashMap<String, PreviousContext>,
 
     /// Persistent storage for momentum data
-    db: Option<Arc<DB>>,
+    /// A handle bound to CF_FEEDBACK, not a database.
+
+    ///
+
+    /// Optional because this store works in memory with no persistence at all. That
+
+    /// made the old shape a DOUBLE option — `(Some(db), Some(cf))` at every call site —
+
+    /// where the second arm was a CF lookup that could fail independently of whether
+
+    /// persistence was configured. One handle collapses it: bound or absent, and a
+
+    /// missing column family becomes an error at construction rather than a silent
+
+    /// no-op at each write.
+    store: Option<Arc<dyn crate::storage::KeyValueStore>>,
 
     /// Track dirty entries that need persistence
     dirty: HashSet<MemoryId>,
@@ -1468,12 +1486,11 @@ impl std::fmt::Debug for FeedbackStore {
             .field("momentum_count", &self.momentum.len())
             .field("pending_count", &self.pending.len())
             .field("previous_context_count", &self.previous_context.len())
-            .field("has_db", &self.db.is_some())
+            .field("has_store", &self.store.is_some())
             .field("dirty_count", &self.dirty.len())
             .finish()
     }
 }
-
 
 impl FeedbackStore {
     /// Create in-memory only store (no persistence)
@@ -1481,60 +1498,50 @@ impl FeedbackStore {
         Self::default()
     }
 
-    /// Get a reference to the feedback column family handle.
-    /// Returns `None` when running in-memory only or when the CF is missing.
-    fn feedback_cf(&self) -> Option<&ColumnFamily> {
-        self.db.as_ref().and_then(|db| db.cf_handle(CF_FEEDBACK))
+    /// Bind a handle directly; loads now because pending and previous context are served from memory only.
+    pub fn with_store(
+        store: Arc<dyn crate::storage::KeyValueStore>,
+        base_path: &Path,
+    ) -> anyhow::Result<Self> {
+        // Not state this store keeps; the pre-column-family import runs in the rocksdb boot path.
+        let _ = base_path;
+        Self::load_from(store)
     }
 
-    /// Create persistent store backed by a shared RocksDB instance.
-    ///
-    /// The caller is responsible for opening the DB with the `CF_FEEDBACK` column
-    /// family already declared. On first use this constructor migrates data from
-    /// the legacy standalone `feedback/` DB directory into the shared CF.
-    pub fn with_shared_db(db: Arc<DB>, base_path: &Path) -> anyhow::Result<Self> {
-        Self::migrate_from_separate_db(base_path, &db)?;
+    #[cfg_attr(not(feature = "rocksdb"), allow(dead_code))]
+    /// Pre-column-family standalone DB under the data root, imported into
+    /// CF_FEEDBACK by the rocksdb boot path before the store is bound.
+    pub(crate) const LEGACY_SEPARATE_DBS: &'static [(&'static str, &'static str)] =
+        &[("feedback", CF_FEEDBACK)];
 
-        let cf = db.cf_handle(CF_FEEDBACK).expect("feedback CF must exist");
-
-        // Load all momentum entries from the feedback CF
+    fn load_from(store: Arc<dyn crate::storage::KeyValueStore>) -> anyhow::Result<Self> {
         let mut momentum = HashMap::new();
-        let iter = db.prefix_iterator_cf(cf, b"momentum:");
-        for (key, value) in iter.flatten() {
-            if let Ok(key_str) = std::str::from_utf8(&key) {
-                if !key_str.starts_with("momentum:") {
-                    break;
-                }
-                if let Ok(m) = serde_json::from_slice::<FeedbackMomentum>(&value) {
-                    momentum.insert(m.memory_id.clone(), m);
-                }
+        for (key, value) in store.scan_prefix(b"momentum:", None)? {
+            if std::str::from_utf8(&key).is_err() {
+                continue;
+            }
+            if let Ok(m) = serde_json::from_slice::<FeedbackMomentum>(&value) {
+                momentum.insert(m.memory_id.clone(), m);
             }
         }
 
         let mut pending = HashMap::new();
-        let iter = db.prefix_iterator_cf(cf, b"pending:");
-        for (key, value) in iter.flatten() {
-            if let Ok(key_str) = std::str::from_utf8(&key) {
-                if !key_str.starts_with("pending:") {
-                    break;
-                }
-                if let Ok(p) = serde_json::from_slice::<PendingFeedback>(&value) {
-                    if !p.is_expired() {
-                        pending.insert(p.user_id.clone(), p);
-                    } else {
-                        let _ = db.delete_cf(cf, key_str.as_bytes());
-                    }
+        for (key, value) in store.scan_prefix(b"pending:", None)? {
+            if std::str::from_utf8(&key).is_err() {
+                continue;
+            }
+            if let Ok(p) = serde_json::from_slice::<PendingFeedback>(&value) {
+                if !p.is_expired() {
+                    pending.insert(p.user_id.clone(), p);
+                } else {
+                    let _ = store.delete_bytes(&key);
                 }
             }
         }
 
         let mut previous_context = HashMap::new();
-        let iter = db.prefix_iterator_cf(cf, b"prev_ctx:");
-        for (key, value) in iter.flatten() {
+        for (key, value) in store.scan_prefix(b"prev_ctx:", None)? {
             if let Ok(key_str) = std::str::from_utf8(&key) {
-                if !key_str.starts_with("prev_ctx:") {
-                    break;
-                }
                 if let Ok(ctx) = serde_json::from_slice::<PreviousContext>(&value) {
                     let user_id = key_str.strip_prefix("prev_ctx:").unwrap_or("");
                     previous_context.insert(user_id.to_string(), ctx);
@@ -1543,7 +1550,7 @@ impl FeedbackStore {
         }
 
         tracing::info!(
-            "Loaded {} momentum, {} pending, {} previous context from shared feedback CF",
+            "Loaded {} momentum, {} pending, {} previous context from feedback store",
             momentum.len(),
             pending.len(),
             previous_context.len()
@@ -1554,58 +1561,16 @@ impl FeedbackStore {
             quality_tracker: RetrievalQualityTracker::default(),
             pending,
             previous_context,
-            db: Some(db),
+            store: Some(store),
             dirty: HashSet::new(),
         })
     }
 
-    /// Migrate data from the legacy standalone `feedback/` RocksDB directory
-    /// into the `CF_FEEDBACK` column family of the shared DB.
-    ///
-    /// The old directory is renamed to `feedback.pre_cf_migration` so it can be
-    /// restored manually if needed.
-    fn migrate_from_separate_db(base_path: &Path, db: &DB) -> anyhow::Result<()> {
-        let old_dir = base_path.join("feedback");
-        if !old_dir.is_dir() {
-            return Ok(());
-        }
-
-        let cf = db.cf_handle(CF_FEEDBACK).expect("feedback CF must exist");
-        let old_opts = Options::default();
-        match DB::open_for_read_only(&old_opts, &old_dir, false) {
-            Ok(old_db) => {
-                let mut batch = WriteBatch::default();
-                let mut count = 0usize;
-                for (key, value) in old_db.iterator(IteratorMode::Start).flatten() {
-                    batch.put_cf(cf, &key, &value);
-                    count += 1;
-                    if count.is_multiple_of(10_000) {
-                        db.write(std::mem::take(&mut batch))?;
-                    }
-                }
-                if !batch.is_empty() {
-                    db.write(batch)?;
-                }
-                drop(old_db);
-                tracing::info!("  feedback: migrated {count} entries to {CF_FEEDBACK} CF");
-
-                let backup = base_path.join("feedback.pre_cf_migration");
-                if backup.exists() {
-                    let _ = std::fs::remove_dir_all(&backup);
-                }
-                if let Err(e) = std::fs::rename(&old_dir, &backup) {
-                    tracing::warn!("Could not rename old feedback dir: {e}");
-                }
-            }
-            Err(e) => tracing::warn!("Could not open old feedback DB for migration: {e}"),
-        }
-        Ok(())
-    }
-
     /// Create persistent store with its own standalone RocksDB instance.
     ///
-    /// Primarily useful for tests and standalone operation. In production, prefer
-    /// [`with_shared_db`](Self::with_shared_db) to share a single DB instance.
+    /// Primarily useful for tests and standalone operation. In production the
+    /// rocksdb boot path binds [`with_store`](Self::with_store) to the shared DB.
+    #[cfg(feature = "rocksdb")]
     pub fn with_persistence<P: AsRef<Path>>(path: P) -> anyhow::Result<Self> {
         let mut opts = Options::default();
         opts.create_if_missing(true);
@@ -1622,72 +1587,9 @@ impl FeedbackStore {
         ];
         let db = DB::open_cf_descriptors(&opts, path.as_ref(), cfs)?;
         let db = Arc::new(db);
-
-        let cf = db.cf_handle(CF_FEEDBACK).expect("feedback CF must exist");
-
-        // Load all momentum entries from the feedback CF
-        let mut momentum = HashMap::new();
-        let iter = db.prefix_iterator_cf(cf, b"momentum:");
-        for (key, value) in iter.flatten() {
-            if let Ok(key_str) = std::str::from_utf8(&key) {
-                if !key_str.starts_with("momentum:") {
-                    break;
-                }
-                if let Ok(m) = serde_json::from_slice::<FeedbackMomentum>(&value) {
-                    momentum.insert(m.memory_id.clone(), m);
-                }
-            }
-        }
-
-        // Also load pending feedback entries (filter expired ones)
-        let mut pending = HashMap::new();
-        let iter = db.prefix_iterator_cf(cf, b"pending:");
-        for (key, value) in iter.flatten() {
-            if let Ok(key_str) = std::str::from_utf8(&key) {
-                if !key_str.starts_with("pending:") {
-                    break;
-                }
-                if let Ok(p) = serde_json::from_slice::<PendingFeedback>(&value) {
-                    if !p.is_expired() {
-                        pending.insert(p.user_id.clone(), p);
-                    } else {
-                        // Clean up expired pending feedback from disk
-                        let _ = db.delete_cf(cf, key_str.as_bytes());
-                    }
-                }
-            }
-        }
-
-        // Load previous context entries
-        let mut previous_context = HashMap::new();
-        let iter = db.prefix_iterator_cf(cf, b"prev_ctx:");
-        for (key, value) in iter.flatten() {
-            if let Ok(key_str) = std::str::from_utf8(&key) {
-                if !key_str.starts_with("prev_ctx:") {
-                    break;
-                }
-                if let Ok(ctx) = serde_json::from_slice::<PreviousContext>(&value) {
-                    let user_id = key_str.strip_prefix("prev_ctx:").unwrap_or("");
-                    previous_context.insert(user_id.to_string(), ctx);
-                }
-            }
-        }
-
-        tracing::info!(
-            "Loaded {} momentum, {} pending, {} previous context from feedback CF",
-            momentum.len(),
-            pending.len(),
-            previous_context.len()
-        );
-
-        Ok(Self {
-            momentum,
-            quality_tracker: RetrievalQualityTracker::default(),
-            pending,
-            previous_context,
-            db: Some(db),
-            dirty: HashSet::new(),
-        })
+        Self::load_from(Arc::new(
+            crate::storage::legacy_rocksdb::RocksDbColumnFamilyStore::new(db, CF_FEEDBACK),
+        ))
     }
 
     /// Get or create momentum for a memory
@@ -1698,9 +1600,9 @@ impl FeedbackStore {
     ) -> &mut FeedbackMomentum {
         // Check if we need to load from disk
         if !self.momentum.contains_key(&memory_id) {
-            if let (Some(db), Some(cf)) = (&self.db, self.feedback_cf()) {
+            if let Some(store) = &self.store {
                 let key = format!("momentum:{}", memory_id.0);
-                if let Ok(Some(data)) = db.get_cf(cf, key.as_bytes()) {
+                if let Ok(Some(data)) = store.get_bytes(key.as_bytes()) {
                     if let Ok(m) = serde_json::from_slice::<FeedbackMomentum>(&data) {
                         self.momentum.insert(memory_id.clone(), m);
                     }
@@ -1721,9 +1623,9 @@ impl FeedbackStore {
             return Some(m.clone());
         }
         // Fall back to disk lookup
-        if let (Some(db), Some(cf)) = (&self.db, self.feedback_cf()) {
+        if let Some(store) = &self.store {
             let key = format!("momentum:{}", memory_id.0);
-            if let Ok(Some(data)) = db.get_cf(cf, key.as_bytes()) {
+            if let Ok(Some(data)) = store.get_bytes(key.as_bytes()) {
                 if let Ok(m) = serde_json::from_slice::<FeedbackMomentum>(&data) {
                     return Some(m);
                 }
@@ -1743,10 +1645,10 @@ impl FeedbackStore {
         self.pending.insert(user_id.clone(), pending.clone());
 
         // Persist to disk
-        if let (Some(db), Some(cf)) = (&self.db, self.feedback_cf()) {
+        if let Some(store) = &self.store {
             let key = format!("pending:{}", user_id);
             if let Ok(value) = serde_json::to_vec(&pending) {
-                if let Err(e) = db.put_cf(cf, key.as_bytes(), &value) {
+                if let Err(e) = store.put_bytes(key.as_bytes(), &value) {
                     tracing::warn!("Failed to persist pending feedback: {}", e);
                 }
             }
@@ -1758,9 +1660,9 @@ impl FeedbackStore {
         let result = self.pending.remove(user_id);
 
         // Remove from disk
-        if let (Some(db), Some(cf)) = (&self.db, self.feedback_cf()) {
+        if let Some(store) = &self.store {
             let key = format!("pending:{}", user_id);
-            let _ = db.delete_cf(cf, key.as_bytes());
+            let _ = store.delete_bytes(key.as_bytes());
         }
 
         result
@@ -1796,10 +1698,10 @@ impl FeedbackStore {
             .insert(user_id.to_string(), prev_ctx.clone());
 
         // Persist to disk
-        if let (Some(db), Some(cf)) = (&self.db, self.feedback_cf()) {
+        if let Some(store) = &self.store {
             let key = format!("prev_ctx:{}", user_id);
             if let Ok(value) = serde_json::to_vec(&prev_ctx) {
-                if let Err(e) = db.put_cf(cf, key.as_bytes(), &value) {
+                if let Err(e) = store.put_bytes(key.as_bytes(), &value) {
                     tracing::warn!("Failed to persist previous context: {}", e);
                 }
             }
@@ -1826,21 +1728,21 @@ impl FeedbackStore {
             return None;
         }
 
-        let similarity = cosine_similarity(&prev.embedding, current_embedding);
+        let similarity = crate::similarity::scale::to_reference(cosine_similarity(
+            &prev.embedding,
+            current_embedding,
+        ));
 
         // ACT-R inspired thresholds
-        let is_repetition = similarity > 0.8; // High similarity = re-asking
-        let is_topic_change = similarity < 0.3; // Low similarity = moved on
+        let is_repetition = SimilarityBar::QueryRepetition.record(similarity > 0.8); // High similarity = re-asking
+        let is_topic_change = SimilarityBar::QueryTopicChange.record(similarity < 0.3); // Low similarity = moved on
 
         Some((is_repetition, is_topic_change, similarity))
     }
 
     /// Flush dirty entries to disk and ensure WAL is persisted
     pub fn flush(&mut self) -> anyhow::Result<usize> {
-        let Some(ref db) = self.db else {
-            return Ok(0);
-        };
-        let Some(cf) = db.cf_handle(CF_FEEDBACK) else {
+        let Some(store) = self.store.clone() else {
             return Ok(0);
         };
 
@@ -1853,7 +1755,7 @@ impl FeedbackStore {
             if let Some(momentum) = self.momentum.get(memory_id) {
                 let key = format!("momentum:{}", memory_id.0);
                 let value = serde_json::to_vec(momentum)?;
-                db.put_cf(cf, key.as_bytes(), &value)?;
+                store.put_bytes(key.as_bytes(), &value)?;
                 flushed += 1;
             }
         }
@@ -1862,15 +1764,16 @@ impl FeedbackStore {
         for (user_id, pending) in &self.pending {
             let key = format!("pending:{}", user_id);
             let value = serde_json::to_vec(pending)?;
-            db.put_cf(cf, key.as_bytes(), &value)?;
+            store.put_bytes(key.as_bytes(), &value)?;
         }
 
-        // Flush the feedback CF to ensure data persistence (critical for graceful shutdown)
-        use rocksdb::FlushOptions;
-        let mut flush_opts = FlushOptions::default();
-        flush_opts.set_wait(true);
-        db.flush_cf_opt(cf, &flush_opts)
-            .map_err(|e| anyhow::anyhow!("Failed to flush feedback CF: {e}"))?;
+        // Persist before returning — the comment this replaces called it critical for
+        // graceful shutdown, and the error was being DISCARDED. A flush that fails on
+        // the way down is exactly the one a caller needs to hear about, so it now
+        // propagates. The old call was CF-scoped with set_wait(true); the trait's
+        // flush is whole-database and synchronous, so the wait is kept and the scope
+        // widens to a superset.
+        store.flush()?;
 
         if flushed > 0 {
             tracing::debug!("Flushed {} feedback momentum entries to disk", flushed);
@@ -1879,9 +1782,14 @@ impl FeedbackStore {
         Ok(flushed)
     }
 
-    /// Get reference to the RocksDB database for backup (if available)
-    pub fn database(&self) -> Option<&Arc<DB>> {
-        self.db.as_ref()
+    /// Whether this store persists at all.
+    ///
+    /// Replaces `database() -> Option<&Arc<DB>>`, which handed the raw engine handle
+    /// out for "backup" — the same leak `MemorySystem::get_db()` is, one store down.
+    /// A caller needing to back this up goes through BackupStore, which is the thing
+    /// that knows how.
+    pub fn is_persistent(&self) -> bool {
+        self.store.is_some()
     }
 
     /// Get statistics
@@ -1911,6 +1819,406 @@ pub struct FeedbackStoreStats {
     pub total_pending: usize,
     pub avg_ema: f32,
     pub avg_stability: f32,
+}
+
+// =============================================================================
+// R2 — RETRIEVAL TRACE STORE (LTR shadow feature/label capture)
+// =============================================================================
+//
+// SHADOW-ONLY. This store records, per (recall, memory), the full unified-scoring
+// feature vector + base/final score + query/rank at recall time, then JOINS the
+// eventual feedback label and graduates the row to a TRAINING set for a future
+// learned ranker (R3). It is a side-effect-only observer: nothing here is read by
+// the live scoring path. It writes ONLY to its own per-user KV namespace.
+//
+// Two-stage buffer (J3 — fixes silent label loss):
+//   - PENDING: un-labeled rows. TTL >= realistic feedback latency. Bounded by a
+//     reservoir cap. Evicting a PENDING row before its label arrives is a LOST
+//     join → increments `LTR_TRACE_LABEL_JOIN_MISS` (B9; never a silent drop).
+//   - TRAINING: labeled+joined rows (the compacted store). Bounded by a ring cap.
+//
+// Per-user by construction: the store is handed the user's own `KeyValueStore`
+// (one RocksDB CF per user), so trace rows never cross tenants.
+
+/// Key prefix for un-labeled (PENDING) trace rows in the per-user KV store.
+pub(crate) const TRACE_PENDING_PREFIX: &str = "ltr_trace_pending:";
+/// Key prefix for labeled (TRAINING) trace rows in the per-user KV store.
+pub(crate) const TRACE_TRAIN_PREFIX: &str = "ltr_trace_train:";
+
+/// TTL for a PENDING (un-labeled) trace row. Must be >= a realistic feedback
+/// latency window (feedback lags recall by minutes to hours). Rows older than this
+/// with no label are evicted and counted as a join miss — never dropped silently.
+pub(crate) const TRACE_PENDING_TTL_HOURS: i64 = 48;
+/// Reservoir cap on PENDING rows. When exceeded, the OLDEST pending rows are
+/// evicted (by created_at, not by recency of access) — i.e. rows closest to TTL
+/// expiry go first, so we never evict a fresh row whose label may still be coming.
+/// Each such eviction is a join miss (B9).
+pub(crate) const TRACE_PENDING_MAX: usize = 50_000;
+/// Recalls between full PENDING bound checks when the live row count is under the
+/// cap. TTL expiry is time-driven, so it cannot be detected from the count alone;
+/// the check still has to run, just not on every recall.
+pub(crate) const TRACE_PENDING_CHECK_INTERVAL: usize = 64;
+/// Ring cap on TRAINING rows. When exceeded, the oldest labeled rows are dropped
+/// (a labeled row has already served its purpose for the join; pure-recency
+/// eviction here is fine because the (features,label) pair is preserved-or-trained).
+pub(crate) const TRACE_TRAIN_MAX: usize = 200_000;
+
+/// A single retrieval-trace row (R2 / LTR).
+///
+/// I1: keyed in storage by the surrogate `trace_id`, NOT `memory_id` — so the row
+/// survives a future merge that remaps memory ids (`memory_id` is a COLUMN here).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct RetrievalTrace {
+    /// Surrogate key (UUID). Storage key = prefix + trace_id.
+    pub trace_id: String,
+    /// The memory this row describes — a COLUMN, joinable, merge-remappable.
+    pub memory_id: MemoryId,
+    /// The query text that produced this retrieval.
+    #[serde(default)]
+    pub query_text: String,
+    /// 0-based rank of this memory in the FINAL returned, ordered result set.
+    #[serde(default)]
+    pub rank: usize,
+    /// Full unified-scoring feature vector (read out of the score path, never written to it).
+    #[serde(default)]
+    pub features: crate::memory::types::ScoringFeatures,
+    /// Fused base score (closure input).
+    #[serde(default)]
+    pub base_score: f32,
+    /// FINAL ordered score of the returned memory (`m.score` at return time).
+    #[serde(default)]
+    pub final_score: f32,
+    /// The joined feedback label. `None` while PENDING; `Some(_)` once graduated.
+    #[serde(default)]
+    pub outcome: Option<crate::memory::retrieval::RetrievalOutcome>,
+    /// Recall timestamp (drives the PENDING TTL).
+    pub created_at: DateTime<Utc>,
+    /// Feedback-join timestamp (set on graduation to TRAINING).
+    #[serde(default)]
+    pub labeled_at: Option<DateTime<Utc>>,
+}
+
+impl RetrievalTrace {
+    /// Build an un-labeled (PENDING) trace row at recall time.
+    pub fn new_pending(
+        memory_id: MemoryId,
+        query_text: String,
+        rank: usize,
+        features: crate::memory::types::ScoringFeatures,
+        base_score: f32,
+        final_score: f32,
+    ) -> Self {
+        Self {
+            trace_id: uuid::Uuid::new_v4().to_string(),
+            memory_id,
+            query_text,
+            rank,
+            features,
+            base_score,
+            final_score,
+            outcome: None,
+            created_at: Utc::now(),
+            labeled_at: None,
+        }
+    }
+
+    fn is_expired(&self, now: DateTime<Utc>) -> bool {
+        self.outcome.is_none() && (now - self.created_at).num_hours() >= TRACE_PENDING_TTL_HOURS
+    }
+}
+
+/// Per-user retrieval-trace store backing the LTR shadow capture (R2).
+///
+/// Persists through a per-user [`crate::storage::KeyValueStore`] handle; when none
+/// is configured it operates as a no-op observer (capture is best-effort and must
+/// never affect the request).
+#[derive(Clone)]
+pub struct RetrievalTraceStore {
+    kv: Option<Arc<dyn crate::storage::KeyValueStore>>,
+    /// Live PENDING row count. Seeded from a key scan at open, then maintained by
+    /// `record_pending`, graduation and eviction, so a recall can compare it to the
+    /// cap without scanning and decoding every row. Shared across clones.
+    pending_rows: Arc<std::sync::atomic::AtomicUsize>,
+    /// Recalls since the last full bound check.
+    recalls_since_check: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl std::fmt::Debug for RetrievalTraceStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RetrievalTraceStore")
+            .field("persistent", &self.kv.is_some())
+            .finish()
+    }
+}
+
+impl Default for RetrievalTraceStore {
+    fn default() -> Self {
+        Self {
+            kv: None,
+            pending_rows: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            recalls_since_check: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        }
+    }
+}
+
+impl RetrievalTraceStore {
+    /// In-memory/no-op store (no persistence).
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Persistent store over a per-user KV handle.
+    pub fn with_kv(kv: Arc<dyn crate::storage::KeyValueStore>) -> Self {
+        let seeded = match kv.scan_prefix(TRACE_PENDING_PREFIX.as_bytes(), None) {
+            Ok(rows) => rows.len(),
+            Err(e) => {
+                tracing::warn!(error = %e, "LTR trace: failed to count pending rows at open");
+                0
+            }
+        };
+        Self {
+            kv: Some(kv),
+            pending_rows: Arc::new(std::sync::atomic::AtomicUsize::new(seeded)),
+            ..Self::default()
+        }
+    }
+
+    fn sub_pending(&self, n: usize) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let _ = self
+            .pending_rows
+            .fetch_update(Relaxed, Relaxed, |c| Some(c.saturating_sub(n)));
+    }
+
+    fn pending_key(trace_id: &str) -> Vec<u8> {
+        format!("{TRACE_PENDING_PREFIX}{trace_id}").into_bytes()
+    }
+
+    fn train_key(trace_id: &str) -> Vec<u8> {
+        format!("{TRACE_TRAIN_PREFIX}{trace_id}").into_bytes()
+    }
+
+    /// Capture one PENDING trace row (one per (recall, memory)). Best-effort:
+    /// failures are logged, never propagated to the recall path.
+    ///
+    /// Bound enforcement (B9 — TTL eviction + reservoir cap) is intentionally
+    /// NOT called here. The recall write-site emits one row per result in a
+    /// tight loop; calling `enforce_pending_bound` per insert would run a full
+    /// KV prefix scan per row. Callers MUST call `enforce_pending_bound` once
+    /// after the loop (batch enforcement), not once per insert.
+    pub fn record_pending(&self, trace: &RetrievalTrace) {
+        let Some(kv) = &self.kv else { return };
+        match serde_json::to_vec(trace) {
+            Ok(bytes) => match kv.put_bytes(&Self::pending_key(&trace.trace_id), &bytes) {
+                Ok(()) => {
+                    self.pending_rows
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "LTR trace: failed to persist pending row")
+                }
+            },
+            Err(e) => tracing::warn!(error = %e, "LTR trace: failed to serialize pending row"),
+        }
+    }
+
+    /// Read all PENDING rows (un-labeled), newest-irrelevant ordering.
+    pub fn load_pending(&self) -> Vec<RetrievalTrace> {
+        let Some(kv) = &self.kv else {
+            return Vec::new();
+        };
+        match kv.scan_prefix(TRACE_PENDING_PREFIX.as_bytes(), None) {
+            Ok(rows) => rows
+                .into_iter()
+                .filter_map(|(_, v)| serde_json::from_slice::<RetrievalTrace>(&v).ok())
+                .collect(),
+            Err(e) => {
+                tracing::warn!(error = %e, "LTR trace: failed to scan pending rows");
+                Vec::new()
+            }
+        }
+    }
+
+    /// Read all TRAINING rows (labeled + joined). Used by tests and a future R3.
+    pub fn load_training(&self) -> Vec<RetrievalTrace> {
+        let Some(kv) = &self.kv else {
+            return Vec::new();
+        };
+        match kv.scan_prefix(TRACE_TRAIN_PREFIX.as_bytes(), None) {
+            Ok(rows) => rows
+                .into_iter()
+                .filter_map(|(_, v)| serde_json::from_slice::<RetrievalTrace>(&v).ok())
+                .collect(),
+            Err(e) => {
+                tracing::warn!(error = %e, "LTR trace: failed to scan training rows");
+                Vec::new()
+            }
+        }
+    }
+
+    /// J3/JOIN: a feedback label arrived for these memories. Graduate the matching
+    /// PENDING rows to TRAINING with the label. Joins by `memory_id` (feedback
+    /// correlates by memory id, not retrieval id), taking the MOST RECENT pending
+    /// row per memory. Returns the number of rows graduated.
+    pub fn join_feedback(
+        &self,
+        memory_ids: &[MemoryId],
+        outcome: crate::memory::retrieval::RetrievalOutcome,
+    ) -> usize {
+        let Some(kv) = &self.kv else { return 0 };
+        if memory_ids.is_empty() {
+            return 0;
+        }
+        let wanted: HashSet<&MemoryId> = memory_ids.iter().collect();
+
+        // Pick the most-recent un-expired pending row per wanted memory_id.
+        let now = Utc::now();
+        let mut best: HashMap<MemoryId, RetrievalTrace> = HashMap::new();
+        for t in self.load_pending() {
+            if t.outcome.is_some() || t.is_expired(now) {
+                continue;
+            }
+            if !wanted.contains(&t.memory_id) {
+                continue;
+            }
+            match best.get(&t.memory_id) {
+                Some(existing) if existing.created_at >= t.created_at => {}
+                _ => {
+                    best.insert(t.memory_id.clone(), t);
+                }
+            }
+        }
+
+        let mut graduated = 0;
+        for (_mid, mut trace) in best {
+            trace.outcome = Some(outcome);
+            trace.labeled_at = Some(now);
+            // Write to TRAINING, remove from PENDING (atomic enough: training row is
+            // the commit; a crash between writes only re-graduates idempotently).
+            match serde_json::to_vec(&trace) {
+                Ok(bytes) => {
+                    if kv
+                        .put_bytes(&Self::train_key(&trace.trace_id), &bytes)
+                        .is_ok()
+                    {
+                        let _ = kv.delete_bytes(&Self::pending_key(&trace.trace_id));
+                        self.sub_pending(1);
+                        graduated += 1;
+                        crate::metrics::LTR_TRACE_GRADUATED_TOTAL.inc();
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "LTR trace: failed to serialize graduated row")
+                }
+            }
+        }
+        if graduated > 0 {
+            self.enforce_training_bound();
+        }
+        graduated
+    }
+
+    /// B9/J3: bound the PENDING stage. Evict TTL-expired rows AND, if still over the
+    /// reservoir cap, the oldest rows (closest to expiry) — each eviction of an
+    /// un-labeled row is a LOST join, counted, never silent. Returns evicted count.
+    pub fn enforce_pending_bound(&self) -> usize {
+        let Some(kv) = &self.kv else { return 0 };
+        let now = Utc::now();
+        let mut rows = self.load_pending();
+
+        let mut evicted = 0;
+        // 1) TTL eviction.
+        rows.retain(|t| {
+            if t.is_expired(now) {
+                let _ = kv.delete_bytes(&Self::pending_key(&t.trace_id));
+                crate::metrics::LTR_TRACE_LABEL_JOIN_MISS.inc();
+                evicted += 1;
+                false
+            } else {
+                true
+            }
+        });
+
+        // 2) Reservoir cap: evict OLDEST first (closest to TTL), so fresh rows whose
+        // label may still arrive are preserved (do NOT evict by pure recency ahead
+        // of TTL — J3).
+        let mut cap_evicted = 0;
+        if rows.len() > TRACE_PENDING_MAX {
+            rows.sort_by(|a, b| a.created_at.cmp(&b.created_at));
+            let overflow = rows.len() - TRACE_PENDING_MAX;
+            cap_evicted = overflow;
+            for t in rows.iter().take(overflow) {
+                let _ = kv.delete_bytes(&Self::pending_key(&t.trace_id));
+                crate::metrics::LTR_TRACE_LABEL_JOIN_MISS.inc();
+                evicted += 1;
+            }
+        }
+
+        // `rows` was scanned fresh above, so this also corrects any drift in the counter.
+        self.pending_rows.store(
+            rows.len() - cap_evicted,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+
+        if evicted > 0 {
+            tracing::info!(
+                evicted,
+                "LTR trace: evicted pending rows before label (join_miss counted)"
+            );
+        }
+        evicted
+    }
+
+    /// `enforce_pending_bound` for the recall path: a full scan only when the live
+    /// count is over the cap or every `TRACE_PENDING_CHECK_INTERVAL` calls (which is
+    /// what catches TTL expiry). Returns the number of rows evicted by this call.
+    pub fn enforce_pending_bound_amortized(&self) -> usize {
+        use std::sync::atomic::Ordering::Relaxed;
+        if self.kv.is_none() {
+            return 0;
+        }
+        let over_cap = self.pending_rows.load(Relaxed) > TRACE_PENDING_MAX;
+        let due =
+            self.recalls_since_check.fetch_add(1, Relaxed) + 1 >= TRACE_PENDING_CHECK_INTERVAL;
+        if !over_cap && !due {
+            return 0;
+        }
+        self.recalls_since_check.store(0, Relaxed);
+        self.enforce_pending_bound()
+    }
+
+    /// Bound the TRAINING stage (ring): drop oldest labeled rows over the cap.
+    /// Labeled rows are not join-misses — the (features,label) pair already exists.
+    fn enforce_training_bound(&self) -> usize {
+        let Some(kv) = &self.kv else { return 0 };
+        let mut rows = self.load_training();
+        if rows.len() <= TRACE_TRAIN_MAX {
+            return 0;
+        }
+        rows.sort_by(|a, b| {
+            a.labeled_at
+                .unwrap_or(a.created_at)
+                .cmp(&b.labeled_at.unwrap_or(b.created_at))
+        });
+        let overflow = rows.len() - TRACE_TRAIN_MAX;
+        let mut evicted = 0;
+        for t in rows.iter().take(overflow) {
+            if kv.delete_bytes(&Self::train_key(&t.trace_id)).is_ok() {
+                evicted += 1;
+            }
+        }
+        evicted
+    }
+
+    /// Count of PENDING rows (test/diagnostic).
+    pub fn pending_count(&self) -> usize {
+        self.load_pending().len()
+    }
+
+    /// Count of TRAINING rows (test/diagnostic).
+    pub fn training_count(&self) -> usize {
+        self.load_training().len()
+    }
 }
 
 #[cfg(test)]
@@ -2425,5 +2733,394 @@ mod tests {
             }
             _ => panic!("Expected EntityFlow trigger"),
         }
+    }
+
+    // =====================================================================
+    // R2 (LTR) retrieval-trace store tests.
+    //
+    // These exercise the trace store directly over an in-test HashMap-backed
+    // KeyValueStore (no RocksDB/redb files needed), so the PENDING→TRAINING
+    // join, the J3 bounded-eviction join-miss accounting, and per-user
+    // isolation are deterministic and fast. The SHADOW-INVARIANT guarantee
+    // (capture never perturbs final_score or result order) is asserted in a
+    // separate integration test in recall.rs where the full scoring path runs.
+    // =====================================================================
+
+    use crate::config::StorageBackend;
+    use crate::memory::retrieval::RetrievalOutcome;
+    use crate::storage::KeyValueStore;
+    use parking_lot::Mutex as PlMutex;
+    use std::collections::BTreeMap;
+
+    /// Minimal in-memory KeyValueStore for trace-store tests. A BTreeMap gives
+    /// ordered prefix scans for free; Mutex makes it Send+Sync.
+    #[derive(Default)]
+    struct MemKv {
+        map: PlMutex<BTreeMap<Vec<u8>, Vec<u8>>>,
+    }
+
+    impl KeyValueStore for MemKv {
+        fn backend(&self) -> StorageBackend {
+            StorageBackend::Redb
+        }
+        fn get_bytes(&self, key: &[u8]) -> anyhow::Result<Option<Vec<u8>>> {
+            Ok(self.map.lock().get(key).cloned())
+        }
+        fn put_bytes(&self, key: &[u8], value: &[u8]) -> anyhow::Result<()> {
+            self.map.lock().insert(key.to_vec(), value.to_vec());
+            Ok(())
+        }
+        fn delete_bytes(&self, key: &[u8]) -> anyhow::Result<()> {
+            self.map.lock().remove(key);
+            Ok(())
+        }
+        fn scan_prefix(
+            &self,
+            prefix: &[u8],
+            limit: Option<usize>,
+        ) -> anyhow::Result<Vec<(Vec<u8>, Vec<u8>)>> {
+            let guard = self.map.lock();
+            let mut out: Vec<(Vec<u8>, Vec<u8>)> = guard
+                .iter()
+                .filter(|(k, _)| k.starts_with(prefix))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            if let Some(n) = limit {
+                out.truncate(n);
+            }
+            Ok(out)
+        }
+        fn flush(&self) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn put_many(&self, pairs: &[(Vec<u8>, Vec<u8>)]) -> anyhow::Result<()> {
+            let mut map = self.map.lock();
+            for (k, v) in pairs {
+                map.insert(k.clone(), v.clone());
+            }
+            Ok(())
+        }
+        fn delete_many(&self, keys: &[Vec<u8>]) -> anyhow::Result<()> {
+            let mut map = self.map.lock();
+            for k in keys {
+                map.remove(k);
+            }
+            Ok(())
+        }
+    }
+
+    fn mem_store() -> RetrievalTraceStore {
+        RetrievalTraceStore::with_kv(Arc::new(MemKv::default()))
+    }
+
+    fn pending_trace(memory_id: MemoryId, rank: usize) -> RetrievalTrace {
+        RetrievalTrace::new_pending(
+            memory_id,
+            "what are our priorities".to_string(),
+            rank,
+            crate::memory::types::ScoringFeatures {
+                base_score: 0.5,
+                unified_final: 0.9,
+                ..Default::default()
+            },
+            0.5,
+            0.9,
+        )
+    }
+
+    fn live_rows(store: &RetrievalTraceStore) -> usize {
+        store
+            .pending_rows
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// The atomic count follows record, graduation and eviction, and a reopened
+    /// store seeds it from the persisted rows.
+    #[test]
+    fn test_pending_counter_tracks_rows() {
+        let kv = Arc::new(MemKv::default());
+        let store = RetrievalTraceStore::with_kv(kv.clone());
+        assert_eq!(live_rows(&store), 0);
+
+        let graduating = MemoryId(Uuid::new_v4());
+        store.record_pending(&pending_trace(graduating.clone(), 0));
+        store.record_pending(&pending_trace(MemoryId(Uuid::new_v4()), 1));
+        let mut stale = pending_trace(MemoryId(Uuid::new_v4()), 2);
+        stale.created_at = Utc::now() - chrono::Duration::hours(TRACE_PENDING_TTL_HOURS + 1);
+        store.record_pending(&stale);
+        assert_eq!(live_rows(&store), 3);
+        assert_eq!(live_rows(&store), store.pending_count());
+
+        store.join_feedback(&[graduating], RetrievalOutcome::Helpful);
+        assert_eq!(live_rows(&store), 2);
+
+        assert_eq!(store.enforce_pending_bound(), 1);
+        assert_eq!(live_rows(&store), 1);
+        assert_eq!(live_rows(&store), store.pending_count());
+
+        let reopened = RetrievalTraceStore::with_kv(kv);
+        assert_eq!(live_rows(&reopened), 1, "seeded from persisted rows");
+    }
+
+    /// Under the cap, the full scan runs once per check interval, not per recall;
+    /// the interval is what retires TTL-expired rows.
+    #[test]
+    fn test_amortized_enforcement_runs_once_per_interval() {
+        let store = mem_store();
+        let mut stale = pending_trace(MemoryId(Uuid::new_v4()), 0);
+        stale.created_at = Utc::now() - chrono::Duration::hours(TRACE_PENDING_TTL_HOURS + 1);
+        store.record_pending(&stale);
+
+        for _ in 0..TRACE_PENDING_CHECK_INTERVAL - 1 {
+            assert_eq!(store.enforce_pending_bound_amortized(), 0);
+        }
+        assert_eq!(
+            store.pending_count(),
+            1,
+            "no scan before the interval elapses"
+        );
+
+        assert_eq!(store.enforce_pending_bound_amortized(), 1);
+        assert_eq!(store.pending_count(), 0);
+        assert_eq!(live_rows(&store), 0);
+    }
+
+    /// PENDING → feedback → TRAINING join graduates exactly the matching row,
+    /// stamps the outcome label + labeled_at, and removes it from PENDING.
+    #[test]
+    fn test_trace_join_graduates_to_training() {
+        let store = mem_store();
+        let mid = MemoryId(Uuid::new_v4());
+        store.record_pending(&pending_trace(mid.clone(), 0));
+        // An unrelated pending row that must NOT graduate.
+        let other = MemoryId(Uuid::new_v4());
+        store.record_pending(&pending_trace(other.clone(), 1));
+
+        assert_eq!(store.pending_count(), 2);
+        assert_eq!(store.training_count(), 0);
+
+        let graduated = store.join_feedback(&[mid.clone()], RetrievalOutcome::Helpful);
+        assert_eq!(graduated, 1, "exactly the matched memory graduates");
+
+        assert_eq!(store.pending_count(), 1, "graduated row left PENDING");
+        assert_eq!(store.training_count(), 1, "graduated row is in TRAINING");
+
+        let train = store.load_training();
+        assert_eq!(train.len(), 1);
+        assert_eq!(train[0].memory_id, mid);
+        assert_eq!(train[0].outcome, Some(RetrievalOutcome::Helpful));
+        assert!(train[0].labeled_at.is_some(), "label timestamp stamped");
+
+        // The non-matched row is still pending and un-labeled.
+        let pend = store.load_pending();
+        assert_eq!(pend.len(), 1);
+        assert_eq!(pend[0].memory_id, other);
+        assert!(pend[0].outcome.is_none());
+    }
+
+    /// A negative outcome (Abstained/Ignored — I8) is a valid training LABEL: the
+    /// row still graduates, carrying its negative label for the future ranker.
+    #[test]
+    fn test_trace_join_carries_negative_label() {
+        let store = mem_store();
+        let mid = MemoryId(Uuid::new_v4());
+        store.record_pending(&pending_trace(mid.clone(), 0));
+
+        let graduated = store.join_feedback(&[mid.clone()], RetrievalOutcome::Ignored);
+        assert_eq!(graduated, 1);
+        let train = store.load_training();
+        assert_eq!(train[0].outcome, Some(RetrievalOutcome::Ignored));
+    }
+
+    /// One (recall, memory) → one PENDING row: re-recording the same memory across
+    /// two recalls makes two rows, and the join graduates the MOST RECENT one.
+    #[test]
+    fn test_trace_join_picks_most_recent_pending() {
+        let store = mem_store();
+        let mid = MemoryId(Uuid::new_v4());
+
+        let mut older = pending_trace(mid.clone(), 5);
+        older.created_at = Utc::now() - chrono::Duration::hours(1);
+        older.final_score = 0.10;
+        store.record_pending(&older);
+
+        let mut newer = pending_trace(mid.clone(), 0);
+        newer.final_score = 0.90;
+        store.record_pending(&newer);
+
+        assert_eq!(
+            store.pending_count(),
+            2,
+            "one row per recall for same memory"
+        );
+
+        let graduated = store.join_feedback(&[mid.clone()], RetrievalOutcome::Helpful);
+        assert_eq!(graduated, 1);
+        let train = store.load_training();
+        assert_eq!(train.len(), 1);
+        assert!(
+            (train[0].final_score - 0.90).abs() < 1e-6,
+            "the most-recent pending row is the one graduated"
+        );
+        // The older row remains PENDING (it will later TTL-evict as a join miss).
+        assert_eq!(store.pending_count(), 1);
+    }
+
+    /// J3: a PENDING row past its TTL with no label is EVICTED and counted as a
+    /// label-join miss — never silently dropped. Enforcement is now BATCHED:
+    /// `record_pending` no longer triggers a full scan per insert; eviction fires
+    /// on the first `enforce_pending_bound` call after the batch of inserts.
+    #[test]
+    fn test_trace_ttl_eviction_counts_join_miss() {
+        let store = mem_store();
+
+        // A fresh row (must survive).
+        let fresh = MemoryId(Uuid::new_v4());
+        store.record_pending(&pending_trace(fresh.clone(), 0));
+
+        let stale = MemoryId(Uuid::new_v4());
+        let mut stale_row = pending_trace(stale.clone(), 1);
+        stale_row.created_at = Utc::now() - chrono::Duration::hours(TRACE_PENDING_TTL_HOURS + 1);
+        store.record_pending(&stale_row);
+
+        // After the batch of inserts the expired row is still in KV — eviction
+        // has NOT fired yet (no per-insert scan). Both rows are visible.
+        assert_eq!(
+            store.pending_count(),
+            2,
+            "expired row not yet evicted — enforcement is deferred to batch call"
+        );
+
+        // Now simulate the batch-enforcement call (one per recall, not per insert).
+        let before = crate::metrics::LTR_TRACE_LABEL_JOIN_MISS.get();
+        let evicted = store.enforce_pending_bound();
+        let after = crate::metrics::LTR_TRACE_LABEL_JOIN_MISS.get();
+
+        assert_eq!(evicted, 1, "enforce evicts exactly the one expired row");
+        // The expired row's lost label is COUNTED, not silently dropped (J3).
+        // >= before+1: counter is process-global; parallel tests may also increment.
+        assert!(
+            after >= before + 1,
+            "the lost label is COUNTED as a join miss, not silently dropped \
+             (before={before}, after={after})"
+        );
+
+        // A second enforce is now a no-op: only the fresh row remains.
+        assert_eq!(
+            store.enforce_pending_bound(),
+            0,
+            "second enforce is a no-op; fresh row survives"
+        );
+
+        // Fresh row preserved; expired row gone.
+        let pend = store.load_pending();
+        assert_eq!(pend.len(), 1);
+        assert_eq!(pend[0].memory_id, fresh);
+    }
+
+    /// Confirms that a single insert does NOT trigger a full scan (no per-insert
+    /// enforcement), and that calling `enforce_pending_bound` once after N inserts
+    /// still correctly applies the TTL and reservoir cap.
+    #[test]
+    fn test_pending_bound_batch_enforced_not_per_insert() {
+        let store = mem_store();
+
+        // Insert N fresh rows — none should be evicted by record_pending itself.
+        const N: usize = 5;
+        let fresh_ids: Vec<MemoryId> = (0..N).map(|_| MemoryId(Uuid::new_v4())).collect();
+        for (rank, mid) in fresh_ids.iter().enumerate() {
+            store.record_pending(&pending_trace(mid.clone(), rank));
+        }
+
+        // Also insert two expired rows.
+        let expired_ids: Vec<MemoryId> = (0..2).map(|_| MemoryId(Uuid::new_v4())).collect();
+        for (rank, mid) in expired_ids.iter().enumerate() {
+            let mut row = pending_trace(mid.clone(), N + rank);
+            row.created_at = Utc::now() - chrono::Duration::hours(TRACE_PENDING_TTL_HOURS + 1);
+            store.record_pending(&row);
+        }
+
+        // No enforcement has fired yet — all N+2 rows are in KV.
+        assert_eq!(
+            store.pending_count(),
+            N + 2,
+            "no per-insert enforcement; all rows present before batch call"
+        );
+
+        // One batch enforce: only the 2 expired rows should be evicted.
+        let evicted = store.enforce_pending_bound();
+        assert_eq!(evicted, 2, "batch enforce evicts exactly the expired rows");
+        assert_eq!(
+            store.pending_count(),
+            N,
+            "fresh rows survive the batch enforce"
+        );
+
+        // Confirm the surviving rows are the originally-fresh ones.
+        let pend_ids: std::collections::HashSet<MemoryId> = store
+            .load_pending()
+            .into_iter()
+            .map(|t| t.memory_id)
+            .collect();
+        for mid in &fresh_ids {
+            assert!(pend_ids.contains(mid), "fresh row {mid:?} must survive");
+        }
+        for mid in &expired_ids {
+            assert!(
+                !pend_ids.contains(mid),
+                "expired row {mid:?} must be evicted"
+            );
+        }
+    }
+
+    /// An expired PENDING row can no longer be joined (it is past TTL): the join
+    /// returns 0 and does not resurrect it into TRAINING.
+    #[test]
+    fn test_trace_join_skips_expired_pending() {
+        let store = mem_store();
+        let mid = MemoryId(Uuid::new_v4());
+        let mut expired = pending_trace(mid.clone(), 0);
+        expired.created_at = Utc::now() - chrono::Duration::hours(TRACE_PENDING_TTL_HOURS + 1);
+        store.record_pending(&expired);
+
+        let graduated = store.join_feedback(&[mid.clone()], RetrievalOutcome::Helpful);
+        assert_eq!(graduated, 0, "expired pending rows are not joinable");
+        assert_eq!(store.training_count(), 0);
+    }
+
+    /// Per-user isolation: two stores over DISTINCT KV handles (the per-user CF
+    /// model) never see each other's rows. A join on store A graduates nothing in
+    /// store B, and B's pending row is untouched.
+    #[test]
+    fn test_trace_per_user_isolation() {
+        let store_a = mem_store();
+        let store_b = mem_store();
+
+        let shared_mid = MemoryId(Uuid::new_v4());
+        store_a.record_pending(&pending_trace(shared_mid.clone(), 0));
+        store_b.record_pending(&pending_trace(shared_mid.clone(), 0));
+
+        // Feedback arrives "for user A" — joins only A's store.
+        let graduated_a = store_a.join_feedback(&[shared_mid.clone()], RetrievalOutcome::Helpful);
+        assert_eq!(graduated_a, 1);
+
+        assert_eq!(store_a.training_count(), 1);
+        assert_eq!(store_a.pending_count(), 0);
+
+        // B is completely untouched by A's feedback.
+        assert_eq!(store_b.training_count(), 0, "user B sees no training row");
+        assert_eq!(store_b.pending_count(), 1, "user B's pending row intact");
+    }
+
+    /// A no-op (no KV) store is a silent observer: capture and join never panic
+    /// and never persist — the recall path is never affected when unconfigured.
+    #[test]
+    fn test_trace_noop_store_is_inert() {
+        let store = RetrievalTraceStore::new();
+        let mid = MemoryId(Uuid::new_v4());
+        store.record_pending(&pending_trace(mid.clone(), 0));
+        assert_eq!(store.pending_count(), 0);
+        assert_eq!(store.join_feedback(&[mid], RetrievalOutcome::Helpful), 0);
+        assert_eq!(store.enforce_pending_bound(), 0);
     }
 }

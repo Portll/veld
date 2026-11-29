@@ -5,7 +5,10 @@
 
 use std::env;
 use std::path::PathBuf;
+use std::sync::OnceLock;
 use tracing::info;
+
+use crate::memory::gap_topology::GapWorkerConfig;
 
 /// Legacy storage directory name used in versions <= 0.1.80.
 const LEGACY_STORAGE_DIR: &str = "veld_data";
@@ -54,16 +57,237 @@ impl std::str::FromStr for StorageBackend {
     }
 }
 
+/// RocksDB whenever this build has it (ADR 0007), otherwise redb; also the CLI's
+/// `--storage-backend` default. An existing redb store with no explicit request then meets the
+/// boot guard, which refuses and names `VELD_STORAGE_BACKEND=redb` or `veld migrate`.
 pub const fn default_requested_storage_backend() -> StorageBackend {
-    StorageBackend::Redb
+    #[cfg(any(feature = "rocksdb", not(feature = "storage-redb")))]
+    {
+        StorageBackend::RocksDb
+    }
+    #[cfg(all(not(feature = "rocksdb"), feature = "storage-redb"))]
+    {
+        StorageBackend::Redb
+    }
 }
 
+// Every construction path is wired for redb (bundle, backup engine, MemorySystem,
+// GraphMemory). A rocksdb request in a build without the `rocksdb` feature stays rocksdb here so
+// bootstrap refuses it by name rather than serving another engine.
 pub const fn effective_storage_backend_for_current_build(
     requested: StorageBackend,
 ) -> StorageBackend {
     match requested {
+        #[cfg(feature = "storage-redb")]
+        StorageBackend::Redb => StorageBackend::Redb,
+        // Without the feature there is no redb code to run, so serving the
+        // request would be a lie the binary cannot honour.
+        #[cfg(not(feature = "storage-redb"))]
         StorageBackend::Redb => StorageBackend::RocksDb,
         StorageBackend::RocksDb => StorageBackend::RocksDb,
+    }
+}
+
+/// What a storage commit guarantees by the time it returns. One class governs both
+/// engines, so a store survives the same failures whichever engine holds it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StorageDurability {
+    /// On stable storage: survives a power loss. redb `Durability::Immediate`; RocksDB
+    /// syncs its write-ahead log on every write.
+    Immediate,
+    /// Handed to the operating system: survives a process crash, and a power loss can take
+    /// the most recent commits. redb `Durability::Eventual` (redb 2.6 still syncs the file on
+    /// Linux and orders writes with `F_BARRIERFSYNC` on macOS); RocksDB writes its
+    /// write-ahead log without a sync.
+    Eventual,
+}
+
+impl StorageDurability {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Immediate => "immediate",
+            Self::Eventual => "eventual",
+        }
+    }
+}
+
+impl std::fmt::Display for StorageDurability {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for StorageDurability {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "immediate" => Ok(Self::Immediate),
+            "eventual" => Ok(Self::Eventual),
+            other => Err(format!(
+                "unsupported storage durability '{other}' (expected 'immediate' or 'eventual')"
+            )),
+        }
+    }
+}
+
+// Eventual because RocksDB, the default engine (ADR 0007), has never synced a write unless asked.
+pub const DEFAULT_STORAGE_DURABILITY: StorageDurability = StorageDurability::Eventual;
+
+/// redb's own page-cache default, which every redb database opened with before
+/// `VELD_REDB_CACHE_BYTES` existed. It is a ceiling per database file, filled as pages are read.
+pub const DEFAULT_REDB_CACHE_BYTES: usize = 1024 * 1024 * 1024;
+
+/// Block cache a RocksDB memory store opens with when no shared cache is supplied
+/// (standalone and CLI use; the server supplies one shared cache for every store).
+pub const DEFAULT_ROCKSDB_STANDALONE_BLOCK_CACHE_BYTES: usize = 16 * 1024 * 1024;
+
+/// Storage-engine durability, cache and write-buffer settings, read from `VELD_*`.
+///
+/// Process-wide: every store either engine opens without an explicit tuning (the
+/// `*_with_tuning` constructors, for tests and tools) takes [`StorageTuning::process`], so
+/// two stores in one process never disagree about what a commit means.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StorageTuning {
+    /// `VELD_STORAGE_DURABILITY`.
+    pub durability: StorageDurability,
+    /// `VELD_REDB_CACHE_BYTES`: page cache per redb database file.
+    pub redb_cache_bytes: usize,
+    /// `VELD_ROCKSDB_WRITE_BUFFER_BYTES`: memtable size of each column family of a RocksDB
+    /// memory store.
+    pub rocksdb_write_buffer_bytes: usize,
+    /// `VELD_ROCKSDB_BLOCK_CACHE_BYTES`: the RocksDB block cache, which is the server's one
+    /// shared cache or a standalone store's own. `None` keeps each one's built-in size.
+    pub rocksdb_block_cache_bytes: Option<usize>,
+}
+
+impl Default for StorageTuning {
+    fn default() -> Self {
+        Self {
+            durability: DEFAULT_STORAGE_DURABILITY,
+            redb_cache_bytes: DEFAULT_REDB_CACHE_BYTES,
+            rocksdb_write_buffer_bytes: crate::constants::ROCKSDB_MEMORY_WRITE_BUFFER_BYTES,
+            rocksdb_block_cache_bytes: None,
+        }
+    }
+}
+
+impl StorageTuning {
+    /// The tuning this process opens its stores with: the environment, read once.
+    pub fn process() -> Self {
+        static PROCESS_TUNING: OnceLock<StorageTuning> = OnceLock::new();
+        *PROCESS_TUNING.get_or_init(Self::from_env)
+    }
+
+    /// Parse the environment now. An unparsable value keeps its default and logs a warning.
+    pub fn from_env() -> Self {
+        Self::from_lookup(|name| env::var(name).ok())
+    }
+
+    fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Self {
+        let defaults = Self::default();
+        Self {
+            durability: durability_from_lookup(&lookup),
+            redb_cache_bytes: byte_count_from_lookup(
+                &lookup,
+                "VELD_REDB_CACHE_BYTES",
+                defaults.redb_cache_bytes,
+            ),
+            rocksdb_write_buffer_bytes: byte_count_from_lookup(
+                &lookup,
+                "VELD_ROCKSDB_WRITE_BUFFER_BYTES",
+                defaults.rocksdb_write_buffer_bytes,
+            ),
+            rocksdb_block_cache_bytes: lookup("VELD_ROCKSDB_BLOCK_CACHE_BYTES").and_then(|raw| {
+                parse_byte_count("VELD_ROCKSDB_BLOCK_CACHE_BYTES", &raw, "the built-in size")
+            }),
+        }
+    }
+
+    /// Whether RocksDB writes sync the write-ahead log before returning.
+    pub const fn rocksdb_sync_writes(&self) -> bool {
+        matches!(self.durability, StorageDurability::Immediate)
+    }
+
+    /// Block cache for a RocksDB store opened without a shared cache.
+    pub fn rocksdb_standalone_block_cache_bytes(&self) -> usize {
+        self.rocksdb_block_cache_bytes
+            .unwrap_or(DEFAULT_ROCKSDB_STANDALONE_BLOCK_CACHE_BYTES)
+    }
+
+    /// The server's one block cache, shared by every RocksDB store it opens.
+    pub fn rocksdb_shared_block_cache_bytes(&self) -> usize {
+        self.rocksdb_block_cache_bytes
+            .unwrap_or(crate::constants::ROCKSDB_SHARED_CACHE_BYTES)
+    }
+}
+
+/// `VELD_STORAGE_DURABILITY`, else the legacy `VELD_WRITE_MODE` (`sync` was RocksDB's opt-in
+/// to a synced write), else the default.
+fn durability_from_lookup(lookup: &impl Fn(&str) -> Option<String>) -> StorageDurability {
+    if let Some(raw) = lookup("VELD_STORAGE_DURABILITY") {
+        return match raw.parse::<StorageDurability>() {
+            Ok(durability) => durability,
+            Err(err) => {
+                tracing::warn!(
+                    "VELD_STORAGE_DURABILITY='{}' ignored: {}. Using default {}.",
+                    raw,
+                    err,
+                    DEFAULT_STORAGE_DURABILITY
+                );
+                DEFAULT_STORAGE_DURABILITY
+            }
+        };
+    }
+    match lookup("VELD_WRITE_MODE") {
+        Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+            "sync" => StorageDurability::Immediate,
+            "async" => StorageDurability::Eventual,
+            _ => {
+                tracing::warn!(
+                    "VELD_WRITE_MODE='{}' ignored (expected 'sync' or 'async'; \
+                     VELD_STORAGE_DURABILITY supersedes it). Using default {}.",
+                    raw,
+                    DEFAULT_STORAGE_DURABILITY
+                );
+                DEFAULT_STORAGE_DURABILITY
+            }
+        },
+        None => DEFAULT_STORAGE_DURABILITY,
+    }
+}
+
+fn byte_count_from_lookup(
+    lookup: &impl Fn(&str) -> Option<String>,
+    name: &str,
+    default: usize,
+) -> usize {
+    lookup(name)
+        .and_then(|raw| parse_byte_count(name, &raw, &default.to_string()))
+        .unwrap_or(default)
+}
+
+/// A positive whole number of bytes, or `None` after a warning naming the default kept.
+fn parse_byte_count(name: &str, raw: &str, default_label: &str) -> Option<usize> {
+    match raw.trim().parse::<usize>() {
+        Ok(0) => {
+            tracing::warn!(
+                "{}=0 is invalid (a zero-byte cache or buffer), using default {}",
+                name,
+                default_label
+            );
+            None
+        }
+        Ok(bytes) => Some(bytes),
+        Err(_) => {
+            tracing::warn!(
+                "{}='{}' ignored: not a whole number of bytes. Using default {}.",
+                name,
+                raw,
+                default_label
+            );
+            None
+        }
     }
 }
 
@@ -98,6 +322,171 @@ pub fn is_local_bind_host(host: &str) -> bool {
     matches!(host, "127.0.0.1" | "localhost" | "::1")
 }
 
+/// Bind address of the TLS listener when `VELD_TLS_HOST` is unset.
+pub const TLS_HOST_DEFAULT: &str = "0.0.0.0";
+
+/// The native TLS listener's settings as given: `VELD_TLS_*`, config.toml `tls_*`, or
+/// `veld server --tls-*`. [`TlsSettings::validate`] turns them into a
+/// [`TlsListenerConfig`], or into the refusal that names what is wrong.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TlsSettings {
+    pub cert: Option<PathBuf>,
+    pub key: Option<PathBuf>,
+    pub port: Option<String>,
+    pub host: Option<String>,
+    pub client_ca: Option<PathBuf>,
+}
+
+/// A TLS listener whose settings are complete: where it binds and the files it serves.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TlsListenerConfig {
+    pub addr: std::net::SocketAddr,
+    pub cert: PathBuf,
+    pub key: PathBuf,
+    /// When set, a client must present a certificate that chains to this CA.
+    pub client_ca: Option<PathBuf>,
+}
+
+impl TlsSettings {
+    /// Read the `VELD_TLS_*` variables through `get`; a blank value counts as unset.
+    pub fn from_lookup(get: impl Fn(&str) -> Option<String>) -> Self {
+        let set = |name: &str| {
+            get(name)
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+        };
+        Self {
+            cert: set("VELD_TLS_CERT").map(PathBuf::from),
+            key: set("VELD_TLS_KEY").map(PathBuf::from),
+            port: set("VELD_TLS_PORT"),
+            host: set("VELD_TLS_HOST"),
+            client_ca: set("VELD_TLS_CLIENT_CA").map(PathBuf::from),
+        }
+    }
+
+    /// Each variable with its value, `None` where unset.
+    pub fn vars(&self) -> [(&'static str, Option<String>); 5] {
+        let path = |p: &Option<PathBuf>| p.as_ref().map(|p| p.to_string_lossy().into_owned());
+        [
+            ("VELD_TLS_CERT", path(&self.cert)),
+            ("VELD_TLS_KEY", path(&self.key)),
+            ("VELD_TLS_PORT", self.port.clone()),
+            ("VELD_TLS_HOST", self.host.clone()),
+            ("VELD_TLS_CLIENT_CA", path(&self.client_ca)),
+        ]
+    }
+
+    /// These settings as [`Self::from_lookup`] reads them: each value trimmed, a blank one
+    /// unset. `veld server --tls-*` values arrive as given.
+    fn normalized(&self) -> Self {
+        let vars = self.vars();
+        Self::from_lookup(|name| {
+            vars.iter()
+                .find(|(n, _)| *n == name)
+                .and_then(|(_, v)| v.clone())
+        })
+    }
+
+    /// Whether the TLS listener is asked for on an interface other machines can reach.
+    pub fn exposes_network(&self) -> bool {
+        let tls = self.normalized();
+        tls.port.is_some() && !is_local_bind_host(tls.host.as_deref().unwrap_or(TLS_HOST_DEFAULT))
+    }
+
+    /// `Ok(None)` when no `VELD_TLS_*` variable is set. Setting any of them asks for the
+    /// listener, which then needs all of cert, key and port; the error names the missing
+    /// ones. The port may not be the plain listener's on an overlapping host. Values are
+    /// trimmed and a blank one is unset, wherever they came from.
+    pub fn validate(
+        &self,
+        plain_host: &str,
+        plain_port: u16,
+    ) -> anyhow::Result<Option<TlsListenerConfig>> {
+        let tls = self.normalized();
+        let vars = tls.vars();
+        let given: Vec<&str> = vars
+            .iter()
+            .filter(|(_, v)| v.is_some())
+            .map(|(n, _)| *n)
+            .collect();
+        if given.is_empty() {
+            return Ok(None);
+        }
+        let (cert, key, port) = match (&tls.cert, &tls.key, &tls.port) {
+            (Some(cert), Some(key), Some(port)) => (cert, key, port),
+            _ => {
+                let missing: Vec<&str> = vars[..3]
+                    .iter()
+                    .filter(|(_, v)| v.is_none())
+                    .map(|(n, _)| *n)
+                    .collect();
+                anyhow::bail!(
+                    "the TLS listener is half configured: {} set, {} missing. Set all of \
+                     VELD_TLS_CERT, VELD_TLS_KEY and VELD_TLS_PORT, or none of the VELD_TLS_* \
+                     variables",
+                    given.join(", "),
+                    missing.join(", ")
+                );
+            }
+        };
+        let port: u16 = port
+            .parse()
+            .map_err(|_| anyhow::anyhow!("VELD_TLS_PORT='{port}' is not a port number"))?;
+        let host = tls.host.as_deref().unwrap_or(TLS_HOST_DEFAULT);
+        let ip = bind_ip(host).ok_or_else(|| {
+            anyhow::anyhow!("VELD_TLS_HOST='{host}' is not an IP address or localhost")
+        })?;
+        let plain_ip = bind_ip(plain_host).unwrap_or(std::net::Ipv4Addr::LOCALHOST.into());
+        let overlapping = ip == plain_ip || ip.is_unspecified() || plain_ip.is_unspecified();
+        if port != 0 && port == plain_port && overlapping {
+            anyhow::bail!(
+                "VELD_TLS_PORT={port} is the plain listener's port on an overlapping host \
+                 (VELD_HOST={plain_host}, VELD_TLS_HOST={host}); give the TLS listener its own port"
+            );
+        }
+        Ok(Some(TlsListenerConfig {
+            addr: std::net::SocketAddr::new(ip, port),
+            cert: cert.clone(),
+            key: key.clone(),
+            client_ca: tls.client_ca.clone(),
+        }))
+    }
+}
+
+/// The address a bind host names: an IP literal (IPv6 with or without brackets) or
+/// `localhost`.
+fn bind_ip(host: &str) -> Option<std::net::IpAddr> {
+    if host.eq_ignore_ascii_case("localhost") {
+        return Some(std::net::Ipv4Addr::LOCALHOST.into());
+    }
+    host.trim_start_matches('[')
+        .trim_end_matches(']')
+        .parse()
+        .ok()
+}
+
+/// Requests per second per client when nothing sets `VELD_RATE_LIMIT` and the
+/// local-development default does not switch limiting off.
+pub const RATE_LIMIT_DEFAULT: u64 = 4000;
+
+/// Whether the local-development default switches rate limiting off: outside
+/// production, with the plain listener on loopback, no TLS listener asked for on a
+/// reachable interface, and no limit asked for (`VELD_RATE_LIMIT` unset and the limit
+/// at [`RATE_LIMIT_DEFAULT`]).
+pub fn local_dev_disables_rate_limit(
+    production: bool,
+    host: &str,
+    tls: &TlsSettings,
+    rate_limit_env_set: bool,
+    rate_limit: u64,
+) -> bool {
+    !production
+        && is_local_bind_host(host)
+        && !tls.exposes_network()
+        && !rate_limit_env_set
+        && rate_limit == RATE_LIMIT_DEFAULT
+}
+
 /// Path to the Veld `config.toml`, the file written by `veld init`.
 ///
 /// Always `<platform config dir>/veld/config.toml` (e.g. `~/.config/veld/config.toml`
@@ -125,8 +514,18 @@ pub fn config_file_path() -> PathBuf {
 /// A missing file is silently ignored; a malformed file is reported and ignored —
 /// neither aborts startup. The API key value is never logged.
 pub fn load_config_file_into_env() {
-    let path = config_file_path();
-    let raw = match std::fs::read_to_string(&path) {
+    let mut names: Vec<String> = env::vars_os()
+        .filter_map(|(k, _)| k.into_string().ok())
+        .filter(|k| k.starts_with("VELD_"))
+        .collect();
+    names.sort();
+    let _ = VELD_ENV_NAMES_AT_START.set(names);
+
+    load_config_path_into_env(&config_file_path());
+}
+
+fn load_config_path_into_env(path: &std::path::Path) {
+    let raw = match std::fs::read_to_string(path) {
         Ok(contents) => contents,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
         Err(err) => {
@@ -155,8 +554,24 @@ pub fn load_config_file_into_env() {
         ("api_key", "VELD_API_KEY"),
         ("host", "VELD_HOST"),
         ("port", "VELD_PORT"),
+        ("tls_cert", "VELD_TLS_CERT"),
+        ("tls_key", "VELD_TLS_KEY"),
+        ("tls_port", "VELD_TLS_PORT"),
+        ("tls_host", "VELD_TLS_HOST"),
+        ("tls_client_ca", "VELD_TLS_CLIENT_CA"),
         ("storage", "VELD_MEMORY_PATH"),
+        ("storage_backend", "VELD_STORAGE_BACKEND"),
         ("mcp", "VELD_MCP_ENABLED"),
+        ("auto_compress", "VELD_AUTO_COMPRESS"),
+        ("graph_mirror_sync_secs", "VELD_GRAPH_MIRROR_SYNC_SECS"),
+        ("gap_worker_nice", "VELD_GAP_WORKER_NICE"),
+        ("gap_worker_chunk_rows", "VELD_GAP_WORKER_CHUNK_ROWS"),
+        ("gap_worker_cpu_pct", "VELD_GAP_WORKER_CPU_PCT"),
+        ("intent_log_segment_mb", "VELD_INTENT_LOG_SEGMENT_MB"),
+        (
+            "journal_forget_purge_days",
+            "VELD_JOURNAL_FORGET_PURGE_DAYS",
+        ),
     ];
 
     let mut applied: Vec<&str> = Vec::new();
@@ -189,8 +604,22 @@ pub fn load_config_file_into_env() {
 
     if !applied.is_empty() {
         // Key names only — the API key value is never written to the log.
-        eprintln!("[veld] Loaded {} from {}", applied.join(", "), path.display());
+        eprintln!(
+            "[veld] Loaded {} from {}",
+            applied.join(", "),
+            path.display()
+        );
     }
+}
+
+static VELD_ENV_NAMES_AT_START: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+
+/// The `VELD_*` variables this process was started with, by name, taken before the
+/// `config.toml` bridge and before anything else set a variable on the process.
+/// None when [`load_config_file_into_env`] has not run (library use, tests). A
+/// relauncher carries these; variables the process set on itself it sets again.
+pub fn veld_env_names_at_start() -> Option<&'static [String]> {
+    VELD_ENV_NAMES_AT_START.get().map(Vec::as_slice)
 }
 
 /// CORS configuration
@@ -412,6 +841,10 @@ pub struct ServerConfig {
     /// Server port (default: 3030)
     pub port: u16,
 
+    /// The optional TLS listener beside the plain one, as configured;
+    /// [`ServerConfig::tls_listener`] validates it.
+    pub tls: TlsSettings,
+
     /// Storage path for the selected storage backend.
     pub storage_path: PathBuf,
 
@@ -445,6 +878,10 @@ pub struct ServerConfig {
     /// Request timeout in seconds (default: 60)
     /// Requests exceeding this duration are terminated with 408 status
     pub request_timeout_secs: u64,
+
+    /// Request timeout for `/api/gap/*` in seconds (default: 300). Structural gap
+    /// detection on a large graph outlasts the general timeout.
+    pub gap_request_timeout_secs: u64,
 
     /// Whether running in production mode
     pub is_production: bool,
@@ -493,11 +930,50 @@ pub struct ServerConfig {
     /// in the knowledge graph. 10 entities → max 45 co-occurrence edges.
     pub max_entities_per_memory: usize,
 
+    /// Derived tags (NER, YAKE, ingest hints, cold start) a stored record keeps beside the
+    /// writer's own; default `constants::DERIVED_TAG_BUDGET` (50, which cuts nothing), env
+    /// `VELD_DERIVED_TAG_BUDGET` (1–50) to lower it on a store that measures the effect.
+    pub derived_tag_budget: usize,
+
     /// Log-periodic fractal decay scales in days (default: [7.0, 30.0, 365.0])
     /// Controls resonance frequencies in the power-law decay function.
     /// Weekly/monthly/yearly rhythms by default; override via VELD_LOG_PERIODIC_SCALES
     /// env var (comma-separated, e.g. "14.0,60.0,365.0" for biweekly/bimonthly/yearly)
     pub log_periodic_scales: Vec<f64>,
+
+    /// Whether the maintenance cycle compresses old memories (default: true).
+    /// Env `VELD_AUTO_COMPRESS`, config.toml key `auto_compress`.
+    pub auto_compress: bool,
+
+    /// Seconds a rebuilt graph mirror (SQLite) is served before a gap request
+    /// rebuilds it again (default: 600, minimum: 30).
+    /// Env `VELD_GRAPH_MIRROR_SYNC_SECS`, config.toml key `graph_mirror_sync_secs`.
+    pub graph_mirror_sync_secs: u64,
+
+    /// Nice value of the gap analysis worker thread, 0 to 19 (default: 10).
+    /// Env `VELD_GAP_WORKER_NICE`, config.toml key `gap_worker_nice`.
+    pub gap_worker_nice: i32,
+
+    /// Rows of work the gap analysis worker does between pauses, and rows a
+    /// mirror sync reads per hold of the graph lock (default: 4096, minimum: 64).
+    /// Env `VELD_GAP_WORKER_CHUNK_ROWS`, config.toml key `gap_worker_chunk_rows`.
+    pub gap_worker_chunk_rows: usize,
+
+    /// Share of one core the gap analysis worker may take, 1 to 100 (default: 50).
+    /// Env `VELD_GAP_WORKER_CPU_PCT`, config.toml key `gap_worker_cpu_pct`.
+    pub gap_worker_cpu_pct: u8,
+
+    /// Size, in MiB, at which a tenant's intent log seals its head file into a
+    /// segment and starts a new one (default: 256; 0 never rotates). A log that
+    /// has rotated needs a build that reads segments.
+    /// Env `VELD_INTENT_LOG_SEGMENT_MB`, config.toml key `intent_log_segment_mb`.
+    pub intent_log_segment_mb: u64,
+
+    /// Days after which a forgotten memory's frames, its `Forget` included, are
+    /// erased from the tenant's sealed journal segments (default: 0, never).
+    /// Must outlast any replication follower's time behind this server.
+    /// Env `VELD_JOURNAL_FORGET_PURGE_DAYS`, config.toml key `journal_forget_purge_days`.
+    pub journal_forget_purge_days: u64,
 }
 
 impl Default for ServerConfig {
@@ -505,6 +981,7 @@ impl Default for ServerConfig {
         Self {
             host: "127.0.0.1".to_string(),
             port: 3030,
+            tls: TlsSettings::default(),
             storage_path: default_storage_path(),
             requested_storage_backend: default_requested_storage_backend(),
             effective_storage_backend: effective_storage_backend_for_current_build(
@@ -514,10 +991,11 @@ impl Default for ServerConfig {
             audit_max_entries_per_user: 10_000,
             audit_rotation_check_interval: 100,
             audit_retention_days: 30,
-            rate_limit_per_second: 4000,
+            rate_limit_per_second: RATE_LIMIT_DEFAULT,
             rate_limit_burst: 8000,
             max_concurrent_requests: 200,
             request_timeout_secs: 60,
+            gap_request_timeout_secs: 300,
             is_production: false,
             public_rate_limit: true,
             metrics_public: false,
@@ -530,12 +1008,90 @@ impl Default for ServerConfig {
             backup_max_count: 7,           // Keep 7 backups (1 week of daily backups)
             backup_enabled: false,         // Disabled by default, auto-enabled in production
             max_entities_per_memory: 10,   // Cap entities per memory (10 → max 45 edges)
+            derived_tag_budget: crate::constants::DERIVED_TAG_BUDGET,
             log_periodic_scales: vec![7.0, 30.0, 365.0], // Weekly, monthly, yearly resonance
+            auto_compress: true,
+            graph_mirror_sync_secs: crate::memory::slow_store::MIRROR_SYNC_TTL.as_secs(),
+            gap_worker_nice: GapWorkerConfig::default().nice,
+            gap_worker_chunk_rows: GapWorkerConfig::default().chunk_rows,
+            gap_worker_cpu_pct: GapWorkerConfig::default().cpu_pct,
+            intent_log_segment_mb: INTENT_LOG_SEGMENT_MB_DEFAULT,
+            journal_forget_purge_days: 0,
+        }
+    }
+}
+
+/// Default [`ServerConfig::intent_log_segment_mb`].
+pub const INTENT_LOG_SEGMENT_MB_DEFAULT: u64 = 256;
+
+/// Smallest [`ServerConfig::gap_worker_chunk_rows`].
+pub const GAP_WORKER_CHUNK_ROWS_MIN: usize = 64;
+
+/// `raw`, the value of `name`, parsed and clamped to `min..=max`; `default`
+/// when unset or not a number.
+fn env_clamped<T>(name: &str, raw: Result<String, env::VarError>, default: T, min: T, max: T) -> T
+where
+    T: std::str::FromStr + PartialOrd + Copy + std::fmt::Display,
+{
+    let Ok(raw) = raw else {
+        return default;
+    };
+    match raw.trim().parse::<T>() {
+        Ok(n) if n < min || n > max => {
+            let clamped = if n < min { min } else { max };
+            tracing::warn!("{name}={n} is outside {min}..={max}, clamped to {clamped}");
+            clamped
+        }
+        Ok(n) => n,
+        Err(_) => {
+            tracing::warn!("{name}={raw} is not a number, using default {default}");
+            default
         }
     }
 }
 
 impl ServerConfig {
+    /// The graph-mirror TTL as a `Duration`, for `SlowStore::begin_sync`.
+    pub fn graph_mirror_sync_ttl(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.graph_mirror_sync_secs)
+    }
+
+    /// How the gap analysis worker thread runs.
+    pub fn gap_worker_config(&self) -> GapWorkerConfig {
+        GapWorkerConfig {
+            nice: self.gap_worker_nice,
+            chunk_rows: self.gap_worker_chunk_rows,
+            cpu_pct: self.gap_worker_cpu_pct,
+        }
+    }
+
+    /// How gap paths sync a tenant's graph mirror.
+    pub fn graph_mirror_options(&self) -> crate::memory::graph_mirror::MirrorSyncOptions {
+        crate::memory::graph_mirror::MirrorSyncOptions {
+            ttl: self.graph_mirror_sync_ttl(),
+            chunk_rows: self.gap_worker_chunk_rows,
+        }
+    }
+
+    /// How long a `Forget` stays in the journal before its memory's frames are
+    /// erased; `None` keeps them.
+    pub fn journal_forget_purge_age(&self) -> Option<std::time::Duration> {
+        (self.journal_forget_purge_days > 0).then(|| {
+            std::time::Duration::from_secs(self.journal_forget_purge_days.saturating_mul(86_400))
+        })
+    }
+
+    /// The intent-log segment size in bytes, for `IntentLog::set_segment_bytes`.
+    pub fn intent_log_segment_bytes(&self) -> Option<u64> {
+        (self.intent_log_segment_mb > 0)
+            .then(|| self.intent_log_segment_mb.saturating_mul(1024 * 1024))
+    }
+
+    /// The TLS listener to start, `None` when it is off, or why the settings refuse.
+    pub fn tls_listener(&self) -> anyhow::Result<Option<TlsListenerConfig>> {
+        self.tls.validate(&self.host, self.port)
+    }
+
     /// Load configuration from environment variables with defaults
     #[allow(clippy::field_reassign_with_default)] // Environment overrides require mutable config
     pub fn from_env() -> Self {
@@ -560,6 +1116,8 @@ impl ServerConfig {
                 config.port = port;
             }
         }
+
+        config.tls = TlsSettings::from_lookup(|name| env::var(name).ok());
 
         // Storage path
         if let Ok(val) = env::var("VELD_MEMORY_PATH") {
@@ -644,7 +1202,14 @@ impl ServerConfig {
         // Rate limiting is disabled on localhost in dev mode for convenience.
         // Risk: a compromised local process or SSRF can exhaust memory without limit.
         // Set VELD_RATE_LIMIT explicitly (or use production mode) to enable limiting.
-        if !config.is_production && is_local_bind_host(&config.host) && !rate_limit_explicit {
+        // A TLS listener on a reachable interface makes the server not local.
+        if local_dev_disables_rate_limit(
+            config.is_production,
+            &config.host,
+            &config.tls,
+            rate_limit_explicit,
+            config.rate_limit_per_second,
+        ) {
             config.rate_limit_per_second = 0;
             tracing::info!(
                 bind = %config.host,
@@ -692,6 +1257,11 @@ impl ServerConfig {
                 }
             }
         }
+        if let Ok(val) = env::var("VELD_GAP_TIMEOUT") {
+            if let Ok(n) = val.parse::<u64>() {
+                config.gap_request_timeout_secs = n.max(1);
+            }
+        }
 
         // CORS configuration
         config.cors = CorsConfig::from_env();
@@ -706,6 +1276,82 @@ impl ServerConfig {
                         n
                     );
                 }
+            }
+        }
+
+        if let Ok(val) = env::var("VELD_AUTO_COMPRESS") {
+            match val.trim().to_ascii_lowercase().as_str() {
+                "true" | "1" => config.auto_compress = true,
+                "false" | "0" => config.auto_compress = false,
+                _ => tracing::warn!(
+                    "VELD_AUTO_COMPRESS={} is not a boolean, using default {}",
+                    val,
+                    config.auto_compress
+                ),
+            }
+        }
+
+        if let Ok(val) = env::var("VELD_GRAPH_MIRROR_SYNC_SECS") {
+            let min = crate::memory::slow_store::MIRROR_SYNC_TTL_MIN.as_secs();
+            match val.trim().parse::<u64>() {
+                Ok(n) => {
+                    config.graph_mirror_sync_secs = n.max(min);
+                    if n < min {
+                        tracing::warn!(
+                            "VELD_GRAPH_MIRROR_SYNC_SECS={} is below minimum, clamped to {}",
+                            n,
+                            min
+                        );
+                    }
+                }
+                Err(_) => tracing::warn!(
+                    "VELD_GRAPH_MIRROR_SYNC_SECS={} is not a number, using default {}",
+                    val,
+                    config.graph_mirror_sync_secs
+                ),
+            }
+        }
+
+        config.gap_worker_nice = env_clamped(
+            "VELD_GAP_WORKER_NICE",
+            env::var("VELD_GAP_WORKER_NICE"),
+            config.gap_worker_nice,
+            0,
+            19,
+        );
+        config.gap_worker_chunk_rows = env_clamped(
+            "VELD_GAP_WORKER_CHUNK_ROWS",
+            env::var("VELD_GAP_WORKER_CHUNK_ROWS"),
+            config.gap_worker_chunk_rows,
+            GAP_WORKER_CHUNK_ROWS_MIN,
+            usize::MAX,
+        );
+        config.gap_worker_cpu_pct = env_clamped(
+            "VELD_GAP_WORKER_CPU_PCT",
+            env::var("VELD_GAP_WORKER_CPU_PCT"),
+            config.gap_worker_cpu_pct,
+            1,
+            100,
+        );
+
+        if let Ok(val) = env::var("VELD_JOURNAL_FORGET_PURGE_DAYS") {
+            match val.trim().parse::<u64>() {
+                Ok(n) => config.journal_forget_purge_days = n,
+                Err(_) => tracing::warn!(
+                    "VELD_JOURNAL_FORGET_PURGE_DAYS={} is not a number, keeping forgotten frames",
+                    val
+                ),
+            }
+        }
+
+        if let Ok(val) = env::var("VELD_INTENT_LOG_SEGMENT_MB") {
+            match val.trim().parse::<u64>() {
+                Ok(n) => config.intent_log_segment_mb = n,
+                Err(_) => tracing::warn!(
+                    "VELD_INTENT_LOG_SEGMENT_MB={} is not a number, using default {}",
+                    val,
+                    config.intent_log_segment_mb
+                ),
             }
         }
 
@@ -777,6 +1423,20 @@ impl ServerConfig {
             }
         }
 
+        if let Ok(val) = env::var("VELD_DERIVED_TAG_BUDGET") {
+            if let Ok(n) = val.parse::<usize>() {
+                let clamped = n.clamp(1, 50);
+                if clamped != n {
+                    tracing::warn!(
+                        "VELD_DERIVED_TAG_BUDGET={} clamped to {} (valid range: 1–50)",
+                        n,
+                        clamped
+                    );
+                }
+                config.derived_tag_budget = clamped;
+            }
+        }
+
         // Log-periodic decay scales (comma-separated floats, e.g. "14.0,60.0,365.0")
         if let Ok(val) = env::var("VELD_LOG_PERIODIC_SCALES") {
             let parsed: Vec<f64> = val
@@ -819,10 +1479,16 @@ impl ServerConfig {
         } else {
             info!(
                 "   Backend: requested {}, running {} (compatibility path)",
-                self.requested_storage_backend,
-                self.effective_storage_backend
+                self.requested_storage_backend, self.effective_storage_backend
             );
         }
+        let tuning = StorageTuning::process();
+        info!(
+            "   Storage durability: {} (redb cache {}MB per database, RocksDB write buffer {}MB)",
+            tuning.durability,
+            tuning.redb_cache_bytes / (1024 * 1024),
+            tuning.rocksdb_write_buffer_bytes / (1024 * 1024)
+        );
         info!("   Max users in memory: {}", self.max_users_in_memory);
         if self.rate_limit_per_second > 0 {
             info!(
@@ -833,7 +1499,10 @@ impl ServerConfig {
             info!("   Rate limit: disabled");
         }
         info!("   Max concurrent: {}", self.max_concurrent_requests);
-        info!("   Request timeout: {}s", self.request_timeout_secs);
+        info!(
+            "   Request timeout: {}s (/api/gap/*: {}s)",
+            self.request_timeout_secs, self.gap_request_timeout_secs
+        );
         info!("   Audit retention: {} days", self.audit_retention_days);
         if self.cors.is_restricted() {
             if self.cors.deny_all {
@@ -866,20 +1535,43 @@ pub fn print_env_help() {
     println!("Veld Configuration Environment Variables:");
     println!();
     println!("  VELD_ENV              - Set to 'production' or 'prod' for production mode");
-    println!(
-        "  VELD_HOST             - Bind address (default: 127.0.0.1, use 0.0.0.0 for Docker)"
-    );
+    println!("  VELD_HOST             - Bind address (default: 127.0.0.1, use 0.0.0.0 for Docker)");
     println!("  VELD_PORT             - Server port (default: 3030)");
-    println!("  VELD_MEMORY_PATH      - Storage directory (default: platform data dir, e.g. ~/.local/share/veld/)");
-    println!("  VELD_STORAGE_BACKEND  - Requested backend: redb (target default) or rocksdb (legacy compatibility)");
+    println!("  VELD_TLS_PORT         - Port of an HTTPS listener serving the same API beside the plain one (default: off)");
+    println!("  VELD_TLS_CERT         - PEM certificate chain for the HTTPS listener (required with VELD_TLS_PORT)");
+    println!("  VELD_TLS_KEY          - PEM private key for it, PKCS#8, RSA or SEC1 (required with VELD_TLS_PORT)");
+    println!("                          Cert and key reload when either file changes (checked every 30s) or on SIGHUP");
+    println!("  VELD_TLS_HOST         - Bind address of the HTTPS listener (default: 0.0.0.0)");
+    println!("  VELD_TLS_CLIENT_CA    - CA a client certificate must chain to on the HTTPS listener (mTLS; default: none)");
+    println!("  VELD_MEMORY_PATH     - Storage directory (default: platform data dir, e.g. ~/.local/share/veld/)");
+    println!("  VELD_STORAGE_BACKEND  - Storage engine: rocksdb (default, ADR 0007) or redb");
+    println!(
+        "  VELD_REPLICATE_FROM   - Base URL of a veld instance to follow (live memory replication)"
+    );
+    println!("  VELD_REPLICATE_ADMIN_KEY - That instance's admin key (its VELD_ADMIN_API_KEY)");
+    println!(
+        "  VELD_REPLICATE_API_KEY - That instance's API key (default: this server's own first key)"
+    );
+    println!("  VELD_REPLICATE_INTERVAL_SECS - Poll interval while following (default: 2)");
     println!("  VELD_API_KEYS         - Comma-separated API keys (required in production)");
-    println!("  VELD_DEV_API_KEY      - Development API key (required in dev if VELD_API_KEYS not set)");
-    println!("  VELD_ENCRYPTION_KEY   - 32-byte field-encryption key (required for encrypted-at-rest production)");
+    println!(
+        "  VELD_DEV_API_KEY      - Development API key (required in dev if VELD_API_KEYS not set)"
+    );
+    println!("  VELD_KEYSTORE_PATH    - Keystore file enabling encryption-at-rest (required for encrypted production)");
+    println!("  VELD_MASTER_PASSPHRASE - Passphrase that unseals the keystore (required when VELD_KEYSTORE_PATH is set)");
+    println!("  VELD_SLOW_STORE_ENCRYPT_GRAPH / _EMBEDDINGS - Also encrypt the slow-store graph content / embeddings (default off; payload on)");
+    println!("  VELD_ALLOW_KEYSTORE_ROLLBACK - Accept a restored older keystore.json once, resetting the rollback sentinel (default off)");
     println!("  VELD_MAX_USERS        - Max users in memory LRU (default: 1000)");
+    println!("  VELD_AUTO_COMPRESS    - Compress old memories during maintenance (default: true)");
+    println!("  VELD_GRAPH_MIRROR_SYNC_SECS - Seconds a rebuilt graph mirror is served before the next rebuild (default: 600, min: 30)");
+    println!("  VELD_GAP_WORKER_NICE  - Nice value of the gap analysis worker thread (default: 10, 0-19)");
+    println!("  VELD_GAP_WORKER_CHUNK_ROWS - Rows of gap work between pauses and per graph-lock hold (default: 4096, min: 64)");
+    println!("  VELD_GAP_WORKER_CPU_PCT - Share of one core the gap analysis worker may take (default: 50, 1-100)");
     println!("  VELD_RATE_LIMIT       - Requests per second (default: 0 on localhost/dev, otherwise 4000)");
     println!("  VELD_RATE_BURST       - Burst size (default: 8000)");
     println!("  VELD_MAX_CONCURRENT   - Max concurrent requests (default: 200)");
     println!("  VELD_REQUEST_TIMEOUT  - Request timeout in seconds (default: 60)");
+    println!("  VELD_GAP_TIMEOUT      - Request timeout for /api/gap/* in seconds (default: 300)");
     println!("  VELD_AUDIT_MAX_ENTRIES    - Max audit entries per user (default: 10000)");
     println!("  VELD_AUDIT_RETENTION_DAYS - Audit log retention days (default: 30)");
     println!();
@@ -888,12 +1580,14 @@ pub fn print_env_help() {
     println!("                                 False = reject unsigned webhooks with 503. True = warn and process.");
     println!("  VELD_PUBLIC_RATE_LIMIT       - Apply rate limiting to non-probe public routes (default: true).");
     println!("                                 Set to false to exempt public routes (probe routes are never limited).");
-    println!("  VELD_METRICS_PUBLIC          - Expose /metrics without authentication (default: false).");
+    println!(
+        "  VELD_METRICS_PUBLIC          - Expose /metrics without authentication (default: false)."
+    );
     println!("                                 True = /metrics is public (for unauthenticated Prometheus scrapers).");
     println!("  VELD_ADMIN_API_KEY           - API key for /api/admin/* endpoints (separate from VELD_API_KEYS).");
     println!("                                 Required to use admin operations such as rate-limit reset.");
-    println!("  VELD_ENFORCE_HTTPS           - Reject insecure HTTP overrides for integration API URLs (default: false).");
-    println!("                                 True = non-localhost http:// overrides fall back to the secure default.");
+    println!("  VELD_ENFORCE_HTTPS           - Reject insecure HTTP overrides for integration API URLs (default: true).");
+    println!("                                 False = honour a non-localhost http:// override (token in cleartext).");
     println!();
     println!("Integration APIs:");
     println!("  LINEAR_API_URL         - Linear GraphQL API URL (default: https://api.linear.app/graphql)");
@@ -912,6 +1606,22 @@ pub fn print_env_help() {
     println!("  VELD_BACKUP_ENABLED   - Enable automatic backups true/false (default: auto in production)");
     println!("  VELD_BACKUP_INTERVAL  - Backup interval in seconds (default: 86400 = 24 hours)");
     println!("  VELD_BACKUP_MAX_COUNT - Max backups to keep per user (default: 7)");
+    println!();
+    println!("Storage Engine Tuning:");
+    println!("  VELD_STORAGE_DURABILITY         - immediate or eventual, for both engines (default: {DEFAULT_STORAGE_DURABILITY}).");
+    println!("                                    immediate = every commit synced to disk (redb Immediate, RocksDB synced WAL);");
+    println!("                                    eventual = survives a process crash, a power loss can lose the last commits.");
+    println!("                                    Supersedes VELD_WRITE_MODE (sync = immediate, async = eventual).");
+    println!("  VELD_REDB_CACHE_BYTES           - redb page cache per database file, in bytes (default: {DEFAULT_REDB_CACHE_BYTES})");
+    println!(
+        "  VELD_ROCKSDB_WRITE_BUFFER_BYTES - RocksDB memtable size per column family, in bytes (default: {})",
+        crate::constants::ROCKSDB_MEMORY_WRITE_BUFFER_BYTES
+    );
+    println!(
+        "  VELD_ROCKSDB_BLOCK_CACHE_BYTES  - RocksDB block cache, in bytes: the server's shared cache (default: {})",
+        crate::constants::ROCKSDB_SHARED_CACHE_BYTES
+    );
+    println!("                                    or a standalone store's own (default: {DEFAULT_ROCKSDB_STANDALONE_BLOCK_CACHE_BYTES})");
     println!();
     println!("  RUST_LOG               - Log level (e.g., info, debug, trace)");
     println!();
@@ -1009,8 +1719,10 @@ impl Default for SleepTimeConfig {
 /// users still have full access via [`SleepTimeProfile::Custom`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "kind")]
+#[derive(Default)]
 pub enum SleepTimeProfile {
     /// Off. `enabled=false`, conservative caps preserved.
+    #[default]
     Disabled,
     /// Conservative: enabled but with very tight budgets and only one worker;
     /// suitable for first-week opt-in to observe behaviour at low cost.
@@ -1057,12 +1769,6 @@ impl SleepTimeProfile {
     }
 }
 
-impl Default for SleepTimeProfile {
-    fn default() -> Self {
-        Self::Disabled
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1076,8 +1782,15 @@ mod tests {
         assert_eq!(config.port, 3030);
         assert_eq!(config.max_users_in_memory, 1000);
         assert!(!config.is_production);
-        assert_eq!(config.requested_storage_backend, StorageBackend::Redb);
-        assert_eq!(config.effective_storage_backend, StorageBackend::RocksDb);
+        // requested must EQUAL effective by default — a default that asks for a backend the build
+        // cannot serve publishes an unhonoured request beside status:healthy.
+        let expected = if cfg!(feature = "rocksdb") || !cfg!(feature = "storage-redb") {
+            StorageBackend::RocksDb
+        } else {
+            StorageBackend::Redb
+        };
+        assert_eq!(config.requested_storage_backend, expected);
+        assert_eq!(config.effective_storage_backend, expected);
     }
 
     #[test]
@@ -1099,11 +1812,154 @@ mod tests {
     }
 
     #[test]
+    fn test_auto_compress_and_mirror_ttl_defaults() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        env::remove_var("VELD_AUTO_COMPRESS");
+        env::remove_var("VELD_GRAPH_MIRROR_SYNC_SECS");
+
+        let config = ServerConfig::from_env();
+        assert!(config.auto_compress);
+        assert_eq!(config.graph_mirror_sync_secs, 600);
+        assert_eq!(
+            config.graph_mirror_sync_ttl(),
+            std::time::Duration::from_secs(600)
+        );
+    }
+
+    #[test]
+    fn test_auto_compress_env_parsing() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        for (raw, expected) in [("false", false), ("0", false), ("TRUE", true), ("1", true)] {
+            env::set_var("VELD_AUTO_COMPRESS", raw);
+            assert_eq!(ServerConfig::from_env().auto_compress, expected, "{raw}");
+        }
+        env::set_var("VELD_AUTO_COMPRESS", "maybe");
+        assert!(ServerConfig::from_env().auto_compress);
+        env::remove_var("VELD_AUTO_COMPRESS");
+    }
+
+    #[test]
+    fn test_journal_forget_purge_days_env_parsing() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        env::remove_var("VELD_JOURNAL_FORGET_PURGE_DAYS");
+        assert_eq!(ServerConfig::from_env().journal_forget_purge_age(), None);
+        env::set_var("VELD_JOURNAL_FORGET_PURGE_DAYS", "30");
+        assert_eq!(
+            ServerConfig::from_env().journal_forget_purge_age(),
+            Some(std::time::Duration::from_secs(30 * 86_400))
+        );
+        env::set_var("VELD_JOURNAL_FORGET_PURGE_DAYS", "soon");
+        assert_eq!(ServerConfig::from_env().journal_forget_purge_age(), None);
+        env::remove_var("VELD_JOURNAL_FORGET_PURGE_DAYS");
+    }
+
+    #[test]
+    fn test_intent_log_segment_mb_env_parsing() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        env::remove_var("VELD_INTENT_LOG_SEGMENT_MB");
+        assert_eq!(
+            ServerConfig::from_env().intent_log_segment_bytes(),
+            Some(INTENT_LOG_SEGMENT_MB_DEFAULT * 1024 * 1024)
+        );
+        env::set_var("VELD_INTENT_LOG_SEGMENT_MB", "64");
+        assert_eq!(
+            ServerConfig::from_env().intent_log_segment_bytes(),
+            Some(64 * 1024 * 1024)
+        );
+        env::set_var("VELD_INTENT_LOG_SEGMENT_MB", "0");
+        assert_eq!(ServerConfig::from_env().intent_log_segment_bytes(), None);
+        env::set_var("VELD_INTENT_LOG_SEGMENT_MB", "big");
+        assert_eq!(
+            ServerConfig::from_env().intent_log_segment_mb,
+            INTENT_LOG_SEGMENT_MB_DEFAULT
+        );
+        env::remove_var("VELD_INTENT_LOG_SEGMENT_MB");
+    }
+
+    #[test]
+    fn test_graph_mirror_sync_secs_env_parsing_and_clamp() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        env::set_var("VELD_GRAPH_MIRROR_SYNC_SECS", "1200");
+        assert_eq!(ServerConfig::from_env().graph_mirror_sync_secs, 1200);
+        env::set_var("VELD_GRAPH_MIRROR_SYNC_SECS", "5");
+        assert_eq!(ServerConfig::from_env().graph_mirror_sync_secs, 30);
+        env::set_var("VELD_GRAPH_MIRROR_SYNC_SECS", "0");
+        assert_eq!(ServerConfig::from_env().graph_mirror_sync_secs, 30);
+        env::set_var("VELD_GRAPH_MIRROR_SYNC_SECS", "-3");
+        assert_eq!(ServerConfig::from_env().graph_mirror_sync_secs, 600);
+        env::set_var("VELD_GRAPH_MIRROR_SYNC_SECS", "soon");
+        assert_eq!(ServerConfig::from_env().graph_mirror_sync_secs, 600);
+        env::remove_var("VELD_GRAPH_MIRROR_SYNC_SECS");
+    }
+
+    #[test]
+    fn gap_worker_knobs_default_parse_and_clamp() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        for name in [
+            "VELD_GAP_WORKER_NICE",
+            "VELD_GAP_WORKER_CHUNK_ROWS",
+            "VELD_GAP_WORKER_CPU_PCT",
+        ] {
+            env::remove_var(name);
+        }
+        assert_eq!(
+            ServerConfig::from_env().gap_worker_config(),
+            GapWorkerConfig::default()
+        );
+        env::set_var("VELD_GAP_WORKER_NICE", "40");
+        env::set_var("VELD_GAP_WORKER_CHUNK_ROWS", "8");
+        env::set_var("VELD_GAP_WORKER_CPU_PCT", "25");
+        let config = ServerConfig::from_env();
+        assert_eq!(config.gap_worker_nice, 19);
+        assert_eq!(config.gap_worker_chunk_rows, GAP_WORKER_CHUNK_ROWS_MIN);
+        assert_eq!(config.gap_worker_cpu_pct, 25);
+        env::set_var("VELD_GAP_WORKER_CPU_PCT", "most");
+        assert_eq!(ServerConfig::from_env().gap_worker_cpu_pct, 50);
+        for name in [
+            "VELD_GAP_WORKER_NICE",
+            "VELD_GAP_WORKER_CHUNK_ROWS",
+            "VELD_GAP_WORKER_CPU_PCT",
+        ] {
+            env::remove_var(name);
+        }
+    }
+
+    #[test]
+    fn test_config_file_bridges_new_keys() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("config.toml");
+        std::fs::write(
+            &file,
+            "auto_compress = false\ngraph_mirror_sync_secs = 900\n",
+        )
+        .unwrap();
+        env::remove_var("VELD_AUTO_COMPRESS");
+        env::remove_var("VELD_GRAPH_MIRROR_SYNC_SECS");
+
+        load_config_path_into_env(&file);
+        let config = ServerConfig::from_env();
+        assert!(!config.auto_compress);
+        assert_eq!(config.graph_mirror_sync_secs, 900);
+
+        // An explicit environment variable outranks the file.
+        env::set_var("VELD_GRAPH_MIRROR_SYNC_SECS", "45");
+        load_config_path_into_env(&file);
+        assert_eq!(ServerConfig::from_env().graph_mirror_sync_secs, 45);
+
+        env::remove_var("VELD_AUTO_COMPRESS");
+        env::remove_var("VELD_GRAPH_MIRROR_SYNC_SECS");
+    }
+
+    #[test]
     fn test_local_dev_disables_rate_limit_by_default() {
         let _guard = ENV_LOCK.lock().unwrap();
         env::remove_var("VELD_RATE_LIMIT");
         env::remove_var("VELD_HOST");
         env::remove_var("VELD_ENV");
+        for (name, _) in TlsSettings::default().vars() {
+            env::remove_var(name);
+        }
 
         let config = ServerConfig::from_env();
         assert_eq!(config.rate_limit_per_second, 0);
@@ -1120,6 +1976,289 @@ mod tests {
         assert_eq!(config.rate_limit_per_second, 4000);
 
         env::remove_var("VELD_RATE_LIMIT");
+    }
+
+    fn tls(pairs: &[(&str, &str)]) -> TlsSettings {
+        let vars: std::collections::HashMap<&str, &str> = pairs.iter().copied().collect();
+        TlsSettings::from_lookup(|name| vars.get(name).map(|v| v.to_string()))
+    }
+
+    const TLS_COMPLETE: [(&str, &str); 3] = [
+        ("VELD_TLS_CERT", "/etc/veld/chain.pem"),
+        ("VELD_TLS_KEY", "/etc/veld/key.pem"),
+        ("VELD_TLS_PORT", "3443"),
+    ];
+
+    #[test]
+    fn tls_is_off_when_no_variable_is_set() {
+        assert_eq!(tls(&[]).validate("127.0.0.1", 3030).unwrap(), None);
+        assert_eq!(
+            tls(&[("VELD_TLS_PORT", "  ")])
+                .validate("127.0.0.1", 3030)
+                .unwrap(),
+            None,
+            "a blank value is unset"
+        );
+    }
+
+    #[test]
+    fn a_half_configured_tls_listener_names_what_is_missing() {
+        let err = tls(&[("VELD_TLS_CERT", "/etc/veld/chain.pem")])
+            .validate("127.0.0.1", 3030)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("VELD_TLS_CERT set"), "{err}");
+        assert!(err.contains("VELD_TLS_KEY, VELD_TLS_PORT missing"), "{err}");
+
+        let err = tls(&TLS_COMPLETE[..2])
+            .validate("127.0.0.1", 3030)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("VELD_TLS_CERT, VELD_TLS_KEY set"), "{err}");
+        assert!(err.contains(", VELD_TLS_PORT missing"), "{err}");
+
+        // A client CA without the listener would guard nothing, so it asks for the listener.
+        let err = tls(&[("VELD_TLS_CLIENT_CA", "/etc/veld/ca.pem")])
+            .validate("127.0.0.1", 3030)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("VELD_TLS_CERT, VELD_TLS_KEY, VELD_TLS_PORT missing"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn a_complete_tls_listener_binds_where_asked() {
+        let config = tls(&TLS_COMPLETE)
+            .validate("127.0.0.1", 3030)
+            .unwrap()
+            .expect("all three set");
+        assert_eq!(config.addr, "0.0.0.0:3443".parse().unwrap());
+        assert_eq!(config.cert, PathBuf::from("/etc/veld/chain.pem"));
+        assert_eq!(config.key, PathBuf::from("/etc/veld/key.pem"));
+        assert_eq!(config.client_ca, None);
+
+        let mut more = TLS_COMPLETE.to_vec();
+        more.extend([
+            ("VELD_TLS_HOST", "[::1]"),
+            ("VELD_TLS_CLIENT_CA", "/etc/veld/ca.pem"),
+        ]);
+        let config = tls(&more).validate("127.0.0.1", 3030).unwrap().unwrap();
+        assert_eq!(config.addr, "[::1]:3443".parse().unwrap());
+        assert_eq!(config.client_ca, Some(PathBuf::from("/etc/veld/ca.pem")));
+    }
+
+    #[test]
+    fn tls_refuses_a_port_or_host_it_cannot_bind() {
+        let mut bad_port = TLS_COMPLETE.to_vec();
+        bad_port[2] = ("VELD_TLS_PORT", "https");
+        let err = tls(&bad_port)
+            .validate("127.0.0.1", 3030)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("VELD_TLS_PORT='https'"), "{err}");
+
+        let mut bad_host = TLS_COMPLETE.to_vec();
+        bad_host.push(("VELD_TLS_HOST", "veld.example.com"));
+        let err = tls(&bad_host)
+            .validate("127.0.0.1", 3030)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("VELD_TLS_HOST='veld.example.com'"), "{err}");
+    }
+
+    #[test]
+    fn a_blank_or_padded_tls_port_as_the_command_line_gives_it_is_trimmed() {
+        let given = |port: &str| TlsSettings {
+            cert: Some(PathBuf::from("/etc/veld/chain.pem")),
+            key: Some(PathBuf::from("/etc/veld/key.pem")),
+            port: Some(port.to_string()),
+            ..TlsSettings::default()
+        };
+
+        let config = given(" 3443 ")
+            .validate("127.0.0.1", 3030)
+            .unwrap()
+            .expect("a space-padded port is a port");
+        assert_eq!(config.addr, "0.0.0.0:3443".parse().unwrap());
+
+        for blank in ["", "   "] {
+            let err = given(blank)
+                .validate("127.0.0.1", 3030)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("VELD_TLS_CERT, VELD_TLS_KEY set, VELD_TLS_PORT missing"),
+                "{blank:?}: {err}"
+            );
+        }
+
+        let err = given(" https ")
+            .validate("127.0.0.1", 3030)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("VELD_TLS_PORT='https'"), "{err}");
+
+        let blank_alone = TlsSettings {
+            port: Some(" ".to_string()),
+            ..TlsSettings::default()
+        };
+        assert_eq!(blank_alone.validate("127.0.0.1", 3030).unwrap(), None);
+        assert!(!blank_alone.exposes_network());
+    }
+
+    #[test]
+    fn tls_refuses_the_plain_port_on_an_overlapping_host() {
+        let mut same_port = TLS_COMPLETE.to_vec();
+        same_port[2] = ("VELD_TLS_PORT", "3030");
+        let err = tls(&same_port)
+            .validate("127.0.0.1", 3030)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("VELD_TLS_PORT=3030"), "{err}");
+        assert!(tls(&same_port).validate("0.0.0.0", 3030).is_err());
+
+        let mut localhost = same_port.clone();
+        localhost.push(("VELD_TLS_HOST", "localhost"));
+        assert!(tls(&localhost).validate("127.0.0.1", 3030).is_err());
+
+        let mut disjoint = same_port.clone();
+        disjoint.push(("VELD_TLS_HOST", "::1"));
+        assert!(tls(&disjoint)
+            .validate("127.0.0.1", 3030)
+            .unwrap()
+            .is_some());
+        assert!(tls(&same_port)
+            .validate("127.0.0.1", 3031)
+            .unwrap()
+            .is_some());
+    }
+
+    #[test]
+    fn the_local_dev_default_disables_rate_limiting_only_when_nothing_is_reachable() {
+        let no_tls = TlsSettings::default();
+        let tls_on = |host: Option<&str>| {
+            let mut pairs = TLS_COMPLETE.to_vec();
+            pairs.extend(host.map(|h| ("VELD_TLS_HOST", h)));
+            tls(&pairs)
+        };
+        let dev = |host, tls: &TlsSettings| {
+            local_dev_disables_rate_limit(false, host, tls, false, RATE_LIMIT_DEFAULT)
+        };
+
+        assert!(dev("127.0.0.1", &no_tls));
+        assert!(dev("::1", &no_tls));
+        assert!(
+            dev("localhost", &tls_on(Some("127.0.0.1"))),
+            "a TLS listener on loopback leaves the server local"
+        );
+        assert!(
+            !dev("127.0.0.1", &tls_on(None)),
+            "TLS on a non-loopback host keeps it on: the default TLS host is 0.0.0.0"
+        );
+        assert!(
+            !dev("127.0.0.1", &tls_on(Some("10.0.0.2"))),
+            "TLS on a non-loopback host keeps it on"
+        );
+        assert!(!dev("0.0.0.0", &no_tls));
+
+        let local = "127.0.0.1";
+        assert!(!local_dev_disables_rate_limit(
+            true,
+            local,
+            &no_tls,
+            false,
+            RATE_LIMIT_DEFAULT
+        ));
+        assert!(!local_dev_disables_rate_limit(
+            false,
+            local,
+            &no_tls,
+            true,
+            RATE_LIMIT_DEFAULT
+        ));
+        assert!(!local_dev_disables_rate_limit(
+            false, local, &no_tls, false, 100
+        ));
+    }
+
+    #[test]
+    fn a_tls_listener_on_the_network_keeps_rate_limiting_on() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        for name in ["VELD_RATE_LIMIT", "VELD_HOST", "VELD_ENV", "VELD_TLS_HOST"] {
+            env::remove_var(name);
+        }
+        for (name, value) in TLS_COMPLETE {
+            env::set_var(name, value);
+        }
+
+        assert_eq!(ServerConfig::from_env().rate_limit_per_second, 4000);
+        env::set_var("VELD_TLS_HOST", "127.0.0.1");
+        assert_eq!(ServerConfig::from_env().rate_limit_per_second, 0);
+
+        for (name, _) in TlsSettings::default().vars() {
+            env::remove_var(name);
+        }
+    }
+
+    #[test]
+    fn a_padded_tls_port_in_config_toml_is_trimmed_like_the_variable() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("config.toml");
+        std::fs::write(
+            &file,
+            "tls_cert = \"/etc/veld/chain.pem\"\ntls_key = \"/etc/veld/key.pem\"\n\
+             tls_port = \" 3443 \"\n",
+        )
+        .unwrap();
+        for (name, _) in TlsSettings::default().vars() {
+            env::remove_var(name);
+        }
+
+        load_config_path_into_env(&file);
+        assert_eq!(env::var("VELD_TLS_PORT").unwrap(), " 3443 ");
+        let listener = ServerConfig::from_env()
+            .tls_listener()
+            .unwrap()
+            .expect("bridged from the file");
+        assert_eq!(listener.addr.port(), 3443);
+
+        for (name, _) in TlsSettings::default().vars() {
+            env::remove_var(name);
+        }
+    }
+
+    #[test]
+    fn test_config_file_bridges_the_tls_keys() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("config.toml");
+        std::fs::write(
+            &file,
+            "tls_cert = \"/etc/veld/chain.pem\"\ntls_key = \"/etc/veld/key.pem\"\n\
+             tls_port = 3443\ntls_host = \"10.0.0.2\"\ntls_client_ca = \"/etc/veld/ca.pem\"\n",
+        )
+        .unwrap();
+        for (name, _) in TlsSettings::default().vars() {
+            env::remove_var(name);
+        }
+
+        load_config_path_into_env(&file);
+        let config = ServerConfig::from_env();
+        let listener = config
+            .tls_listener()
+            .unwrap()
+            .expect("bridged from the file");
+        assert_eq!(listener.addr, "10.0.0.2:3443".parse().unwrap());
+        assert_eq!(listener.cert, PathBuf::from("/etc/veld/chain.pem"));
+        assert_eq!(listener.key, PathBuf::from("/etc/veld/key.pem"));
+        assert_eq!(listener.client_ca, Some(PathBuf::from("/etc/veld/ca.pem")));
+
+        for (name, _) in TlsSettings::default().vars() {
+            env::remove_var(name);
+        }
     }
 
     #[test]
@@ -1154,7 +2293,10 @@ mod tests {
         let cors = CorsConfig::from_env();
         assert!(!cors.deny_all);
         assert!(cors.is_restricted());
-        assert_eq!(cors.allowed_origins, vec!["https://app.example.com".to_string()]);
+        assert_eq!(
+            cors.allowed_origins,
+            vec!["https://app.example.com".to_string()]
+        );
 
         env::remove_var("VELD_ENV");
         env::remove_var("VELD_CORS_ORIGINS");
@@ -1182,5 +2324,227 @@ mod tests {
             ..Default::default()
         };
         let _layer = cors.to_layer(); // Should not panic
+    }
+
+    fn tuning_from(vars: &[(&str, &str)]) -> StorageTuning {
+        let vars: std::collections::HashMap<String, String> = vars
+            .iter()
+            .map(|(name, value)| (name.to_string(), value.to_string()))
+            .collect();
+        StorageTuning::from_lookup(|name| vars.get(name).cloned())
+    }
+
+    #[test]
+    fn storage_tuning_without_variables_is_the_default() {
+        let tuning = tuning_from(&[]);
+        assert_eq!(tuning, StorageTuning::default());
+        assert_eq!(tuning.durability, StorageDurability::Eventual);
+        assert!(!tuning.rocksdb_sync_writes());
+        assert_eq!(tuning.redb_cache_bytes, DEFAULT_REDB_CACHE_BYTES);
+        assert_eq!(
+            tuning.rocksdb_write_buffer_bytes,
+            crate::constants::ROCKSDB_MEMORY_WRITE_BUFFER_BYTES
+        );
+        assert_eq!(
+            tuning.rocksdb_standalone_block_cache_bytes(),
+            DEFAULT_ROCKSDB_STANDALONE_BLOCK_CACHE_BYTES
+        );
+        assert_eq!(
+            tuning.rocksdb_shared_block_cache_bytes(),
+            crate::constants::ROCKSDB_SHARED_CACHE_BYTES
+        );
+    }
+
+    #[test]
+    fn storage_durability_parses_each_class() {
+        let immediate = tuning_from(&[("VELD_STORAGE_DURABILITY", "immediate")]);
+        assert_eq!(immediate.durability, StorageDurability::Immediate);
+        assert!(immediate.rocksdb_sync_writes());
+
+        let eventual = tuning_from(&[("VELD_STORAGE_DURABILITY", " Eventual ")]);
+        assert_eq!(eventual.durability, StorageDurability::Eventual);
+        assert!(!eventual.rocksdb_sync_writes());
+    }
+
+    #[test]
+    fn an_invalid_storage_durability_keeps_the_default() {
+        for raw in ["fsync", "", "sync", "1"] {
+            assert_eq!(
+                tuning_from(&[("VELD_STORAGE_DURABILITY", raw)]).durability,
+                DEFAULT_STORAGE_DURABILITY,
+                "VELD_STORAGE_DURABILITY={raw:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_legacy_write_mode_selects_durability_only_when_storage_durability_is_unset() {
+        assert_eq!(
+            tuning_from(&[("VELD_WRITE_MODE", "sync")]).durability,
+            StorageDurability::Immediate
+        );
+        assert_eq!(
+            tuning_from(&[("VELD_WRITE_MODE", "ASYNC")]).durability,
+            StorageDurability::Eventual
+        );
+        assert_eq!(
+            tuning_from(&[("VELD_WRITE_MODE", "fast")]).durability,
+            DEFAULT_STORAGE_DURABILITY
+        );
+        assert_eq!(
+            tuning_from(&[
+                ("VELD_WRITE_MODE", "sync"),
+                ("VELD_STORAGE_DURABILITY", "eventual"),
+            ])
+            .durability,
+            StorageDurability::Eventual,
+            "VELD_STORAGE_DURABILITY must win over the legacy variable"
+        );
+    }
+
+    #[test]
+    fn byte_count_variables_parse_and_fall_back_on_invalid_values() {
+        let tuned = tuning_from(&[
+            ("VELD_REDB_CACHE_BYTES", "67108864"),
+            ("VELD_ROCKSDB_WRITE_BUFFER_BYTES", " 4194304 "),
+            ("VELD_ROCKSDB_BLOCK_CACHE_BYTES", "33554432"),
+        ]);
+        assert_eq!(tuned.redb_cache_bytes, 64 * 1024 * 1024);
+        assert_eq!(tuned.rocksdb_write_buffer_bytes, 4 * 1024 * 1024);
+        assert_eq!(tuned.rocksdb_block_cache_bytes, Some(32 * 1024 * 1024));
+        assert_eq!(
+            tuned.rocksdb_standalone_block_cache_bytes(),
+            32 * 1024 * 1024
+        );
+        assert_eq!(tuned.rocksdb_shared_block_cache_bytes(), 32 * 1024 * 1024);
+
+        let defaults = StorageTuning::default();
+        for raw in ["0", "-1", "64MB", "", "1.5"] {
+            let tuning = tuning_from(&[
+                ("VELD_REDB_CACHE_BYTES", raw),
+                ("VELD_ROCKSDB_WRITE_BUFFER_BYTES", raw),
+                ("VELD_ROCKSDB_BLOCK_CACHE_BYTES", raw),
+            ]);
+            assert_eq!(tuning, defaults, "byte count {raw:?} was not rejected");
+        }
+    }
+
+    #[test]
+    fn storage_tuning_from_env_reads_the_process_environment() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        env::set_var("VELD_STORAGE_DURABILITY", "immediate");
+        env::set_var("VELD_REDB_CACHE_BYTES", "1048576");
+        env::set_var("VELD_ROCKSDB_WRITE_BUFFER_BYTES", "2097152");
+        env::set_var("VELD_ROCKSDB_BLOCK_CACHE_BYTES", "not-a-number");
+
+        let tuning = StorageTuning::from_env();
+
+        env::remove_var("VELD_STORAGE_DURABILITY");
+        env::remove_var("VELD_REDB_CACHE_BYTES");
+        env::remove_var("VELD_ROCKSDB_WRITE_BUFFER_BYTES");
+        env::remove_var("VELD_ROCKSDB_BLOCK_CACHE_BYTES");
+
+        assert_eq!(
+            tuning,
+            StorageTuning {
+                durability: StorageDurability::Immediate,
+                redb_cache_bytes: 1024 * 1024,
+                rocksdb_write_buffer_bytes: 2 * 1024 * 1024,
+                rocksdb_block_cache_bytes: None,
+            }
+        );
+    }
+}
+
+/// Selected relational backend for the W4 cutover (the `memories`
+/// projection writes through it), the W6 query planner (reads), and the W7
+/// dataset surface — all share one store.
+///
+/// Parsed from `VELD_RELATIONAL_BACKEND`. Unset (the default) keeps the
+/// rusqlite-only behaviour: the projection writes to the local slow store
+/// and the dataset / `/api/query/*` surfaces return 503.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RelationalBackendChoice {
+    /// A SQLite database file (sqlx-backed, distinct from the rusqlite slow
+    /// store). `VELD_RELATIONAL_SQLITE_PATH` gives the path.
+    Sqlite { path: String },
+    /// A Postgres server. `VELD_POSTGRES_URL` is the connection string.
+    /// Requires building with `--features postgres`.
+    #[cfg(feature = "postgres")]
+    Postgres { url: String },
+    /// A Supabase project. `VELD_SUPABASE_PROJECT_REF` +
+    /// `VELD_SUPABASE_DB_PASSWORD` (the database password — not the API
+    /// JWTs). Requires `--features postgres`.
+    #[cfg(feature = "postgres")]
+    Supabase {
+        project_ref: String,
+        db_password: String,
+    },
+    /// A Microsoft SQL Server. `VELD_MSSQL_ADO_STRING` is the ADO-style
+    /// connection string. Requires building with `--features mssql`.
+    #[cfg(feature = "mssql")]
+    Mssql { ado_string: String },
+}
+
+impl RelationalBackendChoice {
+    /// Parse the relational backend from the environment.
+    ///
+    /// Returns `Ok(None)` when `VELD_RELATIONAL_BACKEND` is unset/empty.
+    /// Returns `Err` with an actionable message when a backend is named but
+    /// its required env vars are missing, the value is unknown, or a
+    /// Postgres-family backend is requested in a build without the
+    /// `postgres` feature.
+    pub fn from_env() -> Result<Option<Self>, String> {
+        let backend = match std::env::var("VELD_RELATIONAL_BACKEND") {
+            Ok(v) if !v.trim().is_empty() => v.trim().to_ascii_lowercase(),
+            _ => return Ok(None),
+        };
+        match backend.as_str() {
+            "sqlite" => {
+                let path = std::env::var("VELD_RELATIONAL_SQLITE_PATH").map_err(|_| {
+                    "VELD_RELATIONAL_BACKEND=sqlite requires VELD_RELATIONAL_SQLITE_PATH".to_string()
+                })?;
+                Ok(Some(Self::Sqlite { path }))
+            }
+            #[cfg(feature = "postgres")]
+            "postgres" => {
+                let url = std::env::var("VELD_POSTGRES_URL").map_err(|_| {
+                    "VELD_RELATIONAL_BACKEND=postgres requires VELD_POSTGRES_URL".to_string()
+                })?;
+                Ok(Some(Self::Postgres { url }))
+            }
+            #[cfg(feature = "postgres")]
+            "supabase" => {
+                let project_ref = std::env::var("VELD_SUPABASE_PROJECT_REF").map_err(|_| {
+                    "VELD_RELATIONAL_BACKEND=supabase requires VELD_SUPABASE_PROJECT_REF".to_string()
+                })?;
+                let db_password = std::env::var("VELD_SUPABASE_DB_PASSWORD").map_err(|_| {
+                    "VELD_RELATIONAL_BACKEND=supabase requires VELD_SUPABASE_DB_PASSWORD".to_string()
+                })?;
+                Ok(Some(Self::Supabase {
+                    project_ref,
+                    db_password,
+                }))
+            }
+            #[cfg(feature = "mssql")]
+            "mssql" => {
+                let ado_string = std::env::var("VELD_MSSQL_ADO_STRING").map_err(|_| {
+                    "VELD_RELATIONAL_BACKEND=mssql requires VELD_MSSQL_ADO_STRING".to_string()
+                })?;
+                Ok(Some(Self::Mssql { ado_string }))
+            }
+            #[cfg(not(feature = "postgres"))]
+            "postgres" | "supabase" => Err(format!(
+                "VELD_RELATIONAL_BACKEND={backend} requires building veld with --features postgres"
+            )),
+            #[cfg(not(feature = "mssql"))]
+            "mssql" => Err(
+                "VELD_RELATIONAL_BACKEND=mssql requires building veld with --features mssql"
+                    .to_string(),
+            ),
+            other => Err(format!(
+                "unknown VELD_RELATIONAL_BACKEND {other:?} (expected: sqlite, postgres, supabase, mssql)"
+            )),
+        }
     }
 }

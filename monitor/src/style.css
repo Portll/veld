@@ -35,6 +35,59 @@ body {
   flex-direction: column;
 }
 
+/* Custom (frameless) title bar with baseline-aligned window controls.
+   Icons are CSS-drawn and flex-centered, so there's no font-baseline drift. */
+#titlebar {
+  flex: 0 0 32px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  background: #14151f;
+  border-bottom: 1px solid var(--border);
+  user-select: none;
+  -webkit-user-select: none;
+}
+.tb-title {
+  flex: 1;
+  padding-left: 12px;
+  font-size: 12px;
+  color: #c8c8d4;
+  line-height: 32px;
+}
+.tb-controls { display: flex; height: 32px; }
+.tb-btn {
+  width: 46px;
+  height: 32px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: transparent;
+  border: none;
+  padding: 0;
+  cursor: pointer;
+}
+.tb-btn:hover { background: #232636; }
+.tb-close:hover { background: #c0392b; }
+.tb-min { width: 11px; height: 0; border-top: 1px solid #c8c8d4; }
+.tb-max { width: 10px; height: 10px; border: 1px solid #c8c8d4; }
+.tb-x { position: relative; width: 11px; height: 11px; }
+.tb-x::before,
+.tb-x::after {
+  content: "";
+  position: absolute;
+  top: 50%;
+  left: 0;
+  width: 100%;
+  height: 0;
+  border-top: 1px solid #c8c8d4;
+}
+.tb-x::before { transform: rotate(45deg); }
+.tb-x::after { transform: rotate(-45deg); }
+.tb-close:hover .tb-min,
+.tb-close:hover .tb-max { border-color: #fff; }
+.tb-close:hover .tb-x::before,
+.tb-close:hover .tb-x::after { border-top-color: #fff; }
+
 header {
   display: flex;
   align-items: center;
@@ -252,3 +305,339 @@ main {
 .ev-context_update {
   color: var(--blue);
 }
+
+/* Cognitive Dials */
+.dials { display: flex; flex-direction: column; gap: 10px; }
+.dial { display: flex; flex-direction: column; gap: 2px; }
+.dial-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  cursor: default;
+}
+/* label + ⓘ on the left; control (checkbox / number) pushed to the right */
+.dial-label { flex: 1; display: inline-flex; align-items: center; gap: 6px; }
+.dial-name { font-weight: 500; }
+.dial-info {
+  font-size: 12px;
+  color: #6f7290;
+  cursor: help;
+  user-select: none;
+}
+.dial-info:hover, .dial-info:focus { color: #9aa0c4; outline: none; }
+.dial-toggle { cursor: pointer; margin: 0; }
+.dial-control { display: inline-flex; align-items: center; gap: 6px; }
+.dial-range { font-size: 11px; color: #6f7290; font-variant-numeric: tabular-nums; }
+.dial-number {
+  width: 84px;
+  background: #1b1d2a;
+  color: #e6e6ef;
+  border: 1px solid #2b2d3c;
+  border-radius: 4px;
+  padding: 2px 6px;
+}
+/* one-sentence "what it does" line under each dial */
+.dial-desc { margin: 0; font-size: 11px; color: #8b8ea6; line-height: 1.35; }
+.dial-ro { margin-top: 8px; font-size: 11px; padding-top: 8px; border-top: 1px solid #2b2d3c; }
+.dials-btn {
+  font-size: 11px;
+  margin-left: 8px;
+  background: #2b2d3c;
+  color: #c8c8d4;
+  border: 1px solid #3a3d4f;
+  border-radius: 4px;
+  padding: 1px 8px;
+  cursor: pointer;
+}
+.dials-btn:hover { background: #353849; }
+
+/* Header "Graph" button — opens the server graph viewer in its own Tauri window */
+.header-btn {
+  margin-left: 12px;
+  font-size: 12px;
+  background: #1f2740;
+  color: #8fd0ff;
+  border: 1px solid #2f4368;
+  border-radius: 6px;
+  padding: 3px 10px;
+  cursor: pointer;
+  transition: background 0.2s;
+}
+.header-btn:hover { background: #28324f; }
+.header-btn:active { transform: scale(0.97); }
+
+/* Multi-instance tab bar (shown only when >1 veld instance is discovered) */
+.tabs {
+  display: flex;
+  gap: 4px;
+  padding: 6px 10px 0;
+  background: #14151f;
+  border-bottom: 1px solid #2b2d3c;
+  flex-wrap: wrap;
+}
+.tabs.hidden { display: none; }
+.tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  background: #1b1d2a;
+  color: #9a9db0;
+  border: 1px solid #2b2d3c;
+  border-bottom: none;
+  border-radius: 6px 6px 0 0;
+  padding: 4px 12px;
+  font-size: 12px;
+  cursor: pointer;
+}
+.tab:hover { background: #232636; color: #c8c8d4; }
+.tab.active { background: #0f1117; color: #e6e6ef; border-color: #3a3d4f; }
+.tab-dot { width: 7px; height: 7px; border-radius: 50%; }
+.tab-dot.on { background: #4ec77a; }
+.tab-dot.off { background: #6b6e80; }
+
+/* In-window graph viewer overlay (iframe of the server's /graph/view) */
+#graph-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 500;
+  display: flex;
+  flex-direction: column;
+  background: #0e0f1a;
+}
+#graph-overlay.hidden { display: none; }
+#graph-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 6px 12px;
+  background: #1a1c2b;
+  border-bottom: 1px solid #2b2d3c;
+  font-size: 13px;
+  color: #c8c8d4;
+}
+.graph-bar-actions { display: inline-flex; gap: 8px; }
+#graph-close, #graph-reload {
+  background: #2b2d3c;
+  color: #c8c8d4;
+  border: 1px solid #3a3d4f;
+  border-radius: 4px;
+  padding: 2px 10px;
+  cursor: pointer;
+  font-size: 12px;
+}
+#graph-close:hover, #graph-reload:hover { background: #353849; }
+#graph-frame {
+  flex: 1;
+  width: 100%;
+  border: 0;
+  background: #000;
+}
+
+/* First-run welcome / setup modal */
+#first-run {
+  position: fixed;
+  inset: 0;
+  z-index: 600;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(8, 9, 15, 0.82);
+  padding: 20px;
+}
+#first-run.hidden { display: none; }
+#first-run-card {
+  background: #14151f;
+  border: 1px solid #2b2d3c;
+  border-radius: 10px;
+  padding: 18px 20px;
+  max-width: 560px;
+  width: 100%;
+  max-height: 90vh;
+  overflow: auto;
+}
+#first-run-card h2 { margin: 0 0 2px; font-size: 16px; }
+.fr-sub { margin: 0 0 14px; font-size: 11px; color: #8b8ea6; }
+.fr-section { margin: 14px 0; padding-top: 12px; border-top: 1px solid #2b2d3c; }
+.fr-section h3 { margin: 0 0 4px; font-size: 13px; color: #c8c8d4; }
+.fr-desc { margin: 0 0 8px; font-size: 11px; color: #8b8ea6; line-height: 1.4; }
+.fr-row { display: flex; gap: 8px; }
+.fr-row input {
+  flex: 1;
+  background: #1b1d2a;
+  color: #e6e6ef;
+  border: 1px solid #2b2d3c;
+  border-radius: 4px;
+  padding: 4px 8px;
+  font-size: 12px;
+}
+.fr-row button {
+  background: #1f2740;
+  color: #8fd0ff;
+  border: 1px solid #2f4368;
+  border-radius: 6px;
+  padding: 4px 14px;
+  cursor: pointer;
+  font-size: 12px;
+}
+.fr-row button:hover { background: #28324f; }
+/* Browse… is secondary (neutral) so the primary Seed/Check action stands out */
+.fr-row button.fr-browse { background: #2b2d3c; color: #c8c8d4; border-color: #3a3d4f; }
+.fr-row button.fr-browse:hover { background: #353849; }
+.fr-status { margin: 6px 0 0; font-size: 11px; min-height: 14px; }
+.fr-status.ok { color: #4ec77a; }
+.fr-status.err { color: #dc5a5a; }
+.fr-actions { margin-top: 16px; text-align: right; }
+.fr-actions button {
+  background: #2b2d3c;
+  color: #c8c8d4;
+  border: 1px solid #3a3d4f;
+  border-radius: 6px;
+  padding: 5px 14px;
+  cursor: pointer;
+  font-size: 12px;
+}
+.fr-actions button:hover { background: #353849; }
+
+/* Recall ranking sliders (Dials tab) */
+.dial-group {
+  margin: 14px 0 4px;
+  font-size: 11px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: #8a8a8a;
+  border-bottom: 1px solid #333;
+  padding-bottom: 2px;
+}
+.dial-slider .dial-control { display: flex; align-items: center; gap: 8px; min-width: 180px; }
+.dial-rangeinput {
+  -webkit-appearance: none; appearance: none;
+  height: 4px; border-radius: 2px; outline: none; flex: 1;
+}
+.dial-rangeinput::-webkit-slider-thumb {
+  -webkit-appearance: none; appearance: none;
+  width: 12px; height: 12px; border-radius: 50%;
+  background: #cdd6dd; border: 1px solid #1a1a1a; cursor: pointer;
+}
+.dial-readout {
+  min-width: 56px; text-align: right; font-variant-numeric: tabular-nums;
+  font-size: 12px; color: #cdd6dd; cursor: default;
+}
+
+/* Security overlay (keys, recovery, logins) and Data overlay (backups, export,
+   backend) share one look: the sec-* classes are the overlay-panel vocabulary. */
+#security-overlay, #data-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 500;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg);
+  overflow: auto;
+}
+#security-overlay.hidden, #data-overlay.hidden, #sec-modal.hidden, #data-modal.hidden, .sec-flash.hidden { display: none; }
+#security-bar, #data-bar {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 6px 12px;
+  background: #1a1c2b;
+  border-bottom: 1px solid var(--border);
+  font-size: 13px;
+  position: sticky;
+  top: 0;
+  z-index: 1;
+}
+#sec-nav, #data-nav { display: flex; gap: 4px; flex: 1; }
+.sec-tab, #security-close, #data-close {
+  background: #2b2d3c;
+  color: #c8c8d4;
+  border: 1px solid #3a3d4f;
+  border-radius: 4px;
+  padding: 2px 10px;
+  cursor: pointer;
+  font-size: 12px;
+}
+.sec-tab.active { background: var(--accent); color: #111; border-color: var(--accent); }
+#sec-body, #data-body { padding: 12px; display: grid; gap: 12px; }
+.sec-card {
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 12px 14px;
+}
+.sec-card h3 { margin: 0 0 8px; font-size: 14px; }
+.sec-table { width: 100%; border-collapse: collapse; font-size: 12px; }
+.sec-table th { text-align: left; color: var(--muted); font-weight: 500; padding: 4px 6px; border-bottom: 1px solid var(--border); }
+.sec-table td { padding: 5px 6px; border-bottom: 1px solid #1f2131; vertical-align: middle; }
+.sec-row-actions { display: flex; flex-wrap: wrap; gap: 4px; }
+.sec-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+#security-overlay button:not(.sec-tab):not(#security-close),
+#data-overlay button:not(.sec-tab):not(#data-close) {
+  background: var(--blue);
+  color: #0b0d14;
+  border: 0;
+  border-radius: 5px;
+  padding: 5px 12px;
+  font-size: 12px;
+  cursor: pointer;
+}
+#security-overlay button:disabled, #data-overlay button:disabled { opacity: .45; cursor: default; }
+#security-overlay button.sec-secondary, #data-overlay button.sec-secondary { background: #2b2d3c; color: var(--fg); }
+#security-overlay button.sec-danger, #data-overlay button.sec-danger { background: var(--red); color: #fff; }
+#security-overlay button.sec-small, #data-overlay button.sec-small { padding: 2px 8px; font-size: 11px; }
+#security-overlay button.sec-link, #data-overlay button.sec-link { background: none; color: var(--blue); padding: 0; }
+.sec-form { display: grid; gap: 8px; }
+.sec-form label { display: grid; gap: 3px; font-size: 12px; color: var(--muted); }
+.sec-form input, .sec-form select, .sec-form textarea {
+  background: #0f1019;
+  color: var(--fg);
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  padding: 6px 8px;
+  font-size: 13px;
+}
+.sec-form textarea { font: 12px/1.4 ui-monospace, Menlo, monospace; resize: vertical; }
+.sec-form label.sec-check { display: flex; align-items: center; gap: 8px; color: var(--fg); }
+.sec-kv { display: grid; grid-template-columns: max-content 1fr; gap: 2px 10px; font-size: 12px; margin: 6px 0; }
+.sec-kv dt { color: var(--muted); }
+.sec-kv dd { margin: 0; word-break: break-all; }
+.sec-form label.sec-check input { width: auto; padding: 0; margin: 0; }
+.sec-form button[type="submit"] { justify-self: start; }
+.sec-actions .sec-mono { align-self: center; word-break: break-all; }
+.sec-signin { max-width: 340px; margin: 24px auto; }
+.sec-note { color: var(--muted); font-size: 12px; margin: 4px 0; }
+.sec-code {
+  background: #0f1019;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 10px;
+  font: 14px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace;
+  user-select: all;
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+.sec-mono { font-family: ui-monospace, Menlo, monospace; font-size: 11px; color: var(--muted); }
+.sec-flash { margin: 8px 12px 0; padding: 6px 10px; border-radius: 5px; font-size: 12px; background: #1d2033; }
+.sec-flash.ok { color: var(--green); }
+.sec-flash.warn, .sec-warn { color: var(--yellow); }
+.sec-flash.error, .sec-bad { color: var(--red); }
+#sec-modal, #data-modal {
+  position: fixed;
+  inset: 0;
+  z-index: 600;
+  display: grid;
+  place-items: center;
+  background: rgba(5, 6, 10, .7);
+}
+.sec-modal-card {
+  width: min(460px, calc(100vw - 32px));
+  max-height: calc(100vh - 32px);
+  overflow: auto;
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 16px;
+}
+.sec-modal-card h3 { margin: 0 0 10px; font-size: 15px; }
+.sec-modal-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 14px; }

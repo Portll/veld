@@ -235,29 +235,38 @@ impl GitHubWebhook {
 
     /// Verify webhook signature using HMAC-SHA256
     ///
-    /// GitHub sends the signature in the `X-Hub-Signature-256` header
+    /// GitHub sends the signature in the `X-Hub-Signature-256` header as
+    /// `sha256=<64 hex chars>`.
+    ///
+    /// `Ok(false)`: no usable secret, or a well-formed signature that does not
+    /// match. `Err`: the header is malformed. Never `Ok(true)` without a
+    /// matching HMAC under a non-empty secret.
     pub fn verify_signature(&self, body: &[u8], signature: &str) -> Result<bool> {
-        let secret = match &self.webhook_secret {
-            Some(s) => s,
-            None => {
+        let secret = match self.webhook_secret.as_deref() {
+            // An empty key is public knowledge, so anyone could mint a valid HMAC.
+            Some(s) if !s.is_empty() => s,
+            _ => {
                 tracing::warn!("No webhook secret configured, rejecting webhook");
                 return Ok(false);
             }
         };
 
+        let hex_sig = signature
+            .strip_prefix("sha256=")
+            .context("Invalid signature format: missing sha256= prefix")?;
+        let sig_bytes = hex::decode(hex_sig).context("Invalid signature format: not hex")?;
+        if sig_bytes.len() != 32 {
+            anyhow::bail!(
+                "Invalid signature format: expected 32 bytes, got {}",
+                sig_bytes.len()
+            );
+        }
+
         let mut mac =
             HmacSha256::new_from_slice(secret.as_bytes()).context("Invalid webhook secret")?;
         mac.update(body);
-
-        // GitHub signature format: "sha256=<hex>"
-        let expected_sig = signature.strip_prefix("sha256=").unwrap_or(signature);
-
-        let expected_bytes = match hex::decode(expected_sig) {
-            Ok(b) => b,
-            Err(_) => return Ok(false), // non-hex input → signature mismatch, not a server error
-        };
-
-        Ok(mac.verify_slice(&expected_bytes).is_ok())
+        // verify_slice compares in constant time (subtle::ConstantTimeEq).
+        Ok(mac.verify_slice(&sig_bytes).is_ok())
     }
 
     /// Parse webhook payload
@@ -625,8 +634,7 @@ impl GitHubClient {
     const DEFAULT_API_URL: &'static str = "https://api.github.com";
 
     pub fn new(token: String) -> Self {
-        let api_url =
-            std::env::var("GITHUB_API_URL").unwrap_or_else(|_| Self::DEFAULT_API_URL.to_string());
+        let api_url = super::resolve_api_url_override("GITHUB_API_URL", Self::DEFAULT_API_URL);
         Self {
             token,
             api_url,
@@ -791,6 +799,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn an_insecure_remote_api_url_override_is_refused_by_default() {
+        let client = crate::integrations::with_override_env(
+            None,
+            &[("GITHUB_API_URL", "http://evil.example.com")],
+            || GitHubClient::new("ghp_token".to_string()),
+        );
+        assert_eq!(client.api_url, GitHubClient::DEFAULT_API_URL);
+    }
+
+    #[test]
     fn test_issue_to_content() {
         let repo = GitHubRepository {
             id: 1,
@@ -885,10 +903,7 @@ mod tests {
         };
 
         let commit_id = GitHubWebhook::commit_external_id(&repo, "abc123def456");
-        assert_eq!(
-            commit_id,
-            "github:Portll/veld#commit-abc123def456"
-        );
+        assert_eq!(commit_id, "github:Portll/veld#commit-abc123def456");
     }
 
     #[test]

@@ -29,8 +29,11 @@
 //!
 //! ## Methods mirrored
 //!
-//! The adapter intentionally targets the four most-called CRUD primitives
-//! on the existing slow store:
+//! The adapter mirrors the gap-analysis CRUD primitives plus the
+//! intent-log `memories` projection table — the latter is what the W6
+//! query planner's [`crate::query_planner::adapters::RealRelationalQuerier`]
+//! already *reads* through this same trait, so covering its writes here
+//! proves the full round-trip ahead of the production cutover:
 //!
 //! | This adapter                          | Slow-store original                   |
 //! |---------------------------------------|---------------------------------------|
@@ -38,6 +41,11 @@
 //! | [`get_active_thoughts`](Self::get_active_thoughts)           | [`super::SlowStore::get_active_thoughts`]    |
 //! | [`store_gap`](Self::store_gap)                               | [`super::SlowStore::store_gap`]              |
 //! | [`get_unresolved_gaps`](Self::get_unresolved_gaps)           | [`super::SlowStore::get_unresolved_gaps`]    |
+//! | [`upsert_memory`](Self::upsert_memory)                       | [`super::SlowStore::upsert_memory`]          |
+//! | [`anchor_memory_importance`](Self::anchor_memory_importance) | [`super::SlowStore::anchor_memory_importance`] |
+//! | [`delete_memory`](Self::delete_memory)                       | [`super::SlowStore::delete_memory`]          |
+//! | [`get_memory_blob`](Self::get_memory_blob)                   | [`super::SlowStore::get_memory_blob`]        |
+//! | [`count_memories`](Self::count_memories)                     | [`super::SlowStore::count_memories`]         |
 //!
 //! Plus [`init_schema`](Self::init_schema), which runs the same DDL the
 //! existing rusqlite path executes inside `SlowStore::create_schema` and
@@ -48,9 +56,111 @@ use std::sync::Arc;
 use anyhow::{Context, Result};
 use chrono::Utc;
 
-use crate::storage::relational::{Param, RelationalStore};
+use crate::storage::relational::{Param, RelationalBackend, RelationalStore};
 
-use super::storage::{StoredGap, StoredThought};
+use super::storage::{StoredGap, StoredMemoryRow, StoredThought};
+
+// ─── Dialect-aware `memories` projection SQL ─────────────────────────────
+//
+// The slow-store schema was authored for SQLite, but the W4 cutover runs
+// the `memories` table against Postgres/Supabase/MSSQL too. Each backend
+// translates `?` placeholders, but the *dialect* differs in three ways the
+// memories path hits: column types (Postgres is strictly typed — `lsn` is
+// bound i64→BIGINT, `importance` f64→DOUBLE PRECISION, blob→BYTEA; SQLite's
+// INTEGER/REAL/BLOB would reject those binds), the upsert syntax (MSSQL has
+// no `ON CONFLICT` — it needs `MERGE`), and `CREATE TABLE IF NOT EXISTS`
+// (not valid T-SQL). These are selected per [`RelationalBackend`] below.
+
+const MEMORIES_DDL_SQLITE: &str = "CREATE TABLE IF NOT EXISTS memories (
+    user_id TEXT NOT NULL,
+    memory_id TEXT NOT NULL,
+    lsn INTEGER NOT NULL,
+    memory_bincode BLOB NOT NULL,
+    importance REAL NOT NULL DEFAULT 0.5,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (user_id, memory_id)
+)";
+
+const MEMORIES_DDL_POSTGRES: &str = "CREATE TABLE IF NOT EXISTS memories (
+    user_id TEXT NOT NULL,
+    memory_id TEXT NOT NULL,
+    lsn BIGINT NOT NULL,
+    memory_bincode BYTEA NOT NULL,
+    importance DOUBLE PRECISION NOT NULL DEFAULT 0.5,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (user_id, memory_id)
+)";
+
+// No `CREATE TABLE IF NOT EXISTS` in T-SQL (guard with OBJECT_ID); no BLOB
+// (VARBINARY(MAX)); the composite text PK must be bounded + NONCLUSTERED to
+// fit the index key-size limit (user_id/memory_id are short ids / UUIDs).
+const MEMORIES_DDL_MSSQL: &str = "IF OBJECT_ID(N'memories', N'U') IS NULL
+CREATE TABLE memories (
+    user_id NVARCHAR(255) NOT NULL,
+    memory_id NVARCHAR(255) NOT NULL,
+    lsn BIGINT NOT NULL,
+    memory_bincode VARBINARY(MAX) NOT NULL,
+    importance FLOAT NOT NULL DEFAULT 0.5,
+    updated_at NVARCHAR(MAX) NOT NULL,
+    CONSTRAINT pk_memories PRIMARY KEY NONCLUSTERED (user_id, memory_id)
+)";
+
+const MEMORIES_INDEXES_SQLITE_PG: &[&str] = &[
+    "CREATE INDEX IF NOT EXISTS idx_memories_user ON memories(user_id)",
+    "CREATE INDEX IF NOT EXISTS idx_memories_lsn ON memories(lsn)",
+];
+
+const MEMORIES_INDEXES_MSSQL: &[&str] = &[
+    "IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'idx_memories_user' AND object_id = OBJECT_ID(N'memories')) CREATE INDEX idx_memories_user ON memories(user_id)",
+    "IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'idx_memories_lsn' AND object_id = OBJECT_ID(N'memories')) CREATE INDEX idx_memories_lsn ON memories(lsn)",
+];
+
+const UPSERT_MEMORY_ON_CONFLICT: &str = "INSERT INTO memories
+    (user_id, memory_id, lsn, memory_bincode, importance, updated_at)
+ VALUES (?, ?, ?, ?, ?, ?)
+ ON CONFLICT(user_id, memory_id) DO UPDATE SET
+    lsn = excluded.lsn,
+    memory_bincode = excluded.memory_bincode,
+    importance = excluded.importance,
+    updated_at = excluded.updated_at
+ WHERE excluded.lsn >= memories.lsn";
+
+// MSSQL has no ON CONFLICT; the LSN-gated upsert becomes a MERGE. Same six
+// bound params in the same order, so the call site is unchanged.
+const UPSERT_MEMORY_MERGE: &str = "MERGE memories AS t
+USING (SELECT ? AS user_id, ? AS memory_id, ? AS lsn, ? AS memory_bincode, ? AS importance, ? AS updated_at) AS s
+ON t.user_id = s.user_id AND t.memory_id = s.memory_id
+WHEN MATCHED AND s.lsn >= t.lsn THEN
+    UPDATE SET lsn = s.lsn, memory_bincode = s.memory_bincode, importance = s.importance, updated_at = s.updated_at
+WHEN NOT MATCHED THEN
+    INSERT (user_id, memory_id, lsn, memory_bincode, importance, updated_at)
+    VALUES (s.user_id, s.memory_id, s.lsn, s.memory_bincode, s.importance, s.updated_at);";
+
+/// Dialect-correct `CREATE TABLE` for the `memories` projection.
+fn memories_table_ddl(backend: &RelationalBackend) -> &'static str {
+    match backend {
+        RelationalBackend::Postgres | RelationalBackend::Supabase => MEMORIES_DDL_POSTGRES,
+        RelationalBackend::Mssql => MEMORIES_DDL_MSSQL,
+        _ => MEMORIES_DDL_SQLITE,
+    }
+}
+
+/// Dialect-correct index DDL for the `memories` projection.
+fn memories_index_ddls(backend: &RelationalBackend) -> &'static [&'static str] {
+    match backend {
+        RelationalBackend::Mssql => MEMORIES_INDEXES_MSSQL,
+        // SQLite and Postgres/Supabase both accept `CREATE INDEX IF NOT EXISTS`.
+        _ => MEMORIES_INDEXES_SQLITE_PG,
+    }
+}
+
+/// Dialect-correct LSN-gated upsert for the `memories` projection.
+fn upsert_memory_sql(backend: &RelationalBackend) -> &'static str {
+    match backend {
+        RelationalBackend::Mssql => UPSERT_MEMORY_MERGE,
+        _ => UPSERT_MEMORY_ON_CONFLICT,
+    }
+}
 
 /// W4 trait-backed mirror of the slow-store CRUD surface.
 ///
@@ -59,20 +169,32 @@ use super::storage::{StoredGap, StoredThought};
 ///
 /// **Not** a drop-in replacement for [`super::SlowStore`]. See the
 /// module-level docs for the deliberate scope of this parallel path.
+///
+/// `Clone` is a cheap `Arc` bump — the `*_blocking` wrappers clone the
+/// adapter into the `'static` future they hand to the bridge runtime.
+#[derive(Clone)]
 pub struct RelationalSlowStoreAdapter {
     store: Arc<dyn RelationalStore<Error = crate::storage::relational::BoxError>>,
 }
 
+// The whole adapter is a deliberately-unwired parallel path (see the
+// module docs): it proves the `RelationalStore` surface against the
+// slow-store SQL ahead of the production cutover and is exercised only by
+// its own tests. Until a call-site adopts it, every method reads as
+// "unused" in a non-test build, so the allow lives at the impl level
+// rather than being sprinkled per method.
+#[allow(dead_code)]
 impl RelationalSlowStoreAdapter {
     /// Wrap a `RelationalStore` so the slow-store query surface can be
     /// exercised against it.
-    pub fn new(store: Arc<dyn RelationalStore<Error = crate::storage::relational::BoxError>>) -> Self {
+    pub fn new(
+        store: Arc<dyn RelationalStore<Error = crate::storage::relational::BoxError>>,
+    ) -> Self {
         Self { store }
     }
 
     /// Borrow the underlying store. Used by tests and follow-up porting
     /// work that needs to issue ad-hoc statements.
-    #[allow(dead_code)]
     pub fn store(&self) -> &Arc<dyn RelationalStore<Error = crate::storage::relational::BoxError>> {
         &self.store
     }
@@ -159,6 +281,20 @@ impl RelationalSlowStoreAdapter {
             "CREATE INDEX IF NOT EXISTS idx_thoughts_active
                 ON thoughts(dismissed, confidence DESC)
                 WHERE dismissed = 0",
+            // Intent-log projection: one row per live memory per user. The
+            // (user_id, memory_id) PK is the idempotency key; `lsn` is the
+            // monotonic write-skew tie-breaker.
+            "CREATE TABLE IF NOT EXISTS memories (
+                user_id TEXT NOT NULL,
+                memory_id TEXT NOT NULL,
+                lsn INTEGER NOT NULL,
+                memory_bincode BLOB NOT NULL,
+                importance REAL NOT NULL DEFAULT 0.5,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (user_id, memory_id)
+            )",
+            "CREATE INDEX IF NOT EXISTS idx_memories_user ON memories(user_id)",
+            "CREATE INDEX IF NOT EXISTS idx_memories_lsn ON memories(lsn)",
             "CREATE TABLE IF NOT EXISTS schema_version (
                 version INTEGER NOT NULL,
                 applied_at TEXT NOT NULL
@@ -166,10 +302,9 @@ impl RelationalSlowStoreAdapter {
         ];
 
         for stmt in DDL {
-            self.store
-                .execute(stmt, &[])
-                .await
-                .with_context(|| format!("slow-store DDL failed: {}", &stmt[..stmt.len().min(60)]))?;
+            self.store.execute(stmt, &[]).await.with_context(|| {
+                format!("slow-store DDL failed: {}", &stmt[..stmt.len().min(60)])
+            })?;
         }
 
         // Bootstrap the schema_version row when missing. Matches the
@@ -389,6 +524,218 @@ impl RelationalSlowStoreAdapter {
         }
         Ok(out)
     }
+
+    /// Mirror of [`super::SlowStore::upsert_memory`].
+    ///
+    /// Same `(user_id, memory_id)` UPSERT gated on `excluded.lsn >=
+    /// memories.lsn`, so a late replay can never overwrite a newer live
+    /// write. `lsn` funnels through `Param::I64` (the column is `INTEGER`)
+    /// and the bincode payload through `Param::Bytes`.
+    pub async fn upsert_memory(
+        &self,
+        user_id: &str,
+        memory_id: &str,
+        lsn: u64,
+        memory_bincode: &[u8],
+        importance: f32,
+    ) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        self.store
+            .execute(
+                upsert_memory_sql(&self.store.backend()),
+                &[
+                    Param::Text(user_id),
+                    Param::Text(memory_id),
+                    Param::I64(lsn as i64),
+                    Param::Bytes(memory_bincode),
+                    Param::F64(importance as f64),
+                    Param::Text(&now),
+                ],
+            )
+            .await
+            .context("relational adapter: upsert_memory")?;
+        Ok(())
+    }
+
+    /// Create just the `memories` projection table (+ its indexes) in the
+    /// backend, with dialect-correct DDL for SQLite / Postgres / MSSQL.
+    ///
+    /// This is the only schema the W4 cutover needs: the gap-analysis tables
+    /// (entities/edges/gaps/thoughts) stay in the rusqlite slow store, so —
+    /// unlike [`Self::init_schema`], which mirrors the full SQLite schema for
+    /// parity tests — they are intentionally NOT created here. Idempotent.
+    pub async fn init_memories_schema(&self) -> Result<()> {
+        let backend = self.store.backend();
+        self.store
+            .execute(memories_table_ddl(&backend), &[])
+            .await
+            .context("create memories table")?;
+        for ddl in memories_index_ddls(&backend) {
+            self.store
+                .execute(ddl, &[])
+                .await
+                .with_context(|| format!("create memories index: {ddl}"))?;
+        }
+        Ok(())
+    }
+
+    /// Mirror of [`super::SlowStore::anchor_memory_importance`].
+    ///
+    /// Updates only `importance` (plus `lsn`/`updated_at`), gated on
+    /// `lsn >= current`. The original rusqlite SQL reused the `?4` (lsn)
+    /// placeholder in both the SET and the WHERE; the trait surface uses
+    /// non-reusable positional `?`, so `lsn` is bound twice.
+    pub async fn anchor_memory_importance(
+        &self,
+        user_id: &str,
+        memory_id: &str,
+        lsn: u64,
+        importance: f32,
+    ) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        self.store
+            .execute(
+                "UPDATE memories
+                    SET importance = ?, lsn = ?, updated_at = ?
+                  WHERE user_id = ? AND memory_id = ? AND ? >= lsn",
+                &[
+                    Param::F64(importance as f64),
+                    Param::I64(lsn as i64),
+                    Param::Text(&now),
+                    Param::Text(user_id),
+                    Param::Text(memory_id),
+                    Param::I64(lsn as i64),
+                ],
+            )
+            .await
+            .context("relational adapter: anchor_memory_importance")?;
+        Ok(())
+    }
+
+    /// Mirror of [`super::SlowStore::delete_memory`]. Idempotent — deleting
+    /// a non-existent row succeeds with zero rows affected.
+    pub async fn delete_memory(&self, user_id: &str, memory_id: &str) -> Result<()> {
+        self.store
+            .execute(
+                "DELETE FROM memories WHERE user_id = ? AND memory_id = ?",
+                &[Param::Text(user_id), Param::Text(memory_id)],
+            )
+            .await
+            .context("relational adapter: delete_memory")?;
+        Ok(())
+    }
+
+    /// Mirror of [`super::SlowStore::get_memory_blob`]. Returns `None` when
+    /// the `(user_id, memory_id)` row is absent.
+    pub async fn get_memory_blob(
+        &self,
+        user_id: &str,
+        memory_id: &str,
+    ) -> Result<Option<StoredMemoryRow>> {
+        let rows = self
+            .store
+            .query(
+                "SELECT user_id, memory_id, lsn, memory_bincode, importance, updated_at
+                 FROM memories
+                 WHERE user_id = ? AND memory_id = ?",
+                &[Param::Text(user_id), Param::Text(memory_id)],
+            )
+            .await
+            .context("relational adapter: get_memory_blob")?;
+        let row = match rows.into_iter().next() {
+            Some(r) => r,
+            None => return Ok(None),
+        };
+        let lsn: i64 = row.get(2).context("decode lsn")?;
+        let importance: f64 = row.get(4).context("decode importance")?;
+        Ok(Some(StoredMemoryRow {
+            user_id: row.get(0).context("decode user_id")?,
+            memory_id: row.get(1).context("decode memory_id")?,
+            lsn: lsn as u64,
+            memory_bincode: row.get(3).context("decode memory_bincode")?,
+            importance: importance as f32,
+            updated_at: row.get(5).context("decode updated_at")?,
+        }))
+    }
+
+    /// Mirror of [`super::SlowStore::count_memories`].
+    pub async fn count_memories(&self, user_id: &str) -> Result<u64> {
+        let rows = self
+            .store
+            .query(
+                "SELECT COUNT(*) FROM memories WHERE user_id = ?",
+                &[Param::Text(user_id)],
+            )
+            .await
+            .context("relational adapter: count_memories")?;
+        let count: i64 = rows
+            .first()
+            .map(|r| r.get::<i64>(0))
+            .transpose()
+            .context("decode count")?
+            .unwrap_or(0);
+        Ok(count as u64)
+    }
+
+    // ─── Synchronous (bridged) wrappers ──────────────────────────────────
+    //
+    // The intent-log `SqliteProjection::apply` path is synchronous and runs
+    // on a tokio worker thread, so it cannot `.await`. These wrappers run
+    // the async write on the shared relational bridge runtime and block the
+    // caller for the result — see [`crate::storage::relational::blocking`].
+    // Each clones the adapter (cheap `Arc` bump) and owns its arguments so
+    // the future handed to the bridge is `Send + 'static`.
+
+    /// Synchronous, bridge-driven [`Self::upsert_memory`].
+    pub fn upsert_memory_blocking(
+        &self,
+        user_id: &str,
+        memory_id: &str,
+        lsn: u64,
+        memory_bincode: &[u8],
+        importance: f32,
+    ) -> Result<()> {
+        let adapter = self.clone();
+        let user_id = user_id.to_string();
+        let memory_id = memory_id.to_string();
+        let blob = memory_bincode.to_vec();
+        crate::storage::relational::blocking::bridge_block_on(async move {
+            adapter
+                .upsert_memory(&user_id, &memory_id, lsn, &blob, importance)
+                .await
+        })
+        .map_err(|e| anyhow::anyhow!("relational bridge dropped before completing: {e}"))?
+    }
+
+    /// Synchronous, bridge-driven [`Self::anchor_memory_importance`].
+    pub fn anchor_memory_importance_blocking(
+        &self,
+        user_id: &str,
+        memory_id: &str,
+        lsn: u64,
+        importance: f32,
+    ) -> Result<()> {
+        let adapter = self.clone();
+        let user_id = user_id.to_string();
+        let memory_id = memory_id.to_string();
+        crate::storage::relational::blocking::bridge_block_on(async move {
+            adapter
+                .anchor_memory_importance(&user_id, &memory_id, lsn, importance)
+                .await
+        })
+        .map_err(|e| anyhow::anyhow!("relational bridge dropped before completing: {e}"))?
+    }
+
+    /// Synchronous, bridge-driven [`Self::delete_memory`].
+    pub fn delete_memory_blocking(&self, user_id: &str, memory_id: &str) -> Result<()> {
+        let adapter = self.clone();
+        let user_id = user_id.to_string();
+        let memory_id = memory_id.to_string();
+        crate::storage::relational::blocking::bridge_block_on(async move {
+            adapter.delete_memory(&user_id, &memory_id).await
+        })
+        .map_err(|e| anyhow::anyhow!("relational bridge dropped before completing: {e}"))?
+    }
 }
 
 #[cfg(test)]
@@ -407,6 +754,39 @@ mod tests {
     use async_trait::async_trait;
     use std::sync::Arc;
 
+    #[test]
+    fn memories_ddl_is_dialect_correct() {
+        // SQLite: BLOB + INTEGER + REAL.
+        let lite = memories_table_ddl(&RelationalBackend::Sqlite);
+        assert!(lite.contains("BLOB") && lite.contains("CREATE TABLE IF NOT EXISTS"));
+        // Postgres: strict types — BYTEA / BIGINT / DOUBLE PRECISION.
+        let pg = memories_table_ddl(&RelationalBackend::Postgres);
+        assert!(pg.contains("BYTEA") && pg.contains("BIGINT") && pg.contains("DOUBLE PRECISION"));
+        assert!(!pg.contains("BLOB"), "postgres DDL must not use BLOB");
+        // Supabase shares the Postgres dialect.
+        assert_eq!(memories_table_ddl(&RelationalBackend::Supabase), pg);
+        // MSSQL: OBJECT_ID guard, VARBINARY(MAX), NONCLUSTERED PK.
+        let ms = memories_table_ddl(&RelationalBackend::Mssql);
+        assert!(
+            ms.contains("VARBINARY(MAX)")
+                && ms.contains("OBJECT_ID")
+                && ms.contains("NONCLUSTERED")
+        );
+        assert!(
+            !ms.contains("IF NOT EXISTS"),
+            "T-SQL has no CREATE TABLE IF NOT EXISTS"
+        );
+    }
+
+    #[test]
+    fn upsert_sql_is_dialect_correct() {
+        assert!(upsert_memory_sql(&RelationalBackend::Sqlite).contains("ON CONFLICT"));
+        assert!(upsert_memory_sql(&RelationalBackend::Postgres).contains("ON CONFLICT"));
+        let ms = upsert_memory_sql(&RelationalBackend::Mssql);
+        assert!(ms.contains("MERGE memories") && ms.contains("WHEN MATCHED AND s.lsn >= t.lsn"));
+        assert!(!ms.contains("ON CONFLICT"), "T-SQL has no ON CONFLICT");
+    }
+
     /// Thin newtype that re-erases `sqlx::Error` as [`BoxError`].
     struct BoxErrorSqlite(SqliteRelationalStore);
 
@@ -415,17 +795,11 @@ mod tests {
         type Error = BoxError;
 
         async fn execute(&self, sql: &str, params: &[Param<'_>]) -> Result<u64, BoxError> {
-            self.0
-                .execute(sql, params)
-                .await
-                .map_err(BoxError::new)
+            self.0.execute(sql, params).await.map_err(BoxError::new)
         }
 
         async fn query(&self, sql: &str, params: &[Param<'_>]) -> Result<Vec<Row>, BoxError> {
-            self.0
-                .query(sql, params)
-                .await
-                .map_err(BoxError::new)
+            self.0.query(sql, params).await.map_err(BoxError::new)
         }
 
         fn backend(&self) -> crate::storage::relational::RelationalBackend {
@@ -558,5 +932,96 @@ mod tests {
             .await
             .expect("get_unresolved_gaps on empty table");
         assert!(gaps.is_empty(), "expected no gaps on a fresh table");
+    }
+
+    #[tokio::test]
+    async fn adapter_memories_round_trip_lsn_gate_and_isolation() {
+        let adapter = fresh_adapter().await;
+        adapter.init_schema().await.expect("schema");
+
+        // Fresh tenant — empty.
+        assert_eq!(adapter.count_memories("alice").await.expect("count"), 0);
+        assert!(adapter
+            .get_memory_blob("alice", "m-1")
+            .await
+            .expect("get")
+            .is_none());
+
+        // Insert and read back the full row, including the BLOB payload.
+        adapter
+            .upsert_memory("alice", "m-1", 5, &[1u8, 2, 3], 0.4)
+            .await
+            .expect("upsert");
+        let row = adapter
+            .get_memory_blob("alice", "m-1")
+            .await
+            .expect("get")
+            .expect("row present");
+        assert_eq!(row.user_id, "alice");
+        assert_eq!(row.memory_id, "m-1");
+        assert_eq!(row.lsn, 5);
+        assert_eq!(row.memory_bincode, vec![1u8, 2, 3]);
+        assert!((row.importance - 0.4).abs() < 1e-5);
+        assert_eq!(adapter.count_memories("alice").await.expect("count"), 1);
+
+        // Higher LSN wins.
+        adapter
+            .upsert_memory("alice", "m-1", 9, &[9u8, 9], 0.8)
+            .await
+            .expect("upsert higher lsn");
+        let row = adapter
+            .get_memory_blob("alice", "m-1")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.lsn, 9);
+        assert_eq!(row.memory_bincode, vec![9u8, 9]);
+
+        // Stale (lower) LSN must be a no-op, not an error or an overwrite.
+        adapter
+            .upsert_memory("alice", "m-1", 2, &[0u8], 0.1)
+            .await
+            .expect("stale upsert is a no-op");
+        let row = adapter
+            .get_memory_blob("alice", "m-1")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.lsn, 9, "stale lsn must not overwrite the newer row");
+        assert_eq!(row.memory_bincode, vec![9u8, 9]);
+
+        // Anchor updates importance + lsn only (gated on lsn >= current).
+        adapter
+            .anchor_memory_importance("alice", "m-1", 12, 0.95)
+            .await
+            .expect("anchor");
+        let row = adapter
+            .get_memory_blob("alice", "m-1")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!((row.importance - 0.95).abs() < 1e-5);
+        assert_eq!(row.lsn, 12);
+        assert_eq!(
+            row.memory_bincode,
+            vec![9u8, 9],
+            "anchor leaves the blob untouched"
+        );
+
+        // Tenant isolation — bob shares the table but sees none of alice's rows.
+        assert_eq!(adapter.count_memories("bob").await.expect("count"), 0);
+
+        // Delete is idempotent.
+        adapter.delete_memory("alice", "m-1").await.expect("delete");
+        assert!(adapter
+            .get_memory_blob("alice", "m-1")
+            .await
+            .unwrap()
+            .is_none());
+        adapter
+            .delete_memory("alice", "m-1")
+            .await
+            .expect("delete again is a no-op");
+        assert_eq!(adapter.count_memories("alice").await.expect("count"), 0);
     }
 }

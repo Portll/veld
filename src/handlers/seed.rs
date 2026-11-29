@@ -8,16 +8,16 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use super::remember::parse_experience_type;
+use super::remember::{remember_journaled, WriteOrigin};
 use super::state::MultiUserMemoryManager;
 use crate::constants::{
-    SEED_DEFAULT_MAX_FILES, SEED_IMPORTANCE_CONFIG, SEED_IMPORTANCE_README,
-    SEED_IMPORTANCE_SOURCE, SEED_MAX_DEPTH, SEED_README_MAX_CHARS,
+    SEED_DEFAULT_MAX_FILES, SEED_IMPORTANCE_CONFIG, SEED_IMPORTANCE_README, SEED_IMPORTANCE_SOURCE,
+    SEED_MAX_DEPTH, SEED_README_MAX_CHARS,
 };
 use crate::errors::{AppError, ValidationErrorExt};
 #[cfg(feature = "pdf")]
 use crate::ingest;
-use crate::memory::{Experience, ExperienceType};
+use crate::memory::{Experience, ExperienceType, ForgetCriteria};
 use crate::validation;
 
 type AppState = Arc<MultiUserMemoryManager>;
@@ -45,8 +45,8 @@ const SKIP_DIRS: &[&str] = &[
 /// Source file extensions to include
 const SOURCE_EXTENSIONS: &[&str] = &[
     "rs", "ts", "tsx", "js", "jsx", "py", "go", "java", "cs", "cpp", "cc", "c", "h", "hpp", "rb",
-    "ex", "exs", "erl", "hs", "ml", "mli", "scala", "kt", "kts", "swift", "dart", "lua", "r",
-    "jl", "zig", "nim", "v", "cr", "clj", "cljs", "fs", "fsx",
+    "ex", "exs", "erl", "hs", "ml", "mli", "scala", "kt", "kts", "swift", "dart", "lua", "r", "jl",
+    "zig", "nim", "v", "cr", "clj", "cljs", "fs", "fsx",
 ];
 
 /// Config file extensions to include
@@ -76,6 +76,23 @@ pub struct SeedResponse {
 // =============================================================================
 // PATH SECURITY
 // =============================================================================
+
+/// Truncate to at most `max` BYTES without splitting a character.
+///
+/// `SEED_README_MAX_CHARS` and the 4000 below are byte budgets despite the name, and `&s[..n]`
+/// panics when `n` lands inside a multi-byte character. Seeding any document whose 2000th byte sits
+/// mid-character took the whole request down: docs/architecture/README.md draws diagrams with `│`,
+/// and the panic surfaced as a bare 500.
+fn truncate_on_char_boundary(s: &str, max: usize) -> &str {
+    if s.len() <= max {
+        return s;
+    }
+    let mut end = max;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
 
 /// Validate that a project path is safe to access.
 ///
@@ -144,6 +161,17 @@ fn validate_project_path(path_str: &str) -> Result<PathBuf, AppError> {
         });
     }
 
+    if crate::path_guard::is_private_home_path(&canonical) {
+        return Err(AppError::InvalidInput {
+            field: "project_path".to_string(),
+            reason: format!(
+                "Access denied: '{}' is the home directory or one of its credential or \
+                 application-data roots (dot-directories, Library, AppData)",
+                path_str
+            ),
+        });
+    }
+
     Ok(canonical)
 }
 
@@ -158,12 +186,7 @@ fn walk_project_files(root: &Path, max_files: usize) -> Vec<PathBuf> {
     files
 }
 
-fn walk_recursive(
-    dir: &Path,
-    depth: usize,
-    max_files: usize,
-    files: &mut Vec<PathBuf>,
-) {
+fn walk_recursive(dir: &Path, depth: usize, max_files: usize, files: &mut Vec<PathBuf>) {
     if depth > SEED_MAX_DEPTH || files.len() >= max_files {
         return;
     }
@@ -188,21 +211,19 @@ fn walk_recursive(
 
         if path.is_dir() {
             // Skip excluded directories
-            if SKIP_DIRS.iter().any(|s| file_name == *s || file_name.ends_with(".egg-info")) {
+            if SKIP_DIRS
+                .iter()
+                .any(|s| file_name == *s || file_name.ends_with(".egg-info"))
+            {
                 continue;
             }
             // Skip hidden directories (except .github, .vscode)
-            if file_name.starts_with('.')
-                && !matches!(file_name.as_str(), ".github" | ".vscode")
-            {
+            if file_name.starts_with('.') && !matches!(file_name.as_str(), ".github" | ".vscode") {
                 continue;
             }
             subdirs.push(path);
         } else if path.is_file() {
-            let ext = path
-                .extension()
-                .and_then(|e| e.to_str())
-                .unwrap_or("");
+            let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
 
             // Include source files, config files, PDFs, and well-known project files
             let is_known_file = matches!(
@@ -308,7 +329,8 @@ fn extract_toml_value(content: &str, key: &str) -> Option<String> {
     for line in content.lines() {
         let trimmed = line.trim();
         if trimmed.starts_with('[') {
-            in_package = trimmed == "[package]" || trimmed == "[project]" || trimmed == "[tool.poetry]";
+            in_package =
+                trimmed == "[package]" || trimmed == "[project]" || trimmed == "[tool.poetry]";
             continue;
         }
         if in_package {
@@ -336,10 +358,7 @@ fn extract_toml_value(content: &str, key: &str) -> Option<String> {
 
 /// Determine importance level for a file based on its role
 fn file_importance(path: &Path, root: &Path) -> f32 {
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("");
+    let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
 
     let rel_path = path.strip_prefix(root).unwrap_or(path);
     let rel_str = rel_path.to_string_lossy();
@@ -433,7 +452,8 @@ pub async fn seed_project(
     let user_id = req.user_id.clone();
 
     let memory = state
-        .get_user_earth(&user_id)
+        .get_user_memory_async(&user_id)
+        .await
         .map_err(AppError::Internal)?;
 
     // Run in spawn_blocking since we do filesystem I/O
@@ -443,23 +463,17 @@ pub async fn seed_project(
         // Idempotent: delete old _seed tagged memories before re-seeding
         {
             let seed_tags = vec!["_seed".to_string()];
-            let guard = memory.read();
-            match guard.recall_by_tags(&seed_tags, 10_000) {
-                Ok(old_seeds) if !old_seeds.is_empty() => {
-                    let count = old_seeds.len();
-                    // Use forget_by_tags to clean up existing seed memories
-                    drop(guard);
-                    let guard = memory.read();
-                    if let Err(e) = guard.forget_by_tags(&seed_tags) {
-                        tracing::warn!("Failed to clean old seed memories: {e}");
-                    } else {
-                        tracing::info!(
-                            "Cleaned {} old seed memories for re-seeding",
-                            count
-                        );
+            let forgotten = memory
+                .read()
+                .forget_collecting_removed(ForgetCriteria::ByTags(seed_tags));
+            match forgotten {
+                Ok((count, removed)) => {
+                    super::crud::journal_bulk_forget(&state, &user_id, removed);
+                    if count > 0 {
+                        tracing::info!("Cleaned {} old seed memories for re-seeding", count);
                     }
                 }
-                _ => {}
+                Err(e) => tracing::warn!("Failed to clean old seed memories: {e}"),
             }
         }
 
@@ -473,13 +487,7 @@ pub async fn seed_project(
         let readme_content = if readme_path.is_file() {
             std::fs::read_to_string(&readme_path)
                 .ok()
-                .map(|c| {
-                    if c.len() > SEED_README_MAX_CHARS {
-                        c[..SEED_README_MAX_CHARS].to_string()
-                    } else {
-                        c
-                    }
-                })
+                .map(|c| truncate_on_char_boundary(&c, SEED_README_MAX_CHARS).to_string())
         } else {
             None
         };
@@ -501,13 +509,16 @@ pub async fn seed_project(
                 ..Default::default()
             };
 
-            let guard = memory.read();
-            match guard.remember(experience, None) {
-                Ok(_id) => {
+            match remember_journaled(
+                &state,
+                &memory,
+                &user_id,
+                experience,
+                None,
+                WriteOrigin::default(),
+            ) {
+                Ok(_) => {
                     memories_created += 1;
-                    // Boost importance to README level
-                    // The experience was stored with calculated importance;
-                    // the write gate may have adjusted it
                 }
                 Err(e) => {
                     tracing::debug!("Failed to create project overview memory: {e}");
@@ -553,38 +564,35 @@ pub async fn seed_project(
             }
 
             // Truncate very large files to first 4000 chars
-            let content = if content.len() > 4000 {
-                content[..4000].to_string()
-            } else {
-                content
-            };
+            let content = truncate_on_char_boundary(&content, 4000).to_string();
 
-            let rel_path = file_path
-                .strip_prefix(&project_path)
-                .unwrap_or(file_path);
+            let rel_path = file_path.strip_prefix(&project_path).unwrap_or(file_path);
             let rel_str = rel_path.to_string_lossy().to_string();
 
             let importance = file_importance(file_path, &project_path);
             let exp_type = if importance >= SEED_IMPORTANCE_CONFIG {
-                "context"
+                ExperienceType::Context
             } else {
-                "observation"
+                ExperienceType::Observation
             };
 
             let experience = Experience {
                 content: format!("File: {}\n\n{}", rel_str, content),
-                experience_type: parse_experience_type(Some(&exp_type.to_string())),
-                tags: vec![
-                    "_seed".to_string(),
-                    file_name.to_string(),
-                ],
+                experience_type: exp_type,
+                tags: vec!["_seed".to_string(), file_name.to_string()],
                 entities: vec![file_name.to_string(), project_name.clone()],
                 ..Default::default()
             };
 
-            let guard = memory.read();
-            match guard.remember(experience, None) {
-                Ok(_id) => {
+            match remember_journaled(
+                &state,
+                &memory,
+                &user_id,
+                experience,
+                None,
+                WriteOrigin::default(),
+            ) {
+                Ok(_) => {
                     memories_created += 1;
                 }
                 Err(e) => {
@@ -611,4 +619,37 @@ pub async fn seed_project(
     .map_err(AppError::Internal)?;
 
     Ok(Json(result))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::truncate_on_char_boundary;
+
+    #[test]
+    fn truncation_never_splits_a_character() {
+        // The case that took seeding down: the budget lands inside a three-byte box-drawing
+        // character, which docs/architecture/README.md uses to draw diagrams.
+        let s = "ab│cd";
+        assert_eq!(
+            s.len(),
+            7,
+            "the bar is three bytes, so byte 3 is mid-character"
+        );
+        assert_eq!(truncate_on_char_boundary(s, 3), "ab");
+        assert_eq!(truncate_on_char_boundary(s, 4), "ab");
+        assert_eq!(truncate_on_char_boundary(s, 5), "ab│");
+    }
+
+    #[test]
+    fn truncation_returns_the_whole_string_when_it_fits() {
+        assert_eq!(truncate_on_char_boundary("short", 100), "short");
+        assert_eq!(truncate_on_char_boundary("exact", 5), "exact");
+    }
+
+    #[test]
+    fn truncation_of_a_leading_multibyte_character_yields_empty() {
+        // A budget smaller than the first character has no boundary to fall back to but zero.
+        assert_eq!(truncate_on_char_boundary("│x", 1), "");
+        assert_eq!(truncate_on_char_boundary("", 10), "");
+    }
 }

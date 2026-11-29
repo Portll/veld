@@ -36,26 +36,66 @@ pub struct MemoryWithHierarchy {
     pub children_ids: Vec<String>,
     /// Number of children
     pub children_count: usize,
+    /// True when `experience.content` is the complete stored text. False when the record is
+    /// compressed and `?decompress=1` was not asked for, or when the record is a legacy one whose
+    /// body was replaced at storage time and cannot be restored; `content_note` says which.
+    /// Measured 2026-09-02: `?full=true` and `?decompress=true` were silently ignored and a
+    /// 410-byte preview came back as if it were a 19,396-byte document.
+    pub full_content: bool,
+    /// Whether the full content is recoverable at all (false only for legacy lossy records).
+    pub lossless: bool,
+    /// Why `full_content` is false, when it is.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content_note: Option<String>,
+}
+
+/// `?decompress=1|true` (alias `?full=`) asks GET /api/memory/{id} for the restored content.
+fn wants_full_content(params: &HashMap<String, String>) -> bool {
+    ["decompress", "full"]
+        .iter()
+        .filter_map(|k| params.get(*k))
+        .any(|v| matches!(v.as_str(), "1" | "true"))
 }
 
 // =============================================================================
 // LIST MEMORIES TYPES
 // =============================================================================
 
+/// Hard ceiling on `limit` for the memory-listing endpoints (`/api/list/{user_id}`,
+/// `/api/memories`). Any `limit` is clamped to this to bound per-request memory and scan cost;
+/// large exports page through with `offset`. Ported from shodh-memory 00c42ec (#407): the
+/// previous cap of 1000 with no offset made every record past the first 1000 unreachable
+/// through this API, and the response gave no sign of it.
+const MAX_LIST_LIMIT: usize = 10_000;
+
+/// Ceiling on the content preview in `ListMemoryItem::content`. `content_truncated` and
+/// `content_length` say when the cut happened, so a caller cannot mistake the preview for the
+/// record (shodh-memory 9233dcd).
+const LIST_CONTENT_PREVIEW_CHARS: usize = 500;
+
 /// Query parameters for listing memories
 #[derive(Debug, Deserialize)]
 pub struct ListQuery {
+    /// Max items to return. Defaults to 100, clamped to [`MAX_LIST_LIMIT`].
     pub limit: Option<usize>,
+    /// Items to skip before collecting `limit` results. Defaults to 0. Combine with `total`
+    /// in the response to page past `MAX_LIST_LIMIT`.
+    pub offset: Option<usize>,
     #[serde(rename = "type")]
     pub memory_type: Option<String>,
     /// Text search query - filters by content or tags (case-insensitive)
     pub query: Option<String>,
+    /// Comma-separated tags; every one must be present on the memory, matched exactly.
+    /// See [`parse_tag_filter`].
+    pub tags: Option<String>,
 }
 
 /// List response - simplified memory list
 #[derive(Debug, Serialize)]
 pub struct ListResponse {
     pub memories: Vec<ListMemoryItem>,
+    /// Total matching the filters, independent of `limit`/`offset`: compare
+    /// `memories.len() + offset` against it to know whether pages remain.
     pub total: usize,
 }
 
@@ -63,21 +103,134 @@ pub struct ListResponse {
 #[derive(Debug, Deserialize)]
 pub struct ListMemoriesRequest {
     pub user_id: String,
+    /// Max items to return. Defaults to 100, clamped to [`MAX_LIST_LIMIT`].
     pub limit: Option<usize>,
+    /// Items to skip before collecting `limit` results. Defaults to 0.
+    pub offset: Option<usize>,
     #[serde(rename = "type")]
     pub memory_type: Option<String>,
     pub query: Option<String>,
+    /// Comma-separated tags; every one must be present on the memory, matched exactly.
+    /// See [`parse_tag_filter`].
+    pub tags: Option<String>,
+}
+
+/// Query parameters for GET /api/memories/count
+#[derive(Debug, Deserialize)]
+pub struct CountMemoriesQuery {
+    pub user_id: String,
+    #[serde(rename = "type")]
+    pub memory_type: Option<String>,
+    /// Comma-separated tags; every one must be present on the memory, matched exactly.
+    /// See [`parse_tag_filter`].
+    pub tags: Option<String>,
+}
+
+/// Response for GET /api/memories/count
+#[derive(Debug, Serialize)]
+pub struct CountResponse {
+    /// Memories matching the filters.
+    pub total: usize,
+    /// The tag filter as applied (parsed, trimmed, empties dropped), so a caller can see
+    /// what the count was measured against.
+    pub tags: Vec<String>,
+}
+
+/// Split a `tags` query value on commas, trim each piece and drop empties. `None`, an empty
+/// string or a string of only separators all yield an empty vector, which [`apply_list_filters`]
+/// treats as "no tag filter".
+fn parse_tag_filter(raw: Option<&str>) -> Vec<String> {
+    raw.map(|s| {
+        s.split(',')
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(str::to_string)
+            .collect()
+    })
+    .unwrap_or_default()
+}
+
+/// The filters shared by every listing endpoint, applied before pagination so `total`
+/// counts what the filters admit.
+///
+/// - `memory_type`: case-insensitive equality on the experience type name.
+/// - `query`: case-insensitive substring on content or any tag.
+/// - `tags`: every listed tag must be present on the memory, compared as exact strings
+///   (no prefix, substring or case folding — `plan:commitwork` does not match
+///   `plan:commitwork-roadmap`).
+fn apply_list_filters(
+    all_memories: Vec<std::sync::Arc<crate::memory::Memory>>,
+    memory_type: Option<&str>,
+    query: Option<&str>,
+    tags: &[String],
+) -> Vec<std::sync::Arc<crate::memory::Memory>> {
+    let mut filtered: Vec<_> = if let Some(type_filter) = memory_type {
+        let type_lower = type_filter.to_lowercase();
+        all_memories
+            .into_iter()
+            .filter(|m| format!("{:?}", m.experience.experience_type).to_lowercase() == type_lower)
+            .collect()
+    } else {
+        all_memories
+    };
+
+    if let Some(text_query) = query {
+        let query_lower = text_query.to_lowercase();
+        filtered.retain(|m| {
+            m.experience.content.to_lowercase().contains(&query_lower)
+                || m.experience
+                    .entities
+                    .iter()
+                    .any(|tag| tag.to_lowercase().contains(&query_lower))
+        });
+    }
+
+    if !tags.is_empty() {
+        filtered.retain(|m| {
+            tags.iter()
+                .all(|wanted| m.experience.entities.iter().any(|have| have == wanted))
+        });
+    }
+
+    filtered
 }
 
 #[derive(Debug, Serialize)]
 pub struct ListMemoryItem {
     pub id: String,
+    /// Content preview, cut at [`LIST_CONTENT_PREVIEW_CHARS`]. Check `content_truncated`
+    /// before treating it as the record; GET /api/memory/{id} returns the whole text.
     pub content: String,
+    /// True when `content` is shorter than the stored content.
+    pub content_truncated: bool,
+    /// Character length of the full stored content.
+    pub content_length: usize,
     pub memory_type: String,
     pub importance: f32,
     pub tags: Vec<String>,
     pub created_at: String,
     pub tier: String,
+}
+
+/// One list row from a memory, with the preview cut declared rather than silent.
+fn list_item(m: &crate::memory::Memory) -> ListMemoryItem {
+    let content_length = m.experience.content.chars().count();
+    ListMemoryItem {
+        id: m.id.0.to_string(),
+        content: m
+            .experience
+            .content
+            .chars()
+            .take(LIST_CONTENT_PREVIEW_CHARS)
+            .collect(),
+        content_truncated: content_length > LIST_CONTENT_PREVIEW_CHARS,
+        content_length,
+        memory_type: format!("{:?}", m.experience.experience_type),
+        importance: m.importance(),
+        tags: m.experience.entities.clone(),
+        created_at: m.created_at.to_rfc3339(),
+        tier: format!("{:?}", m.tier),
+    }
 }
 
 // =============================================================================
@@ -213,13 +366,46 @@ pub async fn get_memory(
     validation::validate_user_id(&user_id).map_validation_err("user_id")?;
 
     let memory = state
-        .get_user_earth(&user_id)
+        .get_user_memory_async(&user_id)
+        .await
         .map_err(AppError::Internal)?;
     let memory_guard = memory.read();
 
     let shared_memory = resolve_memory(&memory_guard, &memory_id)?;
     let memory_obj = (*shared_memory).clone();
     let resolved_id = shared_memory.id.clone();
+
+    // The response says what its content IS. A compressed record is returned as stored unless
+    // the caller asks for the restored body; a legacy lossy record is never passed off as full.
+    let lossless = memory_guard.memory_is_lossless(&memory_obj);
+    let (memory_obj, full_content, content_note) = if !memory_obj.compressed {
+        (memory_obj, true, None)
+    } else if !lossless {
+        (
+            memory_obj,
+            false,
+            Some(
+                "written by the pre-fix lossy compressor: the body was replaced by a summary at \
+                 storage time and cannot be restored"
+                    .to_string(),
+            ),
+        )
+    } else if wants_full_content(&params) {
+        match memory_guard.decompress_memory(&memory_obj) {
+            Ok(restored) => (restored, true, None),
+            Err(e) => (
+                memory_obj,
+                false,
+                Some(format!("decompression failed: {e}")),
+            ),
+        }
+    } else {
+        (
+            memory_obj,
+            false,
+            Some("compressed; pass ?decompress=1 for the restored content".to_string()),
+        )
+    };
 
     // Fetch children for hierarchy context
     let children = memory_guard
@@ -233,6 +419,9 @@ pub async fn get_memory(
         memory: memory_obj,
         children_ids,
         children_count,
+        full_content,
+        lossless,
+        content_note,
     }))
 }
 
@@ -256,7 +445,8 @@ pub async fn list_memories(
     validation::validate_user_id(&user_id).map_validation_err("user_id")?;
 
     let memory = state
-        .get_user_earth(&user_id)
+        .get_user_memory_async(&user_id)
+        .await
         .map_err(AppError::Internal)?;
 
     let all_memories = {
@@ -270,50 +460,22 @@ pub async fn list_memories(
         .map_err(AppError::Internal)?
     };
 
-    // Filter by type if specified
-    let mut filtered: Vec<_> = if let Some(ref type_filter) = query.memory_type {
-        let type_lower = type_filter.to_lowercase();
-        all_memories
-            .into_iter()
-            .filter(|m| format!("{:?}", m.experience.experience_type).to_lowercase() == type_lower)
-            .collect()
-    } else {
-        all_memories
-    };
-
-    // Filter by text query if specified (search in content and tags)
-    if let Some(ref text_query) = query.query {
-        let query_lower = text_query.to_lowercase();
-        filtered.retain(|m| {
-            // Check content
-            if m.experience.content.to_lowercase().contains(&query_lower) {
-                return true;
-            }
-            // Check tags/entities
-            for tag in &m.experience.entities {
-                if tag.to_lowercase().contains(&query_lower) {
-                    return true;
-                }
-            }
-            false
-        });
-    }
+    let filtered = apply_list_filters(
+        all_memories,
+        query.memory_type.as_deref(),
+        query.query.as_deref(),
+        &parse_tag_filter(query.tags.as_deref()),
+    );
 
     let total = filtered.len();
-    let limit = query.limit.unwrap_or(100).min(1000);
+    let limit = query.limit.unwrap_or(100).min(MAX_LIST_LIMIT);
+    let offset = query.offset.unwrap_or(0);
 
     let memories: Vec<ListMemoryItem> = filtered
         .into_iter()
+        .skip(offset)
         .take(limit)
-        .map(|m| ListMemoryItem {
-            id: m.id.0.to_string(),
-            content: m.experience.content.chars().take(500).collect(),
-            memory_type: format!("{:?}", m.experience.experience_type),
-            importance: m.importance(),
-            tags: m.experience.entities.clone(),
-            created_at: m.created_at.to_rfc3339(),
-            tier: format!("{:?}", m.tier),
-        })
+        .map(|m| list_item(&m))
         .collect();
 
     Ok(Json(ListResponse { memories, total }))
@@ -334,25 +496,79 @@ pub async fn list_memories_post(
 pub struct ListMemoriesQuery {
     pub user_id: String,
     pub limit: Option<usize>,
+    pub offset: Option<usize>,
     #[serde(rename = "type")]
     pub memory_type: Option<String>,
     pub query: Option<String>,
+    /// Comma-separated tags; every one must be present on the memory, matched exactly.
+    /// See [`parse_tag_filter`].
+    pub tags: Option<String>,
 }
 
-/// GET /api/memories?user_id=...&limit=... - List memories via query params
+/// GET /api/memories?user_id=...&limit=...&tags=a,b - List memories via query params
 /// Cloudflare Worker compatibility alias for POST /api/memories
 #[tracing::instrument(skip(state), fields(user_id = %params.user_id))]
 pub async fn list_memories_get(
     State(state): State<AppState>,
+    authenticated_user: Option<Extension<AuthenticatedUser>>,
     Query(params): Query<ListMemoriesQuery>,
 ) -> Result<Json<ListResponse>, AppError> {
+    let user_id = resolve_request_user_id(
+        Some(&params.user_id),
+        authenticated_user.as_ref().map(|extension| &extension.0),
+    )?;
     let req = ListMemoriesRequest {
-        user_id: params.user_id,
+        user_id,
         limit: params.limit,
+        offset: params.offset,
         memory_type: params.memory_type,
         query: params.query,
+        tags: params.tags,
     };
     list_memories_inner(state, req).await
+}
+
+/// GET /api/memories/count?user_id=...&tags=a,b - Count memories matching the filters
+/// without paging any rows back. Same `type` and `tags` semantics as the list endpoints.
+#[tracing::instrument(skip(state), fields(user_id = %params.user_id))]
+pub async fn count_memories(
+    State(state): State<AppState>,
+    authenticated_user: Option<Extension<AuthenticatedUser>>,
+    Query(params): Query<CountMemoriesQuery>,
+) -> Result<Json<CountResponse>, AppError> {
+    let user_id = resolve_request_user_id(
+        Some(&params.user_id),
+        authenticated_user.as_ref().map(|extension| &extension.0),
+    )?;
+    validation::validate_user_id(&user_id).map_validation_err("user_id")?;
+
+    let memory = state
+        .get_user_memory_async(&user_id)
+        .await
+        .map_err(AppError::Internal)?;
+
+    let tags = parse_tag_filter(params.tags.as_deref());
+    // With no filter, every stored memory not forgotten counts, which is the maintained
+    // total; decoding the whole store to count it cost 0.4 s on a 15k-memory tenant.
+    if params.memory_type.is_none() && tags.is_empty() {
+        let total = memory.read().stored_count();
+        return Ok(Json(CountResponse { total, tags }));
+    }
+
+    let all_memories = {
+        let memory = memory.clone();
+        tokio::task::spawn_blocking(move || {
+            let memory_guard = memory.read();
+            memory_guard.get_all_memories()
+        })
+        .await
+        .map_err(|e| AppError::Internal(anyhow::anyhow!("Blocking task panicked: {e}")))?
+        .map_err(AppError::Internal)?
+    };
+
+    let total = apply_list_filters(all_memories, params.memory_type.as_deref(), None, &tags).len();
+
+    Ok(Json(CountResponse { total, tags }))
 }
 
 /// Shared implementation for both POST and GET list_memories
@@ -363,7 +579,8 @@ async fn list_memories_inner(
     validation::validate_user_id(&req.user_id).map_validation_err("user_id")?;
 
     let memory = state
-        .get_user_earth(&req.user_id)
+        .get_user_memory_async(&req.user_id)
+        .await
         .map_err(AppError::Internal)?;
 
     let all_memories = {
@@ -377,50 +594,22 @@ async fn list_memories_inner(
         .map_err(AppError::Internal)?
     };
 
-    // Filter by type if specified
-    let mut filtered: Vec<_> = if let Some(ref type_filter) = req.memory_type {
-        let type_lower = type_filter.to_lowercase();
-        all_memories
-            .into_iter()
-            .filter(|m| format!("{:?}", m.experience.experience_type).to_lowercase() == type_lower)
-            .collect()
-    } else {
-        all_memories
-    };
-
-    // Filter by text query if specified (search in content and tags)
-    if let Some(ref text_query) = req.query {
-        let query_lower = text_query.to_lowercase();
-        filtered.retain(|m| {
-            // Check content
-            if m.experience.content.to_lowercase().contains(&query_lower) {
-                return true;
-            }
-            // Check tags/entities
-            for tag in &m.experience.entities {
-                if tag.to_lowercase().contains(&query_lower) {
-                    return true;
-                }
-            }
-            false
-        });
-    }
+    let filtered = apply_list_filters(
+        all_memories,
+        req.memory_type.as_deref(),
+        req.query.as_deref(),
+        &parse_tag_filter(req.tags.as_deref()),
+    );
 
     let total = filtered.len();
-    let limit = req.limit.unwrap_or(100).min(1000);
+    let limit = req.limit.unwrap_or(100).min(MAX_LIST_LIMIT);
+    let offset = req.offset.unwrap_or(0);
 
     let memories: Vec<ListMemoryItem> = filtered
         .into_iter()
+        .skip(offset)
         .take(limit)
-        .map(|m| ListMemoryItem {
-            id: m.id.0.to_string(),
-            content: m.experience.content.chars().take(500).collect(),
-            memory_type: format!("{:?}", m.experience.experience_type),
-            importance: m.importance(),
-            tags: m.experience.entities.clone(),
-            created_at: m.created_at.to_rfc3339(),
-            tier: format!("{:?}", m.tier),
-        })
+        .map(|m| list_item(&m))
         .collect();
 
     Ok(Json(ListResponse { memories, total }))
@@ -446,7 +635,8 @@ pub async fn update_memory(
     }
 
     let memory = state
-        .get_user_earth(&req.user_id)
+        .get_user_memory_async(&req.user_id)
+        .await
         .map_err(AppError::Internal)?;
 
     let memory_guard = memory.read();
@@ -459,16 +649,26 @@ pub async fn update_memory(
 
     current_memory.experience.content = req.content;
     if let Some(emb) = req.embeddings {
-        current_memory.experience.embeddings = Some(emb);
+        // A supplied vector is in this corpus's space at its width, else its width alone.
+        let space =
+            crate::embeddings::space::resolve(None, emb.len(), Some(&memory_guard.index_space()));
+        current_memory.experience.set_primary_vector(emb, space);
     } else {
         // Clear embeddings so they're regenerated by the vector index
-        current_memory.experience.embeddings = None;
+        current_memory.experience.clear_primary_vector();
     }
 
     // Update in-place instead of creating a duplicate via remember()
     memory_guard
-        .update_memory(&current_memory)
+        .update_memory_journaled(&current_memory)
         .map_err(AppError::Internal)?;
+    drop(memory_guard);
+    super::remember::journal_memory_snapshot(
+        &state,
+        &req.user_id,
+        &current_memory,
+        super::remember::SnapshotKind::Update,
+    );
 
     state.log_event(
         &req.user_id,
@@ -481,6 +681,87 @@ pub async fn update_memory(
         success: true,
         id: resolved_id_str,
         message: "Memory updated successfully".to_string(),
+    }))
+}
+
+// =============================================================================
+// LOOKUP BY EXTERNAL ID
+// =============================================================================
+
+/// What veld holds under an external id: enough to tell whether a write whose response
+/// never arrived (a 408) landed, without reading the record.
+#[derive(Debug, Serialize)]
+pub struct ExternalIdRecord {
+    pub id: String,
+    pub external_id: String,
+    pub version: u32,
+    /// SHA-256 (hex) of the content as written. `None` when a lossy compressor replaced
+    /// the body, so no written content can be compared with it.
+    pub content_sha256: Option<String>,
+    pub forgotten: bool,
+}
+
+/// GET /api/memory/by-external-id?user_id=..&external_id=.. - the record an upsert keyed
+/// by `external_id` wrote, or 404.
+#[tracing::instrument(skip(state, params))]
+pub async fn get_memory_by_external_id(
+    State(state): State<AppState>,
+    authenticated_user: Option<Extension<AuthenticatedUser>>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Result<Json<ExternalIdRecord>, AppError> {
+    use sha2::{Digest, Sha256};
+
+    let user_id = resolve_request_user_id(
+        params.get("user_id").map(String::as_str),
+        authenticated_user.as_ref().map(|extension| &extension.0),
+    )?;
+    validation::validate_user_id(&user_id).map_validation_err("user_id")?;
+    let external_id = params
+        .get("external_id")
+        .filter(|id| !id.is_empty())
+        .cloned()
+        .ok_or_else(|| AppError::InvalidInput {
+            field: "external_id".to_string(),
+            reason: "required".to_string(),
+        })?;
+
+    let memory = state
+        .get_user_memory_async(&user_id)
+        .await
+        .map_err(AppError::Internal)?;
+    let lookup_id = external_id.clone();
+    let record = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+        let guard = memory.read();
+        let Some(stored) = guard.find_by_external_id(&lookup_id)? else {
+            return Ok(None);
+        };
+        let content = if !stored.compressed {
+            Some(stored.experience.content.clone())
+        } else if guard.memory_is_lossless(&stored) {
+            Some(guard.decompress_memory(&stored)?.experience.content)
+        } else {
+            None
+        };
+        let content_sha256 = content.map(|content| hex::encode(Sha256::digest(content.as_bytes())));
+        Ok(Some((
+            stored.id.0.to_string(),
+            stored.version,
+            content_sha256,
+            stored.is_forgotten(),
+        )))
+    })
+    .await
+    .map_err(|e| AppError::Internal(anyhow::anyhow!("external id lookup task failed: {e}")))?
+    .map_err(AppError::Internal)?;
+
+    let (id, version, content_sha256, forgotten) =
+        record.ok_or_else(|| AppError::MemoryNotFound(external_id.clone()))?;
+    Ok(Json(ExternalIdRecord {
+        id,
+        external_id,
+        version,
+        content_sha256,
+        forgotten,
     }))
 }
 
@@ -505,7 +786,10 @@ pub async fn delete_memory(
 
     validation::validate_user_id(&user_id).map_validation_err("user_id")?;
 
-    let memory = state.get_user_earth(&user_id).map_err(AppError::Internal)?;
+    let memory = state
+        .get_user_memory_async(&user_id)
+        .await
+        .map_err(AppError::Internal)?;
     let memory_guard = memory.read();
 
     let shared_memory = resolve_memory(&memory_guard, &memory_id)?;
@@ -513,8 +797,9 @@ pub async fn delete_memory(
     let resolved_id_str = resolved_id.0.to_string();
 
     memory_guard
-        .forget(memory::ForgetCriteria::ById(resolved_id))
+        .forget_journaled(memory::ForgetCriteria::ById(resolved_id))
         .map_err(AppError::Internal)?;
+    drop(memory_guard);
 
     // W5: journal the delete. See `handlers::remember` for the full
     // rationale — RocksDB already holds the canonical removal; the
@@ -573,7 +858,8 @@ pub async fn forget_by_id(
     validation::validate_user_id(&req.user_id).map_validation_err("user_id")?;
 
     let memory = state
-        .get_user_earth(&req.user_id)
+        .get_user_memory_async(&req.user_id)
+        .await
         .map_err(AppError::Internal)?;
     let memory_guard = memory.read();
 
@@ -582,8 +868,9 @@ pub async fn forget_by_id(
     let resolved_id_str = resolved_id.0.to_string();
 
     memory_guard
-        .forget(memory::ForgetCriteria::ById(resolved_id))
+        .forget_journaled(memory::ForgetCriteria::ById(resolved_id))
         .map_err(AppError::Internal)?;
+    drop(memory_guard);
 
     // W5: journal the delete (see `delete_memory` for rationale).
     let journal_payload = crate::intent_log::IntentPayload::Forget {
@@ -636,7 +923,8 @@ pub async fn patch_memory(
     validation::validate_user_id(&req.user_id).map_validation_err("user_id")?;
 
     let memory = state
-        .get_user_earth(&req.user_id)
+        .get_user_memory_async(&req.user_id)
+        .await
         .map_err(AppError::Internal)?;
 
     let memory_guard = memory.read();
@@ -650,7 +938,7 @@ pub async fn patch_memory(
     if let Some(ref new_content) = req.content {
         validation::validate_content(new_content, false).map_validation_err("content")?;
         current_memory.experience.content = new_content.clone();
-        current_memory.experience.embeddings = None;
+        current_memory.experience.clear_primary_vector();
         changes.push("content");
     }
 
@@ -679,8 +967,15 @@ pub async fn patch_memory(
 
     // Update in-place instead of creating a duplicate via remember()
     memory_guard
-        .update_memory(&current_memory)
+        .update_memory_journaled(&current_memory)
         .map_err(AppError::Internal)?;
+    drop(memory_guard);
+    super::remember::journal_memory_snapshot(
+        &state,
+        &req.user_id,
+        &current_memory,
+        super::remember::SnapshotKind::Update,
+    );
 
     state.log_event(
         &req.user_id,
@@ -700,22 +995,57 @@ pub async fn patch_memory(
 // FORGET BY AGE HANDLER
 // =============================================================================
 
+/// C5 (W-017): journal a `Forget` frame for every canonical-store key a
+/// bulk forget actually removed. The RocksDB removal is already durable;
+/// these frames keep the intent log — and every projection / PITR replay
+/// built on it — from resurrecting deleted memories. Per-projection apply
+/// errors are swallowed (the frame is durable; replay retries on restart).
+/// Journaled in chunks, one writer lock and one fsync each, so a large forget
+/// does not pay an fsync per id.
+pub(crate) fn journal_bulk_forget(
+    state: &super::state::MultiUserMemoryManager,
+    user_id: &str,
+    removed: impl IntoIterator<Item = memory::MemoryId>,
+) {
+    let payloads: Vec<_> = removed
+        .into_iter()
+        .map(|id| crate::intent_log::IntentPayload::Forget {
+            user_id: user_id.to_string(),
+            memory_id: id.0.to_string(),
+            schema_version: Some(crate::intent_log::payload::CURRENT_PAYLOAD_SCHEMA_VERSION),
+        })
+        .collect();
+    super::remember::journal_batch(state, user_id, &payloads);
+}
+
+/// Reply of `POST /api/forget/age` and `POST /api/forget/importance`.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ForgetByCriteriaResponse {
+    pub success: bool,
+    pub forgotten_count: usize,
+    /// The criterion applied, in words.
+    pub criteria: String,
+}
+
 /// POST /api/forget/age - Forget memories older than N days
 #[tracing::instrument(skip(state), fields(user_id = %req.user_id))]
 pub async fn forget_by_age(
     State(state): State<AppState>,
     Json(req): Json<ForgetByAgeRequest>,
-) -> Result<Json<serde_json::Value>, AppError> {
+) -> Result<Json<ForgetByCriteriaResponse>, AppError> {
     validation::validate_user_id(&req.user_id).map_validation_err("user_id")?;
 
     let memory_sys = state
-        .get_user_earth(&req.user_id)
+        .get_user_memory_async(&req.user_id)
+        .await
         .map_err(AppError::Internal)?;
 
     let memory_guard = memory_sys.read();
-    let count = memory_guard
-        .forget(memory::ForgetCriteria::OlderThan(req.days_old))
+    let (count, removed) = memory_guard
+        .forget_collecting_removed(memory::ForgetCriteria::OlderThan(req.days_old))
         .map_err(AppError::Internal)?;
+    drop(memory_guard);
+    journal_bulk_forget(&state, &req.user_id, removed);
 
     state.log_event(
         &req.user_id,
@@ -724,11 +1054,11 @@ pub async fn forget_by_age(
         &format!("Forgot {count} memories"),
     );
 
-    Ok(Json(serde_json::json!({
-        "success": true,
-        "forgotten_count": count,
-        "criteria": format!("older than {} days", req.days_old)
-    })))
+    Ok(Json(ForgetByCriteriaResponse {
+        success: true,
+        forgotten_count: count,
+        criteria: format!("older than {} days", req.days_old),
+    }))
 }
 
 // =============================================================================
@@ -740,7 +1070,7 @@ pub async fn forget_by_age(
 pub async fn forget_by_importance(
     State(state): State<AppState>,
     Json(req): Json<ForgetByImportanceRequest>,
-) -> Result<Json<serde_json::Value>, AppError> {
+) -> Result<Json<ForgetByCriteriaResponse>, AppError> {
     validation::validate_user_id(&req.user_id).map_validation_err("user_id")?;
 
     if req.threshold < 0.0 || req.threshold > 1.0 {
@@ -751,13 +1081,16 @@ pub async fn forget_by_importance(
     }
 
     let memory_sys = state
-        .get_user_earth(&req.user_id)
+        .get_user_memory_async(&req.user_id)
+        .await
         .map_err(AppError::Internal)?;
 
     let memory_guard = memory_sys.read();
-    let count = memory_guard
-        .forget(memory::ForgetCriteria::LowImportance(req.threshold))
+    let (count, removed) = memory_guard
+        .forget_collecting_removed(memory::ForgetCriteria::LowImportance(req.threshold))
         .map_err(AppError::Internal)?;
+    drop(memory_guard);
+    journal_bulk_forget(&state, &req.user_id, removed);
 
     state.log_event(
         &req.user_id,
@@ -766,23 +1099,31 @@ pub async fn forget_by_importance(
         &format!("Forgot {count} memories"),
     );
 
-    Ok(Json(serde_json::json!({
-        "success": true,
-        "forgotten_count": count,
-        "criteria": format!("importance < {}", req.threshold)
-    })))
+    Ok(Json(ForgetByCriteriaResponse {
+        success: true,
+        forgotten_count: count,
+        criteria: format!("importance < {}", req.threshold),
+    }))
 }
 
 // =============================================================================
 // FORGET BY PATTERN HANDLER
 // =============================================================================
 
+/// Reply of `POST /api/forget/pattern`.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ForgetByPatternResponse {
+    pub success: bool,
+    pub forgotten_count: usize,
+    pub pattern: String,
+}
+
 /// POST /api/forget/pattern - Forget memories matching a pattern
 #[tracing::instrument(skip(state), fields(user_id = %req.user_id))]
 pub async fn forget_by_pattern(
     State(state): State<AppState>,
     Json(req): Json<ForgetByPatternRequest>,
-) -> Result<Json<serde_json::Value>, AppError> {
+) -> Result<Json<ForgetByPatternResponse>, AppError> {
     validation::validate_user_id(&req.user_id).map_validation_err("user_id")?;
 
     // Validate regex pattern to prevent ReDoS attacks
@@ -800,13 +1141,16 @@ pub async fn forget_by_pattern(
     }
 
     let memory_sys = state
-        .get_user_earth(&req.user_id)
+        .get_user_memory_async(&req.user_id)
+        .await
         .map_err(AppError::Internal)?;
 
     let memory_guard = memory_sys.read();
-    let count = memory_guard
-        .forget(memory::ForgetCriteria::Pattern(req.pattern.clone()))
+    let (count, removed) = memory_guard
+        .forget_collecting_removed(memory::ForgetCriteria::Pattern(req.pattern.clone()))
         .map_err(AppError::Internal)?;
+    drop(memory_guard);
+    journal_bulk_forget(&state, &req.user_id, removed);
 
     state.log_event(
         &req.user_id,
@@ -815,23 +1159,31 @@ pub async fn forget_by_pattern(
         &format!("Forgot {count} memories"),
     );
 
-    Ok(Json(serde_json::json!({
-        "success": true,
-        "forgotten_count": count,
-        "pattern": req.pattern
-    })))
+    Ok(Json(ForgetByPatternResponse {
+        success: true,
+        forgotten_count: count,
+        pattern: req.pattern,
+    }))
 }
 
 // =============================================================================
 // FORGET BY TAGS HANDLER
 // =============================================================================
 
+/// Reply of `POST /api/forget/tags`.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ForgetByTagsResponse {
+    pub success: bool,
+    pub deleted_count: usize,
+    pub tags: Vec<String>,
+}
+
 /// POST /api/forget/tags - Forget memories matching any of the provided tags
 #[tracing::instrument(skip(state), fields(user_id = %req.user_id))]
 pub async fn forget_by_tags(
     State(state): State<AppState>,
     Json(req): Json<ForgetByTagsRequest>,
-) -> Result<Json<serde_json::Value>, AppError> {
+) -> Result<Json<ForgetByTagsResponse>, AppError> {
     validation::validate_user_id(&req.user_id).map_validation_err("user_id")?;
 
     if req.tags.is_empty() {
@@ -842,14 +1194,17 @@ pub async fn forget_by_tags(
     }
 
     let memory_sys = state
-        .get_user_earth(&req.user_id)
+        .get_user_memory_async(&req.user_id)
+        .await
         .map_err(AppError::Internal)?;
 
     let memory_guard = memory_sys.read();
 
-    let deleted_count = memory_guard
-        .forget(memory::ForgetCriteria::ByTags(req.tags.clone()))
+    let (deleted_count, removed) = memory_guard
+        .forget_collecting_removed(memory::ForgetCriteria::ByTags(req.tags.clone()))
         .map_err(AppError::Internal)?;
+    drop(memory_guard);
+    journal_bulk_forget(&state, &req.user_id, removed);
 
     info!(
         "🏷️ Forget by tags: user={}, tags={:?}, deleted={}",
@@ -869,23 +1224,32 @@ pub async fn forget_by_tags(
         results: None,
     });
 
-    Ok(Json(serde_json::json!({
-        "success": true,
-        "deleted_count": deleted_count,
-        "tags": req.tags
-    })))
+    Ok(Json(ForgetByTagsResponse {
+        success: true,
+        deleted_count,
+        tags: req.tags,
+    }))
 }
 
 // =============================================================================
 // FORGET BY DATE HANDLER
 // =============================================================================
 
+/// Reply of `POST /api/forget/date`. `start` and `end` are the window applied, RFC 3339.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ForgetByDateResponse {
+    pub success: bool,
+    pub deleted_count: usize,
+    pub start: String,
+    pub end: String,
+}
+
 /// POST /api/forget/date - Forget memories within a date range
 #[tracing::instrument(skip(state), fields(user_id = %req.user_id))]
 pub async fn forget_by_date(
     State(state): State<AppState>,
     Json(req): Json<ForgetByDateRequest>,
-) -> Result<Json<serde_json::Value>, AppError> {
+) -> Result<Json<ForgetByDateResponse>, AppError> {
     validation::validate_user_id(&req.user_id).map_validation_err("user_id")?;
 
     if req.end < req.start {
@@ -896,17 +1260,20 @@ pub async fn forget_by_date(
     }
 
     let memory_sys = state
-        .get_user_earth(&req.user_id)
+        .get_user_memory_async(&req.user_id)
+        .await
         .map_err(AppError::Internal)?;
 
     let memory_guard = memory_sys.read();
 
-    let deleted_count = memory_guard
-        .forget(memory::ForgetCriteria::ByDateRange {
+    let (deleted_count, removed) = memory_guard
+        .forget_collecting_removed(memory::ForgetCriteria::ByDateRange {
             start: req.start,
             end: req.end,
         })
         .map_err(AppError::Internal)?;
+    drop(memory_guard);
+    journal_bulk_forget(&state, &req.user_id, removed);
 
     info!(
         "📅 Forget by date: user={}, start={}, end={}, deleted={}",
@@ -930,62 +1297,78 @@ pub async fn forget_by_date(
         results: None,
     });
 
-    Ok(Json(serde_json::json!({
-        "success": true,
-        "deleted_count": deleted_count,
-        "start": req.start.to_rfc3339(),
-        "end": req.end.to_rfc3339()
-    })))
+    Ok(Json(ForgetByDateResponse {
+        success: true,
+        deleted_count,
+        start: req.start.to_rfc3339(),
+        end: req.end.to_rfc3339(),
+    }))
 }
 
 // =============================================================================
 // BULK DELETE HANDLER
 // =============================================================================
 
+/// Reply of `POST /api/memories/bulk`.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct BulkDeleteResponse {
+    pub success: bool,
+    pub deleted_count: usize,
+}
+
 /// POST /api/bulk_delete - Bulk delete memories by filters
 #[tracing::instrument(skip(state), fields(user_id = %req.user_id))]
 pub async fn bulk_delete_memories(
     State(state): State<AppState>,
     Json(req): Json<BulkDeleteRequest>,
-) -> Result<Json<serde_json::Value>, AppError> {
+) -> Result<Json<BulkDeleteResponse>, AppError> {
     validation::validate_user_id(&req.user_id).map_validation_err("user_id")?;
 
     let memory_sys = state
-        .get_user_earth(&req.user_id)
+        .get_user_memory_async(&req.user_id)
+        .await
         .map_err(AppError::Internal)?;
 
-    let memory_guard = memory_sys.read();
-    let mut total_count = 0;
-
-    // Delete by tags if specified
+    let mut criteria = Vec::new();
     if let Some(ref tags) = req.tags {
         if !tags.is_empty() {
-            let count = memory_guard
-                .forget(memory::ForgetCriteria::ByTags(tags.clone()))
-                .map_err(AppError::Internal)?;
-            total_count += count;
+            criteria.push(memory::ForgetCriteria::ByTags(tags.clone()));
         }
     }
-
-    // Delete by type if specified
     if let Some(ref type_str) = req.memory_type {
         let exp_type = parse_experience_type(type_str)?;
-        let count = memory_guard
-            .forget(memory::ForgetCriteria::ByType(exp_type))
-            .map_err(AppError::Internal)?;
-        total_count += count;
+        criteria.push(memory::ForgetCriteria::ByType(exp_type));
     }
-
-    // Delete by date range if specified
     if req.created_after.is_some() || req.created_before.is_some() {
         let start = req
             .created_after
             .unwrap_or(chrono::DateTime::<chrono::Utc>::MIN_UTC);
         let end = req.created_before.unwrap_or(chrono::Utc::now());
-        let count = memory_guard
-            .forget(memory::ForgetCriteria::ByDateRange { start, end })
-            .map_err(AppError::Internal)?;
-        total_count += count;
+        criteria.push(memory::ForgetCriteria::ByDateRange { start, end });
+    }
+
+    let memory_guard = memory_sys.read();
+    let mut total_count = 0;
+    let mut removed = Vec::new();
+    // Each pass's removals are journaled even when a later pass fails: they
+    // are already gone from the store.
+    let mut failure = None;
+    for c in criteria {
+        match memory_guard.forget_collecting_removed(c) {
+            Ok((count, ids)) => {
+                total_count += count;
+                removed.extend(ids);
+            }
+            Err(e) => {
+                failure = Some(e);
+                break;
+            }
+        }
+    }
+    drop(memory_guard);
+    journal_bulk_forget(&state, &req.user_id, removed);
+    if let Some(e) = failure {
+        return Err(AppError::Internal(e));
     }
 
     state.log_event(
@@ -995,22 +1378,30 @@ pub async fn bulk_delete_memories(
         &format!("Deleted {total_count} memories"),
     );
 
-    Ok(Json(serde_json::json!({
-        "success": true,
-        "deleted_count": total_count
-    })))
+    Ok(Json(BulkDeleteResponse {
+        success: true,
+        deleted_count: total_count,
+    }))
 }
 
 // =============================================================================
 // CLEAR ALL HANDLER (GDPR)
 // =============================================================================
 
+/// Reply of `POST /api/memories/clear`.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ClearAllResponse {
+    pub success: bool,
+    pub deleted_count: usize,
+    pub message: String,
+}
+
 /// POST /api/clear_all - Clear ALL memories for a user (GDPR compliance)
 #[tracing::instrument(skip(state), fields(user_id = %req.user_id))]
 pub async fn clear_all_memories(
     State(state): State<AppState>,
     Json(req): Json<ClearAllRequest>,
-) -> Result<Json<serde_json::Value>, AppError> {
+) -> Result<Json<ClearAllResponse>, AppError> {
     validation::validate_user_id(&req.user_id).map_validation_err("user_id")?;
 
     // Safety check - require explicit confirmation
@@ -1022,13 +1413,16 @@ pub async fn clear_all_memories(
     }
 
     let memory_sys = state
-        .get_user_earth(&req.user_id)
+        .get_user_memory_async(&req.user_id)
+        .await
         .map_err(AppError::Internal)?;
 
     let memory_guard = memory_sys.read();
-    let count = memory_guard
-        .forget(memory::ForgetCriteria::All)
+    let (count, removed) = memory_guard
+        .forget_collecting_removed(memory::ForgetCriteria::All)
         .map_err(AppError::Internal)?;
+    drop(memory_guard);
+    journal_bulk_forget(&state, &req.user_id, removed);
 
     state.log_event(
         &req.user_id,
@@ -1037,11 +1431,11 @@ pub async fn clear_all_memories(
         &format!("GDPR erasure: deleted {count} memories"),
     );
 
-    Ok(Json(serde_json::json!({
-        "success": true,
-        "deleted_count": count,
-        "message": "All memories have been permanently deleted (GDPR erasure)"
-    })))
+    Ok(Json(ClearAllResponse {
+        success: true,
+        deleted_count: count,
+        message: "All memories have been permanently deleted (GDPR erasure)".to_string(),
+    }))
 }
 
 // =============================================================================
@@ -1127,7 +1521,8 @@ pub async fn get_memory_health(
     validation::validate_user_id(&user_id).map_validation_err("user_id")?;
 
     let memory = state
-        .get_user_earth(&user_id)
+        .get_user_memory_async(&user_id)
+        .await
         .map_err(AppError::Internal)?;
 
     let mem = {
@@ -1231,7 +1626,8 @@ pub async fn anchor_memory(
     let memory_id = memory::MemoryId(uuid);
 
     let memory_sys = state
-        .get_user_earth(&req.user_id)
+        .get_user_memory_async(&req.user_id)
+        .await
         .map_err(AppError::Internal)?;
 
     let anchor_value = req.anchor;
@@ -1250,12 +1646,15 @@ pub async fn anchor_memory(
     .map_err(|e| AppError::Internal(anyhow::anyhow!("Blocking task panicked: {e}")))?
     .map_err(AppError::Internal)?;
 
-    // W5: journal the anchor as an `Anchor` payload so the SQLite
+    // W5: journal the anchor as a `SetAnchored` payload so the SQLite
     // projection updates its `importance` column without rewriting the
-    // memory blob. See `handlers::remember` for the broader contract.
-    let journal_payload = crate::intent_log::IntentPayload::Anchor {
+    // memory blob, and a follower learns the flag itself: a release can
+    // leave importance unchanged. See `handlers::remember` for the broader
+    // contract.
+    let journal_payload = crate::intent_log::IntentPayload::SetAnchored {
         user_id: req.user_id.clone(),
         memory_id: req.memory_id.clone(),
+        anchored: anchor_value,
         importance: final_importance,
         schema_version: Some(crate::intent_log::payload::CURRENT_PAYLOAD_SCHEMA_VERSION),
     };
@@ -1289,6 +1688,65 @@ pub async fn anchor_memory(
         success: true,
         memory_id: req.memory_id,
         anchored: req.anchor,
+    }))
+}
+
+/// Reply of `POST /api/wiki/render`.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct WikiRenderResponse {
+    pub success: bool,
+    /// Always true in a reply: a disabled render answers 503 instead.
+    pub enabled: bool,
+    /// Directory the wiki was rendered into.
+    pub target_dir: String,
+    /// Pages written.
+    pub pages: usize,
+    /// Obsidian edits folded back into the store before rendering.
+    pub edits_applied: usize,
+}
+
+/// POST /api/wiki/render — materialise / refresh the wiki for a user (W-018).
+///
+/// Authed: the user is resolved against the tenant binding via
+/// `resolve_request_user_id`, so this never trusts a bare `?user_id=` — it
+/// lives on the protected router, satisfying the
+/// `public_router_has_no_per_user_handlers` contract. Returns 503 when wiki
+/// render is disabled (`VELD_WIKI_RENDER` off). When enabled, opening the
+/// journaled writer replays the intent log into the wiki projection on first
+/// open (full backfill); subsequent live writes keep it current. Reports the
+/// output directory and the on-disk page count.
+#[tracing::instrument(skip_all)]
+pub async fn wiki_render(
+    State(state): State<AppState>,
+    authenticated_user: Option<Extension<AuthenticatedUser>>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Result<Json<WikiRenderResponse>, AppError> {
+    let user_id = resolve_request_user_id(
+        params.get("user_id").map(String::as_str),
+        authenticated_user.as_ref().map(|extension| &extension.0),
+    )?;
+    validation::validate_user_id(&user_id).map_validation_err("user_id")?;
+
+    if !crate::wiki::wiki_render_enabled() {
+        return Err(AppError::ServiceUnavailable(
+            "wiki render is disabled (set VELD_WIKI_RENDER=1 to enable)".to_string(),
+        ));
+    }
+
+    // (b) Start the live edit-back watcher for this user (no-op unless
+    // VELD_WIKI_WATCH is on). The Arc is the shared AppState the watcher
+    // thread calls back into.
+    state.ensure_wiki_watcher(state.clone(), &user_id);
+
+    let (target_dir, pages, edits_applied) =
+        state.render_wiki(&user_id).map_err(AppError::Internal)?;
+
+    Ok(Json(WikiRenderResponse {
+        success: true,
+        enabled: true,
+        target_dir,
+        pages,
+        edits_applied,
     }))
 }
 
@@ -1355,7 +1813,8 @@ pub async fn move_memory_tier(
     let target_tier = parse_memory_tier(&req.target_tier)?;
 
     let memory_sys = state
-        .get_user_earth(&req.user_id)
+        .get_user_memory_async(&req.user_id)
+        .await
         .map_err(AppError::Internal)?;
 
     let mid = memory_id.clone();
@@ -1408,5 +1867,971 @@ fn parse_experience_type(type_str: &str) -> Result<ExperienceType, AppError> {
             field: "memory_type".to_string(),
             reason: format!("Invalid memory type: {type_str}"),
         }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::handlers::test_helpers::{self, TestHarness};
+    use crate::memory::Experience;
+    use axum::http::StatusCode;
+
+    fn remember_n(harness: &TestHarness, user_id: &str, contents: &[String]) {
+        let memory = harness.manager.get_user_memory(user_id).unwrap();
+        let guard = memory.read();
+        for c in contents {
+            guard
+                .remember(
+                    Experience {
+                        content: c.clone(),
+                        ..Default::default()
+                    },
+                    None,
+                )
+                .unwrap();
+        }
+    }
+
+    /// Ported from shodh-memory 9233dcd: the list path used to cut content at 500 chars with
+    /// no signal it was incomplete, so a preview read as the record.
+    #[tokio::test]
+    async fn list_memories_marks_truncated_content() {
+        let harness = TestHarness::new();
+        let user_id = "truncation-user";
+        let long_content = "a".repeat(600);
+        let short_content = "b".repeat(42);
+        remember_n(
+            &harness,
+            user_id,
+            &[long_content.clone(), short_content.clone()],
+        );
+
+        let req = test_helpers::get(&format!("/api/list/{user_id}?limit=10"));
+        let (status, body) = test_helpers::send(harness.router(), req).await;
+        assert_eq!(status, StatusCode::OK);
+
+        let memories = body["memories"].as_array().unwrap();
+        assert_eq!(memories.len(), 2);
+
+        let long_item = memories
+            .iter()
+            .find(|m| m["content_truncated"] == true)
+            .expect("expected one truncated item");
+        assert_eq!(long_item["content_length"], 600u64);
+        assert_eq!(long_item["content"].as_str().unwrap().chars().count(), 500);
+
+        let short_item = memories
+            .iter()
+            .find(|m| m["content_truncated"] == false)
+            .expect("expected one non-truncated item");
+        assert_eq!(short_item["content_length"], 42u64);
+        assert_eq!(short_item["content"], short_content);
+    }
+
+    /// Ported from shodh-memory 00c42ec (#407): without `offset`, everything past `limit` was
+    /// unreachable through this API and `total` was the only sign it existed.
+    #[tokio::test]
+    async fn list_memories_pages_with_offset_and_total() {
+        let harness = TestHarness::new();
+        let user_id = "paging-user";
+        let contents: Vec<String> = (0..5).map(|i| format!("record number {i}")).collect();
+        remember_n(&harness, user_id, &contents);
+
+        let page = |offset: usize| {
+            test_helpers::get(&format!("/api/list/{user_id}?limit=2&offset={offset}"))
+        };
+
+        let (status, p0) = test_helpers::send(harness.router(), page(0)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(p0["total"], 5u64);
+        assert_eq!(p0["memories"].as_array().unwrap().len(), 2);
+
+        let (_, p1) = test_helpers::send(harness.router(), page(2)).await;
+        let (_, p2) = test_helpers::send(harness.router(), page(4)).await;
+        assert_eq!(p1["memories"].as_array().unwrap().len(), 2);
+        assert_eq!(p2["memories"].as_array().unwrap().len(), 1);
+
+        // Three pages cover the five records exactly once.
+        let mut seen: Vec<String> = [&p0, &p1, &p2]
+            .iter()
+            .flat_map(|p| p["memories"].as_array().unwrap().iter())
+            .map(|m| m["id"].as_str().unwrap().to_string())
+            .collect();
+        seen.sort();
+        seen.dedup();
+        assert_eq!(seen.len(), 5, "pages must partition the result set");
+
+        // Past the end is an empty page, not an error.
+        let (status, p3) = test_helpers::send(harness.router(), page(6)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(p3["memories"].as_array().unwrap().len(), 0);
+        assert_eq!(p3["total"], 5u64);
+    }
+
+    /// Store one memory per (content, tags) pair and return its id.
+    fn remember_tagged(
+        harness: &TestHarness,
+        user_id: &str,
+        rows: &[(&str, &[&str])],
+    ) -> Vec<String> {
+        let memory = harness.manager.get_user_memory(user_id).unwrap();
+        let guard = memory.read();
+        rows.iter()
+            .map(|(content, tags)| {
+                guard
+                    .remember(
+                        Experience {
+                            content: content.to_string(),
+                            entities: tags.iter().map(|t| t.to_string()).collect(),
+                            ..Default::default()
+                        },
+                        None,
+                    )
+                    .unwrap()
+                    .0
+                    .to_string()
+            })
+            .collect()
+    }
+
+    fn ids_of(body: &serde_json::Value) -> Vec<String> {
+        let mut ids: Vec<String> = body["memories"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["id"].as_str().unwrap().to_string())
+            .collect();
+        ids.sort();
+        ids
+    }
+
+    const UUID_TAG: &str = "6f1c2a3e-9b4d-4c5e-8a7f-0123456789ab";
+
+    fn tag_fixture(harness: &TestHarness, user_id: &str) -> Vec<String> {
+        remember_tagged(
+            harness,
+            user_id,
+            &[
+                (
+                    "row zero",
+                    &["veld-project:commitwork", "plan:commitwork-roadmap"],
+                ),
+                ("row one", &["veld-project:commitwork", "2026-10-08"]),
+                ("row two", &["plan:commitwork-roadmap", UUID_TAG]),
+                ("row three", &["plan:commitwork"]),
+                ("row four", &[]),
+            ],
+        )
+    }
+
+    /// `tags=` used to be silently ignored on GET /api/memories, so a scoped listing returned
+    /// the whole store and `total` counted it. Every listed tag must now be present, compared
+    /// as an exact string, and `total` counts the filtered set.
+    #[tokio::test]
+    async fn list_memories_get_filters_on_every_exact_tag() {
+        let harness = TestHarness::new();
+        let user_id = "tag-filter-get-user";
+        let ids = tag_fixture(&harness, user_id);
+
+        let list =
+            |tags: &str| test_helpers::get(&format!("/api/memories?user_id={user_id}&tags={tags}"));
+
+        // One tag: rows 0 and 1.
+        let (status, body) =
+            test_helpers::send(harness.router(), list("veld-project:commitwork")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["total"], 2u64);
+        assert_eq!(ids_of(&body), {
+            let mut v = vec![ids[0].clone(), ids[1].clone()];
+            v.sort();
+            v
+        });
+
+        // Two tags: intersection, not union — only row 0 carries both.
+        let (_, body) = test_helpers::send(
+            harness.router(),
+            list("veld-project:commitwork,plan:commitwork-roadmap"),
+        )
+        .await;
+        assert_eq!(body["total"], 1u64);
+        assert_eq!(ids_of(&body), vec![ids[0].clone()]);
+
+        // Exact match: `plan:commitwork` is a prefix of `plan:commitwork-roadmap` and must
+        // not match it; only row 3 carries the shorter tag.
+        let (_, body) = test_helpers::send(harness.router(), list("plan:commitwork")).await;
+        assert_eq!(body["total"], 1u64);
+        assert_eq!(ids_of(&body), vec![ids[3].clone()]);
+
+        // A substring of a tag matches nothing.
+        let (_, body) = test_helpers::send(harness.router(), list("commitwork")).await;
+        assert_eq!(body["total"], 0u64);
+        assert!(body["memories"].as_array().unwrap().is_empty());
+
+        // Case is part of the string.
+        let (_, body) = test_helpers::send(harness.router(), list("VELD-PROJECT:COMMITWORK")).await;
+        assert_eq!(body["total"], 0u64);
+
+        // UUID and date tags are plain strings too.
+        let (_, body) = test_helpers::send(harness.router(), list(UUID_TAG)).await;
+        assert_eq!(body["total"], 1u64);
+        assert_eq!(ids_of(&body), vec![ids[2].clone()]);
+        let (_, body) = test_helpers::send(harness.router(), list("2026-10-08")).await;
+        assert_eq!(body["total"], 1u64);
+        assert_eq!(ids_of(&body), vec![ids[1].clone()]);
+
+        // Absent or empty `tags` is no filter.
+        let (_, body) = test_helpers::send(
+            harness.router(),
+            test_helpers::get(&format!("/api/memories?user_id={user_id}")),
+        )
+        .await;
+        assert_eq!(body["total"], 5u64);
+        let (_, body) = test_helpers::send(harness.router(), list("")).await;
+        assert_eq!(body["total"], 5u64);
+    }
+
+    /// `total` and the page both come from the filtered set, so `offset` walks the matches
+    /// and not the store.
+    #[tokio::test]
+    async fn list_memories_paginates_the_tag_filtered_set() {
+        let harness = TestHarness::new();
+        let user_id = "tag-filter-paging-user";
+        let ids = tag_fixture(&harness, user_id);
+        let mut expected = vec![ids[0].clone(), ids[1].clone()];
+        expected.sort();
+
+        let page = |offset: usize| {
+            test_helpers::get(&format!(
+                "/api/memories?user_id={user_id}&tags=veld-project:commitwork&limit=1&offset={offset}"
+            ))
+        };
+        let (_, p0) = test_helpers::send(harness.router(), page(0)).await;
+        let (_, p1) = test_helpers::send(harness.router(), page(1)).await;
+        let (_, p2) = test_helpers::send(harness.router(), page(2)).await;
+        assert_eq!(p0["total"], 2u64);
+        assert_eq!(p1["total"], 2u64);
+        assert_eq!(p2["total"], 2u64);
+        assert_eq!(p0["memories"].as_array().unwrap().len(), 1);
+        assert_eq!(p1["memories"].as_array().unwrap().len(), 1);
+        assert_eq!(p2["memories"].as_array().unwrap().len(), 0);
+        let mut seen = ids_of(&p0);
+        seen.extend(ids_of(&p1));
+        seen.sort();
+        assert_eq!(seen, expected);
+    }
+
+    /// POST /api/memories and GET /api/list/{user_id} take the same `tags` contract.
+    #[tokio::test]
+    async fn list_memories_post_and_path_form_filter_on_tags() {
+        let harness = TestHarness::new();
+        let user_id = "tag-filter-post-user";
+        let ids = tag_fixture(&harness, user_id);
+        let mut expected = vec![ids[0].clone(), ids[2].clone()];
+        expected.sort();
+
+        let (status, body) = test_helpers::send(
+            harness.router(),
+            test_helpers::post_json(
+                "/api/memories",
+                &serde_json::json!({ "user_id": user_id, "tags": "plan:commitwork-roadmap" }),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["total"], 2u64);
+        assert_eq!(ids_of(&body), expected);
+
+        let (status, body) = test_helpers::send(
+            harness.router(),
+            test_helpers::get(&format!("/api/list/{user_id}?tags=plan:commitwork-roadmap")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["total"], 2u64);
+        assert_eq!(ids_of(&body), expected);
+
+        // Whitespace around separators is not part of a tag; a trailing comma adds nothing.
+        let (_, body) = test_helpers::send(
+            harness.router(),
+            test_helpers::post_json(
+                "/api/memories",
+                &serde_json::json!({ "user_id": user_id, "tags": " plan:commitwork-roadmap , veld-project:commitwork ," }),
+            ),
+        )
+        .await;
+        assert_eq!(body["total"], 1u64);
+        assert_eq!(ids_of(&body), vec![ids[0].clone()]);
+    }
+
+    /// GET /api/memories/count answers the filtered total without paging rows, and echoes
+    /// the tag filter it counted against.
+    #[tokio::test]
+    async fn count_memories_reports_the_filtered_total_and_the_tags_applied() {
+        let harness = TestHarness::new();
+        let user_id = "tag-count-user";
+        tag_fixture(&harness, user_id);
+
+        let (status, body) = test_helpers::send(
+            harness.router(),
+            test_helpers::get(&format!(
+                "/api/memories/count?user_id={user_id}&tags=veld-project:commitwork,%20plan:commitwork-roadmap,"
+            )),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["total"], 1u64);
+        assert_eq!(
+            body["tags"],
+            serde_json::json!(["veld-project:commitwork", "plan:commitwork-roadmap"])
+        );
+        assert!(body.get("memories").is_none());
+
+        let (_, body) = test_helpers::send(
+            harness.router(),
+            test_helpers::get(&format!("/api/memories/count?user_id={user_id}")),
+        )
+        .await;
+        assert_eq!(body["total"], 5u64);
+        assert_eq!(body["tags"], serde_json::json!([]));
+
+        let (_, body) = test_helpers::send(
+            harness.router(),
+            test_helpers::get(&format!(
+                "/api/memories/count?user_id={user_id}&tags=plan:commitwork"
+            )),
+        )
+        .await;
+        assert_eq!(
+            body["total"], 1u64,
+            "prefix of a longer tag must not match it"
+        );
+    }
+
+    /// The unfiltered count answers from the maintained total, not a scan; it must agree
+    /// with the listing's scanned total after writes and after a forget.
+    #[tokio::test]
+    async fn unfiltered_count_agrees_with_the_list_total_across_a_forget() {
+        let harness = TestHarness::new();
+        let user_id = "count-fast-path-user";
+        let ids = tag_fixture(&harness, user_id);
+
+        let count = || test_helpers::get(&format!("/api/memories/count?user_id={user_id}"));
+        let list_total = || {
+            test_helpers::post_json(
+                "/api/memories",
+                &serde_json::json!({ "user_id": user_id, "limit": 1 }),
+            )
+        };
+
+        let (_, counted) = test_helpers::send(harness.router(), count()).await;
+        let (_, listed) = test_helpers::send(harness.router(), list_total()).await;
+        assert_eq!(counted["total"], 5u64);
+        assert_eq!(counted["total"], listed["total"]);
+
+        {
+            let memory = harness.manager.get_user_memory(user_id).unwrap();
+            let id = crate::memory::MemoryId(uuid::Uuid::parse_str(&ids[0]).unwrap());
+            memory
+                .read()
+                .forget(crate::memory::ForgetCriteria::ById(id))
+                .unwrap();
+        }
+
+        let (_, counted) = test_helpers::send(harness.router(), count()).await;
+        let (_, listed) = test_helpers::send(harness.router(), list_total()).await;
+        assert_eq!(counted["total"], 4u64);
+        assert_eq!(counted["total"], listed["total"]);
+    }
+
+    #[test]
+    fn parse_tag_filter_trims_and_drops_empties() {
+        assert!(super::parse_tag_filter(None).is_empty());
+        assert!(super::parse_tag_filter(Some("")).is_empty());
+        assert!(super::parse_tag_filter(Some(" , ,")).is_empty());
+        assert_eq!(
+            super::parse_tag_filter(Some(" a:b , 2026-10-08,,c ")),
+            vec!["a:b", "2026-10-08", "c"]
+        );
+    }
+
+    /// GET /api/memory/{id} says what its content is. An uncompressed record is full and
+    /// lossless whether or not ?decompress is passed, and carries no note; the flag is parsed
+    /// under both spellings.
+    #[tokio::test]
+    async fn get_memory_reports_full_content_and_honours_the_decompress_flag() {
+        let harness = TestHarness::new();
+        let user_id = "get-full-user";
+        let content = "z".repeat(1200);
+        let id = {
+            let memory = harness.manager.get_user_memory(user_id).unwrap();
+            let guard = memory.read();
+            guard
+                .remember(
+                    Experience {
+                        content: content.clone(),
+                        ..Default::default()
+                    },
+                    None,
+                )
+                .unwrap()
+        };
+
+        for suffix in ["", "&decompress=1", "&full=true"] {
+            let req = test_helpers::get(&format!("/api/memory/{}?user_id={user_id}{suffix}", id.0));
+            let (status, body) = test_helpers::send(harness.router(), req).await;
+            assert_eq!(status, StatusCode::OK, "{suffix}");
+            assert_eq!(body["full_content"], true, "{suffix}");
+            assert_eq!(body["lossless"], true, "{suffix}");
+            assert!(
+                body.get("content_note").is_none(),
+                "{suffix}: {:?}",
+                body["content_note"]
+            );
+            assert_eq!(
+                body["experience"]["content"], content,
+                "{suffix}: the whole body, not a preview"
+            );
+        }
+
+        assert!(super::wants_full_content(
+            &[("decompress".to_string(), "true".to_string())]
+                .into_iter()
+                .collect()
+        ));
+        assert!(!super::wants_full_content(
+            &[("decompress".to_string(), "0".to_string())]
+                .into_iter()
+                .collect()
+        ));
+    }
+
+    struct UnusedEmbedder;
+
+    impl crate::embeddings::Embedder for UnusedEmbedder {
+        fn id(&self) -> &str {
+            "unused"
+        }
+
+        // Reranking is off in these engines, so nothing encodes; the trait
+        // still needs a total implementation.
+        fn encode(&self, _text: &str) -> anyhow::Result<Vec<f32>> {
+            Ok(vec![0.0; 8])
+        }
+
+        fn dimension(&self) -> usize {
+            8
+        }
+    }
+
+    /// The retrieval-side engine over the tenant's shared BM25 index, as recall
+    /// builds it, with nothing but BM25 contributing.
+    fn keyword_engine(harness: &TestHarness, user_id: &str) -> crate::memory::HybridSearchEngine {
+        crate::memory::HybridSearchEngine::with_bm25_index(
+            harness.manager.get_user_bm25_index(user_id).unwrap(),
+            std::sync::Arc::new(UnusedEmbedder),
+            crate::memory::HybridSearchConfig {
+                use_reranking: false,
+                ..crate::memory::HybridSearchConfig::default()
+            },
+        )
+    }
+
+    fn keyword_hits(engine: &crate::memory::HybridSearchEngine, query: &str) -> Vec<String> {
+        engine
+            .search(query, Vec::new(), |_| None)
+            .unwrap()
+            .into_iter()
+            .filter(|r| r.bm25_score.is_some())
+            .map(|r| r.memory_id.0.to_string())
+            .collect()
+    }
+
+    fn journaled_forgets(harness: &TestHarness, user_id: &str) -> Vec<String> {
+        let writer = harness.manager.get_user_journaled_writer(user_id).unwrap();
+        let writer = writer.lock();
+        writer
+            .log()
+            .iter()
+            .unwrap()
+            .map(|record| crate::intent_log::payload::decode_record(&record.unwrap()).unwrap())
+            .filter_map(|(_, payload)| match payload {
+                crate::intent_log::IntentPayload::Forget { memory_id, .. } => Some(memory_id),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A journaled remember writes nothing to BM25 itself; the document arrives
+    /// through the intent log's projection, and a search right after the
+    /// write sees it without waiting for the projection's batch to close.
+    #[tokio::test]
+    async fn a_journaled_remember_is_keyword_findable_through_the_projection_alone() {
+        let harness = TestHarness::new();
+        let user_id = "bm25-projection-user";
+        let engine = keyword_engine(&harness, user_id);
+
+        let memory = harness.manager.get_user_memory(user_id).unwrap();
+        let unjournaled = memory
+            .read()
+            .remember_detailed_journaled(
+                Experience {
+                    content: "orphanlexeme never reaches the journal".to_string(),
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+        assert!(
+            keyword_hits(&engine, "orphanlexeme").is_empty(),
+            "a journaled-mode write must not index BM25 directly ({})",
+            unjournaled.id.0
+        );
+
+        let req = test_helpers::post_json(
+            "/api/remember",
+            &serde_json::json!({
+                "user_id": user_id,
+                "content": "The quokkazephyr ledger reconciles every night",
+            }),
+        );
+        let (status, body) = test_helpers::send(harness.router(), req).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let id = body["id"]
+            .as_str()
+            .expect("remember returns an id")
+            .to_string();
+
+        assert_eq!(keyword_hits(&engine, "quokkazephyr"), vec![id]);
+    }
+
+    /// Bulk delete removes keys from the store, so each removal is journaled
+    /// as a Forget; the BM25 projection applies them and the documents leave
+    /// the keyword index.
+    #[tokio::test]
+    async fn bulk_delete_journals_a_forget_per_id_and_the_documents_leave_bm25() {
+        let harness = TestHarness::new();
+        let user_id = "bm25-bulk-delete-user";
+        let engine = keyword_engine(&harness, user_id);
+        let memory = harness.manager.get_user_memory(user_id).unwrap();
+
+        let mut ids = Vec::new();
+        for (content, tag) in [
+            ("sweepterm alpha record", "sweep-me"),
+            ("sweepterm beta record", "sweep-me"),
+            ("sweepterm gamma record", "keep-me"),
+        ] {
+            let outcome = memory
+                .read()
+                .remember_detailed_journaled(
+                    Experience {
+                        content: content.to_string(),
+                        tags: vec![tag.to_string()],
+                        ..Default::default()
+                    },
+                    None,
+                )
+                .unwrap();
+            let stored = memory.read().get_memory(&outcome.id).unwrap();
+            crate::handlers::remember::journal_memory_snapshot(
+                &harness.manager,
+                user_id,
+                &stored,
+                crate::handlers::remember::SnapshotKind::Remember,
+            );
+            ids.push(outcome.id.0.to_string());
+        }
+        let mut before = keyword_hits(&engine, "sweepterm");
+        before.sort();
+        let mut all = ids.clone();
+        all.sort();
+        assert_eq!(before, all);
+
+        let req = test_helpers::post_json(
+            "/api/memories/bulk",
+            &serde_json::json!({ "user_id": user_id, "tags": ["sweep-me"] }),
+        );
+        let (status, body) = test_helpers::send(harness.router(), req).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+
+        let mut forgets = journaled_forgets(&harness, user_id);
+        forgets.sort();
+        let mut swept = vec![ids[0].clone(), ids[1].clone()];
+        swept.sort();
+        assert_eq!(
+            forgets, swept,
+            "one Forget per removed id, none for the kept one"
+        );
+
+        assert_eq!(keyword_hits(&engine, "sweepterm"), vec![ids[2].clone()]);
+    }
+
+    /// The snapshots of `id` in the tenant's log, oldest first: whether each frame is an
+    /// `Update`, and the memory it carries.
+    fn journaled_snapshots(
+        harness: &TestHarness,
+        user_id: &str,
+        id: &str,
+    ) -> Vec<(bool, crate::memory::Memory)> {
+        use crate::intent_log::IntentPayload;
+        let writer = harness.manager.get_user_journaled_writer(user_id).unwrap();
+        let writer = writer.lock();
+        writer
+            .log()
+            .iter()
+            .unwrap()
+            .map(|record| crate::intent_log::payload::decode_record(&record.unwrap()).unwrap())
+            .filter_map(|(_, payload)| match payload {
+                IntentPayload::Remember {
+                    memory_id,
+                    memory_bincode,
+                    ..
+                } if memory_id == id => Some((false, memory_bincode)),
+                IntentPayload::Update {
+                    memory_id,
+                    memory_bincode,
+                    ..
+                } if memory_id == id => Some((true, memory_bincode)),
+                _ => None,
+            })
+            .map(|(is_update, bytes)| {
+                let memory = crate::memory::storage::decode_memory_snapshot(&bytes).unwrap();
+                (is_update, memory)
+            })
+            .collect()
+    }
+
+    /// A deferred embedding lands after the memory's `Remember` frame, so the memory is
+    /// journaled again once its vectors are stored: a replica gets them from that frame.
+    #[tokio::test]
+    async fn a_remember_is_journaled_again_once_its_vectors_land() {
+        let harness = TestHarness::new();
+        let user_id = "journal-embed-user";
+        let memory = harness.manager.get_user_memory(user_id).unwrap();
+        let outcome = crate::handlers::remember::remember_journaled(
+            &harness.manager,
+            &memory,
+            user_id,
+            Experience {
+                content: "The ferrous lighthouse logs its beam every evening".to_string(),
+                ..Default::default()
+            },
+            None,
+            crate::handlers::remember::WriteOrigin::default(),
+        )
+        .unwrap();
+
+        let frames = journaled_snapshots(&harness, user_id, &outcome.id.0.to_string());
+        let shape: Vec<(bool, bool)> = frames
+            .iter()
+            .map(|(is_update, m)| (*is_update, m.experience.embeddings.is_some()))
+            .collect();
+        assert_eq!(
+            shape,
+            vec![(false, false), (true, true)],
+            "a Remember without vectors, then an Update carrying them"
+        );
+    }
+
+    /// The backlog drain embeds what an earlier pass left without vectors; each memory it
+    /// embeds is journaled with them, as the request path's own embedding is.
+    #[tokio::test]
+    async fn a_backlog_drain_journals_the_vectors_it_lands() {
+        let harness = TestHarness::new();
+        let user_id = "journal-backlog-user";
+        let memory = harness.manager.get_user_memory(user_id).unwrap();
+        let outcome = memory
+            .read()
+            .remember_deferred_detailed_journaled(
+                Experience {
+                    content: "The quartzheron gate stays shut until spring".to_string(),
+                    ..Default::default()
+                },
+                None,
+                None,
+            )
+            .unwrap();
+        crate::handlers::remember::journal_stored(
+            &harness.manager,
+            &memory,
+            user_id,
+            std::slice::from_ref(&outcome.id),
+            crate::handlers::remember::SnapshotKind::Remember,
+        );
+
+        let (status, body) = test_helpers::send(
+            harness.router(),
+            test_helpers::post_json(
+                "/api/embeddings/backlog/drain",
+                &serde_json::json!({ "user_id": user_id, "reconcile": true }),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["drained"]["drained"], 1, "{body}");
+
+        let shape: Vec<(bool, bool)> =
+            journaled_snapshots(&harness, user_id, &outcome.id.0.to_string())
+                .iter()
+                .map(|(is_update, m)| (*is_update, m.experience.embeddings.is_some()))
+                .collect();
+        assert_eq!(shape, vec![(false, false), (true, true)]);
+    }
+
+    /// An import stores through `remember_with_id`, which writes no BM25 document: the
+    /// `Remember` frame is how the import reaches keyword search, and a replica.
+    #[tokio::test]
+    async fn a_mif_import_is_journaled_and_keyword_findable() {
+        let harness = TestHarness::new();
+        remember_n(
+            &harness,
+            "mif-source",
+            &["The basaltquill archive opens at dawn".to_string()],
+        );
+        let (status, doc) = test_helpers::send(
+            harness.router(),
+            test_helpers::post_json(
+                "/api/export/mif",
+                &serde_json::json!({ "user_id": "mif-source" }),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{doc}");
+
+        let user_id = "mif-target";
+        let engine = keyword_engine(&harness, user_id);
+        let (status, body) = test_helpers::send(
+            harness.router(),
+            test_helpers::post_json(
+                "/api/import/mif",
+                &serde_json::json!({ "user_id": user_id, "data": doc }),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["result"]["memories_imported"], 1, "{body}");
+
+        let hits = keyword_hits(&engine, "basaltquill");
+        assert_eq!(hits.len(), 1, "the import is keyword-findable");
+        assert_eq!(journaled_snapshots(&harness, user_id, &hits[0]).len(), 1);
+    }
+
+    /// A webhook or sync upsert journals its create as `Remember` and its update as
+    /// `Update`; keyword search follows the update through the projection.
+    #[tokio::test]
+    async fn an_integration_upsert_is_journaled_on_create_and_update() {
+        let harness = TestHarness::new();
+        let user_id = "journal-upsert-user";
+        let engine = keyword_engine(&harness, user_id);
+        let memory = harness.manager.get_user_memory(user_id).unwrap();
+        let upsert = |content: &str| {
+            crate::handlers::remember::upsert_journaled(
+                &harness.manager,
+                &memory,
+                user_id,
+                "linear:ENG-7".to_string(),
+                Experience {
+                    content: content.to_string(),
+                    ..Default::default()
+                },
+                crate::memory::types::ChangeType::ContentUpdated,
+                Some("linear-bulk-sync".to_string()),
+            )
+            .unwrap()
+        };
+
+        let (id, created_as_update) = upsert("ENG-7: the cobaltwren importer drops rows");
+        let (same_id, updated) = upsert("ENG-7: the umberfinch importer drops rows");
+        assert!(!created_as_update && updated);
+        assert_eq!(id, same_id);
+
+        let kinds: Vec<bool> = journaled_snapshots(&harness, user_id, &id.0.to_string())
+            .into_iter()
+            .map(|(is_update, _)| is_update)
+            .collect();
+        assert_eq!(kinds, vec![false, true]);
+        assert!(keyword_hits(&engine, "cobaltwren").is_empty());
+        assert_eq!(keyword_hits(&engine, "umberfinch"), vec![id.0.to_string()]);
+    }
+
+    /// A caller whose upsert timed out reads back by its own key what veld holds: the
+    /// version and a hash of the content to compare with what it sent.
+    #[tokio::test]
+    async fn an_upsert_reads_back_by_external_id() {
+        use sha2::{Digest, Sha256};
+
+        let harness = TestHarness::new();
+        let user_id = "external-id-reader";
+        let content = "spine plan veld-features: the lookup answers by key";
+        for _ in 0..2 {
+            let (status, body) = test_helpers::send(
+                harness.router(),
+                test_helpers::post_json(
+                    "/api/upsert",
+                    &serde_json::json!({
+                        "user_id": user_id,
+                        "external_id": "spine:plan:veld-features",
+                        "content": content,
+                    }),
+                ),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+        }
+
+        let (status, body) = test_helpers::send(
+            harness.router(),
+            test_helpers::get(&format!(
+                "/api/memory/by-external-id?user_id={user_id}&external_id=spine:plan:veld-features"
+            )),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["external_id"], "spine:plan:veld-features");
+        assert_eq!(
+            body["content_sha256"],
+            hex::encode(Sha256::digest(content.as_bytes()))
+        );
+        assert_eq!(body["forgotten"], false);
+        assert!(body["version"].as_u64().unwrap() >= 1, "{body}");
+
+        // A caller tells "nothing stored" from "route not mounted" (a bare 404) by this body.
+        let (status, body) = test_helpers::send(
+            harness.router(),
+            test_helpers::get(&format!(
+                "/api/memory/by-external-id?user_id={user_id}&external_id=spine:plan:never-written"
+            )),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(body["code"], "MEMORY_NOT_FOUND", "{body}");
+
+        let (status, _) = test_helpers::send(
+            harness.router(),
+            test_helpers::get(&format!("/api/memory/by-external-id?user_id={user_id}")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    /// `/api/stream` stores through the deferred path; each stored memory is journaled,
+    /// so keyword search finds it through the projection.
+    #[tokio::test]
+    async fn streamed_memories_are_journaled_and_keyword_findable() {
+        use crate::streaming::{ExtractionResult, StreamMessage};
+
+        let harness = TestHarness::new();
+        let user_id = "journal-stream-user";
+        let engine = keyword_engine(&harness, user_id);
+        let memory = harness.manager.get_user_memory(user_id).unwrap();
+        let extractor = harness.manager.streaming_extractor();
+        let session = extractor
+            .create_session(
+                serde_json::from_value(serde_json::json!({ "user_id": user_id })).unwrap(),
+            )
+            .await
+            .unwrap();
+
+        let content: StreamMessage = serde_json::from_value(serde_json::json!({
+            "type": "content",
+            "content": "The tinselgrove relay rebooted after the storm",
+            "importance": 0.9,
+        }))
+        .unwrap();
+        let mut stored = Vec::new();
+        for message in [content, StreamMessage::Flush] {
+            let result = extractor
+                .process_message(&session, message, memory.clone(), harness.state())
+                .await;
+            if let ExtractionResult::Extraction { memory_ids, .. } = result {
+                stored.extend(memory_ids);
+            }
+        }
+
+        assert_eq!(stored.len(), 1, "one memory stored");
+        assert_eq!(keyword_hits(&engine, "tinselgrove"), stored);
+        let frames = journaled_snapshots(&harness, user_id, &stored[0]);
+        assert!(
+            frames.first().is_some_and(|(is_update, _)| !is_update),
+            "journaled as a Remember first"
+        );
+    }
+
+    /// `auth_middleware` binds a tenant key only by patching a JSON body and inserting
+    /// `AuthenticatedUser`, so a `user_id` in the query string or path is the handler's to refuse.
+    /// The extension is layered directly: the real binding needs `VELD_MULTI_TENANT` set
+    /// process-wide, which would turn every concurrently running handler test's key away.
+    #[tokio::test]
+    async fn a_bound_key_cannot_name_another_tenant_in_the_query_or_path() {
+        use crate::auth::AuthenticatedUser;
+        use axum::http::Method;
+
+        let harness = TestHarness::new();
+        remember_n(&harness, "bob", &["bob's private note".to_string()]);
+        let app = harness.router().layer(axum::Extension(AuthenticatedUser {
+            user_id: "alice".to_string(),
+        }));
+
+        let session = uuid::Uuid::new_v4();
+        let comment = uuid::Uuid::new_v4();
+        let probes: &[(Method, String)] = &[
+            (Method::GET, "/api/memories?user_id=bob".into()),
+            (Method::GET, "/api/memories/count?user_id=bob".into()),
+            (Method::GET, "/api/storage/stats?user_id=bob".into()),
+            (Method::GET, "/api/consolidation/events?user_id=bob".into()),
+            (Method::GET, "/api/embeddings/backlog?user_id=bob".into()),
+            (Method::GET, "/api/context/blocks?user_id=bob".into()),
+            (
+                Method::GET,
+                "/api/context/blocks/persona?user_id=bob".into(),
+            ),
+            (
+                Method::DELETE,
+                "/api/context/blocks/persona?user_id=bob".into(),
+            ),
+            (Method::GET, "/api/dials?user_id=bob".into()),
+            (Method::GET, "/api/files/stats?user_id=bob".into()),
+            (Method::GET, format!("/api/sessions/{session}?user_id=bob")),
+            (Method::GET, "/api/sleep_time/status/bob".into()),
+            (Method::POST, "/api/reminders/abc/delete?user_id=bob".into()),
+            (Method::GET, "/api/todos/abc?user_id=bob".into()),
+            (Method::DELETE, "/api/todos/abc?user_id=bob".into()),
+            (Method::GET, "/api/todos/abc/subtasks?user_id=bob".into()),
+            (Method::GET, "/api/todos/abc/dependents?user_id=bob".into()),
+            (
+                Method::GET,
+                "/api/todos/abc/dependency_chain?user_id=bob".into(),
+            ),
+            (Method::GET, "/api/todos/abc/comments?user_id=bob".into()),
+            (
+                Method::DELETE,
+                format!("/api/todos/abc/comments/{comment}?user_id=bob"),
+            ),
+            (Method::GET, "/api/projects/work?user_id=bob".into()),
+            (Method::GET, "/api/visualization/bob/stats".into()),
+            (Method::GET, "/api/visualization/bob/dot".into()),
+            (Method::GET, "/api/events/sse?user_id=bob".into()),
+        ];
+        for (method, uri) in probes {
+            let req = axum::http::Request::builder()
+                .method(method.clone())
+                .uri(uri)
+                .header("x-api-key", test_helpers::TEST_API_KEY)
+                .body(axum::body::Body::empty())
+                .unwrap();
+            let (status, body) = test_helpers::send(app.clone(), req).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{method} {uri}: {body}");
+            assert_eq!(body["code"], "INVALID_INPUT", "{method} {uri}");
+            assert!(
+                body["message"]
+                    .as_str()
+                    .is_some_and(|m| m.contains("tenant binding")),
+                "{method} {uri}: {body}"
+            );
+        }
+
+        let (status, body) =
+            test_helpers::send(app, test_helpers::get("/api/memories?user_id=alice")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["total"], 0u64, "alice sees her own store, not bob's");
     }
 }

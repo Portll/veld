@@ -7,8 +7,8 @@
 //! - Mixed entity extraction
 //! - Edge cases and stress tests
 
-use veld::embeddings::ner::{NerConfig, NerEntityType, NeuralNer};
 use std::path::PathBuf;
+use veld::embeddings::ner::{NerConfig, NerEntityType, NeuralNer};
 
 /// Create a fallback NER instance for testing
 fn create_test_ner() -> NeuralNer {
@@ -472,6 +472,10 @@ mod performance {
                    Infosys TCS Wipro Flipkart Paytm Zomato Swiggy Ola \
                    Mumbai Delhi Bangalore Hyderabad Chennai Kolkata Pune \
                    London Tokyo Singapore Dubai Sydney Berlin Paris";
+
+        // The first call in a process builds the extractor's lazy tables, and nextest runs each
+        // test in its own process: time the steady state the budget is about.
+        ner.extract(text).unwrap();
 
         let start = Instant::now();
         let entities = ner.extract(text).unwrap();

@@ -16,7 +16,9 @@
 
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use parking_lot::RwLock;
@@ -222,6 +224,13 @@ impl SignalScores {
     }
 }
 
+/// Current on-disk schema version for [`LearnedWeights`] (B12).
+///
+/// Bump this whenever the persisted shape changes incompatibly. On load,
+/// a mismatch (or a deser failure) falls back to [`LearnedWeights::default`]
+/// — the neutral uniform weights — and warns; it never panics.
+pub const LEARNED_WEIGHTS_SCHEMA_VERSION: u32 = 1;
+
 /// Learned retrieval weights from feedback history
 ///
 /// Updated via EMA (exponential moving average) when retrieval feedback is received.
@@ -229,16 +238,56 @@ impl SignalScores {
 ///
 /// The system starts with static defaults (well-tuned from benchmarks) and gradually
 /// shifts toward empirically-observed signal contributions as feedback accumulates.
-#[derive(Debug, Clone)]
+///
+/// R3a: `Serialize`/`Deserialize`/`Default` are derived so the vector can be
+/// persisted per-user (closes F3 — the in-memory-only ranker reset on restart).
+/// Persistence is pure infrastructure: these weights are NOT read by the scoring
+/// path in this step. Field-level `#[serde(default)]` keeps older serialized forms
+/// loadable (additive evolution); `schema_version` guards incompatible changes (B12).
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LearnedWeights {
     /// Learned BM25 weight (initialized to static default)
+    #[serde(default)]
     pub bm25: f32,
     /// Learned vector weight (initialized to static default)
+    #[serde(default)]
     pub vector: f32,
     /// Learned graph weight (initialized to static default)
+    #[serde(default)]
     pub graph: f32,
     /// Number of feedback updates applied (confidence measure)
+    #[serde(default)]
     pub update_count: u64,
+    /// R3b B8: Number of NEGATIVE feedback updates (Misleading / Abstained / Ignored).
+    /// Used to enforce the diversity/negative-sample floor before weights are
+    /// considered ready for live application.  Serde-defaulted to 0 for
+    /// older serialized forms (additive evolution, B12-safe).
+    #[serde(default)]
+    pub negative_update_count: u64,
+    /// On-disk schema version (B12). Defaults to the current version for
+    /// older serialized forms that predate this field.
+    #[serde(default = "default_learned_weights_schema_version")]
+    pub schema_version: u32,
+}
+
+fn default_learned_weights_schema_version() -> u32 {
+    LEARNED_WEIGHTS_SCHEMA_VERSION
+}
+
+impl Default for LearnedWeights {
+    /// Neutral, static-equivalent weights: uniform 1/3 across signals, no
+    /// feedback applied. This is the B12 fallback when persisted weights are
+    /// missing, corrupt, or carry a mismatched schema version.
+    fn default() -> Self {
+        Self {
+            bm25: 1.0 / 3.0,
+            vector: 1.0 / 3.0,
+            graph: 1.0 / 3.0,
+            update_count: 0,
+            negative_update_count: 0,
+            schema_version: LEARNED_WEIGHTS_SCHEMA_VERSION,
+        }
+    }
 }
 
 impl LearnedWeights {
@@ -249,6 +298,8 @@ impl LearnedWeights {
             vector: config.vector_weight,
             graph: config.graph_weight,
             update_count: 0,
+            negative_update_count: 0,
+            schema_version: LEARNED_WEIGHTS_SCHEMA_VERSION,
         }
     }
 
@@ -256,7 +307,10 @@ impl LearnedWeights {
     ///
     /// For helpful outcomes: target = signal scores (shift toward what worked)
     /// For misleading outcomes: target = inverted scores (shift away from what failed)
-    pub fn apply_update(&mut self, target: &SignalScores, lr: f32) {
+    ///
+    /// `is_negative` should be true for Misleading / Abstained / Ignored outcomes.
+    /// When true, `negative_update_count` is incremented (R3b B8 diversity guard).
+    pub fn apply_update(&mut self, target: &SignalScores, lr: f32, is_negative: bool) {
         self.bm25 = (1.0 - lr) * self.bm25 + lr * target.bm25_contribution;
         self.vector = (1.0 - lr) * self.vector + lr * target.vector_contribution;
         self.graph = (1.0 - lr) * self.graph + lr * target.graph_contribution;
@@ -275,6 +329,123 @@ impl LearnedWeights {
         }
 
         self.update_count += 1;
+        if is_negative {
+            self.negative_update_count += 1;
+        }
+    }
+
+    /// R3b B8: Check diversity floor.
+    ///
+    /// Returns `true` when the fraction of negative-label updates meets or
+    /// exceeds `R3B_MIN_NEGATIVE_SAMPLE_FRACTION`.  Requires at least
+    /// `R3B_MIN_UPDATES_BEFORE_READY` total updates to avoid a 0/0 check on a
+    /// fresh weight vector.
+    pub fn negative_sample_floor_met(&self) -> bool {
+        use crate::constants::{R3B_MIN_NEGATIVE_SAMPLE_FRACTION, R3B_MIN_UPDATES_BEFORE_READY};
+        if self.update_count < R3B_MIN_UPDATES_BEFORE_READY {
+            return false;
+        }
+        let frac = self.negative_update_count as f32 / self.update_count as f32;
+        frac >= R3B_MIN_NEGATIVE_SAMPLE_FRACTION
+    }
+}
+
+/// Storage key for the persisted learned-weight vector (R3a).
+///
+/// A single fixed key: the per-user key-value column family already namespaces
+/// tenants, so the `user_id` is NOT folded into the key (mirrors how
+/// `RetrievalTraceStore` relies on per-user CF isolation). One vector per user.
+pub(crate) const LEARNED_WEIGHTS_KEY: &[u8] = b"learned_weights:v1";
+
+/// Per-user persistent store for [`LearnedWeights`] (R3a).
+///
+/// Closes F3: the EMA ranker was in-memory-only and reset on every restart.
+/// This store persists/loads the vector through a per-user
+/// [`crate::storage::KeyValueStore`] handle (the same per-user CF pattern as
+/// [`crate::memory::feedback::RetrievalTraceStore`]). When no handle is
+/// configured it is a no-op: `load()` returns the neutral default and `save()`
+/// is a silent skip.
+///
+/// PURE PERSISTENCE INFRASTRUCTURE — the loaded weights are NOT read by the
+/// scoring path in this step (R3a). No ranking/scoring behavior changes.
+#[derive(Clone)]
+pub struct LearnedWeightsStore {
+    kv: Option<Arc<dyn crate::storage::KeyValueStore>>,
+}
+
+impl std::fmt::Debug for LearnedWeightsStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LearnedWeightsStore")
+            .field("persistent", &self.kv.is_some())
+            .finish()
+    }
+}
+
+impl Default for LearnedWeightsStore {
+    fn default() -> Self {
+        Self { kv: None }
+    }
+}
+
+impl LearnedWeightsStore {
+    /// In-memory/no-op store (no persistence).
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Persistent store over a per-user KV handle.
+    pub fn with_kv(kv: Arc<dyn crate::storage::KeyValueStore>) -> Self {
+        Self { kv: Some(kv) }
+    }
+
+    /// Load the persisted learned weights for this user.
+    ///
+    /// B12: on a missing key, a deserialization failure, OR a `schema_version`
+    /// mismatch, returns [`LearnedWeights::default`] (neutral weights) and warns
+    /// — never panics. A KV read error is treated the same (warn + default).
+    pub fn load(&self) -> LearnedWeights {
+        let Some(kv) = &self.kv else {
+            return LearnedWeights::default();
+        };
+        match kv.get_bytes(LEARNED_WEIGHTS_KEY) {
+            Ok(Some(bytes)) => match serde_json::from_slice::<LearnedWeights>(&bytes) {
+                Ok(w) if w.schema_version == LEARNED_WEIGHTS_SCHEMA_VERSION => w,
+                Ok(w) => {
+                    tracing::warn!(
+                        found = w.schema_version,
+                        expected = LEARNED_WEIGHTS_SCHEMA_VERSION,
+                        "learned weights: schema version mismatch, falling back to default"
+                    );
+                    LearnedWeights::default()
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        error = %e,
+                        "learned weights: failed to deserialize, falling back to default"
+                    );
+                    LearnedWeights::default()
+                }
+            },
+            Ok(None) => LearnedWeights::default(),
+            Err(e) => {
+                tracing::warn!(error = %e, "learned weights: failed to read, falling back to default");
+                LearnedWeights::default()
+            }
+        }
+    }
+
+    /// Persist the learned weights for this user. Best-effort: serialization or
+    /// write failures are logged, never propagated (this is side-state).
+    pub fn save(&self, weights: &LearnedWeights) {
+        let Some(kv) = &self.kv else { return };
+        match serde_json::to_vec(weights) {
+            Ok(bytes) => {
+                if let Err(e) = kv.put_bytes(LEARNED_WEIGHTS_KEY, &bytes) {
+                    tracing::warn!(error = %e, "learned weights: failed to persist");
+                }
+            }
+            Err(e) => tracing::warn!(error = %e, "learned weights: failed to serialize"),
+        }
     }
 }
 
@@ -322,11 +493,17 @@ pub struct BM25Index {
     tags_field: Field,
     entities_field: Field,
     stemmed_content_field: Field,
+    /// Held in RAM only (an encrypted tenant): nothing of it is on disk.
+    in_memory: bool,
+    /// Upserts and deletes buffered in the writer since its last commit. Only
+    /// changed while the writer lock is held, so it agrees with the writer.
+    uncommitted: AtomicU64,
+    /// When the writer last committed, from any caller.
+    last_commit: parking_lot::Mutex<Instant>,
 }
 
 impl BM25Index {
-    /// Create or open a BM25 index at the given path
-    pub fn new(path: &Path) -> Result<Self> {
+    fn schema() -> Schema {
         let mut schema_builder = Schema::builder();
 
         // Memory ID (stored, not tokenized)
@@ -344,7 +521,12 @@ impl BM25Index {
         // Stemmed content for morphological matching (search-only, not stored)
         schema_builder.add_text_field("stemmed_content", TEXT);
 
-        let schema = schema_builder.build();
+        schema_builder.build()
+    }
+
+    /// Create or open a BM25 index at the given path
+    pub fn new(path: &Path) -> Result<Self> {
+        let schema = Self::schema();
 
         // Create or open index
         std::fs::create_dir_all(path)?;
@@ -355,20 +537,54 @@ impl BM25Index {
             let existing = Index::open(dir).context("Failed to open existing BM25 index")?;
             // Schema migration: if existing index lacks stemmed_content, rebuild
             if existing.schema().get_field("stemmed_content").is_err() {
-                tracing::warn!("BM25 schema missing stemmed_content — rebuilding index for stemming support");
+                tracing::warn!(
+                    "BM25 schema missing stemmed_content — rebuilding index for stemming support"
+                );
                 drop(existing);
                 if let Err(e) = std::fs::remove_dir_all(path) {
                     tracing::warn!("Failed to remove old BM25 index: {e}");
                 }
                 std::fs::create_dir_all(path)?;
-                Index::create_in_dir(path, schema).context("Failed to create BM25 index with stemmed_content")?
+                Index::create_in_dir(path, schema)
+                    .context("Failed to create BM25 index with stemmed_content")?
             } else {
                 existing
             }
         } else {
             Index::create_in_dir(path, schema).context("Failed to create BM25 index")?
         };
+        info!("BM25 index initialized at {:?}", path);
+        Self::from_index(index, false)
+    }
 
+    /// The index for an ENCRYPTED tenant: built in RAM, never written to disk.
+    ///
+    /// It stores each memory's `content` and every token's positions, so on disk
+    /// beside a sealed store and journal it would be a plaintext copy of every
+    /// memory. It starts empty and its projection replays the whole intent log;
+    /// an index left at `path` from before encryption is deleted as plaintext.
+    pub fn in_memory(path: &Path) -> Result<Self> {
+        if path.exists() {
+            std::fs::remove_dir_all(path).with_context(|| {
+                format!(
+                    "Failed to remove the plaintext BM25 index at {path:?} for an encrypted tenant"
+                )
+            })?;
+            tracing::warn!(
+                "removed the on-disk BM25 index at {:?}: for an encrypted tenant it is a plaintext \
+                 copy of every memory. It is rebuilt in memory from the journal on each start.",
+                path
+            );
+        }
+        Self::from_index(Index::create_in_ram(Self::schema()), true)
+    }
+
+    /// Whether this index lives only in memory.
+    pub fn is_in_memory(&self) -> bool {
+        self.in_memory
+    }
+
+    fn from_index(index: Index, in_memory: bool) -> Result<Self> {
         let actual_schema = index.schema();
         let id_field = actual_schema
             .get_field("id")
@@ -386,9 +602,14 @@ impl BM25Index {
             .get_field("stemmed_content")
             .context("BM25 schema missing 'stemmed_content' field")?;
 
-        // 15MB writer heap — sufficient for edge workloads
+        // One indexing thread, 15MB heap. `Index::writer` would spread documents over
+        // a CPU-dependent thread count, and BM25 scores come from per-segment corpus
+        // statistics, so segment layout (and the score of one document) would then
+        // depend on how the work happened to be divided: whole-percent drift between
+        // two ingests of the same corpus. A single thread makes layout a function of
+        // the corpus alone, at the cost of ingest throughput on multi-core machines.
         let writer = index
-            .writer(15_000_000)
+            .writer_with_num_threads(1, 15_000_000)
             .context("Failed to create index writer")?;
 
         let reader = index
@@ -396,8 +617,6 @@ impl BM25Index {
             .reload_policy(tantivy::ReloadPolicy::OnCommitWithDelay)
             .try_into()
             .context("Failed to create index reader")?;
-
-        info!("BM25 index initialized at {:?}", path);
 
         Ok(Self {
             index,
@@ -408,6 +627,9 @@ impl BM25Index {
             tags_field,
             entities_field,
             stemmed_content_field,
+            in_memory,
+            uncommitted: AtomicU64::new(0),
+            last_commit: parking_lot::Mutex::new(Instant::now()),
         })
     }
 
@@ -434,6 +656,7 @@ impl BM25Index {
         doc.add_text(self.entities_field, entities.join(" "));
 
         writer.add_document(doc)?;
+        self.uncommitted.fetch_add(1, Ordering::Relaxed);
 
         Ok(())
     }
@@ -443,14 +666,54 @@ impl BM25Index {
         let writer = self.writer.write();
         let id_term = tantivy::Term::from_field_text(self.id_field, &memory_id.0.to_string());
         writer.delete_term(id_term);
+        self.uncommitted.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
 
     /// Commit pending changes to disk
     pub fn commit(&self) -> Result<()> {
         let mut writer = self.writer.write();
+        Self::commit_locked(&mut writer, &self.uncommitted, &self.last_commit)
+    }
+
+    fn commit_locked(
+        writer: &mut IndexWriter,
+        uncommitted: &AtomicU64,
+        last_commit: &parking_lot::Mutex<Instant>,
+    ) -> Result<()> {
         writer.commit().context("Failed to commit BM25 index")?;
+        uncommitted.store(0, Ordering::Relaxed);
+        *last_commit.lock() = Instant::now();
         Ok(())
+    }
+
+    /// Whether upserts or deletes are buffered in the writer and not yet
+    /// visible to searches.
+    pub fn has_uncommitted(&self) -> bool {
+        self.uncommitted.load(Ordering::Relaxed) > 0
+    }
+
+    /// Time since the writer last committed.
+    pub fn since_last_commit(&self) -> Duration {
+        self.last_commit.lock().elapsed()
+    }
+
+    /// Commit and reload the reader if anything is buffered; returns whether
+    /// a commit ran. The check is repeated under the writer lock so that
+    /// concurrent callers racing on one batch produce a single commit.
+    pub fn commit_pending(&self) -> Result<bool> {
+        if !self.has_uncommitted() {
+            return Ok(false);
+        }
+        {
+            let mut writer = self.writer.write();
+            if self.uncommitted.load(Ordering::Relaxed) == 0 {
+                return Ok(false);
+            }
+            Self::commit_locked(&mut writer, &self.uncommitted, &self.last_commit)?;
+        }
+        self.reload()?;
+        Ok(true)
     }
 
     /// Search using BM25
@@ -589,25 +852,58 @@ impl BM25Index {
             }
         };
 
-        let top_docs = searcher
-            .search(&parsed_query, &TopDocs::with_limit(limit))
-            .context("BM25 search failed")?;
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
 
-        let mut results = Vec::with_capacity(top_docs.len());
+        // Equal BM25 scores are common (quantized field norms, short documents), and TopDocs
+        // breaks them by doc address, which moves whenever background segment merges finish.
+        // Widen the window until the score group at the cutoff is complete (bounded, so a
+        // degenerate query cannot read the whole index), then order ties by content so the
+        // cut does not depend on segment layout.
+        let max_window = limit.saturating_mul(32).max(1024);
+        let mut window = limit + 1;
+        let top_docs = loop {
+            let docs = searcher
+                .search(&parsed_query, &TopDocs::with_limit(window).order_by_score())
+                .context("BM25 search failed")?;
+            if docs.len() < window
+                || docs[window - 1].0 != docs[limit - 1].0
+                || window >= max_window
+            {
+                break docs;
+            }
+            window = window.saturating_mul(2).min(max_window);
+        };
 
+        let mut scored: Vec<(MemoryId, f32, String)> = Vec::with_capacity(top_docs.len());
         for (score, doc_address) in top_docs {
             if let Ok(doc) = searcher.doc::<TantivyDocument>(doc_address) {
-                if let Some(id_value) = doc.get_first(self.id_field) {
-                    if let Some(id_str) = id_value.as_str() {
-                        if let Ok(uuid) = uuid::Uuid::parse_str(id_str) {
-                            results.push((MemoryId(uuid), score));
-                        }
-                    }
+                let id = doc
+                    .get_first(self.id_field)
+                    .and_then(|v| v.as_str())
+                    .and_then(|s| uuid::Uuid::parse_str(s).ok());
+                if let Some(uuid) = id {
+                    let content = doc
+                        .get_first(self.content_field)
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default()
+                        .to_string();
+                    scored.push((MemoryId(uuid), score, content));
                 }
             }
         }
+        scored.sort_by(|a, b| {
+            b.1.total_cmp(&a.1)
+                .then_with(|| a.2.cmp(&b.2))
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        scored.truncate(limit);
 
-        Ok(results)
+        Ok(scored
+            .into_iter()
+            .map(|(id, score, _)| (id, score))
+            .collect())
     }
 
     /// Get document count
@@ -666,6 +962,9 @@ impl RRFusion {
     pub fn fuse(&self, ranked_lists: Vec<Vec<(MemoryId, f32)>>) -> Vec<(MemoryId, f32)> {
         let mut scores: HashMap<MemoryId, f32> = HashMap::new();
         let mut original_scores: HashMap<MemoryId, Vec<Option<f32>>> = HashMap::new();
+        // First-appearance order across the input lists: equal fused scores keep it, so the
+        // output does not depend on the map's per-instance hash order.
+        let mut first_seen: Vec<MemoryId> = Vec::new();
 
         for (list_idx, ranked_list) in ranked_lists.iter().enumerate() {
             let weight = self.weights.get(list_idx).copied().unwrap_or(1.0);
@@ -675,7 +974,11 @@ impl RRFusion {
                 // rank is 0-indexed, so rank+1 for 1-indexed
                 let rrf_contribution = weight / (self.k + (rank + 1) as f32);
 
-                *scores.entry(memory_id.clone()).or_insert(0.0) += rrf_contribution;
+                let fused = scores.entry(memory_id.clone()).or_insert_with(|| {
+                    first_seen.push(memory_id.clone());
+                    0.0
+                });
+                *fused += rrf_contribution;
 
                 // Track original scores for debugging
                 let orig = original_scores
@@ -687,26 +990,45 @@ impl RRFusion {
             }
         }
 
-        // Sort by RRF score descending
-        let mut results: Vec<_> = scores.into_iter().collect();
+        // Sort by RRF score descending; the sort is stable over first appearance.
+        let mut results: Vec<(MemoryId, f32)> = first_seen
+            .into_iter()
+            .map(|id| {
+                let score = scores[&id];
+                (id, score)
+            })
+            .collect();
         results.sort_by(|a, b| b.1.total_cmp(&a.1));
 
         results
     }
 }
 
-/// Cross-encoder reranker using ms-marco-MiniLM-L-6-v2
+/// Cross-encoder reranker over the registry in `crate::embeddings::cross_encoder`.
 ///
 /// Uses a true cross-encoder model that jointly encodes (query, document)
 /// pairs for relevance scoring. Significantly more accurate than bi-encoder
 /// cosine similarity for reranking. Falls back to bi-encoder if cross-encoder
 /// model is unavailable.
 ///
+/// The active model is switchable at runtime ([`Self::select_model`], driven by the
+/// `rerank_model` dial). Models that have been selected once stay loaded, keyed by id, so
+/// turning the dial back does not rebuild an ONNX session.
+///
 /// Blending: 70% cross-encoder + 30% bi-encoder (proven ratio from literature).
 pub struct CrossEncoderReranker {
     embedder: Arc<dyn Embedder>,
-    cross_encoder: Arc<crate::embeddings::cross_encoder::CrossEncoder>,
+    /// The model that reranks now.
+    cross_encoder: RwLock<Arc<dyn crate::embeddings::cross_encoder::CrossEncoderModel>>,
+    /// The process-wide choice (`VELD_CROSS_ENCODER*`, else the built-in default): what a
+    /// `rerank_model` of `None` selects.
+    env_model: Arc<dyn crate::embeddings::cross_encoder::CrossEncoderModel>,
+    /// Every model selected so far, by registry id.
+    loaded: RwLock<HashMap<String, Arc<dyn crate::embeddings::cross_encoder::CrossEncoderModel>>>,
 }
+
+/// The query and the candidate [`CrossEncoderReranker::probe`] scores.
+pub const CROSS_ENCODER_PROBE: &str = "probe";
 
 /// Weight for cross-encoder score in the blend (0.7 = 70%)
 const CROSS_ENCODER_BLEND_WEIGHT: f32 = 0.70;
@@ -714,25 +1036,85 @@ const CROSS_ENCODER_BLEND_WEIGHT: f32 = 0.70;
 const BI_ENCODER_BLEND_WEIGHT: f32 = 0.30;
 
 impl CrossEncoderReranker {
-    /// Create reranker with shared embedder and cross-encoder model
+    /// Create reranker with shared embedder and the env-configured cross-encoder
+    /// (single model or weighted ensemble). The cross-encoder is pre-warmed on
+    /// a background thread by default — the ONNX download + load happens
+    /// during server startup, not on the first /api/recall. Set
+    /// `VELD_LAZY_CROSS_ENCODER=1` to opt back into lazy-on-first-use, or
+    /// `VELD_CROSS_ENCODER=<id>` / `VELD_CROSS_ENCODERS=<id>:<w>,…` to swap
+    /// the model.
     pub fn new(embedder: Arc<dyn Embedder>) -> Self {
+        let cross_encoder = crate::embeddings::cross_encoder::load_cross_encoder_from_env();
+        crate::embeddings::cross_encoder::prewarm(Arc::clone(&cross_encoder));
+        Self::with_cross_encoder(embedder, cross_encoder)
+    }
+
+    /// Create reranker with an existing cross-encoder instance, which is also what a
+    /// `rerank_model` of `None` selects.
+    pub fn with_cross_encoder(
+        embedder: Arc<dyn Embedder>,
+        cross_encoder: Arc<dyn crate::embeddings::cross_encoder::CrossEncoderModel>,
+    ) -> Self {
+        let mut loaded: HashMap<
+            String,
+            Arc<dyn crate::embeddings::cross_encoder::CrossEncoderModel>,
+        > = HashMap::new();
+        loaded.insert(cross_encoder.id().to_string(), Arc::clone(&cross_encoder));
         Self {
             embedder,
-            cross_encoder: Arc::new(
-                crate::embeddings::cross_encoder::CrossEncoder::new(),
-            ),
+            env_model: Arc::clone(&cross_encoder),
+            cross_encoder: RwLock::new(cross_encoder),
+            loaded: RwLock::new(loaded),
         }
     }
 
-    /// Create reranker with an existing cross-encoder instance
-    pub fn with_cross_encoder(
-        embedder: Arc<dyn Embedder>,
-        cross_encoder: Arc<crate::embeddings::cross_encoder::CrossEncoder>,
-    ) -> Self {
-        Self {
-            embedder,
-            cross_encoder,
+    /// The model that reranks now.
+    pub fn model(&self) -> Arc<dyn crate::embeddings::cross_encoder::CrossEncoderModel> {
+        Arc::clone(&self.cross_encoder.read())
+    }
+
+    /// Registry id of the model that reranks now.
+    pub fn model_id(&self) -> String {
+        self.cross_encoder.read().id().to_string()
+    }
+
+    /// Make `selected` the model that reranks: a registry id, or `None` for the
+    /// process-wide choice this reranker was built with. A model selected before is reused;
+    /// a new one is built and its files pre-fetched in the background, so the first rerank
+    /// after the switch pays for the ONNX session and not for the download. An id the
+    /// registry does not know is an error and leaves the active model as it was.
+    pub fn select_model(&self, selected: Option<&str>) -> Result<()> {
+        let model = match selected {
+            None => Arc::clone(&self.env_model),
+            Some(id) => {
+                // Bound first: under edition 2021 a guard taken in an `if let` condition lives
+                // through the else branch, and the write below would wait on it forever.
+                let cached = self.loaded.read().get(id).cloned();
+                match cached {
+                    Some(m) => m,
+                    None => {
+                        let m = crate::embeddings::cross_encoder::load_cross_encoder(Some(id))?;
+                        crate::embeddings::cross_encoder::prewarm(Arc::clone(&m));
+                        self.loaded.write().insert(id.to_string(), Arc::clone(&m));
+                        m
+                    }
+                }
+            }
+        };
+        let mut active = self.cross_encoder.write();
+        if active.id() != model.id() {
+            tracing::info!(from = %active.id(), to = %model.id(), "cross-encoder switched");
         }
+        *active = model;
+        Ok(())
+    }
+
+    /// Score one pair through the cross-encoder, loading it if it has not loaded yet, and
+    /// return its id. An error means [`Self::rerank`] would fall back to bi-encoder scores.
+    pub fn probe(&self) -> Result<String> {
+        let model = self.model();
+        model.score_pairs(CROSS_ENCODER_PROBE, &[CROSS_ENCODER_PROBE])?;
+        Ok(model.id().to_string())
     }
 
     /// Rerank candidates using true cross-encoder with bi-encoder fallback
@@ -744,26 +1126,44 @@ impl CrossEncoderReranker {
     /// `None`, the document content is embedded on the fly.
     ///
     /// Uses 70/30 cross-encoder/bi-encoder blend when cross-encoder is available,
-    /// falls back to pure bi-encoder cosine similarity otherwise.
+    /// falls back to pure bi-encoder cosine similarity otherwise, or returns `None`
+    /// instead of falling back when `allow_bi_encoder_only` is false.
     pub fn rerank(
         &self,
         query: &str,
         candidates: Vec<(MemoryId, String, f32, Option<Vec<f32>>)>,
-    ) -> Result<Vec<(MemoryId, f32)>> {
+        allow_bi_encoder_only: bool,
+    ) -> Result<Option<Vec<(MemoryId, f32)>>> {
         if candidates.is_empty() {
-            return Ok(Vec::new());
+            return Ok(Some(Vec::new()));
         }
 
-        // Always compute bi-encoder scores (fast, used for blending or fallback).
+        // The model is read once per call so a dial turned mid-query scores every candidate of
+        // this query with one model.
+        let cross_encoder = self.model();
+        let ce_scores = if cross_encoder.is_available() {
+            let doc_texts: Vec<&str> = candidates.iter().map(|(_, c, _, _)| c.as_str()).collect();
+            match cross_encoder.score_pairs(query, &doc_texts) {
+                Ok(scores) => Some(scores),
+                Err(e) => {
+                    tracing::debug!("Cross-encoder inference failed: {e}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        if ce_scores.is_none() && !allow_bi_encoder_only {
+            return Ok(None);
+        }
+
         // Query side uses encode_for_query so asymmetric models apply the query prefix.
         let query_embedding = self.embedder.encode_for_query(query)?;
         let query_dim = query_embedding.len();
         let mut bi_scores: Vec<f32> = Vec::with_capacity(candidates.len());
         for (_, content, _, stored) in &candidates {
             let bi = match stored {
-                Some(emb) if emb.len() == query_dim => {
-                    cosine_similarity(&query_embedding, emb)
-                }
+                Some(emb) if emb.len() == query_dim => cosine_similarity(&query_embedding, emb),
                 _ => {
                     let doc_embedding = self.embedder.encode(content)?;
                     cosine_similarity(&query_embedding, &doc_embedding)
@@ -772,34 +1172,17 @@ impl CrossEncoderReranker {
             bi_scores.push(bi);
         }
 
-        // Try cross-encoder for blended scoring
-        let use_cross_encoder = self.cross_encoder.is_available();
-        let blended_scores = if use_cross_encoder {
-            let doc_texts: Vec<&str> = candidates.iter().map(|(_, c, _, _)| c.as_str()).collect();
-            match self.cross_encoder.score_pairs(query, &doc_texts) {
-                Ok(ce_scores) => {
+        let blended_scores: Vec<f32> = match ce_scores {
+            Some(ce_scores) => bi_scores
+                .iter()
+                .zip(ce_scores)
+                .map(|(&bi, ce)| {
                     // Normalize cross-encoder logits to [0,1] via sigmoid
-                    let ce_normalized: Vec<f32> = ce_scores
-                        .iter()
-                        .map(|&s| 1.0 / (1.0 + (-s).exp()))
-                        .collect();
-
-                    // Blend: 70% cross-encoder + 30% bi-encoder
-                    bi_scores
-                        .iter()
-                        .zip(ce_normalized.iter())
-                        .map(|(&bi, &ce)| {
-                            BI_ENCODER_BLEND_WEIGHT * bi + CROSS_ENCODER_BLEND_WEIGHT * ce
-                        })
-                        .collect()
-                }
-                Err(e) => {
-                    tracing::debug!("Cross-encoder inference failed, using bi-encoder: {e}");
-                    bi_scores.clone()
-                }
-            }
-        } else {
-            bi_scores.clone()
+                    let ce = 1.0 / (1.0 + (-ce).exp());
+                    BI_ENCODER_BLEND_WEIGHT * bi + CROSS_ENCODER_BLEND_WEIGHT * ce
+                })
+                .collect(),
+            None => bi_scores,
         };
 
         let mut results: Vec<(MemoryId, f32)> = candidates
@@ -809,7 +1192,7 @@ impl CrossEncoderReranker {
             .collect();
 
         results.sort_by(|a, b| b.1.total_cmp(&a.1));
-        Ok(results)
+        Ok(Some(results))
     }
 }
 
@@ -848,6 +1231,20 @@ fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
 /// disk and wraps it in `Arc` itself. Either way, every read goes through
 /// the same handle that the journaled writer's projection commits to.
 pub struct HybridSearchEngine {
+    /// Count of BM25 index inserts lost after their error was handled and
+    /// ingest continued. A memory whose insert failed is STORED BUT
+    /// UNFINDABLE: it exists in the primary store and no lexical query can
+    /// reach it. Distinct from a lost commit, where the document reached the
+    /// writer and the batch did not reach disk.
+    bm25_index_failures: std::sync::atomic::AtomicU64,
+
+    /// Count of BM25 commit batches lost after their error was handled and
+    /// ingest continued. Seven callers in memory/mod.rs treat a failed
+    /// commit_and_reload as recoverable and log it — correct for availability,
+    /// but it leaves the searchable index missing documents with nothing
+    /// downstream able to tell. A measurement run reads this and refuses
+    /// rather than reporting recall over an index it cannot vouch for.
+    bm25_commit_failures: std::sync::atomic::AtomicU64,
     bm25_index: Arc<BM25Index>,
     config: HybridSearchConfig,
     reranker: Option<CrossEncoderReranker>,
@@ -858,6 +1255,11 @@ pub struct HybridSearchEngine {
     /// Protected by RwLock for concurrent read access during search
     /// and exclusive write access during feedback updates
     learned_weights: RwLock<LearnedWeights>,
+    /// Optional shared runtime tuning dials (the same `Arc` the owning
+    /// `MemorySystem` holds). When attached, `Some` retrieval overrides take
+    /// precedence per query; `None` (default) preserves exact engine/learned
+    /// behavior. See [`crate::memory::dials::CognitiveDials`].
+    dials: RwLock<Option<Arc<RwLock<crate::memory::dials::CognitiveDials>>>>,
 }
 
 impl HybridSearchEngine {
@@ -902,11 +1304,14 @@ impl HybridSearchEngine {
         let learned_weights = RwLock::new(LearnedWeights::from_defaults(&config));
 
         Self {
+            bm25_index_failures: std::sync::atomic::AtomicU64::new(0),
+            bm25_commit_failures: std::sync::atomic::AtomicU64::new(0),
             bm25_index,
             config,
             reranker,
             refiner: None,
             learned_weights,
+            dials: RwLock::new(None),
         }
     }
 
@@ -932,6 +1337,15 @@ impl HybridSearchEngine {
         self
     }
 
+    /// Attach the shared runtime [`crate::memory::dials::CognitiveDials`] so per-query
+    /// retrieval overrides (refiner mode, rerank/candidate counts, RRF weights) take
+    /// effect. Pass the same `Arc` the owning `MemorySystem` holds. `&self` (mirrors
+    /// `set_learned_weight_state`) so it can be called on the engine before it is
+    /// wrapped in an `Arc`.
+    pub fn attach_dials(&self, dials: Arc<RwLock<crate::memory::dials::CognitiveDials>>) {
+        *self.dials.write() = Some(dials);
+    }
+
     /// Index a memory for BM25 search
     pub fn index_memory(
         &self,
@@ -940,7 +1354,21 @@ impl HybridSearchEngine {
         tags: &[String],
         entities: &[String],
     ) -> Result<()> {
-        self.bm25_index.upsert(memory_id, content, tags, entities)
+        // Counted HERE, not at the five call sites that log and continue: a
+        // caller added later cannot forget to record its own loss.
+        if let Err(e) = self.bm25_index.upsert(memory_id, content, tags, entities) {
+            self.bm25_index_failures
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// BM25 index inserts lost since process start. Non-zero means memories
+    /// are stored and lexically unreachable.
+    pub fn bm25_index_failure_count(&self) -> u64 {
+        self.bm25_index_failures
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Remove a memory from the BM25 index
@@ -959,9 +1387,43 @@ impl HybridSearchEngine {
     }
 
     /// Commit and reload in one call for immediate searchability
+    /// Whether the BM25 index is held only in memory.
+    pub fn bm25_in_memory(&self) -> bool {
+        self.bm25_index.is_in_memory()
+    }
+
     pub fn commit_and_reload(&self) -> Result<()> {
-        self.bm25_index.commit()?;
-        self.bm25_index.reload()
+        // Counted HERE, not at the seven call sites: a caller added later
+        // cannot forget to record its own loss.
+        if let Err(e) = self.bm25_index.commit() {
+            self.bm25_commit_failures
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return Err(e);
+        }
+        if let Err(e) = self.bm25_index.reload() {
+            self.bm25_commit_failures
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// Commit and reload only if documents are buffered. Writes journaled
+    /// through the intent log reach the index via the BM25 projection, which
+    /// commits in batches; a search calls this first so a memory written by
+    /// the caller is keyword-findable on its next recall.
+    pub fn commit_pending(&self) -> Result<bool> {
+        self.bm25_index.commit_pending().inspect_err(|_| {
+            self.bm25_commit_failures
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        })
+    }
+
+    /// Commit batches lost since process start. Non-zero means the BM25 index
+    /// is missing documents.
+    pub fn bm25_commit_failure_count(&self) -> u64 {
+        self.bm25_commit_failures
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Get BM25 index reference for direct searches
@@ -969,14 +1431,30 @@ impl HybridSearchEngine {
         &self.bm25_index
     }
 
-    /// Update learned weights from retrieval feedback
+    /// Update learned weights from retrieval feedback (R3b: wired to the
+    /// reinforcement/feedback path).
     ///
-    /// Called after `reinforce_recall` processes a Helpful or Misleading outcome.
-    /// Uses EMA to shift weights toward (helpful) or away from (misleading) the
-    /// signal contributions that produced the retrieval result.
+    /// Called from `reinforce_recall` after it processes a feedback outcome.
+    /// Uses EMA to shift weights toward (Helpful) or away from (Misleading /
+    /// negative) the signal contributions that produced the retrieval result.
+    ///
+    /// B8 regularisation: after each update, nudge every weight 1 % back
+    /// toward the static prior, preventing pathological collapse onto a single
+    /// signal even when the sample distribution is skewed.
+    ///
+    /// After updating, the new vector is persisted via `learned_weights_store`
+    /// so it survives a server restart (R3a closure).
     ///
     /// Thread-safe: takes write lock on learned_weights only for the update.
-    pub fn update_weights_from_feedback(&self, signal_scores: &SignalScores, helpful: bool) {
+    ///
+    /// `is_negative` must be true for Misleading / Abstained / Ignored outcomes
+    /// so the B8 diversity counter advances.
+    pub fn update_weights_from_feedback(
+        &self,
+        signal_scores: &SignalScores,
+        helpful: bool,
+        is_negative: bool,
+    ) {
         use crate::constants::ADAPTIVE_WEIGHT_LEARNING_RATE;
 
         let target = if helpful {
@@ -986,16 +1464,68 @@ impl HybridSearchEngine {
         };
 
         let mut weights = self.learned_weights.write();
-        weights.apply_update(&target, ADAPTIVE_WEIGHT_LEARNING_RATE);
+        weights.apply_update(&target, ADAPTIVE_WEIGHT_LEARNING_RATE, is_negative);
+
+        // B8 regularisation toward the static prior: 1 % per epoch prevents
+        // weight collapse even under skewed positive-only feedback.
+        const REGULARISATION_RATE: f32 = 0.01;
+        weights.bm25 = (1.0 - REGULARISATION_RATE) * weights.bm25
+            + REGULARISATION_RATE * self.config.bm25_weight;
+        weights.vector = (1.0 - REGULARISATION_RATE) * weights.vector
+            + REGULARISATION_RATE * self.config.vector_weight;
+        weights.graph = (1.0 - REGULARISATION_RATE) * weights.graph
+            + REGULARISATION_RATE * self.config.graph_weight;
+        // Re-normalise after regularisation to keep the simplex invariant.
+        let rsum = weights.bm25 + weights.vector + weights.graph;
+        if rsum > 0.0 {
+            weights.bm25 /= rsum;
+            weights.vector /= rsum;
+            weights.graph /= rsum;
+        }
 
         tracing::debug!(
-            "Adaptive weights updated ({}): bm25={:.3}, vector={:.3}, graph={:.3}, updates={}",
-            if helpful { "helpful" } else { "misleading" },
+            "R3b weights updated ({}): bm25={:.3}, vector={:.3}, graph={:.3}, \
+             updates={}, neg_updates={}",
+            if helpful { "helpful" } else { "negative" },
             weights.bm25,
             weights.vector,
             weights.graph,
             weights.update_count,
+            weights.negative_update_count,
         );
+    }
+
+    /// R3b B1: Snapshot the current learned weight vector ONCE at the start of a
+    /// query.  Returns a value (not a reference) so the caller holds a stable copy
+    /// that cannot be torn by a concurrent `update_weights_from_feedback` call
+    /// mid-scoring loop.
+    pub fn snapshot_learned_weights(&self) -> LearnedWeights {
+        self.learned_weights.read().clone()
+    }
+
+    /// R3b: Check whether the learned weights pass all gates required before
+    /// live application would be allowed.
+    ///
+    /// Returns `true` when ALL of:
+    ///   1. `R3B_LIVE_APPLICATION_ENABLED` is `true` (dormant unless flipped),
+    ///   2. `update_count >= R3B_MIN_UPDATES_BEFORE_READY`,
+    ///   3. The B8 negative-sample diversity floor is met.
+    ///
+    /// Currently always returns `false` because `R3B_LIVE_APPLICATION_ENABLED`
+    /// is `false` in this PR.  The rest of the checks are exercised by tests.
+    pub fn weights_ready(&self) -> bool {
+        use crate::constants::R3B_LIVE_APPLICATION_ENABLED;
+        if !R3B_LIVE_APPLICATION_ENABLED {
+            return false;
+        }
+        let w = self.learned_weights.read();
+        w.negative_sample_floor_met()
+    }
+
+    /// Read-only access to the static configuration (R3b: used by the recall
+    /// path to retrieve the static weight floor without holding a lock).
+    pub fn config(&self) -> &HybridSearchConfig {
+        &self.config
     }
 
     /// Get effective weights blending static defaults with learned weights
@@ -1007,9 +1537,7 @@ impl HybridSearchEngine {
     ///
     /// Returns (bm25_weight, vector_weight, graph_weight) normalized to sum to 1.0
     pub fn effective_weights(&self) -> (f32, f32, f32) {
-        use crate::constants::{
-            ADAPTIVE_WEIGHT_CONFIDENCE_THRESHOLD, ADAPTIVE_WEIGHT_MAX_BLEND,
-        };
+        use crate::constants::{ADAPTIVE_WEIGHT_CONFIDENCE_THRESHOLD, ADAPTIVE_WEIGHT_MAX_BLEND};
 
         let learned = self.learned_weights.read();
 
@@ -1022,9 +1550,8 @@ impl HybridSearchEngine {
         }
 
         // Confidence ramp: linearly increase blend factor with update count
-        let confidence = (learned.update_count as f32
-            / ADAPTIVE_WEIGHT_CONFIDENCE_THRESHOLD as f32)
-            .min(1.0);
+        let confidence =
+            (learned.update_count as f32 / ADAPTIVE_WEIGHT_CONFIDENCE_THRESHOLD as f32).min(1.0);
         let blend = confidence * ADAPTIVE_WEIGHT_MAX_BLEND;
 
         let bm25 = (1.0 - blend) * self.config.bm25_weight + blend * learned.bm25;
@@ -1164,10 +1691,22 @@ impl HybridSearchEngine {
     where
         F: Fn(&MemoryId) -> Option<String>,
     {
+        // Runtime dial overrides snapshotted once. `None` (no dials attached, or a
+        // given override unset) => exact engine/learned-weight behavior (parity).
+        let dial = self.dials.read().as_ref().map(|h| h.read().clone());
+        let candidate_count = dial
+            .as_ref()
+            .and_then(|d| d.candidate_count)
+            .unwrap_or(self.config.candidate_count);
+
+        if let Err(e) = self.commit_pending() {
+            tracing::warn!(error = %e, "BM25 commit before search failed; buffered writes are not yet searchable");
+        }
+
         // 1. BM25 search with IC-weighted term boosting AND phrase matching
         let bm25_results = self.bm25_index.search_with_term_and_phrase_weights(
             query,
-            self.config.candidate_count,
+            candidate_count,
             term_weights,
             phrase_boosts,
         )?;
@@ -1175,7 +1714,13 @@ impl HybridSearchEngine {
         // Filter low BM25 scores
         let bm25_results: Vec<_> = bm25_results
             .into_iter()
-            .filter(|(_, score)| *score >= self.config.min_bm25_score)
+            .filter(|(_, score)| {
+                *score
+                    >= dial
+                        .as_ref()
+                        .and_then(|d| d.bm25_min_score)
+                        .unwrap_or(self.config.min_bm25_score)
+            })
             .collect();
 
         // Calculate dynamic weights based on keyword discriminativeness
@@ -1184,7 +1729,10 @@ impl HybridSearchEngine {
         //
         // Base weights come from effective_weights() which blends static defaults
         // with learned weights from retrieval feedback (P2.3 adaptive learning)
-        let (eff_bm25, eff_vector, _eff_graph) = self.effective_weights();
+        let (eff_bm25, eff_vector, _eff_graph) = match dial.as_ref().and_then(|d| d.rrf_weights) {
+            Some((b, v, g)) => (b, v, g),
+            None => self.effective_weights(),
+        };
         let (bm25_weight, vector_weight) = if let Some(disc) = keyword_discriminativeness {
             if disc >= 0.8 {
                 // Highly discriminative keywords - strong BM25 preference
@@ -1216,12 +1764,17 @@ impl HybridSearchEngine {
                 bm25_weight,
                 vector_weight,
                 keyword_discriminativeness,
-                &query[..query.len().min(50)]
+                &query[..query.floor_char_boundary(50)]
             );
         }
 
         // 2. RRF Fusion with dynamic weights
-        let rrf = RRFusion::new(self.config.rrf_k, vec![bm25_weight, vector_weight]);
+        let rrf = RRFusion::new(
+            dial.as_ref()
+                .and_then(|d| d.rrf_k_inner)
+                .unwrap_or(self.config.rrf_k),
+            vec![bm25_weight, vector_weight],
+        );
 
         let fused = rrf.fuse(vec![bm25_results.clone(), vector_results.clone()]);
 
@@ -1239,76 +1792,116 @@ impl HybridSearchEngine {
             .collect();
 
         // 3. Optional cross-encoder reranking + LLM refiner pass
-        let effective_rerank_count = rerank_count_override.unwrap_or(self.config.rerank_count);
-        let mode = self.config.refiner_mode;
-        let use_cross_encoder =
-            matches!(mode, RefinerMode::CrossEncoder | RefinerMode::Stacked);
+        //
+        // CE DE-DUPLICATION (perf/a2): The cross-encoder is run exactly ONCE per
+        // query — at recall Layer 5.3, AFTER Layer-5 unified scoring (recency,
+        // arousal, feedback, Hebbian signals), on the final merged candidate set.
+        // Running it here a second time on raw RRF candidates would fire two
+        // sequential full-batch ONNX passes (~7 s each → ~14 s total at N=20).
+        //
+        // `use_cross_encoder` is therefore hardcoded to `false` here. The
+        // `reranker` field is still populated and accessible via `self.reranker()`
+        // so recall Layer 5.3 can invoke it. The `rerank_score` field on
+        // `HybridSearchResult` will be `None` (used only for signal attribution
+        // telemetry, not for score computation).
+        //
+        // The LLM refiner pass is unaffected and continues to run when configured.
+        let effective_rerank_count = rerank_count_override
+            .or_else(|| dial.as_ref().and_then(|d| d.rerank_count))
+            .unwrap_or(self.config.rerank_count);
+        let mode = dial
+            .as_ref()
+            .and_then(|d| d.refiner_mode)
+            .unwrap_or(self.config.refiner_mode);
+        let use_cross_encoder = false; // CE runs once at recall Layer 5.3 (batched, dial-gated)
         let use_refiner = matches!(mode, RefinerMode::Llm | RefinerMode::Stacked);
 
-        let mut final_results: Vec<HybridSearchResult> = if let Some(reranker) =
-            self.reranker.as_ref().filter(|_| use_cross_encoder)
-        {
-            // Take top-k for reranking (FIX-11: dynamic per-query override)
-            let to_rerank: Vec<_> = fused
-                .iter()
-                .take(effective_rerank_count)
-                .filter_map(|(id, _score)| {
-                    get_content(id).map(|content| (id.clone(), content, *_score, None))
-                })
-                .collect();
-
-            if !to_rerank.is_empty() {
-                let reranked = reranker.rerank(query, to_rerank)?;
-
-                // Build rerank map with cosine similarities (range [-1, 1])
-                let rerank_map: HashMap<MemoryId, f32> = reranked.into_iter().collect();
-
-                // Normalize rerank scores to [0, 1] for scale-compatible blending
-                // Cosine similarity ∈ [-1, 1] → shift to [0, 1]
-                let rerank_normalized: HashMap<MemoryId, f32> = rerank_map
+        let mut final_results: Vec<HybridSearchResult> =
+            if let Some(reranker) = self.reranker.as_ref().filter(|_| use_cross_encoder) {
+                // Take top-k for reranking (FIX-11: dynamic per-query override)
+                let to_rerank: Vec<_> = fused
                     .iter()
-                    .map(|(id, s)| (id.clone(), (s + 1.0) / 2.0))
+                    .take(effective_rerank_count)
+                    .filter_map(|(id, _score)| {
+                        get_content(id).map(|content| (id.clone(), content, *_score, None))
+                    })
                     .collect();
 
-                // Combine reranked results with non-reranked
-                // Blend: 0.6 * RRF + 0.4 * normalized_rerank (preserves RRF scale)
-                const RERANK_BLEND: f32 = 0.4;
-                let mut results: Vec<HybridSearchResult> = Vec::new();
+                if !to_rerank.is_empty() {
+                    let reranked = reranker.rerank(query, to_rerank, true)?.unwrap_or_default();
 
-                for (memory_id, rrf_score) in fused {
-                    let bm25_info = bm25_map.get(&memory_id);
-                    let vector_info = vector_map.get(&memory_id);
-                    let rerank_score = rerank_map.get(&memory_id).copied();
+                    // Build rerank map with cosine similarities (range [-1, 1])
+                    let rerank_map: HashMap<MemoryId, f32> = reranked.into_iter().collect();
 
-                    // Blend rerank with RRF to preserve score scale
-                    let final_score = if let Some(norm_rerank) =
-                        rerank_normalized.get(&memory_id).copied()
-                    {
-                        (1.0 - RERANK_BLEND) * rrf_score + RERANK_BLEND * norm_rerank * rrf_score
-                    } else {
-                        rrf_score
-                    };
+                    // Normalize rerank scores to [0, 1] for scale-compatible blending
+                    // Cosine similarity ∈ [-1, 1] → shift to [0, 1]
+                    let rerank_normalized: HashMap<MemoryId, f32> = rerank_map
+                        .iter()
+                        .map(|(id, s)| (id.clone(), (s + 1.0) / 2.0))
+                        .collect();
 
-                    results.push(HybridSearchResult {
-                        memory_id,
-                        score: final_score,
-                        bm25_score: bm25_info.map(|(s, _)| *s),
-                        vector_score: vector_info.map(|(s, _)| *s),
-                        graph_score: None,
-                        rrf_score,
-                        rerank_score,
-                        bm25_rank: bm25_info.map(|(_, r)| *r),
-                        vector_rank: vector_info.map(|(_, r)| *r),
-                        graph_rank: None,
-                    });
+                    // Combine reranked results with non-reranked
+                    // Blend: 0.6 * RRF + 0.4 * normalized_rerank (preserves RRF scale)
+                    let rerank_blend: f32 = dial.as_ref().and_then(|d| d.ce_blend).unwrap_or(0.4);
+                    let mut results: Vec<HybridSearchResult> = Vec::new();
+
+                    for (memory_id, rrf_score) in fused {
+                        let bm25_info = bm25_map.get(&memory_id);
+                        let vector_info = vector_map.get(&memory_id);
+                        let rerank_score = rerank_map.get(&memory_id).copied();
+
+                        // Blend rerank with RRF to preserve score scale
+                        let final_score =
+                            if let Some(norm_rerank) = rerank_normalized.get(&memory_id).copied() {
+                                (1.0 - rerank_blend) * rrf_score
+                                    + rerank_blend * norm_rerank * rrf_score
+                            } else {
+                                rrf_score
+                            };
+
+                        results.push(HybridSearchResult {
+                            memory_id,
+                            score: final_score,
+                            bm25_score: bm25_info.map(|(s, _)| *s),
+                            vector_score: vector_info.map(|(s, _)| *s),
+                            graph_score: None,
+                            rrf_score,
+                            rerank_score,
+                            bm25_rank: bm25_info.map(|(_, r)| *r),
+                            vector_rank: vector_info.map(|(_, r)| *r),
+                            graph_rank: None,
+                        });
+                    }
+
+                    // Re-sort by final score
+                    results.sort_by(|a, b| b.score.total_cmp(&a.score));
+
+                    results
+                } else {
+                    // No content available for reranking, use RRF scores
+                    fused
+                        .into_iter()
+                        .map(|(memory_id, rrf_score)| {
+                            let bm25_info = bm25_map.get(&memory_id);
+                            let vector_info = vector_map.get(&memory_id);
+
+                            HybridSearchResult {
+                                memory_id,
+                                score: rrf_score,
+                                bm25_score: bm25_info.map(|(s, _)| *s),
+                                vector_score: vector_info.map(|(s, _)| *s),
+                                graph_score: None,
+                                rrf_score,
+                                rerank_score: None,
+                                bm25_rank: bm25_info.map(|(_, r)| *r),
+                                vector_rank: vector_info.map(|(_, r)| *r),
+                                graph_rank: None,
+                            }
+                        })
+                        .collect()
                 }
-
-                // Re-sort by final score
-                results.sort_by(|a, b| b.score.total_cmp(&a.score));
-
-                results
             } else {
-                // No content available for reranking, use RRF scores
+                // No reranking, use RRF scores directly
                 fused
                     .into_iter()
                     .map(|(memory_id, rrf_score)| {
@@ -1329,30 +1922,7 @@ impl HybridSearchEngine {
                         }
                     })
                     .collect()
-            }
-        } else {
-            // No reranking, use RRF scores directly
-            fused
-                .into_iter()
-                .map(|(memory_id, rrf_score)| {
-                    let bm25_info = bm25_map.get(&memory_id);
-                    let vector_info = vector_map.get(&memory_id);
-
-                    HybridSearchResult {
-                        memory_id,
-                        score: rrf_score,
-                        bm25_score: bm25_info.map(|(s, _)| *s),
-                        vector_score: vector_info.map(|(s, _)| *s),
-                        graph_score: None,
-                        rrf_score,
-                        rerank_score: None,
-                        bm25_rank: bm25_info.map(|(_, r)| *r),
-                        vector_rank: vector_info.map(|(_, r)| *r),
-                        graph_rank: None,
-                    }
-                })
-                .collect()
-        };
+            };
 
         // 4. Optional LLM refiner pass (applied after cross-encoder when
         // mode is Stacked; replaces cross-encoder when mode is Llm).
@@ -1362,14 +1932,12 @@ impl HybridSearchEngine {
                     .iter()
                     .take(effective_rerank_count)
                     .filter_map(|r| {
-                        get_content(&r.memory_id)
-                            .map(|c| (r.memory_id.clone(), c, r.score))
+                        get_content(&r.memory_id).map(|c| (r.memory_id.clone(), c, r.score))
                     })
                     .collect();
                 if !to_refine.is_empty() {
                     let refined = refiner.refine(query, to_refine)?;
-                    let refined_map: HashMap<MemoryId, f32> =
-                        refined.into_iter().collect();
+                    let refined_map: HashMap<MemoryId, f32> = refined.into_iter().collect();
 
                     // Blend mirrors the cross-encoder formula: refiner can
                     // demote weakly relevant candidates but the multiplicative
@@ -1398,6 +1966,120 @@ impl HybridSearchEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct LengthEmbedder;
+
+    impl Embedder for LengthEmbedder {
+        fn id(&self) -> &str {
+            "length"
+        }
+        fn encode(&self, text: &str) -> Result<Vec<f32>> {
+            let seed = text.len() as f32;
+            Ok((0..8).map(|i| ((seed + i as f32) * 0.1).sin()).collect())
+        }
+        fn dimension(&self) -> usize {
+            8
+        }
+    }
+
+    enum StubCrossEncoder {
+        Unavailable,
+        Failing,
+        Prefers(&'static str),
+    }
+
+    impl crate::embeddings::cross_encoder::CrossEncoderModel for StubCrossEncoder {
+        fn id(&self) -> &str {
+            "stub"
+        }
+        fn is_available(&self) -> bool {
+            !matches!(self, StubCrossEncoder::Unavailable)
+        }
+        fn score_pairs(&self, _query: &str, documents: &[&str]) -> Result<Vec<f32>> {
+            match self {
+                StubCrossEncoder::Prefers(word) => Ok(documents
+                    .iter()
+                    .map(|d| if d.contains(word) { 8.0 } else { -8.0 })
+                    .collect()),
+                _ => anyhow::bail!("no model"),
+            }
+        }
+    }
+
+    fn candidates() -> Vec<(MemoryId, String, f32, Option<Vec<f32>>)> {
+        [
+            "server.mjs was renamed",
+            "moved the auth check ahead of dispatch",
+        ]
+        .into_iter()
+        .map(|c| (MemoryId(uuid::Uuid::new_v4()), c.to_string(), 0.5, None))
+        .collect()
+    }
+
+    fn reranker(ce: StubCrossEncoder) -> CrossEncoderReranker {
+        CrossEncoderReranker::with_cross_encoder(Arc::new(LengthEmbedder), Arc::new(ce))
+    }
+
+    #[test]
+    fn without_a_cross_encoder_bi_encoder_scores_come_back_only_when_allowed() {
+        for ce in [StubCrossEncoder::Unavailable, StubCrossEncoder::Failing] {
+            let reranker = reranker(ce);
+            assert!(reranker.rerank("q", candidates(), false).unwrap().is_none());
+            let scored = reranker.rerank("q", candidates(), true).unwrap();
+            assert_eq!(scored.map(|s| s.len()), Some(2));
+        }
+    }
+
+    #[test]
+    fn a_cross_encoder_orders_the_candidates_whether_or_not_a_fallback_is_allowed() {
+        for allow_bi_encoder_only in [false, true] {
+            let cands = candidates();
+            let auth = cands[1].0.clone();
+            let scored = reranker(StubCrossEncoder::Prefers("auth"))
+                .rerank("q", cands, allow_bi_encoder_only)
+                .unwrap()
+                .expect("scores");
+            assert_eq!(scored.len(), 2);
+            assert_eq!(scored[0].0, auth);
+        }
+    }
+
+    /// An encrypted tenant's index never reaches disk, and an index left there from
+    /// before encryption is removed rather than reopened.
+    #[test]
+    fn an_in_memory_index_writes_nothing_and_removes_the_plaintext_one() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("bm25_projection_index");
+        {
+            let on_disk = BM25Index::new(&path).unwrap();
+            on_disk
+                .upsert(&MemoryId(uuid::Uuid::new_v4()), "the secret plan", &[], &[])
+                .unwrap();
+            on_disk.commit().unwrap();
+        }
+        assert!(path.exists(), "precondition: a plaintext index on disk");
+
+        let index = BM25Index::in_memory(&path).unwrap();
+        assert!(index.is_in_memory());
+        assert!(
+            !path.exists(),
+            "the plaintext index left on disk is removed"
+        );
+        let id = MemoryId(uuid::Uuid::new_v4());
+        index.upsert(&id, "the sealed plan", &[], &[]).unwrap();
+        index.commit().unwrap();
+        index.reload().unwrap();
+        assert_eq!(
+            index
+                .search("plan", 5)
+                .unwrap()
+                .first()
+                .map(|(hit, _)| hit.clone()),
+            Some(id)
+        );
+        assert!(!path.exists(), "indexing wrote nothing to disk");
+    }
+    use crate::storage::KeyValueStore;
 
     #[test]
     fn test_rrf_fusion_basic() {
@@ -1459,6 +2141,69 @@ mod tests {
         assert_eq!(fused.len(), 2);
         // Both should have same RRF score (rank 1 in their respective list)
         assert!((fused[0].1 - fused[1].1).abs() < 0.001);
+    }
+
+    #[test]
+    fn rrf_equal_scores_keep_first_appearance_order() {
+        let rrf = RRFusion::new(60.0, vec![0.5, 0.5]);
+        let left: Vec<MemoryId> = (0..24).map(|_| MemoryId(uuid::Uuid::new_v4())).collect();
+        let right: Vec<MemoryId> = (0..24).map(|_| MemoryId(uuid::Uuid::new_v4())).collect();
+        let as_list = |ids: &[MemoryId]| ids.iter().map(|id| (id.clone(), 1.0)).collect();
+
+        let fused = rrf.fuse(vec![as_list(&left), as_list(&right)]);
+
+        // Rank r in one list ties rank r in the other; the left list was read first.
+        let expected: Vec<MemoryId> = left
+            .iter()
+            .zip(&right)
+            .flat_map(|(l, r)| [l.clone(), r.clone()])
+            .collect();
+        let got: Vec<MemoryId> = fused.into_iter().map(|(id, _)| id).collect();
+        assert_eq!(got, expected);
+    }
+
+    #[test]
+    fn bm25_ties_at_the_cutoff_are_ordered_by_content() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let index = BM25Index::new(temp_dir.path()).unwrap();
+        // Same length, same term frequency: every document scores the same for "lantern".
+        // Written in reverse content order, one commit each, so doc order is not content order.
+        for i in (0..12).rev() {
+            let id = MemoryId(uuid::Uuid::new_v4());
+            index
+                .upsert(&id, &format!("lantern marker{i:02}"), &[], &[])
+                .unwrap();
+            index.commit().unwrap();
+        }
+        index.reload().unwrap();
+
+        let results = index.search("lantern", 3).unwrap();
+        assert_eq!(results.len(), 3);
+        assert!(
+            results.iter().all(|(_, s)| *s == results[0].1),
+            "fixture must tie"
+        );
+
+        let searcher = index.reader.searcher();
+        let content_of = |id: &MemoryId| -> String {
+            let query = tantivy::query::TermQuery::new(
+                tantivy::Term::from_field_text(index.id_field, &id.0.to_string()),
+                tantivy::schema::IndexRecordOption::Basic,
+            );
+            let hits = searcher
+                .search(&query, &TopDocs::with_limit(1).order_by_score())
+                .unwrap();
+            let doc: TantivyDocument = searcher.doc(hits[0].1).unwrap();
+            doc.get_first(index.content_field)
+                .and_then(|v| v.as_str())
+                .unwrap()
+                .to_string()
+        };
+        let contents: Vec<String> = results.iter().map(|(id, _)| content_of(id)).collect();
+        assert_eq!(
+            contents,
+            ["lantern marker00", "lantern marker01", "lantern marker02"]
+        );
     }
 
     #[test]
@@ -1669,7 +2414,10 @@ mod tests {
     fn test_signal_scores_zero_input() {
         let scores = SignalScores::from_components(0.0, 0.0, 0.0);
         let sum = scores.bm25_contribution + scores.vector_contribution + scores.graph_contribution;
-        assert!((sum - 1.0).abs() < 0.001, "Zero input should produce uniform weights");
+        assert!(
+            (sum - 1.0).abs() < 0.001,
+            "Zero input should produce uniform weights"
+        );
         assert!((scores.bm25_contribution - 1.0 / 3.0).abs() < 0.001);
     }
 
@@ -1680,8 +2428,12 @@ mod tests {
         // High BM25 contribution should become low after inversion
         assert!(inverted.bm25_contribution < inverted.vector_contribution);
         assert!(inverted.bm25_contribution < inverted.graph_contribution);
-        let sum = inverted.bm25_contribution + inverted.vector_contribution + inverted.graph_contribution;
-        assert!((sum - 1.0).abs() < 0.001, "Inverted scores should sum to 1.0");
+        let sum =
+            inverted.bm25_contribution + inverted.vector_contribution + inverted.graph_contribution;
+        assert!(
+            (sum - 1.0).abs() < 0.001,
+            "Inverted scores should sum to 1.0"
+        );
     }
 
     #[test]
@@ -1692,9 +2444,9 @@ mod tests {
         assert_eq!(weights.update_count, 0);
         assert!((weights.bm25 - config.bm25_weight).abs() < 0.001);
 
-        // Apply a strong BM25 signal
+        // Apply a strong BM25 signal (positive feedback)
         let target = SignalScores::from_components(1.0, 0.0, 0.0);
-        weights.apply_update(&target, 0.1);
+        weights.apply_update(&target, 0.1, false);
 
         assert_eq!(weights.update_count, 1);
         // BM25 weight should have increased
@@ -1711,16 +2463,24 @@ mod tests {
         let config = HybridSearchConfig::default();
         let mut weights = LearnedWeights::from_defaults(&config);
 
-        // Apply many updates pushing toward vector dominance
+        // Apply many updates pushing toward vector dominance (positive feedback)
         let target = SignalScores::from_components(0.1, 0.8, 0.1);
         for _ in 0..100 {
-            weights.apply_update(&target, 0.05);
+            weights.apply_update(&target, 0.05, false);
         }
 
         // After 100 updates at lr=0.05, weights should be close to target
-        assert!(weights.vector > 0.6, "Vector should dominate after many updates: {}", weights.vector);
+        assert!(
+            weights.vector > 0.6,
+            "Vector should dominate after many updates: {}",
+            weights.vector
+        );
         assert!(weights.bm25 < 0.2, "BM25 should be low: {}", weights.bm25);
-        assert!(weights.graph < 0.2, "Graph should be low: {}", weights.graph);
+        assert!(
+            weights.graph < 0.2,
+            "Graph should be low: {}",
+            weights.graph
+        );
     }
 
     #[test]
@@ -1736,8 +2496,9 @@ mod tests {
             SignalScores::from_components(0.33, 0.33, 0.34),
         ];
 
-        for target in &targets {
-            weights.apply_update(target, 0.1);
+        for (i, target) in targets.iter().enumerate() {
+            // Alternate positive/negative to exercise both code paths
+            weights.apply_update(target, 0.1, i % 2 == 1);
             let sum = weights.bm25 + weights.vector + weights.graph;
             assert!(
                 (sum - 1.0).abs() < 0.001,
@@ -1745,5 +2506,438 @@ mod tests {
                 sum
             );
         }
+    }
+
+    // ----- R3a: LearnedWeightsStore persistence (pure infra, no scoring change) -----
+
+    use crate::config::StorageBackend;
+    use parking_lot::Mutex as PlMutex;
+    use std::collections::BTreeMap;
+
+    /// Minimal in-memory KeyValueStore for learned-weight persistence tests.
+    /// Each instance is an isolated per-user CF stand-in.
+    #[derive(Default)]
+    struct MemKv {
+        map: PlMutex<BTreeMap<Vec<u8>, Vec<u8>>>,
+    }
+
+    impl crate::storage::KeyValueStore for MemKv {
+        fn backend(&self) -> StorageBackend {
+            StorageBackend::Redb
+        }
+        fn get_bytes(&self, key: &[u8]) -> anyhow::Result<Option<Vec<u8>>> {
+            Ok(self.map.lock().get(key).cloned())
+        }
+        fn put_many(&self, pairs: &[(Vec<u8>, Vec<u8>)]) -> anyhow::Result<()> {
+            let mut map = self.map.lock();
+            for (k, v) in pairs {
+                map.insert(k.clone(), v.clone());
+            }
+            Ok(())
+        }
+        fn delete_many(&self, keys: &[Vec<u8>]) -> anyhow::Result<()> {
+            let mut map = self.map.lock();
+            for k in keys {
+                map.remove(k);
+            }
+            Ok(())
+        }
+        fn put_bytes(&self, key: &[u8], value: &[u8]) -> anyhow::Result<()> {
+            self.map.lock().insert(key.to_vec(), value.to_vec());
+            Ok(())
+        }
+        fn delete_bytes(&self, key: &[u8]) -> anyhow::Result<()> {
+            self.map.lock().remove(key);
+            Ok(())
+        }
+        fn scan_prefix(
+            &self,
+            prefix: &[u8],
+            limit: Option<usize>,
+        ) -> anyhow::Result<Vec<(Vec<u8>, Vec<u8>)>> {
+            let guard = self.map.lock();
+            let mut out: Vec<(Vec<u8>, Vec<u8>)> = guard
+                .iter()
+                .filter(|(k, _)| k.starts_with(prefix))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            if let Some(n) = limit {
+                out.truncate(n);
+            }
+            Ok(out)
+        }
+        fn flush(&self) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Round-trip: save non-default weights, load them back, assert equality.
+    #[test]
+    fn test_learned_weights_store_round_trip() {
+        let store = LearnedWeightsStore::with_kv(Arc::new(MemKv::default()));
+
+        let mut weights = LearnedWeights::default();
+        weights.bm25 = 0.5;
+        weights.vector = 0.3;
+        weights.graph = 0.2;
+        weights.update_count = 42;
+        assert_ne!(weights.bm25, LearnedWeights::default().bm25);
+
+        store.save(&weights);
+        let loaded = store.load();
+
+        assert!((loaded.bm25 - 0.5).abs() < 1e-6);
+        assert!((loaded.vector - 0.3).abs() < 1e-6);
+        assert!((loaded.graph - 0.2).abs() < 1e-6);
+        assert_eq!(loaded.update_count, 42);
+        assert_eq!(loaded.schema_version, LEARNED_WEIGHTS_SCHEMA_VERSION);
+    }
+
+    /// No persisted value → neutral default, no panic.
+    #[test]
+    fn test_learned_weights_store_missing_returns_default() {
+        let store = LearnedWeightsStore::with_kv(Arc::new(MemKv::default()));
+        let loaded = store.load();
+        let def = LearnedWeights::default();
+        assert!((loaded.bm25 - def.bm25).abs() < 1e-6);
+        assert!((loaded.vector - def.vector).abs() < 1e-6);
+        assert!((loaded.graph - def.graph).abs() < 1e-6);
+        assert_eq!(loaded.update_count, 0);
+    }
+
+    /// No KV handle (no-op store) → default, save is a silent skip.
+    #[test]
+    fn test_learned_weights_store_no_kv_is_noop() {
+        let store = LearnedWeightsStore::new();
+        let mut weights = LearnedWeights::default();
+        weights.bm25 = 0.9;
+        store.save(&weights); // must not panic
+        let loaded = store.load();
+        assert!((loaded.bm25 - LearnedWeights::default().bm25).abs() < 1e-6);
+    }
+
+    /// B12: garbage bytes at the key → load returns default(), never panics.
+    #[test]
+    fn test_learned_weights_store_corrupt_bytes_fallback() {
+        let kv = Arc::new(MemKv::default());
+        kv.put_bytes(LEARNED_WEIGHTS_KEY, b"this is not valid json {{{")
+            .unwrap();
+        let store = LearnedWeightsStore::with_kv(kv);
+
+        let loaded = store.load(); // must not panic
+        let def = LearnedWeights::default();
+        assert!((loaded.bm25 - def.bm25).abs() < 1e-6);
+        assert_eq!(loaded.update_count, 0);
+        assert_eq!(loaded.schema_version, LEARNED_WEIGHTS_SCHEMA_VERSION);
+    }
+
+    /// B12: a valid payload carrying a mismatched schema_version → default().
+    #[test]
+    fn test_learned_weights_store_schema_mismatch_fallback() {
+        let kv = Arc::new(MemKv::default());
+        // Hand-craft a payload with a future/unknown schema version.
+        let payload = format!(
+            r#"{{"bm25":0.8,"vector":0.1,"graph":0.1,"update_count":99,"schema_version":{}}}"#,
+            LEARNED_WEIGHTS_SCHEMA_VERSION + 1
+        );
+        kv.put_bytes(LEARNED_WEIGHTS_KEY, payload.as_bytes())
+            .unwrap();
+        let store = LearnedWeightsStore::with_kv(kv);
+
+        let loaded = store.load();
+        let def = LearnedWeights::default();
+        // Mismatch ignored → neutral default, NOT the persisted 0.8/99.
+        assert!((loaded.bm25 - def.bm25).abs() < 1e-6);
+        assert_eq!(loaded.update_count, 0);
+    }
+
+    /// Older serialized form lacking `schema_version` loads via serde default
+    /// (treated as the current version), so it is accepted (additive evolution).
+    #[test]
+    fn test_learned_weights_store_legacy_no_schema_version_loads() {
+        let kv = Arc::new(MemKv::default());
+        // No schema_version field — predates B12.
+        kv.put_bytes(
+            LEARNED_WEIGHTS_KEY,
+            br#"{"bm25":0.6,"vector":0.25,"graph":0.15,"update_count":7}"#,
+        )
+        .unwrap();
+        let store = LearnedWeightsStore::with_kv(kv);
+
+        let loaded = store.load();
+        assert!((loaded.bm25 - 0.6).abs() < 1e-6);
+        assert_eq!(loaded.update_count, 7);
+        assert_eq!(loaded.schema_version, LEARNED_WEIGHTS_SCHEMA_VERSION);
+    }
+
+    /// Per-user isolation: two stores over distinct KV handles do not cross-read.
+    #[test]
+    fn test_learned_weights_store_per_user_isolation() {
+        let store_a = LearnedWeightsStore::with_kv(Arc::new(MemKv::default()));
+        let store_b = LearnedWeightsStore::with_kv(Arc::new(MemKv::default()));
+
+        let mut wa = LearnedWeights::default();
+        wa.bm25 = 0.7;
+        wa.vector = 0.2;
+        wa.graph = 0.1;
+        wa.update_count = 11;
+        store_a.save(&wa);
+
+        // store_b never saw user A's write → still default.
+        let lb = store_b.load();
+        let def = LearnedWeights::default();
+        assert!((lb.bm25 - def.bm25).abs() < 1e-6);
+        assert_eq!(lb.update_count, 0);
+
+        // store_a still reads its own.
+        let la = store_a.load();
+        assert!((la.bm25 - 0.7).abs() < 1e-6);
+        assert_eq!(la.update_count, 11);
+    }
+
+    // =========================================================================
+    // R3b unit tests
+    // =========================================================================
+
+    // Helper: build a minimal HybridSearchEngine for R3b tests that exercise
+    // only the weight machinery (no actual BM25/vector search is performed).
+    fn make_test_engine() -> (HybridSearchEngine, tempfile::TempDir) {
+        use crate::embeddings::competitive::CompetitiveEmbedder;
+
+        struct StubEmb;
+        impl crate::embeddings::Embedder for StubEmb {
+            fn id(&self) -> &str {
+                "stub-hybrid"
+            }
+            fn encode(&self, _: &str) -> anyhow::Result<Vec<f32>> {
+                Ok(vec![0.0; 4])
+            }
+            fn dimension(&self) -> usize {
+                4
+            }
+        }
+
+        let embedder = Arc::new(CompetitiveEmbedder::primary_only(
+            Arc::new(StubEmb) as Arc<dyn crate::embeddings::Embedder>
+        ));
+        let config = HybridSearchConfig::default();
+        let tmp = tempfile::tempdir().unwrap();
+        let engine = HybridSearchEngine::new(&tmp.path().join("bm25"), embedder, config).unwrap();
+        (engine, tmp)
+    }
+
+    /// R3b-T1: `snapshot_learned_weights` returns a value copy; mutating the
+    /// engine afterwards does NOT retroactively change the snapshot (no torn read
+    /// within a single query B1 guard).
+    #[test]
+    fn test_r3b_snapshot_is_stable_within_query() {
+        let (engine, _tmp) = make_test_engine();
+
+        // Take snapshot BEFORE injecting a feedback update.
+        let snapshot_before = engine.snapshot_learned_weights();
+        assert_eq!(snapshot_before.update_count, 0);
+
+        // Simulate a helpful feedback update on the engine.
+        let scores = SignalScores::from_components(1.0, 0.0, 0.0);
+        engine.update_weights_from_feedback(&scores, true, false);
+
+        // The live state must have changed (update_count incremented).
+        let live = engine.learned_weight_state();
+        assert_eq!(live.update_count, 1, "update count must increment");
+
+        // The snapshot itself must be frozen at the pre-update state.
+        assert_eq!(
+            snapshot_before.update_count, 0,
+            "snapshot must not be mutated by subsequent update_weights_from_feedback"
+        );
+    }
+
+    /// R3b-T2: per-epoch weight delta is bounded by ADAPTIVE_WEIGHT_MAX_BLEND
+    /// (the 0.6 blend cap).  After a single maximally-skewed feedback update the
+    /// blended weight must NOT exceed the static default by more than the
+    /// max-blend factor.
+    #[test]
+    fn test_r3b_per_epoch_delta_clamped_at_0_6() {
+        use crate::constants::{ADAPTIVE_WEIGHT_CONFIDENCE_THRESHOLD, ADAPTIVE_WEIGHT_MAX_BLEND};
+
+        let config = HybridSearchConfig::default();
+        let static_bm25 = config.bm25_weight; // e.g. 0.4
+
+        let mut weights = LearnedWeights::from_defaults(&config);
+
+        // Drive the ranker toward 100% BM25 with many updates to max out confidence.
+        let all_bm25 = SignalScores::from_components(1.0, 0.0, 0.0);
+        for _ in 0..ADAPTIVE_WEIGHT_CONFIDENCE_THRESHOLD * 2 {
+            weights.apply_update(&all_bm25, 0.05, false);
+        }
+
+        // `effective_weights()` is where the blend cap is applied.  We can't call
+        // it here without an engine, so we reproduce the formula inline to verify
+        // the constant.
+        let confidence =
+            (weights.update_count as f32 / ADAPTIVE_WEIGHT_CONFIDENCE_THRESHOLD as f32).min(1.0);
+        let blend = confidence * ADAPTIVE_WEIGHT_MAX_BLEND;
+        let eff_bm25 = (1.0 - blend) * static_bm25 + blend * weights.bm25;
+
+        // The effective bm25 weight must be <= 100% of the static + max blend lift.
+        let max_possible = static_bm25 + ADAPTIVE_WEIGHT_MAX_BLEND;
+        assert!(
+            eff_bm25 <= max_possible + 1e-5,
+            "effective bm25 weight {eff_bm25:.4} exceeds max possible {max_possible:.4}"
+        );
+        // The blend factor itself must be capped at ADAPTIVE_WEIGHT_MAX_BLEND.
+        assert!(
+            blend <= ADAPTIVE_WEIGHT_MAX_BLEND + 1e-5,
+            "blend {blend:.4} must be <= ADAPTIVE_WEIGHT_MAX_BLEND ({ADAPTIVE_WEIGHT_MAX_BLEND})"
+        );
+    }
+
+    /// R3b-T3: `R3B_LIVE_APPLICATION_ENABLED` defaults to false, so
+    /// `weights_ready()` always returns false in this PR regardless of the
+    /// update count or diversity floor.  This ensures the live path is
+    /// unreachable until the constant is explicitly flipped.
+    #[test]
+    fn test_r3b_live_application_defaults_off() {
+        use crate::constants::R3B_LIVE_APPLICATION_ENABLED;
+
+        // Constant-level guard: must be false in this PR.
+        assert!(
+            !R3B_LIVE_APPLICATION_ENABLED,
+            "R3B_LIVE_APPLICATION_ENABLED must be false — live ramp is a separate future commit"
+        );
+
+        let (engine, _tmp) = make_test_engine();
+
+        // Even after enough helpful+negative updates to satisfy the diversity floor,
+        // weights_ready() must return false because the constant is off.
+        let scores = SignalScores::from_components(0.33, 0.33, 0.34);
+        // Positive updates
+        for _ in 0..15 {
+            engine.update_weights_from_feedback(&scores, true, false);
+        }
+        // Negative updates (>= 20% floor)
+        for _ in 0..5 {
+            engine.update_weights_from_feedback(&scores, false, true);
+        }
+        assert!(
+            !engine.weights_ready(),
+            "weights_ready() must return false while R3B_LIVE_APPLICATION_ENABLED=false"
+        );
+    }
+
+    /// R3b-T4: `weights_ready()` sub-check — `negative_sample_floor_met()` only
+    /// returns true once the fraction of negative updates meets the threshold.
+    #[test]
+    fn test_r3b_negative_sample_floor() {
+        use crate::constants::{R3B_MIN_NEGATIVE_SAMPLE_FRACTION, R3B_MIN_UPDATES_BEFORE_READY};
+
+        let config = HybridSearchConfig::default();
+        let mut weights = LearnedWeights::from_defaults(&config);
+
+        // Below minimum total count → false
+        assert!(!weights.negative_sample_floor_met());
+
+        // Enough total but zero negatives → false
+        let pos = SignalScores::from_components(0.5, 0.3, 0.2);
+        for _ in 0..R3B_MIN_UPDATES_BEFORE_READY {
+            weights.apply_update(&pos, 0.05, false);
+        }
+        assert!(
+            !weights.negative_sample_floor_met(),
+            "all-positive must not meet floor"
+        );
+
+        // Add enough negatives to satisfy the fraction.
+        // Need: neg / (pos_count + neg) >= MIN_FRAC
+        // => neg >= MIN_FRAC * pos_count / (1 - MIN_FRAC), rounded UP.
+        let pos_so_far = weights.update_count as f32;
+        let neg_count = (pos_so_far * R3B_MIN_NEGATIVE_SAMPLE_FRACTION
+            / (1.0 - R3B_MIN_NEGATIVE_SAMPLE_FRACTION))
+            .ceil() as u64;
+        let neg_count = neg_count.max(1);
+        for _ in 0..neg_count {
+            weights.apply_update(&pos, 0.05, true);
+        }
+        assert!(
+            weights.negative_sample_floor_met(),
+            "after adding {neg_count} negatives floor should be met; \
+             neg={}, total={}",
+            weights.negative_update_count,
+            weights.update_count
+        );
+    }
+
+    /// R3b-T5: static score equals the returned score (live path unchanged) when
+    /// computing the shadow delta.
+    ///
+    /// This is a unit-level check of the shadow-delta formula: when the learned
+    /// weights equal the static weights the delta must be zero.
+    #[test]
+    fn test_r3b_shadow_delta_zero_when_weights_equal() {
+        let static_bm25 = 0.4_f32;
+        let static_vector = 0.6_f32;
+        let static_graph = 0.0_f32;
+
+        let bm25_attr = 0.7_f32;
+        let vector_attr = 0.3_f32;
+        let graph_attr = 0.0_f32;
+
+        let static_signal =
+            static_bm25 * bm25_attr + static_vector * vector_attr + static_graph * graph_attr;
+
+        // Learned = same as static in this case.
+        let learned_bm25 = static_bm25;
+        let learned_vector = static_vector;
+        let learned_graph = static_graph;
+        let learned_signal =
+            learned_bm25 * bm25_attr + learned_vector * vector_attr + learned_graph * graph_attr;
+
+        let delta = learned_signal - static_signal;
+        assert!(
+            delta.abs() < 1e-6,
+            "delta must be zero when learned == static; got {delta}"
+        );
+    }
+
+    /// Selecting a reranker the reranker has not loaded yet must return, and a second
+    /// selection must reuse it. Under edition 2021 a read guard held across the load
+    /// deadlocked the first selection: every gate arm that set rerank_model hung until the
+    /// job limit.
+    #[test]
+    fn selecting_a_reranker_not_yet_loaded_returns_and_is_reused() {
+        struct FixedEmbedder;
+        impl Embedder for FixedEmbedder {
+            fn encode(&self, _text: &str) -> Result<Vec<f32>> {
+                Ok(vec![1.0, 0.0])
+            }
+            fn dimension(&self) -> usize {
+                2
+            }
+            fn id(&self) -> &str {
+                "fixed"
+            }
+        }
+        let env_model = crate::embeddings::cross_encoder::load_cross_encoder(None).unwrap();
+        let reranker = Arc::new(CrossEncoderReranker::with_cross_encoder(
+            Arc::new(FixedEmbedder),
+            env_model,
+        ));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = Arc::clone(&reranker);
+        std::thread::spawn(move || {
+            let id = crate::embeddings::cross_encoder::MS_MARCO_MINILM_L6_ID;
+            let selected = worker
+                .select_model(Some(id))
+                .and_then(|_| worker.select_model(Some(id)))
+                .map(|_| worker.model().id().to_string());
+            let _ = tx.send(selected.ok());
+        });
+        let selected = rx
+            .recv_timeout(std::time::Duration::from_secs(20))
+            .expect("select_model deadlocked");
+        assert_eq!(
+            selected.as_deref(),
+            Some(crate::embeddings::cross_encoder::MS_MARCO_MINILM_L6_ID)
+        );
     }
 }

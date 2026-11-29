@@ -11,7 +11,8 @@
 
 use anyhow::{Context, Result};
 use glob::Pattern;
-use rocksdb::{ColumnFamily, ColumnFamilyDescriptor, Options, WriteBatch, DB};
+#[cfg(feature = "rocksdb")]
+use rocksdb::{ColumnFamilyDescriptor, Options};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fs;
@@ -28,24 +29,15 @@ const CF_FILE_INDEX: &str = "file_index";
 
 /// Storage and query engine for file memories
 pub struct FileMemoryStore {
-    db: Arc<DB>,
+    /// Two families — CF_FILES and CF_FILE_INDEX — so this takes the multi-family
+    /// handle rather than a KeyValueStore bound to one.
+    store: Arc<dyn crate::storage::ColumnStore>,
     /// Default configuration
     config: CodebaseConfig,
 }
 
 impl FileMemoryStore {
-    /// CF accessor for the files column family
-    fn files_cf(&self) -> &ColumnFamily {
-        self.db.cf_handle(CF_FILES).expect("files CF must exist")
-    }
-
-    /// CF accessor for the file_index column family
-    fn file_index_cf(&self) -> &ColumnFamily {
-        self.db
-            .cf_handle(CF_FILE_INDEX)
-            .expect("file_index CF must exist")
-    }
-
+    #[cfg(feature = "rocksdb")]
     /// Return CF descriptors needed by this store. The caller must include
     /// these when opening the shared RocksDB instance.
     pub fn cf_descriptors() -> Vec<ColumnFamilyDescriptor> {
@@ -57,69 +49,22 @@ impl FileMemoryStore {
         ]
     }
 
-    /// Create a new file memory store backed by a shared DB that already
-    /// contains the required column families (`files`, `file_index`).
-    pub fn new(db: Arc<DB>, storage_path: &Path) -> Result<Self> {
-        let files_path = storage_path.join("files");
-        std::fs::create_dir_all(&files_path)?;
+    #[cfg_attr(not(feature = "rocksdb"), allow(dead_code))]
+    /// Pre-column-family standalone DBs under the data root, imported into these
+    /// families by the rocksdb boot path before the store is bound.
+    pub(crate) const LEGACY_SEPARATE_DBS: &'static [(&'static str, &'static str)] =
+        &[("files/memories", CF_FILES), ("files/index", CF_FILE_INDEX)];
 
-        Self::migrate_from_separate_dbs(&files_path, &db)?;
-
+    /// Bind a handle directly.
+    pub fn with_store(store: Arc<dyn crate::storage::ColumnStore>) -> Result<Self> {
+        for cf in [CF_FILES, CF_FILE_INDEX] {
+            store.ensure_cf(cf)?;
+        }
         tracing::info!("File memory store initialized");
         Ok(Self {
-            db,
+            store,
             config: CodebaseConfig::default(),
         })
-    }
-
-    /// One-time migration: copy data from the old separate-DB layout
-    /// (`files/memories` and `files/index`) into the column families of the
-    /// shared DB, then rename the old directories so the migration is
-    /// not repeated.
-    fn migrate_from_separate_dbs(files_path: &Path, db: &DB) -> Result<()> {
-        let old_dirs: &[(&str, &str)] = &[("memories", CF_FILES), ("index", CF_FILE_INDEX)];
-
-        for (old_name, cf_name) in old_dirs {
-            let old_dir = files_path.join(old_name);
-            if !old_dir.is_dir() {
-                continue;
-            }
-
-            let cf = db
-                .cf_handle(cf_name)
-                .unwrap_or_else(|| panic!("{cf_name} CF must exist"));
-            let old_opts = Options::default();
-            match DB::open_for_read_only(&old_opts, &old_dir, false) {
-                Ok(old_db) => {
-                    let mut batch = WriteBatch::default();
-                    let mut count = 0usize;
-                    for (key, value) in old_db.iterator(rocksdb::IteratorMode::Start).flatten() {
-                        batch.put_cf(cf, &key, &value);
-                        count += 1;
-                        if count.is_multiple_of(10_000) {
-                            db.write(std::mem::take(&mut batch))?;
-                        }
-                    }
-                    if !batch.is_empty() {
-                        db.write(batch)?;
-                    }
-                    drop(old_db);
-                    tracing::info!("  files/{old_name}: migrated {count} entries to {cf_name} CF");
-
-                    let backup = files_path.join(format!("{old_name}.pre_cf_migration"));
-                    if backup.exists() {
-                        let _ = std::fs::remove_dir_all(&backup);
-                    }
-                    if let Err(e) = std::fs::rename(&old_dir, &backup) {
-                        tracing::warn!("Could not rename old {old_name} dir: {e}");
-                    }
-                }
-                Err(e) => {
-                    tracing::warn!("Could not open old {old_name} DB for migration: {e}");
-                }
-            }
-        }
-        Ok(())
     }
 
     /// Set custom configuration
@@ -130,22 +75,14 @@ impl FileMemoryStore {
 
     /// Flush all column families to disk (critical for graceful shutdown)
     pub fn flush(&self) -> Result<()> {
-        use rocksdb::FlushOptions;
-        let mut flush_opts = FlushOptions::default();
-        flush_opts.set_wait(true);
-        for cf_name in &[CF_FILES, CF_FILE_INDEX] {
-            if let Some(cf) = self.db.cf_handle(cf_name) {
-                self.db
-                    .flush_cf_opt(cf, &flush_opts)
-                    .map_err(|e| anyhow::anyhow!("Failed to flush {cf_name}: {e}"))?;
-            }
+        // One flush per family, errors propagated — the old loop did the same with
+        // flush_cf_opt(set_wait(true)); the trait's flush is synchronous.
+        for cf_name in [CF_FILES, CF_FILE_INDEX] {
+            self.store
+                .flush_cf(cf_name)
+                .map_err(|e| anyhow::anyhow!("Failed to flush {cf_name}: {e}"))?;
         }
         Ok(())
-    }
-
-    /// Get references to all RocksDB databases for backup
-    pub fn databases(&self) -> Vec<(&str, &Arc<DB>)> {
-        vec![("files_shared", &self.db)]
     }
 
     // =========================================================================
@@ -157,8 +94,8 @@ impl FileMemoryStore {
         let key = format!("{}:{}", file_memory.user_id, file_memory.id.0);
         let value = serde_json::to_vec(file_memory).context("Failed to serialize file memory")?;
 
-        self.db
-            .put_cf(self.files_cf(), key.as_bytes(), &value)
+        self.store
+            .put_cf(CF_FILES, key.as_bytes(), &value)
             .context("Failed to store file memory")?;
 
         self.update_indices(file_memory)?;
@@ -177,7 +114,7 @@ impl FileMemoryStore {
     pub fn get(&self, user_id: &str, file_id: &FileMemoryId) -> Result<Option<FileMemory>> {
         let key = format!("{}:{}", user_id, file_id.0);
 
-        match self.db.get_cf(self.files_cf(), key.as_bytes())? {
+        match self.store.get_cf(CF_FILES, key.as_bytes())? {
             Some(value) => {
                 let file_memory: FileMemory =
                     serde_json::from_slice(&value).context("Failed to deserialize file memory")?;
@@ -202,7 +139,7 @@ impl FileMemoryStore {
             Self::hash_path(path)
         );
 
-        match self.db.get_cf(self.file_index_cf(), path_key.as_bytes())? {
+        match self.store.get_cf(CF_FILE_INDEX, path_key.as_bytes())? {
             Some(file_id_bytes) => {
                 let file_id_str =
                     String::from_utf8(file_id_bytes.to_vec()).context("Invalid file ID")?;
@@ -230,7 +167,7 @@ impl FileMemoryStore {
     pub fn delete(&self, user_id: &str, file_id: &FileMemoryId) -> Result<bool> {
         if let Some(file_memory) = self.get(user_id, file_id)? {
             let key = format!("{}:{}", user_id, file_id.0);
-            self.db.delete_cf(self.files_cf(), key.as_bytes())?;
+            self.store.delete_cf(CF_FILES, key.as_bytes())?;
             self.remove_indices(&file_memory)?;
 
             tracing::debug!(
@@ -272,17 +209,13 @@ impl FileMemoryStore {
         let prefix = format!("user:{}:", user_id);
         let mut files = Vec::new();
 
-        let iter = self
-            .db
-            .prefix_iterator_cf(self.file_index_cf(), prefix.as_bytes());
-        for item in iter {
-            let (key, file_id_bytes) = item?;
+        // scan_cf enforces the prefix bound; the hand-written break is gone.
+        for (key, file_id_bytes) in
+            self.store
+                .scan_cf(CF_FILE_INDEX, Some(prefix.as_bytes()), None)?
+        {
             let key_str = String::from_utf8_lossy(&key);
-
-            // Stop if we've left our prefix
-            if !key_str.starts_with(&prefix) {
-                break;
-            }
+            let _ = &key_str;
 
             let file_id_str = String::from_utf8(file_id_bytes.to_vec())?;
             let file_id =
@@ -300,7 +233,7 @@ impl FileMemoryStore {
         }
 
         // Sort by access count descending (most accessed first)
-        files.sort_by(|a, b| b.access_count.cmp(&a.access_count));
+        files.sort_by_key(|file| std::cmp::Reverse(file.access_count));
 
         Ok(files)
     }
@@ -315,16 +248,13 @@ impl FileMemoryStore {
         let prefix = format!("project:{}:{}:", user_id, project_id.0);
         let mut files = Vec::new();
 
-        let iter = self
-            .db
-            .prefix_iterator_cf(self.file_index_cf(), prefix.as_bytes());
-        for item in iter {
-            let (key, file_id_bytes) = item?;
+        // scan_cf enforces the prefix bound; the hand-written break is gone.
+        for (key, file_id_bytes) in
+            self.store
+                .scan_cf(CF_FILE_INDEX, Some(prefix.as_bytes()), None)?
+        {
             let key_str = String::from_utf8_lossy(&key);
-
-            if !key_str.starts_with(&prefix) {
-                break;
-            }
+            let _ = &key_str;
 
             let file_id_str = String::from_utf8(file_id_bytes.to_vec())?;
             let file_id =
@@ -359,16 +289,13 @@ impl FileMemoryStore {
         let prefix = format!("type:{}:{}:{}:", user_id, project_id.0, type_str);
         let mut files = Vec::new();
 
-        let iter = self
-            .db
-            .prefix_iterator_cf(self.file_index_cf(), prefix.as_bytes());
-        for item in iter {
-            let (key, file_id_bytes) = item?;
+        // scan_cf enforces the prefix bound; the hand-written break is gone.
+        for (key, file_id_bytes) in
+            self.store
+                .scan_cf(CF_FILE_INDEX, Some(prefix.as_bytes()), None)?
+        {
             let key_str = String::from_utf8_lossy(&key);
-
-            if !key_str.starts_with(&prefix) {
-                break;
-            }
+            let _ = &key_str;
 
             let file_id_str = String::from_utf8(file_id_bytes.to_vec())?;
             let file_id =
@@ -393,16 +320,13 @@ impl FileMemoryStore {
         let prefix = format!("project:{}:{}:", user_id, project_id.0);
         let mut count = 0;
 
-        let iter = self
-            .db
-            .prefix_iterator_cf(self.file_index_cf(), prefix.as_bytes());
-        for item in iter {
-            let (key, _) = item?;
+        // scan_cf enforces the prefix bound; the hand-written break is gone.
+        for (key, _) in self
+            .store
+            .scan_cf(CF_FILE_INDEX, Some(prefix.as_bytes()), None)?
+        {
             let key_str = String::from_utf8_lossy(&key);
-
-            if !key_str.starts_with(&prefix) {
-                break;
-            }
+            let _ = &key_str;
 
             count += 1;
         }
@@ -1095,17 +1019,24 @@ impl FileMemoryStore {
     // =========================================================================
 
     fn update_indices(&self, file: &FileMemory) -> Result<()> {
-        let mut batch = WriteBatch::default();
+        let mut batch = crate::storage::WriteBatch::new();
         let id_str = file.id.0.to_string();
-        let idx_cf = self.file_index_cf();
 
         // Index by user
         let user_key = format!("user:{}:{}", file.user_id, id_str);
-        batch.put_cf(idx_cf, user_key.as_bytes(), id_str.as_bytes());
+        batch.put_cf(
+            CF_FILE_INDEX,
+            user_key.as_bytes().to_vec(),
+            id_str.as_bytes().to_vec(),
+        );
 
         // Index by project
         let project_key = format!("project:{}:{}:{}", file.user_id, file.project_id.0, id_str);
-        batch.put_cf(idx_cf, project_key.as_bytes(), id_str.as_bytes());
+        batch.put_cf(
+            CF_FILE_INDEX,
+            project_key.as_bytes().to_vec(),
+            id_str.as_bytes().to_vec(),
+        );
 
         // Index by path (for fast lookup)
         let path_key = format!(
@@ -1114,7 +1045,11 @@ impl FileMemoryStore {
             file.project_id.0,
             Self::hash_path(&file.path)
         );
-        batch.put_cf(idx_cf, path_key.as_bytes(), id_str.as_bytes());
+        batch.put_cf(
+            CF_FILE_INDEX,
+            path_key.as_bytes().to_vec(),
+            id_str.as_bytes().to_vec(),
+        );
 
         // Index by file type
         let type_str = format!("{:?}", file.file_type);
@@ -1122,25 +1057,28 @@ impl FileMemoryStore {
             "type:{}:{}:{}:{}",
             file.user_id, file.project_id.0, type_str, id_str
         );
-        batch.put_cf(idx_cf, type_key.as_bytes(), id_str.as_bytes());
+        batch.put_cf(
+            CF_FILE_INDEX,
+            type_key.as_bytes().to_vec(),
+            id_str.as_bytes().to_vec(),
+        );
 
-        self.db
-            .write(batch)
+        self.store
+            .write_batch(&batch)
             .context("Failed to update file memory indices")?;
 
         Ok(())
     }
 
     fn remove_indices(&self, file: &FileMemory) -> Result<()> {
-        let mut batch = WriteBatch::default();
+        let mut batch = crate::storage::WriteBatch::new();
         let id_str = file.id.0.to_string();
-        let idx_cf = self.file_index_cf();
 
         let user_key = format!("user:{}:{}", file.user_id, id_str);
-        batch.delete_cf(idx_cf, user_key.as_bytes());
+        batch.delete_cf(CF_FILE_INDEX, user_key.as_bytes().to_vec());
 
         let project_key = format!("project:{}:{}:{}", file.user_id, file.project_id.0, id_str);
-        batch.delete_cf(idx_cf, project_key.as_bytes());
+        batch.delete_cf(CF_FILE_INDEX, project_key.as_bytes().to_vec());
 
         let path_key = format!(
             "path:{}:{}:{}",
@@ -1148,16 +1086,16 @@ impl FileMemoryStore {
             file.project_id.0,
             Self::hash_path(&file.path)
         );
-        batch.delete_cf(idx_cf, path_key.as_bytes());
+        batch.delete_cf(CF_FILE_INDEX, path_key.as_bytes().to_vec());
 
         let type_str = format!("{:?}", file.file_type);
         let type_key = format!(
             "type:{}:{}:{}:{}",
             file.user_id, file.project_id.0, type_str, id_str
         );
-        batch.delete_cf(idx_cf, type_key.as_bytes());
+        batch.delete_cf(CF_FILE_INDEX, type_key.as_bytes().to_vec());
 
-        self.db.write(batch)?;
+        self.store.write_batch(&batch)?;
         Ok(())
     }
 
@@ -1223,7 +1161,7 @@ pub struct IndexingResult {
     pub errors: Vec<String>,
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "rocksdb"))]
 mod tests {
     use super::*;
     use tempfile::TempDir;
@@ -1242,9 +1180,54 @@ mod tests {
             o
         })];
         cfs.extend(FileMemoryStore::cf_descriptors());
-        let db = Arc::new(DB::open_cf_descriptors(&opts, &db_path, cfs).unwrap());
-        let store = FileMemoryStore::new(db, temp_dir.path()).unwrap();
+        let db = Arc::new(rocksdb::DB::open_cf_descriptors(&opts, &db_path, cfs).unwrap());
+        let store = FileMemoryStore::with_store(Arc::new(
+            crate::storage::legacy_rocksdb::RocksDbColumnStore::new(db),
+        ))
+        .unwrap();
         (store, temp_dir)
+    }
+
+    #[cfg(feature = "storage-redb")]
+    #[test]
+    fn test_with_store_redb_round_trip() {
+        // The point of with_store: the same store logic over the other backend.
+        let temp_dir = TempDir::new().unwrap();
+        let redb_db = crate::storage::redb::create_redb_database_for_test(
+            &temp_dir.path().join("files.redb"),
+        )
+        .unwrap();
+        let store = FileMemoryStore::with_store(Arc::new(
+            crate::storage::redb::RedbColumnStore::new(redb_db),
+        ))
+        .unwrap();
+
+        let project_id = ProjectId::new();
+        let file = FileMemory::new(
+            project_id.clone(),
+            "test-user".to_string(),
+            "src/main.rs".to_string(),
+            "/home/user/project/src/main.rs".to_string(),
+            "abc123".to_string(),
+            FileType::Rust,
+            100,
+            5000,
+        );
+
+        store.store(&file).unwrap();
+        assert_eq!(
+            store.get("test-user", &file.id).unwrap().unwrap().path,
+            "src/main.rs"
+        );
+        // get_by_path exercises the index family; list exercises the scan path.
+        assert!(store
+            .get_by_path("test-user", &project_id, "src/main.rs")
+            .unwrap()
+            .is_some());
+        assert_eq!(store.list_by_user("test-user", None).unwrap().len(), 1);
+        assert!(store.delete("test-user", &file.id).unwrap());
+        assert!(store.get("test-user", &file.id).unwrap().is_none());
+        assert!(store.list_by_user("test-user", None).unwrap().is_empty());
     }
 
     #[test]

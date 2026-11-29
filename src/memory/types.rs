@@ -6,17 +6,18 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use uuid::Uuid;
 
+use super::facets::CausalKind;
 pub use super::facets::{
     validate_agent_id, AgentRef, AgentRole, AgentSession, CausalLink, ContentKind, EngramBinding,
     GoalRef, Orientation, Place, Prediction, RecordKind, WhatFacet, WhenFacet, WhereFacet,
     WhoFacet, WhyFacet, KNOWN_AGENT_BRANDS,
 };
-use super::facets::CausalRelation;
 use crate::constants::{
-    DEFAULT_MAX_RESULTS, IMPORTANCE_FLOOR, RECENCY_FULL_DAYS, RECENCY_HIGH_DAYS,
-    RECENCY_HIGH_WEIGHT, RECENCY_LOW_WEIGHT, RECENCY_MEDIUM_DAYS, RECENCY_MEDIUM_WEIGHT,
-    SALIENCE_RECENCY_WEIGHT,
+    ANCHOR_IMPORTANCE_FLOOR, DEFAULT_MAX_RESULTS, IMPORTANCE_FLOOR, RECENCY_FULL_DAYS,
+    RECENCY_HIGH_DAYS, RECENCY_HIGH_WEIGHT, RECENCY_LOW_WEIGHT, RECENCY_MEDIUM_DAYS,
+    RECENCY_MEDIUM_WEIGHT, SALIENCE_RECENCY_WEIGHT,
 };
+pub use crate::embeddings::space::SpaceId;
 
 /// Unified scoring signals extracted from a memory for ranking.
 ///
@@ -91,7 +92,13 @@ impl ExternalDimensionScores {
     /// Aggregate score: geometric mean of available dimensions.
     /// Returns 1.0 (neutral) if no scores are set.
     pub fn aggregate(&self) -> f32 {
-        let vals = [self.density, self.coherence, self.closure, self.confidence, self.isotropy];
+        let vals = [
+            self.density,
+            self.coherence,
+            self.closure,
+            self.confidence,
+            self.isotropy,
+        ];
         let nonzero: Vec<f32> = vals.iter().copied().filter(|&v| v > 0.0).collect();
         if nonzero.is_empty() {
             return 1.0; // neutral — no external evaluator data available
@@ -134,6 +141,110 @@ pub struct SignalAttribution {
     pub temporal_match: bool,
     /// Whether entity overlap boosted this memory's score
     pub entity_overlap: bool,
+    /// The embedding spaces whose vector search returned this memory, the primary index's
+    /// first. Empty when only keyword or graph search found it.
+    #[serde(default)]
+    pub spaces: Vec<SpaceId>,
+}
+
+/// Full unified-scoring feature vector for one retrieved memory (R2 / LTR).
+///
+/// SHADOW-ONLY capture: these are the EXACT signal shares and multiplicative
+/// gates read out of the unified scoring assembly in recall.rs at the
+/// moment `final_score` is computed. They are recorded for a FUTURE learned ranker
+/// (R3) and never feed back into the live score. `base_score` is the fused score
+/// with its Hebbian share; `unified_final` is `base_score * min(1 + sum of the
+/// shares, UNIFIED_SIGNAL_FACTOR_MAX) * feedback_multiplier * confidence_gate *
+/// external_dim_multiplier` — i.e. the closure's output before any later
+/// cross-encoder / MMR / demotion stages.
+///
+/// All fields are additive serde (`#[serde(default)]`) so older serialized
+/// `RetrievalTrace` rows still deserialize after the schema grows.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct ScoringFeatures {
+    /// Fused score times its Hebbian factor `1 + 0.1 * hebbian` — the closure input.
+    #[serde(default)]
+    pub base_score: f32,
+    // --- 16 signal shares of base_score, summed into one factor ---
+    #[serde(default)]
+    pub recency_boost: f32,
+    #[serde(default)]
+    pub arousal_boost: f32,
+    #[serde(default)]
+    pub credibility_boost: f32,
+    #[serde(default)]
+    pub valence_boost: f32,
+    #[serde(default)]
+    pub temporal_boost: f32,
+    #[serde(default)]
+    pub session_boost: f32,
+    #[serde(default)]
+    pub access_boost: f32,
+    #[serde(default)]
+    pub graph_boost: f32,
+    #[serde(default)]
+    pub episode_boost: f32,
+    #[serde(default)]
+    pub sequence_boost: f32,
+    #[serde(default)]
+    pub richness_boost: f32,
+    #[serde(default)]
+    pub activation_boost: f32,
+    #[serde(default)]
+    pub temporal_density: f32,
+    #[serde(default)]
+    pub entity_density: f32,
+    #[serde(default)]
+    pub elaboration_boost: f32,
+    #[serde(default)]
+    pub burstiness_boost: f32,
+    // --- 3 multiplicative gates ---
+    #[serde(default)]
+    pub feedback_multiplier: f32,
+    #[serde(default)]
+    pub confidence_gate: f32,
+    #[serde(default)]
+    pub external_dim_multiplier: f32,
+    /// The unified score the closure produced for this memory (pre cross-encoder /
+    /// MMR / demotion). Captured READ-ONLY alongside the live `set_score`.
+    #[serde(default)]
+    pub unified_final: f32,
+}
+
+/// Query-level metacognition (M3): a returned feeling-of-knowing readout.
+///
+/// Computed as a TERMINAL readout after retrieval — advisory, and never fed back
+/// into scoring or adaptive weight learning (a metamemory signal that
+/// conditioned the learner would self-confirm). Grounded in cold-robust signals
+/// (the result-set score distribution, cross-embedder agreement, and the M5
+/// in-known-gap flag) rather than the prior-dominated per-item calibrated
+/// confidence.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QueryMetacognition {
+    /// Calibrated feeling-of-knowing for the whole query, 0.0–1.0.
+    pub fok: f32,
+    /// Coarse label: "high" | "medium" | "low".
+    pub label: String,
+    /// How sharply the top result dominates: top/(top+second). ~0.5 = ambiguous,
+    /// approaching 1.0 = a lone strong match.
+    pub peak_confidence: f32,
+    /// Squashed top score top/(top+1): a bounded proxy for "is there an answer".
+    pub answerability: f32,
+    /// Cross-embedder (S3) agreement over the top results, when available.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cross_embedder_agreement: Option<f32>,
+    /// Query-level entity coverage (M4): fraction of the query's focal entities
+    /// covered by any top result. None when the query has no resolved entities.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub coverage: Option<f32>,
+    /// Whether the query sits in/near a known unresolved knowledge gap (M5 link).
+    pub in_known_gap: bool,
+    /// Which signals were available: "score_only" | "score+gap" | …
+    pub signal_strength: String,
+    /// Resolved query entity names — an internal hop from recall to the handler's
+    /// gap check; never serialized.
+    #[serde(skip)]
+    pub focal_entities: Vec<String>,
 }
 
 impl ScoringSignals {
@@ -149,10 +260,16 @@ impl ScoringSignals {
             access_count: (mem.access_count() as f64).ln_1p() as f32 / 5.0,
             recency: (-0.01 * hours_old).exp(),
             arousal: ctx.map(|c| c.emotional.arousal).unwrap_or(0.0),
-            credibility: ctx.map(|c| (c.source.credibility - 0.5).max(0.0)).unwrap_or(0.0),
+            credibility: ctx
+                .map(|c| (c.source.credibility - 0.5).max(0.0))
+                .unwrap_or(0.0),
             calibrated_confidence: mem.calibrated_confidence(),
             confidence_observations: mem.confidence_observations(),
-            session_boost: if (now - mem.created_at).num_hours() <= 2 { 0.03 } else { 0.0 },
+            session_boost: if (now - mem.created_at).num_hours() <= 2 {
+                0.03
+            } else {
+                0.0
+            },
             ..Default::default()
         }
     }
@@ -345,6 +462,34 @@ pub struct RichContext {
 
     /// Last updated
     pub updated_at: DateTime<Utc>,
+}
+
+impl RichContext {
+    /// The repository this memory belongs to: the slug of the first [`Place::Repo`].
+    pub fn repo_slug(&self) -> Option<&str> {
+        self.place.places.iter().find_map(|place| match place {
+            Place::Repo { slug, .. } => Some(slug.as_str()),
+            _ => None,
+        })
+    }
+
+    /// Scope this memory to `slug`, replacing any repository it was scoped to before.
+    pub fn set_repo(&mut self, slug: String) {
+        self.place
+            .places
+            .retain(|place| !matches!(place, Place::Repo { .. }));
+        self.place.places.insert(
+            0,
+            Place::Repo {
+                slug,
+                branch: None,
+                commit: None,
+                remote: None,
+                pull_request: None,
+                dirty: None,
+            },
+        );
+    }
 }
 
 /// Conversation-specific context
@@ -787,6 +932,22 @@ pub struct Experience {
     #[serde(default)]
     pub embeddings_secondary: Option<Vec<f32>>,
 
+    /// The space `embeddings` is in (`<model>@<dimension>`). Encoded at the end of the memory
+    /// record (`MemoryFlat`) rather than here, so the positional layout of `Experience`, which
+    /// compression also encodes on its own, does not move.
+    #[serde(skip)]
+    pub embedding_space: Option<SpaceId>,
+
+    /// The space `embeddings_secondary` is in, carried the same way as `embedding_space`.
+    #[serde(skip)]
+    pub embedding_space_secondary: Option<SpaceId>,
+
+    /// Vectors in spaces other than the two slots' — a vector a re-embed displaced, or one
+    /// another instance wrote — one per space. Kept, because the stored vector is the truth
+    /// about its space until that space is retired. Carried like `embedding_space`.
+    #[serde(skip)]
+    pub other_vectors: Vec<SpaceVector>,
+
     /// Whether the embedding was generated by a fallback hash (not semantic).
     /// Memories with degraded embeddings are re-embedded during maintenance
     /// when the embedding model recovers.
@@ -996,6 +1157,182 @@ pub struct Experience {
     pub cooccurrence_pairs: Vec<(String, String)>,
 }
 
+/// What [`Experience::merge_enrichment_from`] changed. Empty means the duplicate carried
+/// nothing the stored copy lacked, the common case of a retried request.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct EnrichmentDelta {
+    /// Entity names added, in arrival order: what the memory's graph episode lacks.
+    pub entities_added: Vec<String>,
+    /// Tags added.
+    pub tags_added: Vec<String>,
+    /// Other fields that gained a value.
+    pub fields_filled: Vec<&'static str>,
+}
+
+impl EnrichmentDelta {
+    pub fn is_empty(&self) -> bool {
+        self.entities_added.is_empty()
+            && self.tags_added.is_empty()
+            && self.fields_filled.is_empty()
+    }
+}
+
+impl Experience {
+    /// Folds the enrichment a content-identical duplicate carries into this stored experience
+    /// and reports what changed.
+    ///
+    /// Every rule only adds, so a stale or thinner duplicate cannot damage a richer record and
+    /// arrival order stops mattering:
+    /// - collections are set unions, stored entries first;
+    /// - `Option` fields fill only when empty: a later `None` is "not provided", and a later
+    ///   `Some` never overwrites, so a merge cannot relocate a memory or restate its severity;
+    /// - maps add keys the stored copy lacks, keeping its values;
+    /// - `is_failure` and `is_anomaly` OR, since `false` is also "not provided";
+    /// - `experience_type` is not merged: it scales the edges and activation of the existing
+    ///   episode;
+    /// - `content` and the embeddings are identical by construction and are not touched.
+    pub fn merge_enrichment_from(&mut self, incoming: &Experience) -> EnrichmentDelta {
+        fn union<T: Clone + PartialEq>(stored: &mut Vec<T>, incoming: &[T]) -> Vec<T> {
+            let mut added = Vec::new();
+            for item in incoming {
+                if !stored.contains(item) {
+                    stored.push(item.clone());
+                    added.push(item.clone());
+                }
+            }
+            added
+        }
+
+        let mut delta = EnrichmentDelta {
+            entities_added: union(&mut self.entities, &incoming.entities),
+            tags_added: union(&mut self.tags, &incoming.tags),
+            fields_filled: Vec::new(),
+        };
+
+        macro_rules! union_field {
+            ($field:ident) => {
+                if !union(&mut self.$field, &incoming.$field).is_empty() {
+                    delta.fields_filled.push(stringify!($field));
+                }
+            };
+        }
+        union_field!(temporal_refs);
+        union_field!(outcomes);
+        union_field!(alternatives_considered);
+        union_field!(cooccurrence_pairs);
+        union_field!(related_memories);
+        union_field!(causal_chain);
+
+        // A re-extracted span with a different confidence is the same NER record.
+        let mut ner_added = false;
+        for record in &incoming.ner_entities {
+            if !self
+                .ner_entities
+                .iter()
+                .any(|r| r.text == record.text && r.entity_type == record.entity_type)
+            {
+                self.ner_entities.push(record.clone());
+                ner_added = true;
+            }
+        }
+        if ner_added {
+            delta.fields_filled.push("ner_entities");
+        }
+
+        let mut media_added = false;
+        for media in &incoming.media_refs {
+            if !self.media_refs.iter().any(|m| m.uri == media.uri) {
+                self.media_refs.push(media.clone());
+                media_added = true;
+            }
+        }
+        if media_added {
+            delta.fields_filled.push("media_refs");
+        }
+
+        macro_rules! fill_if_none {
+            ($($field:ident),* $(,)?) => {
+                $(
+                    if self.$field.is_none() && incoming.$field.is_some() {
+                        self.$field = incoming.$field.clone();
+                        delta.fields_filled.push(stringify!($field));
+                    }
+                )*
+            };
+        }
+        fill_if_none!(
+            context,
+            image_embeddings,
+            audio_embeddings,
+            video_embeddings,
+            robot_id,
+            mission_id,
+            geo_location,
+            local_position,
+            heading,
+            action_type,
+            reward,
+            decision_context,
+            action_params,
+            outcome_type,
+            outcome_details,
+            confidence,
+            weather,
+            terrain_type,
+            lighting,
+            severity,
+            recovery_action,
+            root_cause,
+            pattern_id,
+            predicted_outcome,
+            prediction_accurate,
+        );
+
+        // No identity field to union on: taken whole, and only when the stored copy has none.
+        if self.nearby_agents.is_empty() && !incoming.nearby_agents.is_empty() {
+            self.nearby_agents = incoming.nearby_agents.clone();
+            delta.fields_filled.push("nearby_agents");
+        }
+
+        let mut metadata_added = false;
+        for (k, v) in &incoming.metadata {
+            if !self.metadata.contains_key(k) {
+                self.metadata.insert(k.clone(), v.clone());
+                metadata_added = true;
+            }
+        }
+        if metadata_added {
+            delta.fields_filled.push("metadata");
+        }
+
+        let mut sensor_added = false;
+        for (k, v) in &incoming.sensor_data {
+            if !self.sensor_data.contains_key(k) {
+                self.sensor_data.insert(k.clone(), *v);
+                sensor_added = true;
+            }
+        }
+        if sensor_added {
+            delta.fields_filled.push("sensor_data");
+        }
+
+        if incoming.is_failure && !self.is_failure {
+            self.is_failure = true;
+            delta.fields_filled.push("is_failure");
+        }
+        if incoming.is_anomaly && !self.is_anomaly {
+            self.is_anomaly = true;
+            delta.fields_filled.push("is_anomaly");
+        }
+
+        if !delta.fields_filled.is_empty() {
+            self.migrate_robotics_to_facets();
+        }
+
+        delta
+    }
+}
+
 impl Default for Experience {
     fn default() -> Self {
         Self {
@@ -1044,7 +1381,155 @@ impl Default for Experience {
             cooccurrence_pairs: Vec::new(),
             embedding_degraded: false,
             embeddings_secondary: None,
+            embedding_space: None,
+            embedding_space_secondary: None,
+            other_vectors: Vec::new(),
         }
+    }
+}
+
+/// A vector with the space it is in.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SpaceVector {
+    pub space: SpaceId,
+    pub vector: Vec<f32>,
+}
+
+impl Experience {
+    /// Set the primary vector together with the space it is in.
+    pub fn set_primary_vector(&mut self, vector: Vec<f32>, space: SpaceId) {
+        self.embeddings = Some(vector);
+        self.embedding_space = Some(space);
+    }
+
+    /// Set the secondary vector together with the space it is in.
+    pub fn set_secondary_vector(&mut self, vector: Vec<f32>, space: SpaceId) {
+        self.embeddings_secondary = Some(vector);
+        self.embedding_space_secondary = Some(space);
+    }
+
+    /// Drop the primary vector and its space.
+    pub fn clear_primary_vector(&mut self) {
+        self.embeddings = None;
+        self.embedding_space = None;
+    }
+
+    /// Drop the secondary vector and its space.
+    pub fn clear_secondary_vector(&mut self) {
+        self.embeddings_secondary = None;
+        self.embedding_space_secondary = None;
+    }
+
+    /// The space of the primary vector, `None` without one. An absent space is `assumed` at
+    /// the assumed width; see [`crate::embeddings::space::resolve`].
+    pub fn primary_space(&self, assumed: Option<&SpaceId>) -> Option<SpaceId> {
+        self.embeddings.as_ref().map(|v| {
+            crate::embeddings::space::resolve(self.embedding_space.as_ref(), v.len(), assumed)
+        })
+    }
+
+    /// The space of the secondary vector, `None` without one.
+    pub fn secondary_space(&self, assumed: Option<&SpaceId>) -> Option<SpaceId> {
+        self.embeddings_secondary.as_ref().map(|v| {
+            crate::embeddings::space::resolve(
+                self.embedding_space_secondary.as_ref(),
+                v.len(),
+                assumed,
+            )
+        })
+    }
+
+    /// The vector this memory holds in `space`: a slot whose resolved space it is, else the
+    /// kept vector for it. Absent slot spaces resolve against the assumptions.
+    pub fn vector_in(
+        &self,
+        space: &SpaceId,
+        primary: Option<&SpaceId>,
+        secondary: Option<&SpaceId>,
+    ) -> Option<&Vec<f32>> {
+        if self.primary_space(primary).as_ref() == Some(space) {
+            return self.embeddings.as_ref();
+        }
+        if self.secondary_space(secondary).as_ref() == Some(space) {
+            return self.embeddings_secondary.as_ref();
+        }
+        self.other_vectors
+            .iter()
+            .find(|v| &v.space == space)
+            .map(|v| &v.vector)
+    }
+
+    /// Keep `vector` as this memory's vector in `space`, replacing a kept one in the same space.
+    /// A vector in a slot's own space is not duplicated here.
+    pub fn keep_vector(&mut self, space: SpaceId, vector: Vec<f32>) {
+        if self.embedding_space.as_ref() == Some(&space)
+            || self.embedding_space_secondary.as_ref() == Some(&space)
+        {
+            return;
+        }
+        match self.other_vectors.iter_mut().find(|v| v.space == space) {
+            Some(kept) => kept.vector = vector,
+            None => self.other_vectors.push(SpaceVector { space, vector }),
+        }
+    }
+
+    /// Keep the slots to their spaces: a slot holding a vector in another space than the one it
+    /// is read in moves that vector to the kept vectors and empties. Every cosine against a
+    /// slot then compares vectors of one space. The secondary slot is checked only when a
+    /// secondary space is given. Returns whether anything moved.
+    pub fn move_foreign_to_kept(&mut self, primary: &SpaceId, secondary: Option<&SpaceId>) -> bool {
+        let mut moved = false;
+        if let Some(space) = self.primary_space(Some(primary)) {
+            if &space != primary {
+                if let Some(vector) = self.embeddings.take() {
+                    self.embedding_space = None;
+                    self.keep_vector(space, vector);
+                    moved = true;
+                }
+            }
+        }
+        if let Some(secondary) = secondary {
+            if let Some(space) = self.secondary_space(Some(secondary)) {
+                if &space != secondary {
+                    if let Some(vector) = self.embeddings_secondary.take() {
+                        self.embedding_space_secondary = None;
+                        self.keep_vector(space, vector);
+                        moved = true;
+                    }
+                }
+            }
+        }
+        moved
+    }
+
+    /// Drop the kept vector in `space`. Returns whether there was one.
+    pub fn forget_kept_vector(&mut self, space: &SpaceId) -> bool {
+        let before = self.other_vectors.len();
+        self.other_vectors.retain(|v| &v.space != space);
+        self.other_vectors.len() != before
+    }
+
+    /// Record a space on every vector that has none, resolved against the assumptions.
+    /// Returns whether anything was recorded.
+    pub fn stamp_vector_spaces(
+        &mut self,
+        primary: Option<&SpaceId>,
+        secondary: Option<&SpaceId>,
+    ) -> bool {
+        let mut stamped = false;
+        if self.embedding_space.is_none() {
+            if let Some(space) = self.primary_space(primary) {
+                self.embedding_space = Some(space);
+                stamped = true;
+            }
+        }
+        if self.embedding_space_secondary.is_none() {
+            if let Some(space) = self.secondary_space(secondary) {
+                self.embedding_space_secondary = Some(space);
+                stamped = true;
+            }
+        }
+        stamped
     }
 }
 
@@ -1063,7 +1548,7 @@ impl Experience {
     /// - `terrain_type` → `Place::Named { label: "terrain:<t>" }`
     /// - `robot_id` → `WhoFacet.agents` with `AgentRole::SelfAgent`
     /// - `mission_id` → `WhyFacet.goal_stack` first entry
-    /// - `causal_chain` → `WhyFacet.causes` (each as `CausalRelation::Caused`)
+    /// - `causal_chain` → `WhyFacet.causes` (each as `CausalKind::Caused`)
     /// - `predicted_outcome` / `prediction_accurate` → `WhyFacet.prediction`
     ///
     /// Fields with no clean 5-W mapping (action_type, decision_context,
@@ -1177,7 +1662,7 @@ impl Experience {
             if !already {
                 ctx.why.causes.push(CausalLink {
                     other: cause_id.clone(),
-                    relation: CausalRelation::Caused,
+                    relation: CausalKind::Caused,
                     confidence: 1.0,
                     inferred: false,
                 });
@@ -1199,7 +1684,8 @@ impl Experience {
                 }
             }
         }
-        self.geo_location.map(|[lat, lon, alt]| (lat, lon, Some(alt)))
+        self.geo_location
+            .map(|[lat, lon, alt]| (lat, lon, Some(alt)))
     }
 
     /// Resolved heading — prefers `WhereFacet.heading` over the flat field.
@@ -1327,7 +1813,7 @@ mod w3_migration_tests {
         assert_eq!(pred.accurate, Some(true));
         assert_eq!(ctx.why.causes.len(), 1);
         assert_eq!(ctx.why.causes[0].other, cause);
-        assert_eq!(ctx.why.causes[0].relation, CausalRelation::Caused);
+        assert_eq!(ctx.why.causes[0].relation, CausalKind::Caused);
     }
 
     #[test]
@@ -1573,8 +2059,7 @@ pub struct EntityRef {
 }
 
 /// Memory tier in the cognitive hierarchy
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[derive(Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum MemoryTier {
     /// Active, immediate context (Cowan's focus of attention)
     #[default]
@@ -1586,7 +2071,6 @@ pub enum MemoryTier {
     /// Compressed archival storage
     Archive,
 }
-
 
 /// Type of change made to a memory
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1656,6 +2140,13 @@ pub struct Memory {
 
     pub created_at: DateTime<Utc>,
     pub compressed: bool,
+
+    /// Forbids LOSSY compression of this record. Default TRUE: content survives unless a caller
+    /// deliberately opts out. The inverse default is what destroyed a 19KB handoff — it fell
+    /// through select_strategy to Hybrid, whose semantic pass replaces content with 50 words.
+    /// Absent on an older serialized record means true (`default_true`), so the fail-safe
+    /// direction applies to everything already in the store.
+    pub persistent: bool,
 
     // ==========================================================================
     // COGNITIVE EXTENSIONS - Unified memory with graph awareness
@@ -1734,6 +2225,7 @@ impl Clone for Memory {
             metadata: Arc::new(parking_lot::Mutex::new(self.metadata.lock().clone())),
             created_at: self.created_at,
             compressed: self.compressed,
+            persistent: self.persistent,
             tier: self.tier,
             entity_refs: self.entity_refs.clone(),
             last_retrieval_id: self.last_retrieval_id,
@@ -1752,6 +2244,59 @@ impl Clone for Memory {
 }
 
 impl Memory {
+    /// Collect every distinct target `MemoryId` this memory points AT — the
+    /// forward references that the inbound-reference reverse index inverts (R7).
+    ///
+    /// Harvested fields (each whose VALUE is a MemoryId reference):
+    /// - `experience.related_memories` (types.rs)
+    /// - `experience.causal_chain` (types.rs)
+    /// - `parent_id` (types.rs)
+    /// - `experience.context.why.causes[*].other` — WhyFacet CausalLink (facets.rs)
+    ///
+    /// NOT harvested:
+    /// - `related_todo_ids` — these are `TodoId`, not `MemoryId` (types.rs:1740).
+    /// - `derived_from` — the spec located this on `WhatFacet`, but it actually
+    ///   lives on `LearningFacet` (facets.rs:349), which is NOT a field on
+    ///   `Memory`/`Experience`/`RichContext` (unattached scaffold facet — never
+    ///   populated on a stored memory). There is nothing to harvest until a
+    ///   future change attaches it; revisit then.
+    /// - `SemanticFact.source_memories` — SemanticFacts live in a SEPARATE store
+    ///   (`SemanticFactStore`, facts.rs) with its own write path and its own id
+    ///   space (FactId holders, not MemoryId holders). Indexing them here would
+    ///   require a second write path into a different store and would mix two id
+    ///   spaces into one index. DEFERRED to keep R7 inside the Memory-store
+    ///   maintenance path. NOTE for R6 GC completeness: a memory cited only by a
+    ///   SemanticFact's `source_memories` will report zero inbound refs here even
+    ///   though a fact still depends on it. R6's GC must also consult fact-source
+    ///   refs (or a future extension must index them) before reclaiming.
+    pub fn forward_ref_targets(&self) -> Vec<MemoryId> {
+        // Order-preserving de-dup so repeated references collapse to one entry.
+        let mut targets: Vec<MemoryId> = Vec::new();
+        let push = |id: &MemoryId, targets: &mut Vec<MemoryId>| {
+            // A memory referencing itself is not a meaningful inbound edge for GC.
+            if *id != self.id && !targets.contains(id) {
+                targets.push(id.clone());
+            }
+        };
+
+        for id in &self.experience.related_memories {
+            push(id, &mut targets);
+        }
+        for id in &self.experience.causal_chain {
+            push(id, &mut targets);
+        }
+        if let Some(ref parent_id) = self.parent_id {
+            push(parent_id, &mut targets);
+        }
+        if let Some(ctx) = &self.experience.context {
+            for link in &ctx.why.causes {
+                push(&link.other, &mut targets);
+            }
+        }
+
+        targets
+    }
+
     /// Create new memory with given parameters
     /// If `created_at` is None, uses current time (Utc::now())
     pub fn new(
@@ -1793,6 +2338,7 @@ impl Memory {
             })),
             created_at: now,
             compressed: false,
+            persistent: true,
             // Cognitive extensions - initialize to defaults
             tier: MemoryTier::Working,
             entity_refs: Vec::new(),
@@ -1878,6 +2424,7 @@ impl Memory {
             })),
             created_at,
             compressed,
+            persistent: true,
             tier,
             entity_refs,
             last_retrieval_id,
@@ -2023,8 +2570,14 @@ impl Memory {
 
     /// Set the anchored flag on this memory's metadata.
     /// Anchored memories resist decay — importance cannot fall below ANCHOR_IMPORTANCE_FLOOR.
+    /// Anchoring lifts importance to the floor at once; releasing leaves importance where
+    /// it is, to decay from there.
     pub fn set_anchored(&self, anchored: bool) {
-        self.metadata.lock().anchored = anchored;
+        let mut meta = self.metadata.lock();
+        meta.anchored = anchored;
+        if anchored {
+            meta.importance = meta.importance.max(ANCHOR_IMPORTANCE_FLOOR);
+        }
     }
 
     /// Demote to previous tier (for decay)
@@ -2158,8 +2711,8 @@ impl Memory {
             return 1.0;
         }
         let mean = intervals.iter().sum::<f64>() / intervals.len() as f64;
-        let variance = intervals.iter().map(|&i| (i - mean).powi(2)).sum::<f64>()
-            / intervals.len() as f64;
+        let variance =
+            intervals.iter().map(|&i| (i - mean).powi(2)).sum::<f64>() / intervals.len() as f64;
         let std_dev = variance.sqrt();
         if mean > 0.0 {
             (std_dev / mean) as f32
@@ -2181,6 +2734,28 @@ impl Memory {
     /// Set importance (thread-safe, clamped to [0.0, 1.0])
     pub fn set_importance(&self, importance: f32) {
         self.metadata.lock().importance = importance.clamp(0.0, 1.0);
+    }
+
+    #[cfg_attr(not(feature = "rocksdb"), allow(dead_code))]
+    /// Set the raw access count (thread-safe).
+    ///
+    /// Used by the S-R6 semantic merge pass to pool evidence from the loser
+    /// memory into the winner.  Not exposed on the public API surface —
+    /// `pub(crate)` limits callers to within the `veld` library.
+    pub(crate) fn set_access_count(&self, count: u32) {
+        self.metadata.lock().access_count = count;
+    }
+
+    /// Test-only: overwrite the access-history ring buffer and `last_accessed`
+    /// so a synthetic access rhythm can be exercised deterministically by the
+    /// anticipatory-prefetch tick (R1).
+    #[cfg(test)]
+    pub fn test_set_access_history(&self, history: Vec<DateTime<Utc>>) {
+        let mut meta = self.metadata.lock();
+        if let Some(last) = history.last().copied() {
+            meta.last_accessed = last;
+        }
+        meta.access_history = history;
     }
 
     /// Set temporal relevance (thread-safe)
@@ -2220,7 +2795,10 @@ impl Memory {
     ///
     /// Uses multiplicative decay clamped to [IMPORTANCE_FLOOR, 1.0]:
     /// - decay of 0.10 = -10% (memory was misleading)
-    /// - Never drops below IMPORTANCE_FLOOR (0.05) to allow recovery
+    /// - Never drops below IMPORTANCE_FLOOR (0.12) to allow recovery
+    /// - An anchored memory never drops below ANCHOR_IMPORTANCE_FLOOR (0.5); one
+    ///   already below it, anchored before the floor was enforced, is held where it
+    ///   is rather than raised
     ///
     /// The floor prevents complete forgetting, mimicking the "savings effect"
     /// in human memory - relearning is faster than initial learning.
@@ -2228,7 +2806,12 @@ impl Memory {
     /// Example: memory with importance 0.6 - decay 0.10 -> 0.54
     pub fn decay_importance(&self, decay: f32) {
         let mut meta = self.metadata.lock();
-        meta.importance = (meta.importance * (1.0 - decay)).max(IMPORTANCE_FLOOR);
+        let decayed = (meta.importance * (1.0 - decay)).max(IMPORTANCE_FLOOR);
+        meta.importance = if meta.anchored {
+            decayed.max(meta.importance.min(ANCHOR_IMPORTANCE_FLOOR))
+        } else {
+            decayed
+        };
     }
 
     /// Update Bayesian confidence based on retrieval outcome
@@ -2256,8 +2839,14 @@ impl Memory {
     /// Check if this memory has been temporally invalidated (superseded by contradiction).
     /// Returns true if `valid_until` is set and the expiry timestamp has passed.
     pub fn is_expired(&self) -> bool {
-        self.valid_until
-            .is_some_and(|dt| dt <= Utc::now())
+        self.valid_until.is_some_and(|dt| dt <= Utc::now())
+    }
+
+    /// R6 bi-temporal "as-of": was this memory valid at instant `dt`?
+    /// True when it had been encoded by then (`created_at <= dt`) and had not
+    /// yet been invalidated (`valid_until` is None or strictly after `dt`).
+    pub fn is_valid_at(&self, dt: DateTime<Utc>) -> bool {
+        self.created_at <= dt && self.valid_until.is_none_or(|v| dt < v)
     }
 
     /// Mark this memory as expired/superseded at the given timestamp.
@@ -2413,7 +3002,7 @@ impl MemoryTreeNode {
         // Truncate content for display
         let content = &self.memory.experience.content;
         let display_content = if content.len() > 60 {
-            format!("{}...", &content[..57])
+            format!("{}...", &content[..content.floor_char_boundary(57)])
         } else {
             content.clone()
         };
@@ -2462,6 +3051,9 @@ struct MemoryFlat {
     created_at: DateTime<Utc>,
     last_accessed: DateTime<Utc>,
     compressed: bool,
+    /// Absent on records written before the flag existed => true. Never false-by-omission.
+    #[serde(default = "default_true")]
+    persistent: bool,
     // Cognitive extensions
     tier: MemoryTier,
     entity_refs: Vec<EntityRef>,
@@ -2514,6 +3106,16 @@ struct MemoryFlat {
     what: WhatFacet,
     #[serde(default)]
     when: WhenFacet,
+    // Embedding spaces. Every field appended from here on must encode its default as one zero
+    // byte (an `Option`, a `Vec`, a `bool`, an integer): a record written before the field
+    // existed is read by appending those zero bytes (`decode_with_trailing_defaults` in
+    // storage.rs), which is exact only under that rule.
+    #[serde(default)]
+    embedding_space: Option<SpaceId>,
+    #[serde(default)]
+    embedding_space_secondary: Option<SpaceId>,
+    #[serde(default)]
+    other_vectors: Vec<SpaceVector>,
 }
 
 impl Serialize for Memory {
@@ -2531,6 +3133,7 @@ impl Serialize for Memory {
             created_at: self.created_at,
             last_accessed: meta.last_accessed,
             compressed: self.compressed,
+            persistent: self.persistent,
             // Cognitive extensions
             tier: self.tier,
             entity_refs: self.entity_refs.clone(),
@@ -2579,6 +3182,9 @@ impl Serialize for Memory {
             kind: self.kind,
             what: self.what.clone(),
             when: self.when.clone(),
+            embedding_space: self.experience.embedding_space.clone(),
+            embedding_space_secondary: self.experience.embedding_space_secondary.clone(),
+            other_vectors: self.experience.other_vectors.clone(),
         };
         flat.serialize(serializer)
     }
@@ -2591,9 +3197,13 @@ impl<'de> Deserialize<'de> for Memory {
         D: serde::Deserializer<'de>,
     {
         let flat = MemoryFlat::deserialize(deserializer)?;
+        let mut experience = flat.experience;
+        experience.embedding_space = flat.embedding_space;
+        experience.embedding_space_secondary = flat.embedding_space_secondary;
+        experience.other_vectors = flat.other_vectors;
         Ok(Memory {
             id: flat.id,
-            experience: flat.experience,
+            experience,
             // W3 facets — restored from disk (W3.4)
             kind: flat.kind,
             what: flat.what,
@@ -2606,14 +3216,19 @@ impl<'de> Deserialize<'de> for Memory {
                 activation: flat.activation,
                 anchored: flat.anchored,
                 access_history: flat.access_history.unwrap_or_default(),
-                calibrated_confidence: flat.calibrated_confidence.unwrap_or_else(default_calibrated_confidence),
-                confidence_alpha: flat.confidence_alpha.unwrap_or_else(default_confidence_alpha),
+                calibrated_confidence: flat
+                    .calibrated_confidence
+                    .unwrap_or_else(default_calibrated_confidence),
+                confidence_alpha: flat
+                    .confidence_alpha
+                    .unwrap_or_else(default_confidence_alpha),
                 confidence_beta: flat.confidence_beta.unwrap_or_else(default_confidence_beta),
                 elaboration_score: flat.elaboration_score.unwrap_or(0.0),
                 fragment_demotion: flat.fragment_demotion.unwrap_or(1.0),
             })),
             created_at: flat.created_at,
             compressed: flat.compressed,
+            persistent: flat.persistent,
             // Cognitive extensions
             tier: flat.tier,
             entity_refs: flat.entity_refs,
@@ -2886,6 +3501,59 @@ pub fn geohash_search_prefixes(lat: f64, lon: f64, radius_meters: f64) -> Vec<St
 }
 
 /// Query for retrieving memories
+/// Retrieval ablation ladder: how much of the pipeline a query is allowed to
+/// use. Each variant is the one before it plus one stage, so a recall delta
+/// between adjacent modes is attributable to the stage that was added.
+///
+/// Ported from shodh-memory upstream, which drives its LoCoMo layer
+/// attribution from these; the labels in `report_key` match so both projects'
+/// reports are comparable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub enum LayerMode {
+    /// Vector ANN only. Raw cosine; no graph, no BM25, no rerank, no fusion.
+    VamanaOnly,
+    /// + graph spreading activation.
+    PlusSpreading,
+    /// + BM25 lexical fusion.
+    PlusBm25,
+    /// + reranking (cross-encoder / ontological boost).
+    PlusRerank,
+    /// + fact-source prefetch and boost.
+    PlusFacts,
+    /// Production: everything, including scoring and Hebbian coactivation.
+    #[default]
+    Full,
+}
+
+impl LayerMode {
+    /// Stable identifier emitted into harness reports.
+    pub fn report_key(self) -> &'static str {
+        match self {
+            Self::VamanaOnly => "vamana_only",
+            Self::PlusSpreading => "+spreading",
+            Self::PlusBm25 => "+bm25",
+            Self::PlusRerank => "+rerank",
+            Self::PlusFacts => "+facts",
+            Self::Full => "full",
+        }
+    }
+
+    /// Variants in ascending pipeline coverage.
+    pub const ALL: [LayerMode; 6] = [
+        LayerMode::VamanaOnly,
+        LayerMode::PlusSpreading,
+        LayerMode::PlusBm25,
+        LayerMode::PlusRerank,
+        LayerMode::PlusFacts,
+        LayerMode::Full,
+    ];
+
+    /// Does this mode run the given stage?
+    pub fn allows(self, stage: LayerMode) -> bool {
+        self >= stage
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Query {
     // === User Context ===
@@ -2896,8 +3564,27 @@ pub struct Query {
     pub query_text: Option<String>,
     pub query_embedding: Option<Vec<f32>>,
 
+    // === Ablation ===
+    /// How much of the retrieval pipeline this query may use. None = Full.
+    /// Set by the recall harness to attribute a change to one stage.
+    pub layers: Option<LayerMode>,
+    /// Pre-extracted entity names, so a harness can hold NER constant while
+    /// varying the stages under test.
+    pub ner_entities: Option<Vec<String>>,
+
+    // === Evidence ===
+    /// Who is recalling (session id, tool name, ingest id). Named on every synapse
+    /// the recall strengthens; one source counts once per edge. `None` records the
+    /// event as unattributed, which strengthens an edge at most once.
+    pub evidence_source: Option<String>,
+
     // === Temporal Filters ===
     pub time_range: Option<(DateTime<Utc>, DateTime<Utc>)>,
+
+    /// As-of point-in-time validity (R6 bi-temporal). When set, retrieval
+    /// returns memories that were valid AS OF this instant (encoded by then and
+    /// not yet invalidated), instead of the default "currently valid" filter.
+    pub as_of: Option<DateTime<Utc>>,
 
     // === Content Filters ===
     pub experience_types: Option<Vec<ExperienceType>>,
@@ -2926,6 +3613,9 @@ pub struct Query {
     pub severity: Option<String>,
     /// Filter by tags (any match)
     pub tags: Option<Vec<String>>,
+    /// Filter by repository slug, ASCII case-insensitive. A memory with no repository does
+    /// not match.
+    pub repo: Option<String>,
     /// Filter by pattern_id (for finding similar situations)
     pub pattern_id: Option<String>,
     /// Filter by terrain type
@@ -3034,8 +3724,12 @@ impl Default for Query {
         Self {
             user_id: None,
             query_text: None,
+            evidence_source: None,
             query_embedding: None,
+            layers: None,
+            ner_entities: None,
             time_range: None,
+            as_of: None,
             experience_types: None,
             importance_threshold: None,
             robot_id: None,
@@ -3048,6 +3742,7 @@ impl Default for Query {
             anomalies_only: false,
             severity: None,
             tags: None,
+            repo: None,
             pattern_id: None,
             terrain_type: None,
             confidence_range: None,
@@ -3071,8 +3766,17 @@ impl Query {
     /// Defaulting to strongest-wins preserves current live behavior while still
     /// allowing explicit per-query overrides during 0.8 cleanup.
     pub fn effective_competition_mode(&self) -> CompetitionMode {
+        // Competition is a Full-only stage; an ablated query must not run it.
+        if !self.layer_mode().allows(LayerMode::Full) {
+            return CompetitionMode::Coexist;
+        }
         self.competition_mode
             .unwrap_or(CompetitionMode::ResolveStrongest)
+    }
+
+    /// The ablation rung this query runs at. None means the full pipeline.
+    pub fn layer_mode(&self) -> LayerMode {
+        self.layers.unwrap_or(LayerMode::Full)
     }
 
     /// Check if a memory matches all query filters
@@ -3197,10 +3901,9 @@ impl Query {
         }
 
         // Anomalies only filter
-        if self.anomalies_only
-            && !memory.experience.is_anomaly {
-                return false;
-            }
+        if self.anomalies_only && !memory.experience.is_anomaly {
+            return false;
+        }
 
         // Severity filter
         if let Some(severity) = &self.severity {
@@ -3213,6 +3916,17 @@ impl Query {
         if let Some(query_tags) = &self.tags {
             let memory_tags = &memory.experience.tags;
             if memory_tags.is_empty() || !query_tags.iter().any(|qt| memory_tags.contains(qt)) {
+                return false;
+            }
+        }
+
+        if let Some(repo) = &self.repo {
+            let memory_repo = memory
+                .experience
+                .context
+                .as_ref()
+                .and_then(RichContext::repo_slug);
+            if !memory_repo.is_some_and(|slug| slug.eq_ignore_ascii_case(repo)) {
                 return false;
             }
         }
@@ -3246,6 +3960,29 @@ impl Query {
         true
     }
 
+    /// Whether this query carries a caller filter that [`Self::matches`] applies, beyond the
+    /// default exclusions (forgotten memories, intentions). Recall widens its candidate scan
+    /// when it does, because a selective filter can discard most of a fixed-size pool.
+    pub fn has_selective_filters(&self) -> bool {
+        self.importance_threshold.is_some()
+            || self.experience_types.is_some()
+            || self.time_range.is_some()
+            || self.robot_id.is_some()
+            || self.mission_id.is_some()
+            || self.geo_filter.is_some()
+            || self.action_type.is_some()
+            || self.reward_range.is_some()
+            || self.outcome_type.is_some()
+            || self.failures_only
+            || self.anomalies_only
+            || self.severity.is_some()
+            || self.tags.as_ref().is_some_and(|t| !t.is_empty())
+            || self.repo.is_some()
+            || self.pattern_id.is_some()
+            || self.terrain_type.is_some()
+            || self.confidence_range.is_some()
+    }
+
     /// Create a builder for Query
     pub fn builder() -> QueryBuilder {
         QueryBuilder::default()
@@ -3259,6 +3996,18 @@ pub struct QueryBuilder {
 }
 
 impl QueryBuilder {
+    /// Restrict the query to one rung of the ablation ladder.
+    pub fn layers(mut self, mode: LayerMode) -> Self {
+        self.query.layers = Some(mode);
+        self
+    }
+
+    /// Supply entity names instead of letting retrieval extract them.
+    pub fn ner_entities(mut self, entities: Vec<String>) -> Self {
+        self.query.ner_entities = Some(entities);
+        self
+    }
+
     /// Set user ID for per-user temporal fact lookup and personalized retrieval
     pub fn user_id(mut self, id: impl Into<String>) -> Self {
         self.query.user_id = Some(id.into());
@@ -3899,6 +4648,13 @@ pub struct RetrievalStats {
     #[serde(skip)]
     pub traversed_edges: Vec<uuid::Uuid>,
 
+    /// Path-credit edges: (edge_uuid, activation_contribution) pairs collected
+    /// during spreading activation.  Contributions are raw (not yet normalised);
+    /// call `GraphMemory::apply_path_credit` to normalise and strengthen.
+    /// Not serialized - internal use only.
+    #[serde(skip)]
+    pub path_credit_edges: Vec<(uuid::Uuid, f32)>,
+
     // === FIX-03: Interference notification ===
     /// Whether interference was detected during this retrieval
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -4060,7 +4816,6 @@ pub enum ProspectiveTaskStatus {
     /// Task expired without being triggered (optional cleanup)
     Expired,
 }
-
 
 /// A prospective memory task (reminder/intention)
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -5010,8 +5765,7 @@ impl Default for FileType {
 }
 
 /// How we learned about this file
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[derive(Default)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub enum LearnedFrom {
     /// User triggered batch indexing
     #[default]
@@ -5023,7 +5777,6 @@ pub enum LearnedFrom {
     /// File was mentioned in conversation
     Mentioned,
 }
-
 
 /// Learned knowledge about a file in a codebase
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -5149,7 +5902,15 @@ impl FileMemory {
         self.updated_at = Utc::now();
         // Upgrade the learned_from if more meaningful
         // EditAccess > ReadAccess > Mentioned > ManualIndex
-        let should_upgrade = matches!((&self.learned_from, &learned_from), (LearnedFrom::ManualIndex, _) | (LearnedFrom::Mentioned, LearnedFrom::ReadAccess | LearnedFrom::EditAccess) | (LearnedFrom::ReadAccess, LearnedFrom::EditAccess));
+        let should_upgrade = matches!(
+            (&self.learned_from, &learned_from),
+            (LearnedFrom::ManualIndex, _)
+                | (
+                    LearnedFrom::Mentioned,
+                    LearnedFrom::ReadAccess | LearnedFrom::EditAccess
+                )
+                | (LearnedFrom::ReadAccess, LearnedFrom::EditAccess)
+        );
         if should_upgrade {
             self.learned_from = learned_from;
         }
@@ -5330,6 +6091,177 @@ pub struct GraphDecayResult {
 
 #[cfg(test)]
 mod tests {
+    use crate::constants::{ANCHOR_IMPORTANCE_FLOOR, IMPORTANCE_FLOOR};
+
+    fn memory_at(importance: f32) -> Memory {
+        Memory::new(
+            MemoryId(uuid::Uuid::new_v4()),
+            Experience {
+                content: "rotate the signing key every ninety days".into(),
+                ..Default::default()
+            },
+            importance,
+            None,
+            None,
+            None,
+            None,
+        )
+    }
+
+    #[test]
+    fn a_tree_line_shortens_multi_byte_content_on_a_char_boundary() {
+        let mut memory = memory_at(0.5);
+        // One byte then three-byte chars: byte 57 falls inside the 19th, so the cut floors to 55.
+        memory.experience.content = format!("x{}", "━".repeat(30));
+        assert!(!memory.experience.content.is_char_boundary(57));
+
+        let tree = super::MemoryTreeNode::new(memory, 0).format_tree();
+
+        assert!(tree.contains(&format!("x{}...", "━".repeat(18))), "{tree}");
+    }
+
+    #[test]
+    fn anchoring_lifts_importance_to_the_floor_and_releasing_keeps_it() {
+        let memory = memory_at(0.3);
+        memory.set_anchored(true);
+        assert_eq!(memory.importance(), ANCHOR_IMPORTANCE_FLOOR);
+        memory.set_anchored(false);
+        assert_eq!(memory.importance(), ANCHOR_IMPORTANCE_FLOOR);
+
+        let high = memory_at(0.9);
+        high.set_anchored(true);
+        assert_eq!(high.importance(), 0.9, "anchoring never lowers importance");
+    }
+
+    #[test]
+    fn an_anchored_memory_decays_to_the_floor_and_no_further() {
+        let memory = memory_at(0.9);
+        memory.set_anchored(true);
+        for _ in 0..20 {
+            memory.decay_importance(0.5);
+        }
+        assert_eq!(memory.importance(), ANCHOR_IMPORTANCE_FLOOR);
+
+        memory.set_anchored(false);
+        for _ in 0..20 {
+            memory.decay_importance(0.5);
+        }
+        assert_eq!(
+            memory.importance(),
+            IMPORTANCE_FLOOR,
+            "released, it decays past the anchor floor"
+        );
+    }
+
+    #[test]
+    fn decay_neither_raises_nor_lowers_an_anchored_memory_already_below_the_floor() {
+        let memory = memory_at(0.9);
+        memory.set_anchored(true);
+        memory.set_importance(0.3);
+        memory.decay_importance(0.5);
+        assert_eq!(memory.importance(), 0.3);
+    }
+
+    // ── LayerMode ablation ──
+
+    /// The ladder must be strictly ordered, or `allows` silently admits a stage
+    /// the caller ablated away.
+    #[test]
+    fn layer_ladder_is_ordered_and_each_rung_admits_only_itself_and_below() {
+        use super::LayerMode::*;
+        assert_eq!(LayerMode::ALL.len(), 6);
+        for (i, mode) in LayerMode::ALL.iter().enumerate() {
+            for (j, stage) in LayerMode::ALL.iter().enumerate() {
+                assert_eq!(
+                    mode.allows(*stage),
+                    j <= i,
+                    "{:?} vs {:?}: a rung must admit exactly the stages at or below it",
+                    mode,
+                    stage
+                );
+            }
+        }
+        assert!(!VamanaOnly.allows(PlusSpreading));
+        assert!(Full.allows(PlusFacts));
+        assert_eq!(LayerMode::default(), Full);
+    }
+
+    /// Report keys are a wire contract shared with shodh-memory's harness.
+    #[test]
+    fn layer_report_keys_are_stable_and_unique() {
+        let keys: Vec<&str> = LayerMode::ALL.iter().map(|m| m.report_key()).collect();
+        assert_eq!(
+            keys,
+            vec![
+                "vamana_only",
+                "+spreading",
+                "+bm25",
+                "+rerank",
+                "+facts",
+                "full"
+            ]
+        );
+        let unique: std::collections::BTreeSet<_> = keys.iter().collect();
+        assert_eq!(unique.len(), keys.len());
+    }
+
+    /// The switch must CHANGE something. An ablated query that still ran every
+    /// stage would pass any test asserting only that it returns results, so this
+    /// asserts the observable consequence: competition is a Full-only stage, and
+    /// below Full it must not eliminate candidates.
+    #[test]
+    fn ablated_queries_do_not_run_full_only_stages() {
+        let full = Query {
+            layers: None,
+            ..Default::default()
+        };
+        assert_eq!(
+            full.effective_competition_mode(),
+            CompetitionMode::ResolveStrongest,
+            "an unablated query keeps production behaviour"
+        );
+
+        for mode in [
+            LayerMode::VamanaOnly,
+            LayerMode::PlusSpreading,
+            LayerMode::PlusBm25,
+            LayerMode::PlusRerank,
+            LayerMode::PlusFacts,
+        ] {
+            let ablated = Query {
+                layers: Some(mode),
+                ..Default::default()
+            };
+            assert_eq!(
+                ablated.effective_competition_mode(),
+                CompetitionMode::Coexist,
+                "{mode:?} must not eliminate candidates — competition is Full-only"
+            );
+        }
+
+        // An explicit Full request behaves as production, not as an ablation.
+        let explicit_full = Query {
+            layers: Some(LayerMode::Full),
+            ..Default::default()
+        };
+        assert_eq!(
+            explicit_full.effective_competition_mode(),
+            CompetitionMode::ResolveStrongest
+        );
+    }
+
+    /// A caller's explicit competition_mode still loses to the ablation, or the
+    /// harness would measure a stage it asked to remove.
+    #[test]
+    fn ablation_overrides_an_explicit_competition_mode() {
+        let q = Query {
+            layers: Some(LayerMode::VamanaOnly),
+            competition_mode: Some(CompetitionMode::ResolveNewest),
+            ..Default::default()
+        };
+        assert_eq!(q.effective_competition_mode(), CompetitionMode::Coexist);
+    }
+
     use super::*;
 
     #[test]
@@ -5438,5 +6370,257 @@ mod tests {
             query.effective_competition_mode(),
             CompetitionMode::SurfaceBoth
         );
+    }
+}
+
+#[cfg(test)]
+mod enrichment_merge_tests {
+    use super::*;
+
+    fn stored_rich() -> Experience {
+        let mut e = Experience {
+            content: "the gripper stalled on the third lift".to_string(),
+            experience_type: ExperienceType::Decision,
+            entities: vec!["gripper".to_string(), "lift".to_string()],
+            tags: vec!["robotics".to_string()],
+            geo_location: Some([39.2904, -76.6122, 3.0]),
+            severity: Some("error".to_string()),
+            is_failure: true,
+            ..Default::default()
+        };
+        e.metadata
+            .insert("source".to_string(), "telemetry".to_string());
+        e
+    }
+
+    #[test]
+    fn merge_unions_entities_and_reports_exactly_what_it_added() {
+        let mut stored = stored_rich();
+        let incoming = Experience {
+            content: stored.content.clone(),
+            entities: vec!["gripper".to_string(), "Baltimore Terminal".to_string()],
+            tags: vec!["robotics".to_string(), "incident".to_string()],
+            ..Default::default()
+        };
+        let delta = stored.merge_enrichment_from(&incoming);
+        assert_eq!(delta.entities_added, vec!["Baltimore Terminal".to_string()]);
+        assert_eq!(delta.tags_added, vec!["incident".to_string()]);
+        assert_eq!(
+            stored.entities,
+            vec![
+                "gripper".to_string(),
+                "lift".to_string(),
+                "Baltimore Terminal".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn merge_never_overwrites_or_nulls_what_was_already_asserted() {
+        let mut stored = stored_rich();
+        let before_geo = stored.geo_location;
+        let impoverished = Experience {
+            content: stored.content.clone(),
+            experience_type: ExperienceType::Observation,
+            geo_location: None,
+            severity: Some("info".to_string()),
+            is_failure: false,
+            ..Default::default()
+        };
+        stored.merge_enrichment_from(&impoverished);
+        assert_eq!(stored.geo_location, before_geo, "None is 'not provided'");
+        assert_eq!(
+            stored.severity.as_deref(),
+            Some("error"),
+            "first assertion wins"
+        );
+        assert!(
+            stored.is_failure,
+            "a flag cannot be retracted by its absence"
+        );
+        assert_eq!(stored.experience_type, ExperienceType::Decision);
+
+        let relocating = Experience {
+            content: stored.content.clone(),
+            geo_location: Some([0.0, 0.0, 0.0]),
+            ..Default::default()
+        };
+        stored.merge_enrichment_from(&relocating);
+        assert_eq!(
+            stored.geo_location, before_geo,
+            "a merge cannot relocate a memory"
+        );
+    }
+
+    #[test]
+    fn merge_of_a_byte_identical_duplicate_changes_nothing() {
+        let mut stored = stored_rich();
+        let identical = stored.clone();
+        assert!(stored.merge_enrichment_from(&identical).is_empty());
+    }
+
+    #[test]
+    fn merge_fills_absent_scalars_and_keeps_stored_map_values() {
+        let mut stored = Experience {
+            content: "survey pass complete".to_string(),
+            ..Default::default()
+        };
+        stored.metadata.insert("run".to_string(), "one".to_string());
+        let mut incoming = Experience {
+            content: stored.content.clone(),
+            geo_location: Some([12.5, 77.5, 0.0]),
+            robot_id: Some("drone-002".to_string()),
+            reward: Some(0.5),
+            ..Default::default()
+        };
+        incoming
+            .metadata
+            .insert("run".to_string(), "two".to_string());
+        incoming
+            .metadata
+            .insert("operator".to_string(), "kestrel".to_string());
+
+        let delta = stored.merge_enrichment_from(&incoming);
+        assert_eq!(stored.geo_location, Some([12.5, 77.5, 0.0]));
+        assert_eq!(stored.robot_id.as_deref(), Some("drone-002"));
+        assert_eq!(stored.reward, Some(0.5));
+        assert!(delta.fields_filled.contains(&"geo_location"));
+        assert_eq!(stored.metadata.get("run").map(String::as_str), Some("one"));
+        assert_eq!(
+            stored.metadata.get("operator").map(String::as_str),
+            Some("kestrel")
+        );
+        let place_is_geo = stored.context.as_ref().is_some_and(|c| {
+            c.place
+                .places
+                .iter()
+                .any(|p| matches!(p, Place::Geo { .. }))
+        });
+        assert!(place_is_geo, "a filled geo fix reaches the WHERE facet too");
+    }
+}
+
+#[cfg(test)]
+mod space_vector_tests {
+    use super::*;
+
+    #[test]
+    fn a_vector_in_another_space_leaves_its_slot_and_is_kept() {
+        let nomic = SpaceId::new("nomic-embed-text-v1.5", 4);
+        let minilm = SpaceId::new("minilm-l6-v2", 4);
+        let mut e = Experience::default();
+        e.set_primary_vector(vec![1.0; 4], minilm.clone());
+        assert!(e.move_foreign_to_kept(&nomic, None));
+        assert!(e.embeddings.is_none());
+        assert_eq!(e.vector_in(&minilm, None, None), Some(&vec![1.0; 4]));
+        assert!(
+            !e.move_foreign_to_kept(&nomic, None),
+            "an empty slot has nothing to move"
+        );
+
+        let mut own = Experience::default();
+        own.set_primary_vector(vec![1.0; 4], nomic.clone());
+        assert!(!own.move_foreign_to_kept(&nomic, None));
+        let mut legacy = Experience {
+            embeddings: Some(vec![1.0; 4]),
+            ..Default::default()
+        };
+        assert!(
+            !legacy.move_foreign_to_kept(&nomic, None),
+            "an unrecorded vector at the index width is the index's, as it always was"
+        );
+        let mut narrow = Experience {
+            embeddings: Some(vec![1.0; 2]),
+            ..Default::default()
+        };
+        assert!(narrow.move_foreign_to_kept(&nomic, None));
+        assert!(narrow
+            .vector_in(&SpaceId::unrecorded(2), None, None)
+            .is_some());
+    }
+}
+
+#[cfg(test)]
+mod query_filter_tests {
+    use super::{Experience, Memory, MemoryId, Place, Query};
+
+    #[test]
+    fn has_selective_filters_ignores_defaults_and_empty_tags() {
+        assert!(!Query::default().has_selective_filters());
+        let q = Query {
+            tags: Some(Vec::new()),
+            ..Default::default()
+        };
+        assert!(!q.has_selective_filters());
+        let q = Query {
+            tags: Some(vec!["storage".into()]),
+            ..Default::default()
+        };
+        assert!(q.has_selective_filters());
+        let q = Query {
+            failures_only: true,
+            ..Default::default()
+        };
+        assert!(q.has_selective_filters());
+        let q = Query {
+            repo: Some("acme/one".into()),
+            ..Default::default()
+        };
+        assert!(q.has_selective_filters());
+    }
+
+    fn memory_in(repo: Option<&str>) -> Memory {
+        let mut ctx = crate::memory::context::ContextBuilder::new().build();
+        if let Some(slug) = repo {
+            ctx.set_repo(slug.to_string());
+        }
+        let experience = Experience {
+            content: "scoped".into(),
+            context: Some(ctx),
+            ..Default::default()
+        };
+        Memory::new(
+            MemoryId(uuid::Uuid::new_v4()),
+            experience,
+            0.5,
+            None,
+            None,
+            None,
+            None,
+        )
+    }
+
+    #[test]
+    fn repo_filter_matches_only_that_repo_ignoring_ascii_case() {
+        let q = Query {
+            repo: Some("Acme/One".into()),
+            ..Default::default()
+        };
+        assert!(q.matches(&memory_in(Some("acme/one"))));
+        assert!(!q.matches(&memory_in(Some("acme/two"))));
+        assert!(
+            !q.matches(&memory_in(None)),
+            "an unscoped memory is not in any repo"
+        );
+
+        let mut no_context = memory_in(None);
+        no_context.experience.context = None;
+        assert!(!q.matches(&no_context));
+        assert!(Query::default().matches(&no_context));
+        assert!(Query::default().matches(&memory_in(Some("acme/two"))));
+    }
+
+    #[test]
+    fn set_repo_leads_the_places_and_replaces_an_earlier_repo() {
+        let mut ctx = crate::memory::context::ContextBuilder::new().build();
+        ctx.place.places.push(Place::File {
+            path: "src/lib.rs".into(),
+            symbol: None,
+        });
+        ctx.set_repo("acme/one".into());
+        ctx.set_repo("acme/two".into());
+        assert_eq!(ctx.repo_slug(), Some("acme/two"));
+        assert_eq!(ctx.place.places.len(), 2);
+        assert!(matches!(ctx.place.places[0], Place::Repo { .. }));
     }
 }

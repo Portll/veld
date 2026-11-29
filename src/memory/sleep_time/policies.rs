@@ -3,7 +3,7 @@
 //! Three concerns live here:
 //!
 //! 1. **Per-user budget** — hourly token + daily call caps (R12 / R20). State
-//!    is persisted in the `sleep_time_budget` RocksDB CF so caps survive
+//!    is persisted in the `sleep_time_budget` family so caps survive
 //!    restart. A pre-flight `try_charge_*` call atomically (under a per-user
 //!    Mutex) checks and reserves capacity; the caller settles with
 //!    `record_actual_*` once the LLM response is in (R39 WAL-style ledger).
@@ -20,7 +20,6 @@
 use anyhow::{Context, Result};
 use chrono::{DateTime, Duration, Utc};
 use parking_lot::Mutex;
-use rocksdb::{ColumnFamily, ColumnFamilyDescriptor, Options, DB};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -67,7 +66,8 @@ impl Default for PolicyLimits {
 // =============================================================================
 
 pub struct BudgetTracker {
-    db: Arc<DB>,
+    /// Two families, so the multi-family handle.
+    store: Arc<dyn crate::storage::ColumnStore>,
     limits: PolicyLimits,
     /// Per-user mutexes so the read-check-write sequence for charges is
     /// linearised. Created lazily.
@@ -77,28 +77,19 @@ pub struct BudgetTracker {
 }
 
 impl BudgetTracker {
-    pub fn cf_descriptors() -> Vec<ColumnFamilyDescriptor> {
-        let mut opts = Options::default();
-        opts.set_compression_type(rocksdb::DBCompressionType::Lz4);
-        vec![
-            ColumnFamilyDescriptor::new(CF_SLEEP_TIME_BUDGET, opts.clone()),
-            ColumnFamilyDescriptor::new(CF_SLEEP_TIME_GLOBAL_BUDGET, opts),
-        ]
-    }
-
-    pub fn new(db: Arc<DB>, limits: PolicyLimits) -> Self {
-        Self {
-            db,
+    /// Bind a handle directly — the constructor a backend-agnostic caller uses.
+    pub fn with_store(
+        store: Arc<dyn crate::storage::ColumnStore>,
+        limits: PolicyLimits,
+    ) -> Result<Self> {
+        store.ensure_cf(CF_SLEEP_TIME_BUDGET)?;
+        store.ensure_cf(CF_SLEEP_TIME_GLOBAL_BUDGET)?;
+        Ok(Self {
+            store,
             limits,
             user_locks: Mutex::new(HashMap::new()),
             global_lock: Mutex::new(()),
-        }
-    }
-
-    fn cf(&self, name: &str) -> &ColumnFamily {
-        self.db
-            .cf_handle(name)
-            .expect("sleep-time budget CF must exist in shared DB")
+        })
     }
 
     fn user_lock(&self, user_id: &str) -> Arc<Mutex<()>> {
@@ -111,8 +102,8 @@ impl BudgetTracker {
     /// Read current per-user state, rolling the windows if they have expired.
     pub fn user_state(&self, user_id: &str) -> Result<BudgetState> {
         let raw = self
-            .db
-            .get_cf(self.cf(CF_SLEEP_TIME_BUDGET), user_id.as_bytes())
+            .store
+            .get_cf(CF_SLEEP_TIME_BUDGET, user_id.as_bytes())
             .context("read sleep_time_budget")?;
         let mut state: BudgetState = match raw {
             Some(bytes) => bincode::serde::decode_from_slice(&bytes, bincode::config::standard())
@@ -127,8 +118,8 @@ impl BudgetTracker {
     fn write_user_state(&self, user_id: &str, state: &BudgetState) -> Result<()> {
         let bytes = bincode::serde::encode_to_vec(state, bincode::config::standard())
             .context("encode BudgetState")?;
-        self.db
-            .put_cf(self.cf(CF_SLEEP_TIME_BUDGET), user_id.as_bytes(), bytes)
+        self.store
+            .put_cf(CF_SLEEP_TIME_BUDGET, user_id.as_bytes(), &bytes)
             .context("write sleep_time_budget")?;
         Ok(())
     }
@@ -136,8 +127,8 @@ impl BudgetTracker {
     /// Read global state; rolls the daily window if expired.
     pub fn global_state(&self) -> Result<GlobalBudgetState> {
         let raw = self
-            .db
-            .get_cf(self.cf(CF_SLEEP_TIME_GLOBAL_BUDGET), GLOBAL_KEY)
+            .store
+            .get_cf(CF_SLEEP_TIME_GLOBAL_BUDGET, GLOBAL_KEY)
             .context("read sleep_time_global_budget")?;
         let mut state: GlobalBudgetState = match raw {
             Some(bytes) => bincode::serde::decode_from_slice(&bytes, bincode::config::standard())
@@ -152,8 +143,8 @@ impl BudgetTracker {
     fn write_global_state(&self, state: &GlobalBudgetState) -> Result<()> {
         let bytes = bincode::serde::encode_to_vec(state, bincode::config::standard())
             .context("encode GlobalBudgetState")?;
-        self.db
-            .put_cf(self.cf(CF_SLEEP_TIME_GLOBAL_BUDGET), GLOBAL_KEY, bytes)
+        self.store
+            .put_cf(CF_SLEEP_TIME_GLOBAL_BUDGET, GLOBAL_KEY, &bytes)
             .context("write sleep_time_global_budget")?;
         Ok(())
     }
@@ -163,11 +154,7 @@ impl BudgetTracker {
     /// daily envelope? If so, return [`SleepTimeError::BudgetExhausted`].
     /// On pass, reserve one call slot (does not yet debit tokens — token spend
     /// is settled in [`Self::record_actual_spend`]).
-    pub fn try_charge_call(
-        &self,
-        user_id: &str,
-        projected_tokens: u32,
-    ) -> SleepTimeResult<()> {
+    pub fn try_charge_call(&self, user_id: &str, projected_tokens: u32) -> SleepTimeResult<()> {
         // Serialise per-user.
         let lock = self.user_lock(user_id);
         let _guard = lock.lock();
@@ -179,9 +166,7 @@ impl BudgetTracker {
                 what: format!("calls/day cap {}", self.limits.calls_per_day),
             });
         }
-        if state.tokens_this_hour.saturating_add(projected_tokens)
-            > self.limits.tokens_per_hour
-        {
+        if state.tokens_this_hour.saturating_add(projected_tokens) > self.limits.tokens_per_hour {
             return Err(SleepTimeError::BudgetExhausted {
                 user_id: user_id.to_string(),
                 what: format!(
@@ -345,16 +330,23 @@ impl DebounceTracker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::StorageBackend;
+    use crate::storage::test_support::{assert_both_backends, column_stores};
     use tempfile::TempDir;
 
-    fn open_test_db() -> (Arc<DB>, TempDir) {
-        let tmp = TempDir::new().unwrap();
-        let mut db_opts = Options::default();
-        db_opts.create_if_missing(true);
-        db_opts.create_missing_column_families(true);
-        let cfs = BudgetTracker::cf_descriptors();
-        let db = DB::open_cf_descriptors(&db_opts, tmp.path(), cfs).unwrap();
-        (Arc::new(db), tmp)
+    fn trackers(limits: PolicyLimits) -> Vec<(StorageBackend, BudgetTracker, TempDir)> {
+        let out: Vec<_> = column_stores(&[CF_SLEEP_TIME_BUDGET, CF_SLEEP_TIME_GLOBAL_BUDGET])
+            .into_iter()
+            .map(|(backend, column, tmp)| {
+                (
+                    backend,
+                    BudgetTracker::with_store(column, limits).unwrap(),
+                    tmp,
+                )
+            })
+            .collect();
+        assert_both_backends(&out);
+        out
     }
 
     fn small_limits() -> PolicyLimits {
@@ -370,57 +362,62 @@ mod tests {
 
     #[test]
     fn try_charge_call_blocks_after_call_cap() {
-        let (db, _tmp) = open_test_db();
-        let t = BudgetTracker::new(db, small_limits());
-        for _ in 0..3 {
-            t.try_charge_call("u", 100).unwrap();
+        for (backend, t, _tmp) in trackers(small_limits()) {
+            eprintln!("backend: {backend:?}");
+            for _ in 0..3 {
+                t.try_charge_call("u", 100).unwrap();
+            }
+            let err = t.try_charge_call("u", 100).unwrap_err();
+            assert!(matches!(err, SleepTimeError::BudgetExhausted { .. }));
         }
-        let err = t.try_charge_call("u", 100).unwrap_err();
-        assert!(matches!(err, SleepTimeError::BudgetExhausted { .. }));
     }
 
     #[test]
     fn try_charge_call_blocks_when_projection_exceeds_hourly() {
-        let (db, _tmp) = open_test_db();
-        let t = BudgetTracker::new(db, small_limits());
-        // First call: projected 600 tokens, then settled at 600.
-        t.try_charge_call("u", 600).unwrap();
-        t.record_actual_spend("u", 600).unwrap();
-        // Second call: projected 500 → would exceed 1000/hour after 600.
-        let err = t.try_charge_call("u", 500).unwrap_err();
-        assert!(matches!(err, SleepTimeError::BudgetExhausted { .. }));
+        for (backend, t, _tmp) in trackers(small_limits()) {
+            eprintln!("backend: {backend:?}");
+            // First call: projected 600 tokens, then settled at 600.
+            t.try_charge_call("u", 600).unwrap();
+            t.record_actual_spend("u", 600).unwrap();
+            // Second call: projected 500 → would exceed 1000/hour after 600.
+            let err = t.try_charge_call("u", 500).unwrap_err();
+            assert!(matches!(err, SleepTimeError::BudgetExhausted { .. }));
+        }
     }
 
     #[test]
     fn record_actual_spend_accumulates() {
-        let (db, _tmp) = open_test_db();
-        let t = BudgetTracker::new(db, small_limits());
-        t.try_charge_call("u", 100).unwrap();
-        t.record_actual_spend("u", 80).unwrap();
-        let s = t.user_state("u").unwrap();
-        assert_eq!(s.tokens_this_hour, 80);
-        assert_eq!(s.calls_today, 1);
+        for (backend, t, _tmp) in trackers(small_limits()) {
+            eprintln!("backend: {backend:?}");
+            t.try_charge_call("u", 100).unwrap();
+            t.record_actual_spend("u", 80).unwrap();
+            let s = t.user_state("u").unwrap();
+            assert_eq!(s.tokens_this_hour, 80);
+            assert_eq!(s.calls_today, 1);
+        }
     }
 
     #[test]
     fn lock_state_set_and_check() {
-        let (db, _tmp) = open_test_db();
-        let t = BudgetTracker::new(db, small_limits());
-        assert!(!t.is_block_locked("u", "persona").unwrap());
-        t.set_block_lock("u", "persona", true).unwrap();
-        assert!(t.is_block_locked("u", "persona").unwrap());
-        t.set_block_lock("u", "persona", false).unwrap();
-        assert!(!t.is_block_locked("u", "persona").unwrap());
+        for (backend, t, _tmp) in trackers(small_limits()) {
+            eprintln!("backend: {backend:?}");
+            assert!(!t.is_block_locked("u", "persona").unwrap());
+            t.set_block_lock("u", "persona", true).unwrap();
+            assert!(t.is_block_locked("u", "persona").unwrap());
+            t.set_block_lock("u", "persona", false).unwrap();
+            assert!(!t.is_block_locked("u", "persona").unwrap());
+        }
     }
 
     #[test]
     fn lock_idempotent() {
-        let (db, _tmp) = open_test_db();
-        let t = BudgetTracker::new(db, small_limits());
-        t.set_block_lock("u", "x", true).unwrap();
-        t.set_block_lock("u", "x", true).unwrap(); // no-op
-        let s = t.user_state("u").unwrap();
-        assert_eq!(s.locked_blocks.len(), 1);
+        for (backend, t, _tmp) in trackers(small_limits()) {
+            eprintln!("backend: {backend:?}");
+            t.set_block_lock("u", "x", true).unwrap();
+            t.set_block_lock("u", "x", true).unwrap(); // no-op
+            let s = t.user_state("u").unwrap();
+            assert_eq!(s.locked_blocks.len(), 1);
+        }
     }
 
     #[test]
@@ -430,5 +427,28 @@ mod tests {
         assert!(d.should_debounce("u", SleepMode::Nrem));
         // different mode is independent
         assert!(!d.should_debounce("u", SleepMode::Rem));
+    }
+
+    #[test]
+    fn user_and_global_ledgers_are_separate_families() {
+        // The two budgets share a key shape; a family collapse would read one as the other.
+        for (backend, t, _tmp) in trackers(small_limits()) {
+            t.try_charge_call("global", 100).unwrap();
+            t.record_actual_spend("global", 70).unwrap();
+            t.try_charge_call("other", 100).unwrap();
+            t.record_actual_spend("other", 5).unwrap();
+            let user = t.user_state("global").unwrap();
+            let global = t.global_state().unwrap();
+            assert_eq!(
+                (user.calls_today, user.tokens_this_hour),
+                (1, 70),
+                "{backend:?}"
+            );
+            assert_eq!(
+                (global.calls_today, global.tokens_today),
+                (2, 75),
+                "{backend:?}"
+            );
+        }
     }
 }

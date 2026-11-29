@@ -36,6 +36,27 @@ pub const HEBBIAN_BOOST_HELPFUL: f32 = 0.025;
 /// - Multiplicative decay ensures importance never goes negative
 pub const HEBBIAN_DECAY_MISLEADING: f32 = 0.10;
 
+/// Strength added when a source that has already strengthened an edge does so again.
+///
+/// Repeated recall from one source is one piece of evidence, so the default is zero:
+/// the repeat refreshes `last_activated` and nothing else moves. A non-zero value is
+/// applied as `boost × (1 − strength)` without counting as an activation, so repeats
+/// alone cannot reach LTP or a tier promotion. The directional components take the
+/// same fraction of their own step: `boost / (LTP_LEARNING_RATE + tier boost)`.
+pub const HEBBIAN_REPEAT_SOURCE_BOOST: f32 = 0.0;
+
+/// Upper bound on the distinct strengthening sources one edge records.
+///
+/// At the cap a source absent from the record cannot be told from a repeat and is
+/// treated as one: strengthening fails closed rather than reopening the
+/// recall-feeds-rank loop for late sources.
+pub const HEBBIAN_EVIDENCE_SOURCES_CAP: usize = 64;
+
+/// Source recorded for a strengthening event whose caller carries no identity
+/// (graph HTTP traversal, library callers without a session). All such events share
+/// one slot, so between them they strengthen an edge at most once.
+pub const HEBBIAN_UNATTRIBUTED_SOURCE: &str = "unattributed";
+
 /// Minimum importance floor after decay
 ///
 /// Importance never drops below this value, allowing recovery if the memory
@@ -92,7 +113,12 @@ pub const EDGE_INITIAL_STRENGTH: f32 = 0.5;
 /// the trigger, not the target).
 ///
 /// Justification:
-/// - 1.5% per activation: ~67 co-activations to saturate from 0.25 → 1.0
+/// - Closes 1.5% of the remaining gap to 1.0 per activation, so it approaches 1.0
+///   and never reaches it: from 0.25, 67 activations (one e-folding) give 0.73 and
+///   ~198 close 95% of the gap
+/// - An activation is one strengthening source (a session), not one recall: a
+///   repeat from a source already on the edge earns `HEBBIAN_REPEAT_SOURCE_BOOST`'s
+///   fraction of the step, zero by default
 /// - Higher than backward (1.0%) because trigger→target is the user's intent
 /// - Moderate enough to require repeated evidence, not single-shot
 /// - Hebbian delta form: δ = boost × (1 - current), asymptotic to 1.0
@@ -105,7 +131,9 @@ pub const COACTIVATION_FORWARD_BOOST: f32 = 0.015;
 /// directional relevance than being the trigger.
 ///
 /// Justification:
-/// - 1.0% per activation: ~100 co-activations to saturate from 0.25 → 1.0
+/// - Closes 1.0% of the remaining gap per activation: from 0.25, 100 activations
+///   give 0.72 and ~298 close 95% of the gap; counted per strengthening source as
+///   for the forward boost
 /// - 2/3 of forward boost, matching the intuition that co-retrieval is
 ///   weaker directional evidence than triggering
 /// - Still allows backward edges to strengthen with sufficient evidence
@@ -134,6 +162,11 @@ pub const EDGE_MIN_STRENGTH: f32 = 0.05;
 ///
 /// Reference: Chechik et al. (1998) "Synaptic Pruning in Development"
 pub const MAX_ENTITY_DEGREE: usize = 500;
+
+/// Degree an entity is pruned back to once it passes [`MAX_ENTITY_DEGREE`]. Pruning only to
+/// the cap left a hub one edge below the next prune, so every new edge on it paid a full
+/// load, sort and delete over ~500 edges; the gap spreads one prune over the next 50 edges.
+pub const ENTITY_DEGREE_PRUNE_TARGET: usize = MAX_ENTITY_DEGREE - MAX_ENTITY_DEGREE / 10;
 
 /// Edge half-life base in hours (for time-based decay)
 ///
@@ -511,6 +544,29 @@ pub const IMPORTANCE_RECENCY_DAYS: f64 = 7.0;
 /// - Higher values (3-5) for more confidence but slower learning
 pub const CONSOLIDATION_MIN_SUPPORT: usize = 2;
 
+/// Corpus-size tiers for min_support: the bar for minting a fact rises with the number of
+/// eligible memories, so a large store needs more corroboration before noise becomes a fact.
+/// A caller's explicit min_support is a floor under the tier, never a way below it.
+pub const CONSOLIDATION_MIN_SUPPORT_SMALL: usize = 2; // <= 100 eligible memories
+pub const CONSOLIDATION_MIN_SUPPORT_MEDIUM: usize = 3; // <= 1000 eligible memories
+pub const CONSOLIDATION_MIN_SUPPORT_LARGE: usize = 4; // > 1000 eligible memories
+
+/// Minimum non-stop-words a sentence needs to be a declarative fact candidate
+/// (`SemanticConsolidator::extract_salient_statement`).
+///
+/// Justification:
+/// - Four is the smallest floor that needs a clause rather than a caption: at three, a
+///   20-character heading ("Bridge collapse update") still qualifies.
+/// - Not higher: declarative sentences in news and technical prose routinely carry 5-8
+///   content words, and a floor of 5 starts discarding them.
+/// - Corroboration (`CONSOLIDATION_MIN_SUPPORT`, two or more distinct memories) decides what
+///   becomes a fact; this floor is the cheap structural half.
+pub const CONSOLIDATION_SALIENT_MIN_CONTENT_WORDS: usize = 4;
+
+/// Maximum members in one consolidation cluster. A full cluster takes no more members, so a
+/// greedy pass cannot grow one cluster that absorbs everything.
+pub const CONSOLIDATION_CLUSTER_SIZE_CAP: usize = 20;
+
 /// Minimum age in days before consolidation (legacy gate, still used as fallback)
 ///
 /// Justification:
@@ -628,6 +684,13 @@ pub const FACT_DECAY_HALF_LIFE_BASE_DAYS: f64 = 180.0;
 /// - support=10: 480-day half-life (~16 months)
 pub const FACT_DECAY_HALF_LIFE_PER_SUPPORT_DAYS: f64 = 30.0;
 
+/// Smallest confidence drop the fact-decay pass persists
+///
+/// A smaller step is neither written nor marked as applied, so its interval keeps
+/// accruing until the decay owed is large enough to record. Matches the maintenance
+/// pass's own write threshold.
+pub const FACT_DECAY_MIN_STEP: f32 = 0.001;
+
 /// Cosine similarity threshold for hybrid fact deduplication
 ///
 /// Justification:
@@ -645,13 +708,25 @@ pub const FACT_DEDUP_COSINE_THRESHOLD: f32 = 0.80;
 /// - Prevents pure embedding hallucination from causing false merges
 pub const FACT_DEDUP_JACCARD_FLOOR: f32 = 0.30;
 
-/// Legacy Jaccard-only threshold (fallback when embedder is unavailable)
+/// Jaccard-only threshold (fallback when embedder is unavailable)
 ///
 /// Justification:
-/// - Original threshold for pure Jaccard dedup (preserved for graceful degradation)
 /// - Used when embedder fails (circuit breaker open, model load failure)
 /// - Also used per-candidate when an existing fact has no stored embedding
-pub const FACT_DEDUP_JACCARD_FALLBACK: f32 = 0.70;
+/// - 0.75 sits close to the cosine path (cosine 0.80 plus Jaccard 0.30), so a pair the
+///   embedding path keeps apart is not merged on the fallback path
+pub const FACT_DEDUP_JACCARD_FALLBACK: f32 = 0.75;
+
+/// Confidence boost when a stored fact is re-attested by new source evidence, as a fraction of
+/// the remaining headroom (`c += k * (1 - c)`).
+///
+/// Justification:
+/// - Diminishing returns: a confident fact gains little, a weak one a lot, and it never
+///   passes 1.0.
+/// - Applied only when the candidate brings source memories the fact does not cite;
+///   boosting on already-counted evidence would make confidence a cycle counter
+///   (`SemanticFactStore::ingest_candidate`).
+pub const FACT_REINFORCEMENT_BOOST: f32 = 0.1;
 
 /// Negation markers for polarity detection in fact deduplication
 ///
@@ -694,6 +769,21 @@ pub const ENTITY_COLD_START_THRESHOLD: usize = 50;
 
 /// Multiplier that doubles YAKE keyword budget during cold start
 pub const ENTITY_COLD_START_YAKE_BOOST: f32 = 0.5;
+
+/// Derived tags a write may keep: NER, YAKE, ingest hints and cold-start extraction together,
+/// capped by selectivity (`crate::entity_cap`) once the shape filter has run. The writer's own
+/// tags are never counted against it, and 50 is the record-wide limit, so the default cuts
+/// nothing: `VELD_DERIVED_TAG_BUDGET` lowers it for a store that wants to measure.
+///
+/// Measured 2026-10-24 on the live portll tenant, 300 newest records: the writer authored about
+/// nine tags, the median record carried 31, 107 of the 300 sat at the cap, and the surplus was
+/// NER and YAKE output on technical text. A lower default was tried on the locomo-gate against
+/// baseline 1b76710 with a clean control (main b61e9c2b: zero cases moved): 12 lost eleven gold
+/// documents and gained three (nDCG@10 0.460 to 0.435; runs 40088815804, 40095440879), 24 lost
+/// three and gained one (run 40100873196), 50 with the shape filter moved nothing (run
+/// 40095443074). On 109-character turns the cold-start extractor and YAKE together pass twelve
+/// derived tags often enough that the cut reaches the terms a question needs.
+pub const DERIVED_TAG_BUDGET: usize = 50;
 
 // =============================================================================
 // DEFAULT CONFIGURATION VALUES
@@ -977,6 +1067,100 @@ pub const SPREADING_EARLY_TERMINATION_RATIO: f32 = 0.05;
 /// Tuning (2026-01): Increased from 20 to 50 for richer exploration
 pub const SPREADING_EARLY_TERMINATION_CANDIDATES: usize = 50;
 
+/// Most entities expanded per spreading-activation hop
+///
+/// Each hop expands the not-yet-expanded entities above threshold, strongest
+/// activation first, and stops at this many. Every expansion is an adjacency read
+/// of up to 100 edges, so an uncapped frontier on a hub-heavy graph turns one hop
+/// into thousands of reads for entities too weakly activated to change the ranking.
+pub const SPREADING_FRONTIER_CAP: usize = 200;
+
+/// Fuzzy name matches kept per focal query entity on the recall path
+///
+/// Recall resolves query words with exact, case-insensitive and stemmed lookups;
+/// only a focal entity those miss falls back to substring/word matching, which
+/// keeps this many candidates (shortest names first) and reads salience for
+/// those alone.
+pub const QUERY_ENTITY_FUZZY_MAX_CANDIDATES: usize = 32;
+
+/// Fused-score boost for a memory that carries a declared FilePath entity the query names by a
+/// path-shaped word (`serve.mjs`, `admin/serve.mjs`).
+///
+/// The entity-overlap boost gives an identifier match the same 0.10 a shared word earns, so
+/// "what changed in admin/serve.mjs" left the declared file level with every memory whose
+/// entities include "changed", and BM25 noise picked between them: on redb, 3 runs in 14 ranked
+/// a "changed" memory first (2026-10-28). Twice the per-word rate keeps the declared file
+/// ahead of word-only matches. Only paths the graph resolves to a declared FilePath count, so
+/// a query that names no declared file is unchanged.
+pub const DECLARED_PATH_MATCH_BOOST: f32 = 0.20;
+
+/// Restart probability of recall's personalized PageRank graph leg: the share of the mass
+/// each power-iteration step returns to the seeds. Ported from shodh-memory #325.
+pub const RECALL_PPR_RESTART: f32 = 0.5;
+
+/// Power-iteration steps recall's PPR runs at most; it stops earlier once the L1 change
+/// between steps falls below [`RECALL_PPR_TOLERANCE`].
+pub const RECALL_PPR_MAX_ITERATIONS: usize = 30;
+
+/// L1 change between PPR steps below which the walk has converged.
+pub const RECALL_PPR_TOLERANCE: f32 = 1e-6;
+
+/// Hops of the entity subgraph recall's PPR expands from its seeds.
+pub const RECALL_PPR_EXPAND_HOPS: usize = 3;
+
+/// Entities recall's PPR subgraph holds at most, checked as each is added. Upstream's 5000
+/// is cut to 2000: with an ontological intent naming labels, each node costs an entity read,
+/// and the mass past the strongest 2000 is too small to change which episodes the leg takes.
+pub const RECALL_PPR_MAX_NODES: usize = 2000;
+
+/// Entities whose edge index recall's PPR reads at most. Upstream bounds the walk by node
+/// count alone; this bounds the index scans on a sparse graph, where every node holds few
+/// edges and the node cap takes thousands of expansions to reach.
+pub const RECALL_PPR_MAX_EXPANSIONS: usize = 500;
+
+/// Edge records recall's PPR decodes at most. Expanding an entity decodes every edge it
+/// stores before keeping the strongest 100, so a hub costs its whole degree: 500 expansions
+/// of 200-edge entities decode 100,000 edges and name as many tie peers under the graph read
+/// lock, a cost that grows with the store's graph. An entity with more stored edges than
+/// remain is skipped without decoding.
+pub const RECALL_PPR_MAX_EDGE_READS: usize = 6000;
+
+/// Stationary flow an edge must carry for a recall to strengthen it. Flows sum to at most
+/// `1 - RECALL_PPR_RESTART`, so one recall strengthens at most 50 edges.
+pub const RECALL_PPR_POTENTIATION_MIN_FLOW: f32 = 0.01;
+
+/// Multi-seed coverage bonus of the graph leg (shodh-memory #325, G5): an episode naming
+/// `n` of the query's seed entities has its graph activation scaled by
+/// `1 + SEED_COVERAGE_BONUS × (n − 1)`. Gold for a multi-hop question names the speaker AND
+/// the topic; a hub distractor names one of them. Single-seed queries are unaffected.
+pub const SEED_COVERAGE_BONUS: f32 = 1.0;
+
+/// Activated entities, strongest first, whose episodes enter the graph leg's pool.
+pub const RECALL_GRAPH_LEG_ENTITIES: usize = 128;
+
+/// Episodes one entity contributes to the graph leg's pool at most, newest first. Above a
+/// speaker's count on the LoCoMo gate, where each speaker says 316 of the 629 turns and is
+/// named in more, so a seed's early sessions are not cut the way the old leg's 20 newest were.
+pub const RECALL_GRAPH_LEG_EPISODES_PER_ENTITY: usize = 500;
+
+/// Episodes the graph leg scores at most: each costs one candidate record read, shared with
+/// the later layers, and one cosine against the query.
+pub const RECALL_GRAPH_LEG_POOL: usize = 1000;
+
+/// Episode records the graph leg decodes at most per recall, across all its entities.
+/// Entities share episodes, so without it the strongest entities of a hub-dense store could
+/// each decode 500 episodes the pool already holds: 64,000 reads for 1000 candidates.
+pub const RECALL_GRAPH_LEG_EPISODE_READS: usize = 5000;
+
+/// Graph leg candidates handed to fusion, best first.
+pub const RECALL_GRAPH_LEG_CANDIDATES: usize = 200;
+
+/// Fused candidates compared pairwise by recall's temporal topic dedup (Layer 4.54)
+///
+/// The pass is O(n²) over entity sets; the top candidates by fused score are the
+/// ones whose relative order the demotion can still change.
+pub const TEMPORAL_DEDUP_MAX_CANDIDATES: usize = 50;
+
 /// Activation normalization factor per hop
 ///
 /// Prevents unbounded activation growth by normalizing per hop.
@@ -1031,16 +1215,17 @@ pub const ONTOLOGICAL_ENTITY_PENALTY: f32 = 0.6;
 /// Uses same scale as entities_average_density() (edges per entity).
 pub const ONTOLOGICAL_DENSITY_THRESHOLD: f32 = 8.0;
 
-/// Post-RRF boost per type-matching entity connected to a memory (Layer 4.9).
-/// Additive on fused score. 0.15 per match, max 0.40.
+/// Post-fusion boost per type-matching entity connected to a memory (Layer 4.9), as a share
+/// of the memory's fused score. 0.15 per match, max 0.40.
 /// Increased from 0.08/0.25 to strengthen WH-word gravity signal:
 /// WHERE→Location, WHO→Person, WHEN→Temporal entities get meaningful advantage.
 pub const ONTOLOGICAL_RERANK_BOOST: f32 = 0.15;
 
-/// Maximum ontological re-rank boost per memory.
+/// Maximum ontological re-rank boost per memory, as a share of its fused score.
 pub const ONTOLOGICAL_RERANK_MAX: f32 = 0.40;
 
-/// Penalty for memories with ZERO type-matching entities (Layer 4.9).
+/// Penalty for memories with ZERO type-matching entities (Layer 4.9), as a share of the
+/// memory's fused score.
 /// Applied only when ontological intent has expected_labels AND the memory
 /// has entity_refs but none match. Asymmetric gating: penalties require
 /// higher confidence than boosts to avoid punishing entity extraction gaps.
@@ -1050,6 +1235,38 @@ pub const ONTOLOGICAL_RERANK_PENALTY: f32 = -0.08;
 /// Boosts are applied at any confidence; penalties only when intent
 /// confidence exceeds this threshold (asymmetric to reduce false negatives).
 pub const ONTOLOGICAL_PENALTY_MIN_CONFIDENCE: f32 = 0.4;
+
+// =============================================================================
+// CONVERSATION NEIGHBOUR EXPANSION
+// =============================================================================
+// An anaphoric reply ("I've had them for 3 years now!") shares no word with the
+// question about it, but the turn it answers usually does. Recall brings the
+// turn after a well-ranked conversation turn into the pre-rerank pool, just
+// below its parent, and the cross-encoder judges it on its own text.
+// =============================================================================
+
+/// Fused candidates neighbour expansion reads by default (`neighbour_expansion_top`).
+pub const NEIGHBOUR_EXPANSION_TOP_DEFAULT: usize = 10;
+
+/// Upper bound on `neighbour_expansion_top`: the widest pre-rerank pool (a
+/// decomposed query's) holds 50 candidates.
+pub const NEIGHBOUR_EXPANSION_TOP_MAX: usize = 50;
+
+/// Fraction of a ranked turn's fused score its neighbour enters the pool at.
+///
+/// Below 1, so the parent keeps its place and a neighbour can never be the top
+/// candidate before the cross-encoder runs. Close to 1, because fused scores are
+/// compressed: at RRF k = 20 adjacent ranks differ by 3–5%, and the additive entity
+/// boost most candidates of a speaker share (+0.10 on a ~0.04 RRF score) shrinks
+/// that to 1–2%. At 0.95 the neighbour of a top-10 turn stays inside the 20
+/// candidates the cross-encoder scores; at 0.9 a boosted rank-10 parent's
+/// neighbour would land past rank 20.
+pub const NEIGHBOUR_EXPANSION_SCORE_DECAY: f32 = 0.95;
+
+/// Successors taken per ranked turn. A turn is normally answered once; two keeps a
+/// turn two writers both threaded onto, and the bound stops one hub turn flooding
+/// the pool.
+pub const NEIGHBOUR_EXPANSION_SUCCESSORS_PER_TURN: usize = 2;
 
 // =============================================================================
 // QUERY DECOMPOSITION CONSTANTS
@@ -1129,6 +1346,50 @@ pub const ADAPTIVE_WEIGHT_CONFIDENCE_THRESHOLD: u64 = 10;
 /// - Prevents pathological convergence to 100% on one signal
 /// - Even after thousands of feedbacks, static priors retain influence
 pub const ADAPTIVE_WEIGHT_MAX_BLEND: f32 = 0.6;
+
+// =============================================================================
+// R3b: SHADOW WEIGHT INJECTION + DORMANT LIVE-APPLICATION GATE
+// =============================================================================
+//
+// R3b lands the learned ranker in SHADOW MODE ONLY.  The live scoring path is
+// byte-for-byte unchanged (static weights drive returned order).  The shadow
+// path computes a learned-weighted score in parallel, logs the delta, and
+// updates the weight vector from feedback.  A future commit enables live
+// application once nDCG(learned) >= nDCG(static) on a held-out eval set.
+//
+// Poisoning guards (B8):
+//   - Per-epoch weight delta is clamped to ADAPTIVE_WEIGHT_MAX_BLEND (0.6)
+//     via the existing `effective_weights()` blend-factor cap.
+//   - Learned weights are regularised back toward the static prior each epoch.
+//   - A minimum negative-sample floor is enforced before weights are "ready".
+//   - Per-user weights contain blast radius to a single tenant by construction.
+
+/// R3b gate: live application of learned weights.
+///
+/// FALSE (default, this PR): the static score is always returned; the learned
+/// score is computed and logged as a shadow only.
+///
+/// Set to true in a FUTURE separate commit once nDCG(learned) >= nDCG(static)
+/// is confirmed on a held-out evaluation set.
+pub const R3B_LIVE_APPLICATION_ENABLED: bool = false;
+
+/// R3b gate: minimum number of weight-vector updates required before the
+/// learned weights are considered "ready" for the live ramp.
+///
+/// Even if R3B_LIVE_APPLICATION_ENABLED were flipped to true, the effective
+/// blend factor inside `effective_weights()` is 0.0 until `update_count`
+/// crosses ADAPTIVE_WEIGHT_CONFIDENCE_THRESHOLD (10), so this acts as an
+/// additional, explicit floor.  Aligned with the existing threshold.
+pub const R3B_MIN_UPDATES_BEFORE_READY: u64 = 10;
+
+/// R3b B8 poisoning guard: minimum fraction of NEGATIVE (Misleading / Abstained /
+/// Ignored) feedback events required in the update history before weights are
+/// considered diverse enough to use.
+///
+/// A ranker trained only on positive signal converges to pathological BM25/vector
+/// dominance. Requiring ≥ 20 % negative-label coverage ensures the gradient has
+/// seen both directions. Checked inside `weights_ready()` on the engine.
+pub const R3B_MIN_NEGATIVE_SAMPLE_FRACTION: f32 = 0.20;
 
 // =============================================================================
 // EDGE-TIER TRUST WEIGHTS FOR SPREADING ACTIVATION
@@ -1395,6 +1656,54 @@ pub const ACTIVATION_HISTORY_L2_CAPACITY: usize = 30;
 /// - Sufficient for monthly and seasonal pattern detection on long-lived semantic edges
 /// - Memory: 200 × 8 bytes = 1600 bytes per L3 edge
 pub const ACTIVATION_HISTORY_L3_CAPACITY: usize = 200;
+
+/// Activation history capacity for L1 (Working) tier edges
+///
+/// L1 edges previously stored no history at all, on the reasoning that they are
+/// too transient to need it. That reasoning was circular: history is what an
+/// adaptive decay rate is measured FROM, so withholding it guaranteed L1 could
+/// only ever run at the hardcoded global rate, whatever the subject's real
+/// rhythm. A short buffer is enough — the adaptive rate needs an interval, not
+/// a full lifecycle.
+///
+/// Memory: 8 × 8 bytes = 64 bytes per L1 edge.
+pub const ACTIVATION_HISTORY_L1_CAPACITY: usize = 8;
+
+// =============================================================================
+// ADAPTIVE DECAY (per-edge rate learned from observed access intervals)
+// =============================================================================
+// A single global decay rate assumes every association is revisited on the same
+// cadence. Measured revisit intervals on a real corpus span three orders of
+// magnitude — sub-hour for an area under active work, ~70 days for reference
+// material — so one rate is necessarily wrong for most edges. These constants
+// let an edge derive its own rate from how often it is ACTUALLY re-activated,
+// falling back to the tier default until it has enough evidence.
+
+/// Minimum activation timestamps before an edge may use an adaptive rate
+///
+/// Three timestamps yield two intervals — enough to distinguish a rhythm from a
+/// single coincidence. Below this the tier default applies.
+pub const ADAPTIVE_DECAY_MIN_SAMPLES: usize = 3;
+
+/// How many observed intervals an edge should survive unrefreshed
+///
+/// The rate is set so the edge reaches its prune threshold at
+/// `2 × typical interval`. One multiple would prune an edge exactly as its next
+/// use arrives; two leaves a margin for an interval that runs long without
+/// making the edge effectively permanent.
+pub const ADAPTIVE_DECAY_SURVIVAL_MULTIPLE: f64 = 2.0;
+
+/// Lower bound on the adaptive rate, as a fraction of the tier default
+///
+/// Caps how immortal a rarely-but-regularly used edge can become. An edge
+/// revisited every 70 days still decays at no less than 1/8 the tier rate.
+pub const ADAPTIVE_DECAY_MIN_FACTOR: f64 = 0.125;
+
+/// Upper bound on the adaptive rate, as a multiple of the tier default
+///
+/// Caps how fast a rapidly-churned edge decays, so a burst of activity in one
+/// minute cannot set a rate that prunes the edge before the next hour.
+pub const ADAPTIVE_DECAY_MAX_FACTOR: f64 = 4.0;
 
 // =============================================================================
 // UNIFIED LTP READINESS MODEL (PIPE-5)
@@ -1713,9 +2022,15 @@ pub const IC_VERB: f32 = 1.0;
 /// Maximum time to wait for the full graceful shutdown sequence.
 ///
 /// Justification:
-/// - 120 seconds accommodates drain (5s) + flush (30s) + vector save (60s)
+/// - 120 seconds accommodates drain (5s) + background tasks (10s) + flush (30s) + vector save (60s)
 /// - Overall budget prevents indefinite hangs even if individual phases stall
 pub const GRACEFUL_SHUTDOWN_TIMEOUT_SECS: u64 = 120;
+
+/// Background task drain timeout in seconds
+///
+/// Maximum time shutdown waits for tracked fire-and-forget writes (graph processing, deferred
+/// embedding, audit persistence) before it flushes the databases anyway.
+pub const BACKGROUND_TASK_DRAIN_TIMEOUT_SECS: u64 = 10;
 
 /// Database flush timeout in seconds
 ///
@@ -1798,6 +2113,48 @@ pub const PREFETCH_RECENCY_PARTIAL_BOOST: f32 = 0.05;
 pub const PREFETCH_TEMPORAL_WINDOW_HOURS: i32 = 2;
 
 // =============================================================================
+// ANTICIPATORY PREFETCH TICK CONSTANTS (R1 — Physarum-anticipation wiring)
+// Governs the per-user prefetch tick run on the HEAVY maintenance cycle.
+// =============================================================================
+
+/// Maximum number of memories warmed into the session tier per prefetch tick.
+/// Bounds the write volume of a single tick; the session tier's own
+/// size-bounded eviction is the hard ceiling.
+pub const PREFETCH_TICK_MAX_WARM: usize = 20;
+
+/// I9: minimum growth in the per-user access-sample count before the cached
+/// `LearnedScales` FFT is recomputed. Below this delta the cached scales are
+/// reused, so the FFT does NOT run every tick.
+pub const PREFETCH_SCALES_RECOMPUTE_SAMPLE_DELTA: usize = 25;
+
+/// I9: maximum age (hours) of cached `LearnedScales` before they are considered
+/// stale and recomputed regardless of sample growth.
+pub const PREFETCH_SCALES_STALE_HOURS: i64 = 24;
+
+/// I4: EMA smoothing factor for the per-user prefetch hit-rate (precision).
+/// Higher = more responsive to recent ticks; lower = smoother.
+pub const PREFETCH_HITRATE_EMA_ALPHA: f64 = 0.3;
+
+/// I4/J5: precision floor below which prefetch is disabled for a user
+/// (kill-switch engages). Hysteresis: must drop below this to disable.
+pub const PREFETCH_PRECISION_DISABLE_FLOOR: f64 = 0.1;
+
+/// I4/J5: precision ceiling above which a disabled user's prefetch is
+/// re-enabled. The gap between disable-floor and re-enable-ceiling is the
+/// hysteresis band, preventing flapping around a single threshold.
+pub const PREFETCH_PRECISION_REENABLE_CEILING: f64 = 0.25;
+
+/// J5: number of heavy ticks a disabled user waits before a re-probe (trial
+/// window). On a re-probe tick prefetch runs once even while disabled, so a
+/// transient precision dip cannot disable a user permanently.
+pub const PREFETCH_REPROBE_INTERVAL_TICKS: u32 = 8;
+
+/// Minimum number of due candidates required before a tick predicts memories
+/// from the per-memory rhythm path (below this, the aggregate-context path is
+/// used alone). Keeps the tick cheap on cold/sparse users.
+pub const PREFETCH_MIN_DUE_CANDIDATES: usize = 1;
+
+// =============================================================================
 // MEMORY REPLAY CONSTANTS (SHO-105)
 // Based on sleep consolidation research: hippocampal replay during rest
 // strengthens important memory traces through co-activation
@@ -1871,35 +2228,37 @@ pub const REPLAY_MIN_CONNECTIONS: usize = 0;
 // Only store information that violates expectations (exceeds novelty threshold)
 // =============================================================================
 
-/// Similarity threshold above which a new memory is considered redundant.
+/// Nearest neighbours by vector the write gate compares a new memory's text against.
 ///
-/// When a new memory's cosine similarity to its nearest neighbor exceeds this,
-/// the memory is absorbed into the existing one (importance boost) rather than
-/// stored as a separate entry.
-///
-/// Justification:
-/// - 0.90 is stricter than INTERFERENCE_SEVERE_THRESHOLD (0.95) which merely
-///   suppresses importance. The write gate catches semantically-equivalent
-///   memories that differ in phrasing but carry no new information.
-/// - Below 0.90, memories are distinct enough to warrant separate storage.
-/// - Works in concert with exact-hash dedup (catches identical content)
-///   and interference detection (handles the 0.85-0.95 band).
-pub const WRITE_GATE_ABSORPTION_THRESHOLD: f32 = 0.90;
+/// The gate decides on the text, never on cosine: a cosine bar means a different thing for
+/// every embedder. On the LoCoMo corpus a 0.90 nearest-neighbour bar flagged 3% of turns under
+/// MiniLM, 27% under nomic and 77% under arctic-embed-xs. The vector search only picks which
+/// memories to read; an exact or near-exact copy is among the closest under any embedder.
+pub const WRITE_GATE_NEIGHBOURS: usize = 5;
 
-/// Minimum memory count before the write gate activates.
-///
-/// During cold-start (< this many memories), all content is novel by definition.
-/// The gate only makes sense when there's enough prior knowledge to compare against.
-///
-/// Justification:
-/// - 30 memories provides enough vector index density for meaningful similarity
-/// - Below this, false positives dominate (small index → high similarity scores)
-pub const WRITE_GATE_COLD_START_BYPASS: usize = 30;
+/// Shortest text, in word tokens, that may be a near-exact duplicate on token overlap alone.
+/// Below it only the same words in the same order count, so "Thanks Nate" and "Thanks Jo"
+/// stay distinct.
+pub const NEAR_DUPLICATE_MIN_TOKENS: usize = 4;
 
-/// Importance boost given to the existing memory when a redundant write is absorbed.
+/// Token-set Jaccard at or above which two texts of similar length are near-exact duplicates.
+/// A 20-word memory with one word changed scores 19/21 = 0.905 and qualifies; a 10-word one
+/// with one word changed scores 0.82 and does not.
+pub const NEAR_DUPLICATE_TOKEN_JACCARD: f32 = 0.9;
+
+/// Shortest-to-longest token-count ratio two near-exact duplicates must keep, so a short
+/// memory is never taken for a copy of a longer one that contains it.
+pub const NEAR_DUPLICATE_LENGTH_RATIO: f32 = 0.9;
+
+/// Factor recall applies to a memory the write gate kept as a near-exact duplicate, so it
+/// ranks below what it repeats.
+pub const WRITE_GATE_DUPLICATE_RECALL_FACTOR: f32 = 0.8;
+
+/// Importance boost given to the existing memory when a write repeats it, exactly or
+/// near-exactly.
 ///
 /// Justification:
-/// - 0.03 (3%) per absorbed write signals "this concept keeps coming up"
+/// - 0.03 (3%) per repeating write signals "this concept keeps coming up"
 /// - Matches Hebbian boost rate for consistency
 /// - Capped at 1.0 by the boost_importance logic
 pub const WRITE_GATE_ABSORPTION_BOOST: f32 = 0.03;
@@ -2095,6 +2454,21 @@ pub const COMPETITION_MAX_PAIRS: usize = 20;
 /// Minimum shared-entity overlap required before two memories can compete.
 pub const COMPETITION_ENTITY_OVERLAP_MIN: usize = 1;
 
+/// Score multiplier for the loser of a retrieval-time competition under the
+/// `competition_demote` opt-in. The loser stays in the results below its winner rather
+/// than leaving them: one shared entity (a speaker, a
+/// project) and a high pool-relative cosine also pair two memories that are both answers,
+/// and deleting one cost recall that ranking order alone would have kept.
+pub const COMPETITION_LOSER_DEMOTION: f32 = 0.85;
+
+/// How far above a candidate pool's own median pair cosine, as a share of the way to 1, a
+/// pair must sit to compete. The absolute bar ([`INTERFERENCE_SIMILARITY_THRESHOLD`]) was set
+/// on MiniLM, whose unrelated LoCoMo turns sit at a median cosine of 0.39 and cross 0.85 in
+/// 0.08% of pairs; arctic-embed-xs puts the median at 0.84 and 40% of pairs over 0.85, nomic
+/// 0.75 and 4%. Measured relative to the pool, a MiniLM pool (median at most 0.62) keeps 0.85
+/// and the others need a pair that stands out from their own background.
+pub const COMPETITION_POOL_HEADROOM: f32 = 0.6;
+
 // =============================================================================
 // PATTERN-TRIGGERED REPLAY CONSTANTS (PIPE-2)
 // Based on hippocampal sharp-wave ripple research (Rasch & Born 2013)
@@ -2144,13 +2518,38 @@ pub const SEMANTIC_CLUSTER_THRESHOLD: f32 = 0.75;
 /// - Longer windows would merge unrelated sessions
 pub const TEMPORAL_CLUSTER_WINDOW_SECS: i64 = 1800;
 
-/// Additive RRF boost for memories whose IDs appear in temporal fact matches.
+/// Layer 4.525's boost for one query word that matches a memory's entities, as a share of the
+/// memory's fused score, before the word is weighted by how few candidates carry it
+/// (`entity_match_specificity`). An identifier match counts as one full-weight word. Four
+/// full-weight matches are the cap, a factor of 9.
+pub const ENTITY_OVERLAP_SHARE: f32 = 2.0;
+
+/// Boost for memories whose IDs appear in temporal fact matches, as a share of the memory's
+/// fused score.
 ///
 /// Applied in Layer 4.55 when the query has temporal intent and
 /// TemporalFactStore returns facts whose `source_memory_id` matches a
-/// candidate.  0.20 is calibrated to lift temporal-source memories by ~2
-/// RRF positions without overriding strong semantic matches.
+/// candidate. A source memory the fusion did not find is not added.
 pub const TEMPORAL_RECALL_BOOST: f32 = 0.20;
+
+/// Layer 4.5: share of its fused score a memory gains when it holds both the entity and a
+/// value of the attribute an attribute query asks about ("Caroline is single" for "what is
+/// Caroline's relationship status?"). Upstream's value from #174, where the boost became a
+/// factor (2.5x); it had been an absolute 0.5, 31 times a typical reciprocal-rank score, and
+/// it also added matching memories the fusion had not found.
+pub const ATTRIBUTE_QUERY_BOOST: f32 = 1.5;
+
+/// Layer 4.52: share of its fused score a Decision-type memory gains on a decision query
+/// ("which ... did we choose"). It was an absolute 0.15, about four top reciprocal-rank
+/// scores, which put every Decision memory above every other candidate; the query test it
+/// fires on matches "what ... use" as well, so it is held well under the attribute share.
+pub const DECISION_TYPE_BOOST: f32 = 0.5;
+
+/// Layer 4.7: share of its fused score a memory gains per matching prospective-signal term,
+/// times the square root of the match count, capped at [`PROSPECTIVE_BOOST_MAX`]
+/// (shodh-memory #174; additive 0.15 per match, max 0.5, before it).
+pub const PROSPECTIVE_BOOST_PER_MATCH: f32 = 0.25;
+pub const PROSPECTIVE_BOOST_MAX: f32 = 0.75;
 
 /// Minimum inter-memory gap (seconds) marking a session boundary.
 /// Haar wavelet coefficient at this scale exceeds threshold iff gap > 7200s.
@@ -2248,14 +2647,21 @@ pub const L1_INITIAL_WEIGHT: f32 = 0.4;
 
 /// Decay rate per hour for unused L1 edges
 ///
-/// Calibrated so edges reach L1_PRUNE_THRESHOLD (0.1) at 48 hours:
-/// 0.4 × e^(-0.029 × 48) ≈ 0.1
-pub const L1_DECAY_PER_HOUR: f32 = 0.029;
+/// Calibrated so edges reach L1_PRUNE_THRESHOLD (0.1) at 240 hours (10 days):
+/// 0.4 × e^(-0.00578 × 240) ≈ 0.1
+///
+/// The former 48-hour calibration was measured against a real corpus and found
+/// to prune roughly a third of associations before their next use: over 4,448
+/// revisit intervals, only 65.9% of returns to a subject happened within 48h,
+/// against 90% within 10 days. An edge that dies before its second activation
+/// can never promote, so the short window suppressed the very co-activation
+/// evidence promotion depends on.
+pub const L1_DECAY_PER_HOUR: f32 = 0.00578;
 
 /// Maximum age in hours before L1 edge must promote or die
 ///
-/// 48-hour window gives edges time to accumulate co-activations before pruning.
-pub const L1_MAX_AGE_HOURS: u32 = 48;
+/// 240 hours ≈ the p90 revisit interval. See L1_DECAY_PER_HOUR.
+pub const L1_MAX_AGE_HOURS: u32 = 240;
 
 /// Minimum weight threshold for L1 edges
 ///
@@ -2282,14 +2688,18 @@ pub const L2_PROMOTION_WEIGHT: f32 = 0.5;
 
 /// Decay rate per day for unused L2 edges
 ///
-/// Calibrated so edges reach L2_PRUNE_THRESHOLD (0.2) at 30 days:
-/// 0.5 × e^(-0.031 × 30) ≈ 0.2
-pub const L2_DECAY_PER_DAY: f32 = 0.031;
+/// Calibrated so edges reach L2_PRUNE_THRESHOLD (0.2) at 90 days:
+/// 0.5 × e^(-0.0102 × 90) ≈ 0.2
+///
+/// 90 days sits beyond the longest revisit interval observed in the reference
+/// corpus (45.6 days), so an episodic association outlives the gap rather than
+/// the gap outliving it.
+pub const L2_DECAY_PER_DAY: f32 = 0.0102;
 
 /// Maximum age in days before L2 edge must promote or die
 ///
-/// 30-day window gives episodic associations a full month to consolidate to L3.
-pub const L2_MAX_AGE_DAYS: u32 = 30;
+/// 90-day window — see L2_DECAY_PER_DAY.
+pub const L2_MAX_AGE_DAYS: u32 = 90;
 
 /// Minimum weight threshold for L2 edges
 ///
@@ -2341,6 +2751,29 @@ pub const TIER_RETRIEVAL_SUCCESS_BOOST: f32 = 0.25;
 ///
 /// Edges above 0.8 weight are considered "potentiated" and decay even slower.
 pub const TIER_LTP_THRESHOLD: f32 = 0.8;
+
+// === SPONTANEOUS RECOVERY (Dussutour habituation-with-recovery) ===
+// Slow upward-drift recovery term applied during each decay call.
+// Allows down-weighted edges to drift back toward their equilibrium over time.
+// Recovery is bounded strictly below the tier prune threshold so a
+// recovering edge can NEVER self-rescue from prune-eligible territory.
+
+/// Per-decay-call recovery drift added to edge strength.
+///
+/// Calibrated to be biologically slow: at typical 5-minute maintenance intervals
+/// (300 s), this adds ~0.001 per call, reaching +0.06 over ~60 calls (≈5 hours).
+/// Kept small so recovery is a background process, not an amplifier.
+pub const EDGE_RECOVERY_RATE: f32 = 0.001;
+
+/// Recovery cap expressed as a fraction of the tier prune threshold.
+///
+/// Recovery can push `strength` up to at most `prune_threshold * EDGE_RECOVERY_CAP_FACTOR`.
+/// This value MUST be strictly < 1.0 so recovering edges never reach the prune threshold,
+/// preserving the invariant that any edge at or below the threshold still gets pruned.
+///
+/// 0.95 gives roughly 5% headroom below each tier's threshold:
+///   L1 cap = 0.095, L2 cap = 0.19, L3 cap = 0.285
+pub const EDGE_RECOVERY_CAP_FACTOR: f32 = 0.95;
 
 // =============================================================================
 // INTRUSIVE RECOLLECTION ARCHITECTURE (Berntsen functional constraints)
@@ -2399,6 +2832,190 @@ pub const MMR_LAMBDA_ABSTRACT: f32 = 0.5;
 /// - Relationship queries benefit from diverse connection paths
 /// - 0.7 allows more relevance weight while still preventing near-duplicates
 pub const MMR_LAMBDA_RELATIONSHIP: f32 = 0.7;
+
+/// Whether Layer 5.4 MMR diversification runs when no `use_mmr` dial is set.
+///
+/// Off. Until 2026-10-19 the penalty was raw embedding cosine, and the embedding spaces veld
+/// runs on are anisotropic: on the LOCOMO-20 API suite the 190 memory pairs sit at cosine
+/// p10 0.52, p50 0.62, p90 0.69 under nomic-embed, so an unrelated memory and a same-topic
+/// sibling differed by a tenth while the penalty weight was half the score. Measured with
+/// that MMR on, the siblings a query expects together ("what decisions did we make", "how
+/// did the Stripe migration fix EU checkout") landed at ranks 9-10 or fell out of the top
+/// 10; with it off they returned to the top 5 and no query lost a result. Upstream
+/// shodh-memory has no MMR layer and ranked the same cases correctly. The penalty is now
+/// centred on the pool baseline ([`MMR_REDUNDANCY_THRESHOLD`]); the default stays off until
+/// the gate shows the centred form earns its place. Set the dial, or
+/// `VELD_DIALS_USE_MMR=true`, to opt in.
+pub const MMR_ENABLED_DEFAULT: bool = false;
+
+/// Centred-redundancy threshold above which MMR penalises a candidate for resembling an
+/// already-selected result.
+///
+/// Raw cosine cannot be the penalty: the embedding spaces are anisotropic, so every pair sits
+/// near a corpus baseline (p50 0.62 under nomic-embed on LOCOMO-20) and a topical sibling is
+/// only a tenth above a stranger. `apply_mmr` therefore centres each pair on the candidate
+/// pool's mean pairwise cosine, `(sim - mean) / (1 - mean)`, and ignores anything below this
+/// threshold. At 0.5 a pair has to close half the distance from the baseline to identity
+/// before it counts as redundant: two records of the same fact do, two decisions on
+/// different subsystems do not.
+pub const MMR_REDUNDANCY_THRESHOLD: f32 = 0.5;
+
+/// Stepped multiplier for "recently" / "recent" queries, by memory age in days: the upper
+/// bound of each step and the factor applied to everything in it. Older than the last step
+/// gets [`RECENTLY_FLOOR_MULTIPLIER`].
+///
+/// "Recently" is graded, not a window. Asked what happened recently, a person reaches for the
+/// last few days first, still counts the last month, and will offer something from a few
+/// months back if it is the thing that matters; a year ago is the edge of what the word can
+/// mean. The factors are multiplicative on the fused relevance score, so a strong match from
+/// three months ago outranks a weak one from yesterday, and among equal matches the newer
+/// wins. The previous model was a 14-day window that cut everything older to 0.3-0.5x,
+/// which on LOCOMO-20 put two of the three decisions a "recently" query asked for at ranks
+/// 9 and 10 behind unrelated memories from the last three days.
+pub const RECENTLY_STEPS: &[(i64, f32)] =
+    &[(7, 1.0), (30, 0.95), (90, 0.85), (180, 0.75), (365, 0.65)];
+
+/// Factor for memories older than the last [`RECENTLY_STEPS`] bound.
+pub const RECENTLY_FLOOR_MULTIPLIER: f32 = 0.5;
+
+/// Cross-encoder share of the Layer 5.3 blend, by query shape
+/// ([`crate::memory::query_parser::RerankShape`]). The fused score keeps `1 - share`.
+///
+/// Every shape but Identifier takes half. Measured on the LoCoMo hold-out (1,161 questions over
+/// nine conversations, paired against the shipped settings, 2026-11-18, `scripts/recall_compare.py`):
+/// a 0.5 share with the cross-encoder scoring 30 of a 50-candidate pool raised p@1 0.470 → 0.496,
+/// MRR 0.548 → 0.570, recall@10 0.630 → 0.648 and nDCG@10 0.545 → 0.565. Every conversation's MRR,
+/// recall@10 and nDCG@10 rose (exact per-conversation randomisation p = 2/512, the floor); p@1's
+/// per-conversation p was 0.012. The earlier per-shape shares (0.05 to 0.45, each set on one or two
+/// gate cases) left the reranker too small a say to move gold up from rank 11–30, where a quarter of
+/// the gate's gold sat. A share of 1.0 at the same depth gained less p@1 and lost more cases; 1.0
+/// at depth 50 over a pool of 100 matched it at a quarter more latency.
+///
+/// - Identifier stays 0: the reranker tokenises `admin/serve.mjs` into fragments, so BM25 exact
+///   match is the truth, and a declared file path keeps its fused rank. No LoCoMo question is one.
+///
+/// Each shape keeps its own dial (`ce_blend_<shape>`) and the `ce_blend` dial sets every shape but
+/// Abstract, which takes the larger of the dial and its own share.
+pub const CE_BLEND_IDENTIFIER: f32 = 0.0;
+pub const CE_BLEND_ORDINAL: f32 = 0.5;
+pub const CE_BLEND_KEYWORD: f32 = 0.5;
+pub const CE_BLEND_TEMPORAL: f32 = 0.5;
+pub const CE_BLEND_PEOPLE: f32 = 0.5;
+pub const CE_BLEND_EXPLORATORY: f32 = 0.5;
+pub const CE_BLEND_ATTRIBUTE: f32 = 0.5;
+pub const CE_BLEND_RELATIONAL: f32 = 0.5;
+pub const CE_BLEND_ABSTRACT: f32 = 0.5;
+
+/// Fused candidates Layer 4 keeps for the cross-encoder when the `rerank_pool` dial is unset,
+/// for every query (it was 30, and 50 for a decomposed query). Measured with
+/// [`RERANK_COUNT_DEFAULT`] and the 0.5 shares above; see [`CE_BLEND_IDENTIFIER`].
+pub const RERANK_POOL_DEFAULT: usize = 50;
+
+/// Candidates the cross-encoder scores when neither the `rerank_count` dial nor the query sets a
+/// budget. It was the smaller of twice `max_results` and 20 (30 for a decomposed query), which
+/// for a ten-result recall stopped at rank 20 while a quarter of the gate's gold sat between rank
+/// 11 and 100. Each candidate is one forward pass: on the hold-out, scoring 30 of 50 cost about
+/// 4% median latency over scoring 20 of 30.
+pub const RERANK_COUNT_DEFAULT: usize = 30;
+
+/// Whether the Layer 5.3 cross-encoder rerank runs when no `use_reranking` dial is set.
+///
+/// Off. Since the depth went to 30 of a 50-candidate pool at a 0.5 share (2026-11-18), every recall
+/// makes 30 cross-encoder forward passes, and the recall harness pins the model to one ONNX thread:
+/// at load ~330 the planted-repetition and smoke-suite harness tests ran past thirty minutes each,
+/// against 289 s for the planted test with reranking off (2026-11-24). Off gives up the hold-out
+/// gains measured at that depth (p@1 0.470 → 0.496, MRR 0.548 → 0.570, recall@10 0.630 → 0.648;
+/// see [`CE_BLEND_IDENTIFIER`]). Set the dial, or `VELD_DIALS_USE_RERANKING=true`, to opt in.
+pub const RERANK_ENABLED_DEFAULT: bool = false;
+
+/// Below this share the reranker is not called at all: at scale it is the dominant
+/// latency cost and a share this small cannot move a rank.
+pub const CE_BLEND_SKIP_BELOW: f32 = 0.05;
+
+/// Layer 5.36 query-term coverage: a candidate's score is multiplied by
+/// `1 - weight * (1 - coverage)`, where coverage is the information-content-weighted
+/// fraction of the query's focal and modifier stems that appear in the memory's content or
+/// tags. Stems, not surface forms: "caching" in the query matches "cache" in the memory.
+/// Vector similarity lets a memory outrank one that names the thing asked about (LOCOMO-20
+/// Q12: a Stripe migration outranked the Redis cache bug for "what caching problems did we
+/// have"); this restores the lexical evidence after fusion. Synonyms are the vector leg's
+/// job, so the weight is bounded and the layer needs [`QUERY_COVERAGE_MIN_TERMS`] terms.
+pub const QUERY_COVERAGE_WEIGHT: f32 = 0.25;
+
+/// Layer 5.97: how many leading results the cross-encoder orders by its own score.
+pub const CE_TOP_ORDER_COUNT: usize = 3;
+
+/// Layer 5.97: a leading result joins the cross-encoder's ordering when its score is within
+/// this fraction of rank 1's. At 1.0 the cross-encoder orders the whole top
+/// [`CE_TOP_ORDER_COUNT`]; at 0 the layer is off, the default.
+///
+/// At the Layer 5.3 share (0.18) the cross-encoder carries little of the final order under
+/// reciprocal-rank fusion: on the 394 LoCoMo cases outside the hold-out (run 40900902746) the
+/// fused score made +0.043 of the mean gap by which a wrong rank 1 led gold, the cross-encoder
+/// +0.001. Yet it preferred gold over that rank 1 in 60 of 135 near misses, and the second
+/// result over a correct rank 1 in 19 of 157 hits. Letting it order the top three, offline on
+/// the same run: p@1 +0.060 on the gate conversation (16 up, 4 down of 199), +0.066 on the
+/// earlier spent cases; at margin 0.2, +0.040 and +0.066. On the 1,137 hold-out cases against
+/// the same tree with `ce_top_order` disabled (runs 40910643178 and 40910648322), paired: p@1
+/// +0.019 on redb (95% +0.005 to +0.033, 43 up, 21 down) and +0.019 on RocksDB (+0.004 to
+/// +0.033), MRR +0.011, recall@10 unchanged. On the train C3 tree (0886a28a: graph leg,
+/// mxbai-rerank-xsmall at 20) the gain no longer clears zero: margin 1.0 against the layer
+/// disabled (runs 40926734533 and 40981795041), p@1 +0.010 on both engines (95% -0.004 to
+/// +0.023, 36 up, 25 down), open-domain -0.043 (n = 70). Off until a hold-out shows a gain.
+pub const CE_TOP_MARGIN: f32 = 0.0;
+
+/// Minimum distinct query stems before coverage applies. With one term coverage is all or
+/// nothing and would punish every synonym match.
+pub const QUERY_COVERAGE_MIN_TERMS: usize = 2;
+
+/// Layer 5.37 person density: on a people question a candidate's score is multiplied by
+/// `1 + max * intent * people_score`, with `people_score` in `[0, 1]` from the count and
+/// share of person names in the memory. Multiplicative, so it reorders within a relevant
+/// band and cannot lift an irrelevant memory over a strong match.
+///
+/// Off by default. Measured 2026-10-20 at 0.15 it moved nothing on LOCOMO-20 or the recall
+/// gate, with the rule-based extractor and with neural NER alike, so the bound is too small
+/// to reorder the answers people questions miss, not short of person labels. (The
+/// extractor's labels were also wrong in both directions: every mid-sentence proper noun
+/// was a Person, `Redis` included, and a name opening a sentence was dropped;
+/// `EntityExtractor::has_person_cue` now decides.) At 0 the layer is skipped.
+pub const PEOPLE_BOOST_MAX: f32 = 0.0;
+
+/// Pseudo-relevance feedback: a second lexical pass whose query is the original plus terms
+/// shared by the first pass's top documents, fused as its own leg at [`PRF_WEIGHT`] of the
+/// hybrid weight. Pulls in siblings of strong hits that share their vocabulary but not the
+/// query's.
+pub const PRF_ENABLED_DEFAULT: bool = false;
+pub const PRF_DOCS: usize = 3;
+pub const PRF_TERMS: usize = 5;
+pub const PRF_WEIGHT: f32 = 0.3;
+
+/// FLAT fusion (recall Layer 4, shodh-memory #320): the share of the weaker of a candidate's
+/// two calibrated hybrid scores, vector and BM25, added to the stronger. The stronger alone
+/// keeps a candidate one list ranks well from being buried by the other list's crowd; the
+/// share is the credit for both lists finding it. Upstream's value. Upstream measured FLAT
+/// against reciprocal-rank fusion at +0.0665 recall@10 on its LoCoMo run, and on veld's
+/// 100-case gate (2026-10-24, rule-based NER) at recall@10 0.664 against 0.622, p@1 0.48
+/// against 0.50.
+///
+/// FLAT is not veld's default. On the LoCoMo hold-out (1,166 cases, paired against main
+/// 351f02a1, run 40686627313) FLAT scored p@1 -0.0497 [-0.0695, -0.0300] and recall@10
+/// +0.0317, lower on every category (run 40832148811); reciprocal rank under the same bounded
+/// boosts scored p@1 +0.0232 [+0.0077, +0.0395] and recall@10 +0.0431 (run 40832157818).
+pub const FLAT_CONSENSUS: f32 = 0.3;
+
+/// Graph activation bonus in recall Layer 4 (shodh-memory #174): a graph candidate's graph
+/// term is multiplied by `1 + graph_w × this × activation`, activation clamped to [0, 1].
+/// A fully activated hit gains 3% at the densest graph's weight (0.1) and 15% at the
+/// sparsest's (0.5). It replaced an additive `0.2 × graph_w × activation`, up to 0.1,
+/// which outweighed every reciprocal-rank score the fusion produced.
+pub const ACTIVATION_BONUS_SCALE: f32 = 0.3;
+
+/// Cap on the recall Layer 5 factor `1 + Σ signal shares` that multiplies a fused score
+/// (upstream's 2.5, #174). Under default constants the shares sum to at most about 1.3, with
+/// an explicit-recency query's 0.5 recency term, so the cap bites only on a caller's
+/// `recency_weight`, which is unbounded.
+pub const UNIFIED_SIGNAL_FACTOR_MAX: f32 = 2.5;
 
 /// Duration of the reconsolidation labile window in seconds.
 ///
@@ -2493,12 +3110,16 @@ pub const RECONSOLIDATION_WORKING_MEMORY_THRESHOLD: u32 = 5;
 // | CONSOLIDATION_MIN_AGE_DAYS    | memory/compression.rs | consolidate_semantic_facts()      |
 // | CONSOLIDATION_JACCARD_THRESHOLD | memory/compression.rs | group_candidates_by_similarity()  |
 // | CONSOLIDATION_MAX_CANDIDATES_PER_MEMORY | memory/compression.rs | extract_fact_candidates() |
+// | CONSOLIDATION_MIN_SUPPORT_SMALL/MEDIUM/LARGE | memory/compression.rs | consolidate()     |
+// | CONSOLIDATION_CLUSTER_SIZE_CAP | memory/compression.rs | group_candidates_by_similarity()  |
+// | CONSOLIDATION_SALIENT_MIN_CONTENT_WORDS | memory/compression.rs | extract_salient_statement() |
 // | FACT_DECAY_GRACE_DAYS              | memory/mod.rs, compression.rs | fact decay grace period     |
 // | FACT_DECAY_HALF_LIFE_BASE_DAYS     | memory/mod.rs, compression.rs | fact decay half-life base  |
 // | FACT_DECAY_HALF_LIFE_PER_SUPPORT_DAYS | memory/mod.rs, compression.rs | fact decay per support  |
 // | FACT_DEDUP_COSINE_THRESHOLD   | memory/facts.rs       | find_similar() hybrid dedup       |
 // | FACT_DEDUP_JACCARD_FLOOR      | memory/facts.rs       | find_similar() hybrid dedup       |
 // | FACT_DEDUP_JACCARD_FALLBACK   | memory/facts.rs       | find_similar() fallback mode      |
+// | FACT_REINFORCEMENT_BOOST      | memory/facts.rs       | ingest_candidate() reinforcement  |
 // | FACT_NEGATION_MARKERS         | memory/facts.rs       | detect_polarity()                 |
 //
 // ## Default Configuration Constants
@@ -2538,6 +3159,7 @@ pub const RECONSOLIDATION_WORKING_MEMORY_THRESHOLD: u32 = 5;
 // | Constant                      | File      | Function/Context                        |
 // |-------------------------------|-----------|-----------------------------------------|
 // | GRACEFUL_SHUTDOWN_TIMEOUT_SECS| main.rs   | graceful_shutdown() - request drain     |
+// | BACKGROUND_TASK_DRAIN_TIMEOUT_SECS | server.rs | run_shutdown_cleanup() - tracked tasks |
 // | DATABASE_FLUSH_TIMEOUT_SECS   | main.rs   | graceful_shutdown() - RocksDB flush     |
 // | VECTOR_INDEX_SAVE_TIMEOUT_SECS| main.rs   | graceful_shutdown() - HNSW persist      |
 //
@@ -2620,5 +3242,45 @@ pub const SLEEP_TIME_QUEUE_COLD_START_TTL_HOURS: i64 = 2;
 /// If a worker dies mid-process the claim expires and the item is
 /// re-claimable. Matches `queue::DEFAULT_CLAIM_LEASE_SECS`.
 pub const SLEEP_TIME_CLAIM_LEASE_SECS: i64 = 600;
+
+// =============================================================================
+// S-R6: SEMANTIC MERGE — TOMBSTONE + AUDIT FEATURE FLAG
+// =============================================================================
+//
+// Semantic merge consumes near-duplicate memories by pooling evidence from the
+// loser into the winner, appending an immutable `MergeAudit` log entry, and
+// tombstoning the loser.  The audit log is the atomic commit point; the lazy
+// remap-on-miss read path is always-on (but is a no-op when no audits exist).
+//
+// Default: FALSE.  Flip to true in a future commit once the merge is validated
+// on production data and the nDCG(merged) ≥ nDCG(baseline) bar is met.
+// =============================================================================
+
+/// S-R6 gate: enable semantic merge of near-duplicate memories.
+///
+/// `false` (default, this PR): no merges are triggered; existing memories are
+/// left exactly as-is.  The audit-replay-on-miss read path is still compiled in
+/// but is a strict no-op (no audits exist → zero overhead).
+///
+/// Set to `true` in a FUTURE commit after nDCG validation on production data.
+pub const SEMANTIC_MERGE_ENABLED: bool = false;
+
+/// S-R6: cosine-similarity threshold above which two memories are merge candidates.
+///
+/// 0.97 ≈ vectors that differ by at most ~14° — near-verbatim duplicates.
+/// Tuned conservatively to avoid merging semantically-related but distinct memories.
+pub const SEMANTIC_MERGE_SIMILARITY_THRESHOLD: f32 = 0.97;
+
+/// S-R6: quiescence window (seconds) a tombstone must be at rest before GC reclaims it.
+///
+/// Gives in-flight readers (R2 traces, prefetch buffers) time to observe the
+/// audit and remap before the loser row is physically deleted.
+pub const SEMANTIC_MERGE_GC_QUIESCENCE_SECS: i64 = 300;
+
+/// S-R6: maximum age (seconds) for force-GC orphan sweep on the maintenance tick (J2).
+///
+/// Tombstones older than this AND with no inbound refs are force-collected even
+/// if they were added after a restart (ensures eventual GC for all orphans).
+pub const SEMANTIC_MERGE_GC_MAX_AGE_SECS: i64 = 86_400; // 24 hours
 
 // =============================================================================

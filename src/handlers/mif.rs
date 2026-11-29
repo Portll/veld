@@ -11,7 +11,7 @@ use super::types::RetrieveResponse;
 use crate::errors::{AppError, ValidationErrorExt};
 use crate::graph_memory;
 use crate::mif::adapters::AdapterRegistry;
-use crate::mif::{export, import};
+use crate::mif::{export, import, MifDocument};
 use crate::validation;
 
 pub type AppState = std::sync::Arc<MultiUserMemoryManager>;
@@ -39,26 +39,72 @@ fn default_format() -> String {
     "veld".to_string()
 }
 
+/// Reply of `POST /api/export/mif`: the MIF document itself for `format` `veld` or `json`,
+/// else the adapter's text output wrapped with its counts.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum ExportMifResponse {
+    Document(Box<ExportedDocument>),
+    Encoded(EncodedExport),
+}
+
+/// A `veld` or `json` export of `POST /api/export/mif`: the MIF document's own fields.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ExportedDocument {
+    #[serde(flatten)]
+    pub document: MifDocument,
+    /// On a follower, the exported stores replication does not carry: they hold this
+    /// instance's own data, not its leader's. An import ignores the field.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub not_replicated: Vec<String>,
+}
+
+/// A non-JSON export of `POST /api/export/mif`.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct EncodedExport {
+    pub format: String,
+    /// The adapter's output, as text.
+    pub data: String,
+    pub memory_count: usize,
+    pub todo_count: usize,
+    /// As in [`ExportedDocument::not_replicated`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub not_replicated: Vec<String>,
+}
+
 #[tracing::instrument(skip(state), fields(user_id = %req.user_id))]
 pub async fn export_mif(
     State(state): State<AppState>,
     Json(req): Json<MifExportRequest>,
-) -> Result<Json<serde_json::Value>, AppError> {
+) -> Result<Json<ExportMifResponse>, AppError> {
     validation::validate_user_id(&req.user_id).map_validation_err("user_id")?;
 
     let user_id = req.user_id.clone();
 
     // Gather data
     let memory_sys = state
-        .get_user_earth(&user_id)
+        .get_user_memory_async(&user_id)
+        .await
         .map_err(AppError::Internal)?;
-    let memories = {
+    // Every read below feeds the exported document. Swallowing a store-read error here (the old
+    // unwrap_or_default) let an export "succeed" while silently omitting memories, todos,
+    // projects or reminders — the worst shape of loss, because the caller holds a backup with
+    // no sign it is partial. A failed read fails the export (shodh-memory 9233dcd).
+    let (memories, index_space) = {
         let guard = memory_sys.read();
-        guard.get_all_memories().unwrap_or_default()
+        (
+            guard.get_all_memories().map_err(AppError::Internal)?,
+            guard.index_space(),
+        )
     };
 
     let graph = if req.include_graph {
-        Some(state.get_user_graph(&user_id).map_err(AppError::Internal)?)
+        Some(
+            state
+                .get_user_graph_async(&user_id)
+                .await
+                .map_err(AppError::Internal)?,
+        )
     } else {
         None
     };
@@ -66,14 +112,17 @@ pub async fn export_mif(
     let todos = state
         .todo_store
         .list_todos_for_user(&user_id, None)
-        .unwrap_or_default();
+        .map_err(AppError::Internal)?;
 
-    let projects = state.todo_store.list_projects(&user_id).unwrap_or_default();
+    let projects = state
+        .todo_store
+        .list_projects(&user_id)
+        .map_err(AppError::Internal)?;
 
     let reminders = state
         .prospective_store
         .list_for_user(&user_id, None)
-        .unwrap_or_default();
+        .map_err(AppError::Internal)?;
 
     let since = req
         .since
@@ -87,6 +136,7 @@ pub async fn export_mif(
         include_graph: req.include_graph,
         redact_pii: req.redact_pii,
         since,
+        index_space: Some(index_space),
     };
 
     let graph_ref = graph.as_ref().map(|g| g.read());
@@ -102,21 +152,31 @@ pub async fn export_mif(
     )
     .map_err(AppError::Internal)?;
 
+    let not_replicated: Vec<String> = if state.replication.client_writes_allowed() {
+        Vec::new()
+    } else {
+        ["todos", "projects", "reminders"]
+            .into_iter()
+            .chain(req.include_graph.then_some("knowledge_graph"))
+            .map(String::from)
+            .collect()
+    };
+
     // Convert to requested output format
     let output = if req.format == "veld" || req.format == "json" {
-        serde_json::to_value(&doc).map_err(|e| AppError::Internal(e.into()))?
+        None
     } else {
         let registry = AdapterRegistry::new();
         let bytes = registry
             .export_with(&req.format, &doc)
             .map_err(AppError::Internal)?;
-        let output_str = String::from_utf8(bytes).map_err(|e| AppError::Internal(e.into()))?;
-        // For non-JSON formats, wrap in an object
-        serde_json::json!({
-            "format": req.format,
-            "data": output_str,
-            "memory_count": doc.memories.len(),
-            "todo_count": doc.todos.len(),
+        let data = String::from_utf8(bytes).map_err(|e| AppError::Internal(e.into()))?;
+        Some(EncodedExport {
+            format: req.format.clone(),
+            data,
+            memory_count: doc.memories.len(),
+            todo_count: doc.todos.len(),
+            not_replicated: not_replicated.clone(),
         })
     };
 
@@ -132,7 +192,13 @@ pub async fn export_mif(
         ),
     );
 
-    Ok(Json(output))
+    Ok(Json(match output {
+        Some(encoded) => ExportMifResponse::Encoded(encoded),
+        None => ExportMifResponse::Document(Box::new(ExportedDocument {
+            document: doc,
+            not_replicated,
+        })),
+    }))
 }
 
 // =============================================================================
@@ -194,7 +260,8 @@ pub async fn import_mif(
     // Build dedup set from existing memories
     let dedup_set = if req.skip_duplicates {
         let memory_sys = state
-            .get_user_earth(&req.user_id)
+            .get_user_memory_async(&req.user_id)
+            .await
             .map_err(AppError::Internal)?;
         let guard = memory_sys.read();
         let existing: Vec<String> = guard
@@ -214,16 +281,38 @@ pub async fn import_mif(
 
     {
         let memory_sys = state
-            .get_user_earth(&req.user_id)
+            .get_user_memory_async(&req.user_id)
+            .await
             .map_err(AppError::Internal)?;
-        let guard = memory_sys.read();
-
-        for (memory_id, experience, created_at) in prepared_memories {
-            match guard.remember_with_id(memory_id, experience, created_at) {
-                Ok(_) => result.memories_imported += 1,
-                Err(e) => result.errors.push(format!("Memory: {e}")),
+        let state = state.clone();
+        let user_id = req.user_id.clone();
+        // remember_with_id writes no BM25 document: these frames are how the imports reach
+        // keyword search, and replicas.
+        let (imported, errors) = tokio::task::spawn_blocking(move || {
+            let mut imported = Vec::new();
+            let mut errors = Vec::new();
+            {
+                let guard = memory_sys.read();
+                for (memory_id, experience, created_at) in prepared_memories {
+                    match guard.remember_with_id(memory_id, experience, created_at) {
+                        Ok(id) => imported.push(id),
+                        Err(e) => errors.push(format!("Memory: {e}")),
+                    }
+                }
             }
-        }
+            super::remember::journal_stored(
+                &state,
+                &memory_sys,
+                &user_id,
+                &imported,
+                super::remember::SnapshotKind::Remember,
+            );
+            (imported.len(), errors)
+        })
+        .await
+        .map_err(|e| AppError::Internal(anyhow::anyhow!("MIF import task panicked: {e}")))?;
+        result.memories_imported += imported;
+        result.errors.extend(errors);
     }
 
     // Import projects first (todos may reference them)
@@ -258,7 +347,8 @@ pub async fn import_mif(
     // Import knowledge graph
     if let Some(ref kg) = doc.knowledge_graph {
         let graph_arc = state
-            .get_user_graph(&req.user_id)
+            .get_user_graph_async(&req.user_id)
+            .await
             .map_err(AppError::Internal)?;
         let graph_guard = graph_arc.read();
 
@@ -299,24 +389,39 @@ pub async fn import_mif(
 // ADAPTER LISTING
 // =============================================================================
 
-pub async fn list_adapters() -> Json<serde_json::Value> {
+pub async fn list_adapters() -> Json<MifAdaptersResponse> {
     let registry = AdapterRegistry::new();
-    let adapters: Vec<serde_json::Value> = registry
+    let adapters = registry
         .list_adapters()
         .into_iter()
-        .map(|(name, format_id)| {
-            serde_json::json!({
-                "name": name,
-                "format": format_id,
-            })
+        .map(|(name, format_id)| MifAdapter {
+            name: name.to_string(),
+            format: format_id.to_string(),
         })
         .collect();
 
-    Json(serde_json::json!({
-        "adapters": adapters,
-        "default_export": "veld",
-        "default_import": "auto-detect",
-    }))
+    Json(MifAdaptersResponse {
+        adapters,
+        default_export: "veld".to_string(),
+        default_import: "auto-detect".to_string(),
+    })
+}
+
+/// Reply of `GET /api/mif/adapters`.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct MifAdaptersResponse {
+    pub adapters: Vec<MifAdapter>,
+    /// The `format` `POST /api/export/mif` uses when none is sent.
+    pub default_export: String,
+    pub default_import: String,
+}
+
+/// One import/export adapter.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct MifAdapter {
+    pub name: String,
+    /// The value to send as `format`.
+    pub format: String,
 }
 
 // =============================================================================
@@ -331,16 +436,27 @@ pub struct AddEntityRequest {
     pub attributes: Option<HashMap<String, String>>,
 }
 
+/// Reply of `POST /api/graph/entity/add`.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct AddEntityResponse {
+    pub success: bool,
+    /// The entity name, as sent.
+    pub entity: String,
+    /// The label applied, as its variant name.
+    pub label: String,
+}
+
 pub async fn add_entity(
     State(state): State<AppState>,
     Json(req): Json<AddEntityRequest>,
-) -> Result<Json<serde_json::Value>, AppError> {
+) -> Result<Json<AddEntityResponse>, AppError> {
     validation::validate_user_id(&req.user_id).map_validation_err("user_id")?;
     validation::validate_entity(&req.name).map_validation_err("name")?;
     validation::validate_entity(&req.label).map_validation_err("label")?;
 
     let graph = state
-        .get_user_graph(&req.user_id)
+        .get_user_graph_async(&req.user_id)
+        .await
         .map_err(AppError::Internal)?;
     let graph_guard = graph.write();
 
@@ -391,11 +507,11 @@ pub async fn add_entity(
         &format!("Added entity '{}' with label {:?}", req.name, entity_label),
     );
 
-    Ok(Json(serde_json::json!({
-        "success": true,
-        "entity": req.name,
-        "label": format!("{:?}", entity_label)
-    })))
+    Ok(Json(AddEntityResponse {
+        success: true,
+        entity: req.name,
+        label: format!("{:?}", entity_label),
+    }))
 }
 
 #[derive(Debug, Deserialize)]
@@ -407,16 +523,29 @@ pub struct AddRelationshipRequest {
     pub strength: Option<f32>,
 }
 
+/// Reply of `POST /api/graph/relationship/add`.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct AddRelationshipResponse {
+    pub success: bool,
+    pub from: String,
+    pub to: String,
+    /// The relation type applied, as its variant name.
+    #[serde(rename = "type")]
+    pub relation_type: String,
+    pub strength: f32,
+}
+
 pub async fn add_relationship(
     State(state): State<AppState>,
     Json(req): Json<AddRelationshipRequest>,
-) -> Result<Json<serde_json::Value>, AppError> {
+) -> Result<Json<AddRelationshipResponse>, AppError> {
     validation::validate_user_id(&req.user_id).map_validation_err("user_id")?;
     validation::validate_entity(&req.from_entity).map_validation_err("from_entity")?;
     validation::validate_entity(&req.to_entity).map_validation_err("to_entity")?;
 
     let graph = state
-        .get_user_graph(&req.user_id)
+        .get_user_graph_async(&req.user_id)
+        .await
         .map_err(AppError::Internal)?;
     let graph_guard = graph.write();
 
@@ -483,6 +612,8 @@ pub async fn add_relationship(
         created_by: graph_memory::EdgeSource::Explicit,
         forward_strength: strength,
         backward_strength: strength,
+        strengthening_sources: Default::default(),
+        last_corroborated: None,
     };
 
     graph_guard
@@ -499,13 +630,13 @@ pub async fn add_relationship(
         ),
     );
 
-    Ok(Json(serde_json::json!({
-        "success": true,
-        "from": req.from_entity,
-        "to": req.to_entity,
-        "type": format!("{:?}", relation_type),
-        "strength": strength
-    })))
+    Ok(Json(AddRelationshipResponse {
+        success: true,
+        from: req.from_entity,
+        to: req.to_entity,
+        relation_type: format!("{:?}", relation_type),
+        strength,
+    }))
 }
 
 // =============================================================================
@@ -525,7 +656,8 @@ pub async fn get_uncompressed_old(
     validation::validate_user_id(&req.user_id).map_validation_err("user_id")?;
 
     let memory_sys = state
-        .get_user_earth(&req.user_id)
+        .get_user_memory_async(&req.user_id)
+        .await
         .map_err(AppError::Internal)?;
 
     let memory_guard = memory_sys.read();
@@ -542,4 +674,51 @@ pub async fn get_uncompressed_old(
         .collect();
 
     Ok(Json(RetrieveResponse { memories, count }))
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::handlers::test_helpers::{self, TestHarness};
+    use crate::memory::{Experience, Project};
+    use axum::http::StatusCode;
+
+    /// Happy path: the export carries the real seeded memory and project, not an empty document.
+    #[tokio::test]
+    async fn export_mif_returns_real_data() {
+        let harness = TestHarness::new();
+        let user_id = "mif-export-user";
+        {
+            let memory = harness.manager.get_user_memory(user_id).unwrap();
+            let guard = memory.read();
+            guard
+                .remember(
+                    Experience {
+                        content: "MIF export happy-path memory".to_string(),
+                        ..Default::default()
+                    },
+                    None,
+                )
+                .unwrap();
+        }
+        let project = Project::new(user_id.to_string(), "Export Test Project".to_string());
+        harness.manager.todo_store.store_project(&project).unwrap();
+
+        let req = test_helpers::post_json(
+            "/api/export/mif",
+            &serde_json::json!({ "user_id": user_id }),
+        );
+        let (status, body) = test_helpers::send(harness.router(), req).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            body["memories"].as_array().unwrap().len(),
+            1,
+            "export must include the seeded memory"
+        );
+        assert_eq!(
+            body["projects"].as_array().unwrap().len(),
+            1,
+            "export must include the seeded project"
+        );
+        assert_eq!(body["projects"][0]["name"], "Export Test Project");
+    }
 }

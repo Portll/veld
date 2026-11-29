@@ -39,7 +39,11 @@ pub struct StatusClientConfig {
 }
 
 impl StatusClientConfig {
-    pub fn new(base_url: impl Into<String>, api_key: impl Into<String>, user_id: impl Into<String>) -> Self {
+    pub fn new(
+        base_url: impl Into<String>,
+        api_key: impl Into<String>,
+        user_id: impl Into<String>,
+    ) -> Self {
         Self {
             base_url: base_url.into(),
             api_key: api_key.into(),
@@ -60,7 +64,9 @@ impl StatusClientConfig {
     }
 }
 
-/// Background poller + SSE subscriber. Drop the handle to stop both tasks.
+/// Background poller + SSE subscriber. Drop the handle to stop both tasks
+/// (see the `Drop` impl below — it aborts both, so dropping a removed fleet
+/// member stops it polling a dead instance).
 pub struct StatusClient {
     snapshot: Arc<RwLock<StatusSnapshot>>,
     poll_task: JoinHandle<()>,
@@ -80,10 +86,7 @@ impl StatusClient {
         };
         let snapshot = Arc::new(RwLock::new(initial));
 
-        let http = Client::builder()
-            .timeout(config.request_timeout)
-            .user_agent(concat!("veld-status-core/", env!("CARGO_PKG_VERSION")))
-            .build()?;
+        let http = http_client(config.request_timeout)?;
 
         let poll_task = tokio::spawn(run_poll_loop(
             http.clone(),
@@ -116,9 +119,13 @@ impl StatusClient {
 
     /// Probe `GET /api/users` once and return the list. Useful for tools that want
     /// to pick a user before constructing the client.
-    pub async fn list_users(base_url: &str, api_key: &str, timeout: Duration) -> Result<Vec<String>> {
+    pub async fn list_users(
+        base_url: &str,
+        api_key: &str,
+        timeout: Duration,
+    ) -> Result<Vec<String>> {
         let base = normalize_base_url(base_url)?;
-        let http = Client::builder().timeout(timeout).build()?;
+        let http = http_client(timeout)?;
         let url = format!("{}/api/users", base);
         let resp = http.get(&url).header("X-API-Key", api_key).send().await?;
         let status = resp.status();
@@ -132,6 +139,212 @@ impl StatusClient {
         }
         Ok(resp.json::<Vec<String>>().await?)
     }
+
+    /// Fetch a user's cognitive dials (`GET /api/dials`). Returns the raw JSON object
+    /// so callers (the monitor) can render/edit without depending on veld's
+    /// `CognitiveDials` type.
+    pub async fn get_dials(
+        base_url: &str,
+        api_key: &str,
+        user_id: &str,
+        timeout: Duration,
+    ) -> Result<serde_json::Value> {
+        let base = normalize_base_url(base_url)?;
+        let http = http_client(timeout)?;
+        let url = format!("{}/api/dials", base);
+        let resp = http
+            .get(&url)
+            .query(&[("user_id", user_id)])
+            .header("X-API-Key", api_key)
+            .send()
+            .await?;
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            return Err(StatusError::BadStatus {
+                status: status.as_u16(),
+                url,
+                body,
+            });
+        }
+        Ok(resp.json::<serde_json::Value>().await?)
+    }
+
+    /// Replace a user's cognitive dials (`PUT /api/dials`). `dials` is the full dials
+    /// object (as returned by [`get_dials`](Self::get_dials)). Returns the resulting,
+    /// server-sanitized dials.
+    pub async fn set_dials(
+        base_url: &str,
+        api_key: &str,
+        user_id: &str,
+        dials: serde_json::Value,
+        timeout: Duration,
+    ) -> Result<serde_json::Value> {
+        let base = normalize_base_url(base_url)?;
+        let http = http_client(timeout)?;
+        let url = format!("{}/api/dials", base);
+        let payload = serde_json::json!({ "user_id": user_id, "dials": dials });
+        let resp = http
+            .put(&url)
+            .header("X-API-Key", api_key)
+            .json(&payload)
+            .send()
+            .await?;
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            return Err(StatusError::BadStatus {
+                status: status.as_u16(),
+                url,
+                body,
+            });
+        }
+        Ok(resp.json::<serde_json::Value>().await?)
+    }
+
+    /// Kick off a project seed (`POST /api/seed`). The server scans `project_path`
+    /// (validated server-side to live under the home dir or /tmp) and creates
+    /// foundational memories. Returns the server's JSON response.
+    pub async fn seed_project(
+        base_url: &str,
+        api_key: &str,
+        user_id: &str,
+        project_path: &str,
+        timeout: Duration,
+    ) -> Result<serde_json::Value> {
+        let base = normalize_base_url(base_url)?;
+        let http = http_client(timeout)?;
+        let url = format!("{}/api/seed", base);
+        let payload = serde_json::json!({ "user_id": user_id, "project_path": project_path });
+        let resp = http
+            .post(&url)
+            .header("X-API-Key", api_key)
+            .json(&payload)
+            .send()
+            .await?;
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            return Err(StatusError::BadStatus {
+                status: status.as_u16(),
+                url,
+                body,
+            });
+        }
+        Ok(resp.json::<serde_json::Value>().await?)
+    }
+
+    /// One call to the user-auth API (`/api/user_auth/*`, key management included),
+    /// carrying the session token and, for a change, the step-up code. Returns the
+    /// status with the JSON body whatever the status, so the caller can show the
+    /// server's reason. Nothing outside that prefix is reachable this way.
+    pub async fn security_request(
+        base_url: &str,
+        method: &str,
+        path: &str,
+        session: Option<&str>,
+        step_up: Option<&str>,
+        body: Option<serde_json::Value>,
+        timeout: Duration,
+    ) -> Result<(u16, serde_json::Value)> {
+        let base = normalize_base_url(base_url)?;
+        if !path.starts_with("/api/user_auth/") || path.contains("..") {
+            return Err(StatusError::InvalidBaseUrl(
+                path.to_string(),
+                "not a /api/user_auth/ path".to_string(),
+            ));
+        }
+        let http = http_client(timeout)?;
+        let url = format!("{base}{path}");
+        let mut request = match method {
+            "GET" => http.get(&url),
+            "POST" => http.post(&url),
+            other => {
+                return Err(StatusError::InvalidBaseUrl(
+                    other.to_string(),
+                    "method must be GET or POST".to_string(),
+                ))
+            }
+        };
+        if let Some(token) = session.filter(|t| !t.is_empty()) {
+            request = request.bearer_auth(token);
+        }
+        if let Some(code) = step_up.filter(|c| !c.is_empty()) {
+            request = request.header("X-Veld-Step-Up", code);
+        }
+        if let Some(body) = body {
+            request = request.json(&body);
+        }
+        let resp = request.send().await?;
+        let status = resp.status().as_u16();
+        let text = resp.text().await.unwrap_or_default();
+        let json = if text.trim().is_empty() {
+            serde_json::Value::Null
+        } else {
+            serde_json::from_str(&text).unwrap_or(serde_json::Value::String(text))
+        };
+        Ok((status, json))
+    }
+
+    /// One call to the data-management surface: backups, MIF export/import, the
+    /// admin storage migration routes, and `/health`. Authenticates with the API key;
+    /// `admin_key` rides as `X-Admin-API-Key` for the `/api/admin/storage/` routes.
+    /// Returns the status with the JSON body whatever the status. Nothing outside the
+    /// listed prefixes is reachable this way.
+    pub async fn data_request(
+        base_url: &str,
+        api_key: &str,
+        method: &str,
+        path: &str,
+        admin_key: Option<&str>,
+        body: Option<serde_json::Value>,
+        timeout: Duration,
+    ) -> Result<(u16, serde_json::Value)> {
+        const ALLOWED: &[&str] = &[
+            "/health",
+            "/api/backup/",
+            "/api/export/mif",
+            "/api/import/mif",
+            "/api/mif/adapters",
+            "/api/admin/storage/",
+            "/api/admin/replication/",
+        ];
+        let base = normalize_base_url(base_url)?;
+        if path.contains("..") || !ALLOWED.iter().any(|p| path.starts_with(p)) {
+            return Err(StatusError::InvalidBaseUrl(
+                path.to_string(),
+                "not a data-management path".to_string(),
+            ));
+        }
+        let http = http_client(timeout)?;
+        let url = format!("{base}{path}");
+        let mut request = match method {
+            "GET" => http.get(&url),
+            "POST" => http.post(&url),
+            other => {
+                return Err(StatusError::InvalidBaseUrl(
+                    other.to_string(),
+                    "method must be GET or POST".to_string(),
+                ))
+            }
+        };
+        request = request.header("X-API-Key", api_key);
+        if let Some(key) = admin_key.filter(|k| !k.is_empty()) {
+            request = request.header("X-Admin-API-Key", key);
+        }
+        if let Some(body) = body {
+            request = request.json(&body);
+        }
+        let resp = request.send().await?;
+        let status = resp.status().as_u16();
+        let text = resp.text().await.unwrap_or_default();
+        let json = if text.trim().is_empty() {
+            serde_json::Value::Null
+        } else {
+            serde_json::from_str(&text).unwrap_or(serde_json::Value::String(text))
+        };
+        Ok((status, json))
+    }
 }
 
 impl Drop for StatusClient {
@@ -139,6 +352,67 @@ impl Drop for StatusClient {
         self.poll_task.abort();
         self.sse_task.abort();
     }
+}
+
+/// Path to a PEM bundle of extra trust roots, added to the built-in webpki roots,
+/// for a server whose certificate a private CA signed.
+pub const ENV_CA_CERT: &str = "VELD_CA_CERT";
+
+/// The HTTP client of [`StatusClient::spawn`] and the one-shot calls: the built-in
+/// webpki roots plus any in [`ENV_CA_CERT`], read each time a client is built. A
+/// bundle that cannot be read or holds no certificate is a [`StatusError::CaBundle`],
+/// never skipped.
+fn http_client(timeout: Duration) -> Result<Client> {
+    http_client_with(std::env::var(ENV_CA_CERT).ok().as_deref(), timeout)
+}
+
+fn http_client_with(ca_bundle: Option<&str>, timeout: Duration) -> Result<Client> {
+    let builder = Client::builder()
+        .timeout(timeout)
+        .user_agent(concat!("veld-status-core/", env!("CARGO_PKG_VERSION")));
+    let Some(path) = ca_bundle.map(str::trim).filter(|p| !p.is_empty()) else {
+        return Ok(builder.build()?);
+    };
+    extra_roots(path)?
+        .into_iter()
+        .fold(builder, |b, cert| b.add_root_certificate(cert))
+        .build()
+        .map_err(|e| ca_bundle_error(path, format!("refused by the TLS client: {}", chain(&e))))
+}
+
+fn extra_roots(path: &str) -> Result<Vec<reqwest::Certificate>> {
+    let pem = std::fs::read(path)
+        .map_err(|e| ca_bundle_error(path, format!("cannot read the file: {e}")))?;
+    let certs = reqwest::Certificate::from_pem_bundle(&pem).map_err(|e| {
+        ca_bundle_error(path, format!("not a PEM certificate bundle: {}", chain(&e)))
+    })?;
+    if certs.is_empty() {
+        return Err(ca_bundle_error(
+            path,
+            "no PEM certificate in the file".into(),
+        ));
+    }
+    Ok(certs)
+}
+
+fn ca_bundle_error(path: &str, reason: String) -> StatusError {
+    StatusError::CaBundle {
+        path: path.to_string(),
+        reason,
+    }
+}
+
+/// `err` and its sources joined: reqwest's own message for a builder fault is only
+/// "builder error", with the cause one level down.
+fn chain(err: &dyn std::error::Error) -> String {
+    let mut out = err.to_string();
+    let mut source = err.source();
+    while let Some(cause) = source {
+        out.push_str(": ");
+        out.push_str(&cause.to_string());
+        source = cause.source();
+    }
+    out
 }
 
 fn normalize_base_url(raw: &str) -> Result<String> {
@@ -378,5 +652,67 @@ fn opt_string(s: String) -> Option<String> {
         None
     } else {
         Some(s)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TIMEOUT: Duration = Duration::from_secs(5);
+
+    fn fixture(name: &str) -> String {
+        format!(
+            "{}/../tests/fixtures/tls/{name}",
+            env!("CARGO_MANIFEST_DIR")
+        )
+    }
+
+    fn refusal(bundle: &str) -> String {
+        let err = http_client_with(Some(bundle), TIMEOUT).expect_err("the bundle is refused");
+        assert!(matches!(err, StatusError::CaBundle { .. }), "{err}");
+        err.to_string()
+    }
+
+    #[test]
+    fn no_bundle_gives_a_plain_client() {
+        http_client_with(None, TIMEOUT).unwrap();
+        http_client_with(Some("  "), TIMEOUT).unwrap();
+    }
+
+    #[test]
+    fn a_bundle_adds_every_certificate_in_it() {
+        let bundle = fixture("test-ca-bundle.pem");
+        assert_eq!(extra_roots(&bundle).unwrap().len(), 2);
+        http_client_with(Some(&bundle), TIMEOUT).unwrap();
+    }
+
+    #[test]
+    fn an_unreadable_bundle_names_the_variable_and_the_path() {
+        let missing = fixture("no-such-bundle.pem");
+        let err = refusal(&missing);
+        assert!(
+            err.starts_with(&format!("{ENV_CA_CERT}={missing}: cannot read")),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn a_bad_pem_names_the_variable_and_the_path() {
+        let corrupt = fixture("corrupt-cert.pem");
+        let err = refusal(&corrupt);
+        assert!(
+            err.starts_with(&format!(
+                "{ENV_CA_CERT}={corrupt}: not a PEM certificate bundle"
+            )),
+            "{err}"
+        );
+
+        let not_pem = format!("{}/Cargo.toml", env!("CARGO_MANIFEST_DIR"));
+        let err = refusal(&not_pem);
+        assert_eq!(
+            err,
+            format!("{ENV_CA_CERT}={not_pem}: no PEM certificate in the file")
+        );
     }
 }

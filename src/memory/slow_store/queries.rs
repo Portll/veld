@@ -6,9 +6,168 @@
 use anyhow::Result;
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::cmp::{Ordering, Reverse};
+use std::collections::{BinaryHeap, HashMap, HashSet};
 
 use super::SlowStore;
+use crate::memory::pacing;
+
+/// The entities and edges the structural searches walk in memory: names and
+/// salience by index, every directed pair at any strength, and for each node its
+/// edges at or above the minimum strength, strongest first.
+pub(super) struct EdgeGraph {
+    uuids: Vec<String>,
+    names: Vec<String>,
+    salience: Vec<f32>,
+    relations: Vec<String>,
+    /// (to, strength, relation) at or above the minimum, strongest first.
+    out: Vec<Vec<(u32, f32, u32)>>,
+    /// The strength of each pair at or above the minimum.
+    strong: HashMap<(u32, u32), f32>,
+    /// Every directed pair, at any strength.
+    pairs: HashSet<(u32, u32)>,
+}
+
+/// Builds an [`EdgeGraph`] from entity and edge rows.
+pub(super) struct EdgeGraphBuilder {
+    min_strength: f32,
+    index: HashMap<String, u32>,
+    relation_index: HashMap<String, u32>,
+    graph: EdgeGraph,
+}
+
+impl EdgeGraphBuilder {
+    pub(super) fn new(min_strength: f32) -> Self {
+        Self {
+            min_strength,
+            index: HashMap::new(),
+            relation_index: HashMap::new(),
+            graph: EdgeGraph {
+                uuids: Vec::new(),
+                names: Vec::new(),
+                salience: Vec::new(),
+                relations: Vec::new(),
+                out: Vec::new(),
+                strong: HashMap::new(),
+                pairs: HashSet::new(),
+            },
+        }
+    }
+
+    pub(super) fn entity(&mut self, uuid: String, name: String, salience: f32) {
+        let g = &mut self.graph;
+        self.index.insert(uuid.clone(), g.uuids.len() as u32);
+        g.uuids.push(uuid);
+        g.names.push(name);
+        g.salience.push(salience);
+        g.out.push(Vec::new());
+    }
+
+    /// An edge between two entities already added; others are skipped.
+    pub(super) fn edge(&mut self, from: &str, to: &str, strength: f32, relation: &str) {
+        let (Some(&f), Some(&t)) = (self.index.get(from), self.index.get(to)) else {
+            return;
+        };
+        let g = &mut self.graph;
+        g.pairs.insert((f, t));
+        if strength >= self.min_strength {
+            let r = match self.relation_index.get(relation) {
+                Some(&r) => r,
+                None => {
+                    let r = g.relations.len() as u32;
+                    self.relation_index.insert(relation.to_string(), r);
+                    g.relations.push(relation.to_string());
+                    r
+                }
+            };
+            g.out[f as usize].push((t, strength, r));
+            g.strong.insert((f, t), strength);
+        }
+    }
+
+    pub(super) fn finish(mut self) -> EdgeGraph {
+        for list in &mut self.graph.out {
+            list.sort_by(|a, b| b.1.total_cmp(&a.1));
+        }
+        self.graph
+    }
+}
+
+impl EdgeGraph {
+    fn linked(&self, a: u32, b: u32) -> bool {
+        self.pairs.contains(&(a, b)) || self.pairs.contains(&(b, a))
+    }
+
+    /// Each node's strongest outgoing strength, and the strongest of all.
+    fn best_out(&self) -> (Vec<f64>, f64) {
+        let best: Vec<f64> = self
+            .out
+            .iter()
+            .map(|l| l.first().map_or(f64::NEG_INFINITY, |e| f64::from(e.1)))
+            .collect();
+        let global = best.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        (best, global)
+    }
+}
+
+struct Scored<T>(f64, T);
+
+impl<T> PartialEq for Scored<T> {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.total_cmp(&other.0) == Ordering::Equal
+    }
+}
+impl<T> Eq for Scored<T> {}
+impl<T> PartialOrd for Scored<T> {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl<T> Ord for Scored<T> {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.0.total_cmp(&other.0)
+    }
+}
+
+/// The `k` highest-scoring items. A score that only ties the lowest kept one is
+/// not taken, as `ORDER BY … LIMIT` leaves the choice among ties open.
+struct TopK<T> {
+    k: usize,
+    heap: BinaryHeap<Reverse<Scored<T>>>,
+}
+
+impl<T> TopK<T> {
+    fn new(k: usize) -> Self {
+        Self {
+            k,
+            heap: BinaryHeap::new(),
+        }
+    }
+
+    /// Whether an item scoring `score` would be kept.
+    fn admits(&self, score: f64) -> bool {
+        self.k > 0
+            && (self.heap.len() < self.k
+                || self.heap.peek().is_some_and(|Reverse(low)| score > low.0))
+    }
+
+    fn push(&mut self, score: f64, item: T) {
+        if !self.admits(score) {
+            return;
+        }
+        if self.heap.len() == self.k {
+            self.heap.pop();
+        }
+        self.heap.push(Reverse(Scored(score, item)));
+    }
+
+    /// The kept items, highest score first.
+    fn into_sorted(self) -> Vec<T> {
+        let mut kept: Vec<Scored<T>> = self.heap.into_iter().map(|Reverse(s)| s).collect();
+        kept.sort_by(|a, b| b.cmp(a));
+        kept.into_iter().map(|s| s.1).collect()
+    }
+}
 
 /// An open triad (U-shape) found in the graph.
 ///
@@ -82,6 +241,34 @@ pub struct EntityCluster {
 }
 
 impl SlowStore {
+    /// The entities and edges of the mirror, for the in-memory structural
+    /// searches, read in one transaction.
+    fn edge_graph(&self, min_strength: f32) -> Result<EdgeGraph> {
+        let conn = self.read()?;
+        let tx = conn.unchecked_transaction()?;
+        let mut builder = EdgeGraphBuilder::new(min_strength);
+        let mut stmt = tx.prepare_cached("SELECT uuid, name, salience FROM entities")?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            builder.entity(row.get(0)?, row.get(1)?, row.get(2)?);
+            pacing::tick(1);
+        }
+        drop(rows);
+        let mut stmt =
+            tx.prepare_cached("SELECT from_entity, to_entity, strength, relation_type FROM edges")?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            builder.edge(
+                row.get_ref(0)?.as_str()?,
+                row.get_ref(1)?.as_str()?,
+                row.get(2)?,
+                row.get_ref(3)?.as_str()?,
+            );
+            pacing::tick(1);
+        }
+        Ok(builder.finish())
+    }
+
     /// Find all open triads (U-shapes) in the graph.
     ///
     /// An open triad is A→B→C where no edge exists between A and C (in either direction).
@@ -90,7 +277,17 @@ impl SlowStore {
     ///
     /// Returns raw triads sorted by combined edge strength (strongest gaps first).
     pub fn find_open_triads(&self, min_strength: f32, limit: usize) -> Result<Vec<RawOpenTriad>> {
-        let conn = self.conn.lock();
+        Ok(open_triads(&self.edge_graph(min_strength)?, limit))
+    }
+
+    /// The SQL form of [`find_open_triads`](Self::find_open_triads), kept to check it against.
+    #[cfg(test)]
+    pub(crate) fn find_open_triads_sql(
+        &self,
+        min_strength: f32,
+        limit: usize,
+    ) -> Result<Vec<RawOpenTriad>> {
+        let conn = self.read()?;
         let mut stmt = conn.prepare_cached(
             "SELECT
                 e1.from_entity, ea.name, ea.salience,
@@ -148,7 +345,7 @@ impl SlowStore {
         max_connectivity: f32,
         limit: usize,
     ) -> Result<Vec<RawStarGap>> {
-        let conn = self.conn.lock();
+        let conn = self.read()?;
 
         // Step 1: Find hub entities with enough connections
         let mut hub_stmt = conn.prepare_cached(
@@ -165,7 +362,12 @@ impl SlowStore {
 
         let hubs: Vec<(String, String, usize, f32)> = hub_stmt
             .query_map(params![min_spokes, limit * 2], |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get::<_, usize>(2)?, row.get(3)?))
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get::<_, usize>(2)?,
+                    row.get(3)?,
+                ))
             })?
             .collect::<Result<Vec<_>, _>>()?;
 
@@ -178,13 +380,9 @@ impl SlowStore {
              ORDER BY e.strength DESC",
         )?;
 
-        let mut inter_stmt = conn.prepare_cached(
-            "SELECT COUNT(*) FROM edges
-             WHERE from_entity = ?1 AND to_entity = ?2",
-        )?;
-
         let mut results = Vec::new();
         for (hub_uuid, hub_name, _spoke_count, avg_strength) in &hubs {
+            pacing::tick(1);
             let spokes: Vec<(String, String)> = spoke_stmt
                 .query_map(params![hub_uuid], |row| Ok((row.get(0)?, row.get(1)?)))?
                 .collect::<Result<Vec<_>, _>>()?;
@@ -193,24 +391,36 @@ impl SlowStore {
                 continue;
             }
 
-            // Count existing inter-spoke edges
-            let mut existing_inter = 0usize;
             let possible = spokes.len() * (spokes.len() - 1) / 2;
-            for i in 0..spokes.len() {
-                for j in (i + 1)..spokes.len() {
-                    let count_fwd: usize =
-                        inter_stmt.query_row(params![&spokes[i].0, &spokes[j].0], |row| {
-                            row.get(0)
-                        })?;
-                    let count_rev: usize =
-                        inter_stmt.query_row(params![&spokes[j].0, &spokes[i].0], |row| {
-                            row.get(0)
-                        })?;
-                    if count_fwd > 0 || count_rev > 0 {
-                        existing_inter += 1;
-                    }
-                }
-            }
+
+            // Count distinct connected spoke pairs (edge present in either
+            // direction) in ONE query instead of O(spokes^2) round-trips. The
+            // canonicalized lo/hi pair de-dupes A->B and B->A. Placeholders are
+            // generated for the two IN clauses; the spoke UUIDs are *bound*,
+            // never interpolated, so this stays injection-safe.
+            let existing_inter: usize = if spokes.len() >= 2 {
+                let spoke_ids: Vec<&str> = spokes.iter().map(|(id, _)| id.as_str()).collect();
+                let placeholders = vec!["?"; spoke_ids.len()].join(",");
+                let inter_sql = format!(
+                    "SELECT COUNT(*) FROM (
+                        SELECT DISTINCT
+                            CASE WHEN from_entity < to_entity THEN from_entity ELSE to_entity END AS lo,
+                            CASE WHEN from_entity < to_entity THEN to_entity ELSE from_entity END AS hi
+                        FROM edges
+                        WHERE from_entity IN ({ph}) AND to_entity IN ({ph})
+                          AND from_entity <> to_entity
+                    )",
+                    ph = placeholders
+                );
+                let mut bind: Vec<&str> = Vec::with_capacity(spoke_ids.len() * 2);
+                bind.extend_from_slice(&spoke_ids);
+                bind.extend_from_slice(&spoke_ids);
+                conn.query_row(&inter_sql, rusqlite::params_from_iter(bind), |row| {
+                    row.get(0)
+                })?
+            } else {
+                0
+            };
 
             let connectivity = if possible > 0 {
                 existing_inter as f32 / possible as f32
@@ -242,8 +452,20 @@ impl SlowStore {
     /// Two parallel paths from A to D through different intermediaries,
     /// where the intermediaries aren't connected. This often indicates
     /// two approaches to the same problem that haven't been reconciled.
+    ///
+    /// Returns diamonds sorted by the sum of their four edge strengths.
     pub fn find_diamond_gaps(&self, min_strength: f32, limit: usize) -> Result<Vec<RawDiamondGap>> {
-        let conn = self.conn.lock();
+        Ok(diamond_gaps(&self.edge_graph(min_strength)?, limit))
+    }
+
+    /// The SQL form of [`find_diamond_gaps`](Self::find_diamond_gaps), kept to check it against.
+    #[cfg(test)]
+    pub(crate) fn find_diamond_gaps_sql(
+        &self,
+        min_strength: f32,
+        limit: usize,
+    ) -> Result<Vec<RawDiamondGap>> {
+        let conn = self.read()?;
         let mut stmt = conn.prepare_cached(
             "SELECT
                 e1.from_entity, ea.name,   -- A (top)
@@ -296,10 +518,9 @@ impl SlowStore {
 
     /// Get all entity neighbors (both directions) for orbit detection
     pub fn get_adjacency_list(&self, min_strength: f32) -> Result<HashMap<String, Vec<String>>> {
-        let conn = self.conn.lock();
-        let mut stmt = conn.prepare_cached(
-            "SELECT from_entity, to_entity FROM edges WHERE strength >= ?1",
-        )?;
+        let conn = self.read()?;
+        let mut stmt =
+            conn.prepare_cached("SELECT from_entity, to_entity FROM edges WHERE strength >= ?1")?;
 
         let mut adj: HashMap<String, Vec<String>> = HashMap::new();
         let rows = stmt.query_map(params![min_strength], |row| {
@@ -312,23 +533,32 @@ impl SlowStore {
             let (from, to) = row?;
             adj.entry(from.clone()).or_default().push(to.clone());
             adj.entry(to).or_default().push(from);
+            pacing::tick(1);
         }
 
         Ok(adj)
     }
 
-    /// Get entity names for a set of UUIDs
+    /// Get entity names for a set of UUIDs.
+    ///
+    /// One `IN (...)` query rather than a point lookup per UUID. Placeholders
+    /// are generated for the bind count; UUIDs are bound, never interpolated.
     pub fn get_entity_names(&self, uuids: &[&str]) -> Result<HashMap<String, String>> {
-        let conn = self.conn.lock();
-        let mut result = HashMap::new();
-        let mut stmt = conn.prepare_cached("SELECT uuid, name FROM entities WHERE uuid = ?1")?;
+        if uuids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let conn = self.read()?;
+        let placeholders = vec!["?"; uuids.len()].join(",");
+        let sql = format!("SELECT uuid, name FROM entities WHERE uuid IN ({placeholders})");
+        let mut stmt = conn.prepare(&sql)?;
 
-        for uuid in uuids {
-            if let Ok((id, name)) = stmt.query_row(params![uuid], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-            }) {
-                result.insert(id, name);
-            }
+        let mut result = HashMap::new();
+        let rows = stmt.query_map(rusqlite::params_from_iter(uuids.iter().copied()), |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        for row in rows {
+            let (id, name) = row?;
+            result.insert(id, name);
         }
 
         Ok(result)
@@ -336,16 +566,139 @@ impl SlowStore {
 
     /// Get entity count in the slow store
     pub fn entity_count(&self) -> Result<usize> {
-        let conn = self.conn.lock();
-        let count: usize =
-            conn.query_row("SELECT COUNT(*) FROM entities", [], |row| row.get(0))?;
+        let conn = self.read()?;
+        let count: usize = conn.query_row("SELECT COUNT(*) FROM entities", [], |row| row.get(0))?;
         Ok(count)
     }
 
     /// Get edge count in the slow store
     pub fn edge_count(&self) -> Result<usize> {
-        let conn = self.conn.lock();
+        let conn = self.read()?;
         let count: usize = conn.query_row("SELECT COUNT(*) FROM edges", [], |row| row.get(0))?;
         Ok(count)
     }
+}
+
+/// The `limit` strongest open triads of `g`. Edges are taken strongest first
+/// and a path stops being extended once its best possible sum cannot displace
+/// the weakest triad kept.
+pub(super) fn open_triads(g: &EdgeGraph, limit: usize) -> Vec<RawOpenTriad> {
+    let (best_out, global_best) = g.best_out();
+    let mut first: Vec<(u32, u32, f32, u32)> = g
+        .out
+        .iter()
+        .enumerate()
+        .flat_map(|(a, l)| l.iter().map(move |&(b, s, r)| (a as u32, b, s, r)))
+        .collect();
+    first.sort_by(|x, y| y.2.total_cmp(&x.2));
+
+    let mut top = TopK::new(limit);
+    for &(a, b, s1, r1) in &first {
+        pacing::tick(1);
+        let s1f = f64::from(s1);
+        if !top.admits(s1f + global_best) {
+            break;
+        }
+        if !top.admits(s1f + best_out[b as usize]) {
+            continue;
+        }
+        for &(c, s2, r2) in &g.out[b as usize] {
+            let sum = s1f + f64::from(s2);
+            if !top.admits(sum) {
+                break;
+            }
+            if c == a || g.linked(a, c) {
+                continue;
+            }
+            top.push(sum, (a, b, c, s1, s2, r1, r2));
+        }
+    }
+
+    top.into_sorted()
+        .into_iter()
+        .map(|(a, b, c, s1, s2, r1, r2)| {
+            let (a, b, c) = (a as usize, b as usize, c as usize);
+            RawOpenTriad {
+                node_a: g.uuids[a].clone(),
+                node_a_name: g.names[a].clone(),
+                a_salience: g.salience[a],
+                node_b: g.uuids[b].clone(),
+                node_b_name: g.names[b].clone(),
+                node_c: g.uuids[c].clone(),
+                node_c_name: g.names[c].clone(),
+                c_salience: g.salience[c],
+                ab_strength: s1,
+                bc_strength: s2,
+                ab_relation: g.relations[r1 as usize].clone(),
+                bc_relation: g.relations[r2 as usize].clone(),
+            }
+        })
+        .collect()
+}
+
+/// The `limit` strongest diamond gaps of `g`. Each pair of A's edges, and each
+/// B→D after it, is skipped once its best possible sum cannot displace the
+/// weakest diamond kept.
+pub(super) fn diamond_gaps(g: &EdgeGraph, limit: usize) -> Vec<RawDiamondGap> {
+    let (best_out, global_best) = g.best_out();
+    let mut top = TopK::new(limit);
+    for (a, list) in g.out.iter().enumerate() {
+        let a = a as u32;
+        for (i, &(x, sx, _)) in list.iter().enumerate() {
+            let sx = f64::from(sx);
+            if !top.admits(sx + sx + global_best + global_best) {
+                break;
+            }
+            for &(y, sy, _) in &list[i + 1..] {
+                pacing::tick(1);
+                let sy = f64::from(sy);
+                if !top.admits(sx + sy + best_out[x as usize] + global_best) {
+                    break;
+                }
+                if !top.admits(sx + sy + best_out[x as usize] + best_out[y as usize]) {
+                    continue;
+                }
+                // B is the intermediary whose uuid sorts first, as `e1.to_entity < e2.to_entity`.
+                let ((b, sab), (c, sac)) = if g.uuids[x as usize] < g.uuids[y as usize] {
+                    ((x, sx), (y, sy))
+                } else {
+                    ((y, sy), (x, sx))
+                };
+                if g.linked(b, c) {
+                    continue;
+                }
+                for &(d, sbd, _) in &g.out[b as usize] {
+                    let sbd = f64::from(sbd);
+                    if !top.admits(sab + sac + sbd + best_out[c as usize]) {
+                        break;
+                    }
+                    if d == a {
+                        continue;
+                    }
+                    let Some(&scd) = g.strong.get(&(c, d)) else {
+                        continue;
+                    };
+                    top.push(sab + sac + sbd + f64::from(scd), (a, b, c, d));
+                }
+            }
+        }
+    }
+
+    top.into_sorted()
+        .into_iter()
+        .map(|(a, b, c, d)| {
+            let (a, b, c, d) = (a as usize, b as usize, c as usize, d as usize);
+            RawDiamondGap {
+                top: g.uuids[a].clone(),
+                top_name: g.names[a].clone(),
+                left: g.uuids[b].clone(),
+                left_name: g.names[b].clone(),
+                right: g.uuids[c].clone(),
+                right_name: g.names[c].clone(),
+                bottom: g.uuids[d].clone(),
+                bottom_name: g.names[d].clone(),
+                missing_left_right: true,
+            }
+        })
+        .collect()
 }

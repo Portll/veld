@@ -8,13 +8,14 @@
 //! - Bounds calculation
 
 use chrono::Utc;
-use veld::embeddings::ner::{NerConfig, NeuralNer};
-use veld::graph_memory::{
-    EdgeSource, EdgeTier, EntityLabel, EntityNode, GraphMemory, LtpStatus, RelationType, RelationshipEdge,
-};
-use veld::uuid::Uuid;
 use std::collections::HashMap;
 use tempfile::TempDir;
+use veld::embeddings::ner::{NerConfig, NeuralNer};
+use veld::graph_memory::{
+    EdgeSource, EdgeTier, EntityLabel, EntityNode, GraphMemory, LtpStatus, RelationType,
+    RelationshipEdge,
+};
+use veld::uuid::Uuid;
 
 /// Create fallback NER for testing (rule-based, no ONNX required)
 fn setup_fallback_ner() -> NeuralNer {
@@ -113,6 +114,8 @@ fn create_relationship(
         created_by: EdgeSource::CoOccurrence,
         forward_strength: strength,
         backward_strength: strength,
+        strengthening_sources: Default::default(),
+        last_corroborated: None,
     }
 }
 

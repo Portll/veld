@@ -34,7 +34,7 @@ pub(crate) struct ProactiveContextParams {
     pub context: String,
     /// Maximum memories to surface (default: 5)
     pub max_results: Option<u32>,
-    /// Auto-store context for feedback (default: true)
+    /// Also store the context as a Conversation memory (default: false)
     pub auto_ingest: Option<bool>,
 }
 
@@ -107,6 +107,7 @@ pub(crate) struct AnchorRequest {
 }
 
 #[derive(Deserialize)]
+#[allow(dead_code)] // response fields deserialized for completeness; not all are read
 pub(crate) struct AnchorResponse {
     pub success: bool,
     pub memory_id: String,
@@ -121,6 +122,7 @@ pub(crate) struct TierMoveRequest {
 }
 
 #[derive(Deserialize)]
+#[allow(dead_code)] // response fields deserialized for completeness; not all are read
 pub(crate) struct TierMoveResponse {
     pub success: bool,
     pub memory_id: String,
@@ -161,7 +163,9 @@ pub(crate) struct ReinforceResponse {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub(crate) struct GapMapperParams {
-    #[schemars(description = "Filter function: 'centroid_distance' (default), 'density', 'eccentricity', 'neighbor_distance', or 'embedding_pc1'")]
+    #[schemars(
+        description = "Filter function: 'centroid_distance' (default), 'density', 'eccentricity', 'neighbor_distance', or 'embedding_pc1'"
+    )]
     pub filter: Option<String>,
     #[schemars(description = "Number of intervals in the cover (default 10)")]
     pub num_intervals: Option<usize>,
@@ -191,7 +195,9 @@ pub(crate) struct ListTodosRequest {
 pub(crate) struct RememberRequest {
     pub user_id: String,
     pub content: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub memory_type: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub tags: Option<Vec<String>>,
 }
 
@@ -199,7 +205,9 @@ pub(crate) struct RememberRequest {
 pub(crate) struct RecallRequest {
     pub user_id: String,
     pub query: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub limit: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub mode: Option<String>,
 }
 
@@ -262,7 +270,7 @@ pub(crate) struct SurfacedMemory {
     pub id: String,
     pub content: String,
     pub memory_type: String,
-    pub relevance_score: f32,
+    pub score: f32,
 }
 
 #[derive(Deserialize)]
@@ -281,10 +289,12 @@ pub(crate) struct Todo {
     pub project: Option<String>,
 }
 
+/// `POST /api/remember` answers `{ id, success }` (src/handlers/remember.rs).
 #[derive(Deserialize)]
 pub(crate) struct RememberResponse {
     pub id: String,
-    pub message: String,
+    #[serde(default)]
+    pub success: bool,
 }
 
 #[derive(Deserialize)]
@@ -292,14 +302,21 @@ pub(crate) struct RecallResponse {
     pub memories: Vec<RecalledMemory>,
 }
 
+/// One row of `POST /api/recall`: the text sits under `experience`, the rank under `score`.
 #[derive(Deserialize)]
 pub(crate) struct RecalledMemory {
     pub id: String,
+    pub experience: RecalledExperience,
+    pub score: f32,
+    #[serde(default)]
+    pub tier: String,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct RecalledExperience {
     pub content: String,
-    pub memory_type: String,
-    pub similarity: f32,
-    #[allow(dead_code)]
-    pub tags: Vec<String>,
+    #[serde(default)]
+    pub memory_type: Option<String>,
 }
 
 // Lineage API response types
@@ -325,21 +342,21 @@ pub(crate) struct LineageEdgeInfo {
 
 #[derive(Deserialize)]
 pub(crate) struct LineageConfirmResponse {
-    pub message: String,
-    pub edge_id: String,
+    pub confirmed: bool,
 }
 
 #[derive(Deserialize)]
 pub(crate) struct LineageRejectResponse {
-    pub message: String,
-    #[allow(dead_code)]
-    pub deleted: bool,
+    pub rejected: bool,
 }
 
+/// `POST /api/lineage/link` answers the edge it created.
 #[derive(Deserialize)]
 pub(crate) struct LineageAddResponse {
-    pub message: String,
-    pub edge_id: String,
+    pub id: String,
+    pub from: String,
+    pub to: String,
+    pub relation: String,
 }
 
 #[derive(Deserialize)]
@@ -360,6 +377,11 @@ pub(crate) struct GapAnalyzeResponse {
     pub gaps: Vec<GapSummaryMcp>,
     pub type_counts: std::collections::HashMap<String, usize>,
     pub duration_ms: u64,
+    /// `fresh`, `stale` or `running`; servers before the asynchronous analysis send none.
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub computed_at: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -426,4 +448,133 @@ pub(crate) struct HookSpecificOutput {
     pub hook_event_name: String,
     #[serde(rename = "additionalContext")]
     pub additional_context: String,
+}
+
+// =============================================================================
+// W7 DATASET TOOLS (relational tabular storage)
+// =============================================================================
+// Complex shapes (DatasetSchema, RowPk) are carried as `serde_json::Value`:
+// they have no schemars::JsonSchema derive, and passing JSON straight
+// through keeps the MCP surface flexible for the model while the HTTP
+// handlers do the strict typed validation.
+
+/// Params for `dataset_create`.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub(crate) struct DatasetCreateParams {
+    /// Dataset schema: `{ "name": ..., "columns": [{ "name", "ty", "nullable" }], "primary_key": [...] }`.
+    /// `ty` is one of Bool|I64|F64|Text|Bytes|Timestamp|Json.
+    pub schema: serde_json::Value,
+}
+
+/// Params for `dataset_list` — no inputs; lists the caller's datasets.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub(crate) struct DatasetListParams {}
+
+/// Params for `dataset_query`.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub(crate) struct DatasetQueryParams {
+    /// Dataset name to query.
+    pub name: String,
+    /// Optional SQL `WHERE` fragment (without the `WHERE` keyword); use `?`
+    /// placeholders bound by `params`.
+    pub where_clause: Option<String>,
+    /// Bound parameter values for the `?` placeholders, in order.
+    #[serde(default)]
+    pub params: Vec<serde_json::Value>,
+}
+
+/// Params for `dataset_link` — link a dataset row to an entity or memory.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub(crate) struct DatasetLinkParams {
+    /// Dataset name.
+    pub name: String,
+    /// Row primary key: `{ "columns": { "<pk_col>": <value>, ... } }`.
+    pub row_pk: serde_json::Value,
+    /// Link kind: `"entity"` or `"memory"`.
+    pub kind: String,
+    /// Target entity id or memory id to link the row to.
+    pub target_id: String,
+}
+
+// ── Request bodies (mirror the /api/datasets HTTP surface) ───────────────
+
+#[derive(Debug, Serialize)]
+pub(crate) struct DatasetCreateRequest {
+    pub user_id: String,
+    pub schema: serde_json::Value,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct DatasetQueryRequest {
+    pub user_id: String,
+    pub where_clause: Option<String>,
+    pub params: Vec<serde_json::Value>,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct DatasetLinkRequest {
+    pub user_id: String,
+    pub row_pk: serde_json::Value,
+    pub kind: String,
+    pub target_id: String,
+}
+
+// ── Response bodies (only the fields the tools render) ───────────────────
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct DatasetRefWire {
+    pub name: String,
+    pub table: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct DatasetCreateResponse {
+    pub dataset: DatasetRefWire,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct DatasetMetaWire {
+    pub name: String,
+    pub row_count: u64,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct DatasetListResponse {
+    pub datasets: Vec<DatasetMetaWire>,
+    pub total: usize,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct DatasetQueryResponse {
+    pub columns: Vec<String>,
+    pub rows: Vec<Vec<serde_json::Value>>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct DatasetLinkResponse {
+    pub linked: bool,
+}
+
+/// Params for the `set_dials` MCP tool. Partial update — only the fields you set
+/// change; unset fields keep their current server-side value (the tool GETs current,
+/// merges, then PUTs). (`refiner_mode`/`rrf_weights` are set via the HTTP API.)
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct SetDialsParams {
+    pub reconsolidation_enabled: Option<bool>,
+    pub reconsolidation_window_secs: Option<i64>,
+    pub re_encode_graph_strengthen: Option<bool>,
+    pub graph_boost_scale: Option<f32>,
+    pub re_encode_entity_enrich: Option<bool>,
+    pub re_encode_embedding_nudge: Option<bool>,
+    pub embedding_blend: Option<f32>,
+    pub candidate_count: Option<usize>,
+    pub rerank_count: Option<usize>,
+    pub use_reranking: Option<bool>,
+}
+
+/// Body for `PUT /api/dials` (full replace).
+#[derive(Debug, Serialize)]
+pub struct SetDialsBody {
+    pub user_id: String,
+    pub dials: crate::memory::CognitiveDials,
 }

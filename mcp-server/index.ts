@@ -42,6 +42,7 @@ import {
 } from "./string-utils";
 import { TokenTracker } from "./token-tracking";
 import {
+  autoStreamText,
   extractStringContextFromArgs,
   formatResetTokenSessionText,
   formatTokenStatusText,
@@ -58,6 +59,7 @@ const __dirname = __filename ? path.dirname(__filename) : process.cwd();
 const API_URL = process.env.VELD_API_URL || "http://127.0.0.1:3030";
 const WS_URL = API_URL.replace(/^http/, "ws") + "/api/stream";
 const USER_ID = process.env.VELD_USER_ID || "claude-code";
+const DEFAULT_REPO = process.env.VELD_REPO?.trim() || undefined;
 
 // Detect whether the server is local (safe for auto-generated keys)
 function isLocalServer(): boolean {
@@ -241,7 +243,7 @@ async function connectStream(): Promise<void> {
         },
       });
       streamSocket?.send(handshake);
-      console.error("[Stream] Sent handshake for user:", USER_ID);
+      console.error("[Stream] Sent handshake");
     };
 
     streamSocket.onmessage = (event) => {
@@ -740,6 +742,11 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
               description:
                 "Semantic intent tags that boost importance: 'architectural-decision', 'security-fix', 'performance-optimization', 'bug-fix', 'design-tradeoff'. Stored as 'intent:' prefixed entity tags.",
             },
+            repo: {
+              type: "string",
+              description:
+                "Repository this memory belongs to (e.g. 'Portll/veld'). Defaults to VELD_REPO.",
+            },
           },
           required: ["content"],
         },
@@ -774,8 +781,41 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
               description:
                 "RRF (Reciprocal Rank Fusion) k parameter (1.0-200.0, default: 20.0). Higher k = more equal weighting across ranks (democratic). Lower k = sharper discrimination favoring top-ranked results (winner-take-all). Use high k (~60-100) for exploratory queries, low k (~5-15) for precise factual lookups.",
             },
+            repo: {
+              type: "string",
+              description:
+                "Return only memories from this repository. Defaults to VELD_REPO; todos are not scoped.",
+            },
           },
           required: ["query"],
+        },
+      },
+      {
+        name: "recall_by_tags",
+        description:
+          "Find memories by tags, newest first. Returns memories whose writer gave them ANY of the provided tags, e.g. 'decision', 'learning', 'error', 'project:veld'.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            tags: {
+              type: "array",
+              items: { type: "string" },
+              description:
+                "Tags to search for (returns memories matching ANY of these tags)",
+            },
+            limit: {
+              type: "number",
+              description: "Maximum number of results (default: 50)",
+              default: 50,
+            },
+            include_derived: {
+              type: "boolean",
+              description:
+                "Also match tags veld derived from the content (names, keywords), not only the writer's own (default: false)",
+              default: false,
+            },
+          },
+          required: ["tags"],
         },
       },
       {
@@ -987,7 +1027,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
       {
         name: "proactive_context",
         description:
-          "REQUIRED: Call this tool with EVERY user message to surface relevant memories and build conversation history. Pass the user's message as context. This enables: (1) retrieving memories relevant to what the user is asking, (2) building persistent memory of the conversation for future sessions. The system analyzes entities, semantic similarity, and recency to find contextually appropriate memories. Auto-ingest stores the context automatically. USAGE: Always call this FIRST when you receive a user message, passing their message as the context parameter.",
+          "Surface memories relevant to the current task or question, ranked by entities, semantic similarity and recency. Call it when the task turns to something past sessions may have covered (a decision, a prior bug, a preference); it takes one to several seconds, so do not call it on every message. Pass the task or question as context. Set auto_ingest to true only when the context itself is worth remembering; hooks already record conversation turns.",
         inputSchema: {
           type: "object",
           properties: {
@@ -1028,13 +1068,18 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
             auto_ingest: {
               type: "boolean",
               description:
-                "Automatically store the context as a Conversation memory (default: true). Set to false to only surface memories without storing.",
-              default: true,
+                "Also store the context as a Conversation memory (default: false).",
+              default: false,
             },
             rrf_k: {
               type: "number",
               description:
                 "RRF k parameter (1.0-200.0, default: 20.0). Higher k = democratic ranking, lower k = sharper top-rank discrimination.",
+            },
+            repo: {
+              type: "string",
+              description:
+                "Surface only memories from this repository. Defaults to VELD_REPO.",
             },
           },
           required: ["context"],
@@ -1047,6 +1092,35 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
         inputSchema: {
           type: "object",
           properties: {},
+        },
+      },
+      {
+        name: "get_dials",
+        description:
+          "Read the current cognitive dials for this user: reconsolidation plasticity (labile-window close + graph/entity/embedding re-encode) and retrieval fast/accurate overrides.",
+        inputSchema: {
+          type: "object",
+          properties: {},
+        },
+      },
+      {
+        name: "set_dials",
+        description:
+          "Tune the cognitive dials for this user. Only the fields you set change; unset fields keep their current value. Reconsolidation re-encode runs in background maintenance (off the recall hot path); retrieval overrides apply per query. All reconsolidation toggles default OFF.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            reconsolidation_enabled: { type: "boolean" },
+            reconsolidation_window_secs: { type: "number" },
+            re_encode_graph_strengthen: { type: "boolean" },
+            graph_boost_scale: { type: "number" },
+            re_encode_entity_enrich: { type: "boolean" },
+            re_encode_embedding_nudge: { type: "boolean" },
+            embedding_blend: { type: "number" },
+            candidate_count: { type: "number" },
+            rerank_count: { type: "number" },
+            use_reranking: { type: "boolean" },
+          },
         },
       },
       {
@@ -1603,40 +1677,85 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
           required: ["project_path"],
         },
       },
+      {
+        name: "dataset_create",
+        description:
+          "Create a relational dataset (table) for tabular data. Requires a configured relational backend.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            schema: {
+              type: "object",
+              description:
+                "Dataset schema: { name, columns: [{ name, ty, nullable }], primary_key: [..] }. ty is one of Bool|I64|F64|Text|Bytes|Timestamp|Json.",
+            },
+          },
+          required: ["schema"],
+        },
+      },
+      {
+        name: "dataset_list",
+        description: "List the datasets you own, with row counts.",
+        inputSchema: {
+          type: "object",
+          properties: {},
+        },
+      },
+      {
+        name: "dataset_query",
+        description:
+          "Run a parametrised SELECT over a dataset. Optional where_clause is a SQL fragment (no WHERE keyword) with ? placeholders bound by params in order.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            name: { type: "string", description: "Dataset name to query." },
+            where_clause: {
+              type: "string",
+              description: "Optional SQL WHERE fragment (no WHERE keyword).",
+            },
+            params: {
+              type: "array",
+              description: "Bound values for the ? placeholders, in order.",
+            },
+          },
+          required: ["name"],
+        },
+      },
+      {
+        name: "dataset_link",
+        description:
+          "Link a dataset row to a knowledge-graph entity or a memory.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            name: { type: "string", description: "Dataset name." },
+            row_pk: {
+              type: "object",
+              description: "Row primary key: { columns: { <pk_col>: <value> } }.",
+            },
+            kind: {
+              type: "string",
+              enum: ["entity", "memory"],
+              description: "Link target kind.",
+            },
+            target_id: {
+              type: "string",
+              description: "Entity id or memory id to link the row to.",
+            },
+          },
+          required: ["name", "row_pk", "kind", "target_id"],
+        },
+      },
     ],
   };
 });
 
-// Auto-stream context from tool arguments (captures conversation intent)
 function autoStreamContext(
   toolName: string,
   args: Record<string, unknown>,
 ): void {
-  // Skip tools that already handle their own streaming or are meta/diagnostic
-  if (
-    [
-      "proactive_context",
-      "streaming_status",
-      "token_status",
-      "reset_token_session",
-    ].includes(toolName)
-  )
-    return;
-
-  // Extract meaningful context from tool arguments
-  let context = "";
-  if (args.query && typeof args.query === "string") {
-    context = `Query: ${args.query}`;
-  } else if (args.content && typeof args.content === "string") {
-    context = args.content;
-  } else if (args.context && typeof args.context === "string") {
-    context = args.context;
-  }
-
-  // Stream if we have meaningful context
-  if (context.length >= 20) {
-    streamMemory(context, ["auto-context", toolName], "user");
-  }
+  const text = autoStreamText(toolName, args);
+  if (text) streamMemory(text, ["auto-context", toolName], "user");
 }
 
 // Handle tool calls
@@ -1677,6 +1796,88 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
   // Inner function to execute tool logic - allows us to capture result for auto-ingest
   const executeTool = async (): Promise<ToolResult> => {
     switch (name) {
+      // ── W7 dataset tools (relational tabular storage) ──────────────────
+      case "dataset_create": {
+        const { schema } = args as { schema: object };
+        const result = await apiCall<{ dataset: { name: string; table: string } }>(
+          "/api/datasets",
+          "POST",
+          { user_id: USER_ID, schema },
+        );
+        return {
+          content: [
+            {
+              type: "text",
+              text: `Created dataset '${result.dataset.name}' (table ${result.dataset.table})`,
+            },
+          ],
+        };
+      }
+
+      case "dataset_list": {
+        const result = await apiCall<{
+          datasets: { name: string; row_count: number }[];
+          total: number;
+        }>(`/api/datasets?user_id=${encodeURIComponent(USER_ID)}`, "GET");
+        let text = `${result.total} dataset(s):\n`;
+        for (const d of result.datasets) {
+          text += `- ${d.name} (${d.row_count} rows)\n`;
+        }
+        return { content: [{ type: "text", text: text.trimEnd() }] };
+      }
+
+      case "dataset_query": {
+        const {
+          name: dsName,
+          where_clause,
+          params = [],
+        } = args as {
+          name: string;
+          where_clause?: string;
+          params?: unknown[];
+        };
+        const result = await apiCall<{
+          columns: string[];
+          rows: unknown[][];
+        }>(`/api/datasets/${encodeURIComponent(dsName)}/query`, "POST", {
+          user_id: USER_ID,
+          where_clause,
+          params,
+        });
+        let text = `${result.columns.join(", ")} | ${result.rows.length} row(s)\n`;
+        for (const row of result.rows.slice(0, 50)) {
+          text += row
+            .map((c) => (typeof c === "string" ? c : JSON.stringify(c)))
+            .join(", ");
+          text += "\n";
+        }
+        return { content: [{ type: "text", text: text.trimEnd() }] };
+      }
+
+      case "dataset_link": {
+        const {
+          name: dsName,
+          row_pk,
+          kind,
+          target_id,
+        } = args as {
+          name: string;
+          row_pk: object;
+          kind: string;
+          target_id: string;
+        };
+        const result = await apiCall<{ linked: boolean }>(
+          `/api/datasets/${encodeURIComponent(dsName)}/link`,
+          "POST",
+          { user_id: USER_ID, row_pk, kind, target_id },
+        );
+        return {
+          content: [
+            { type: "text", text: result.linked ? "Linked." : "Link not created." },
+          ],
+        };
+      }
+
       case "remember": {
         const {
           content,
@@ -1696,6 +1897,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           parent_id,
           // FIX-10: Semantic intent tags
           intent_tags = [],
+          repo,
         } = args as {
           content: string;
           type?: string;
@@ -1711,7 +1913,9 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           preceding_memory_id?: string;
           parent_id?: string;
           intent_tags?: string[];
+          repo?: string;
         };
+        const scopedRepo = repo?.trim() || DEFAULT_REPO;
 
         if (!content || content.length === 0) {
           return {
@@ -1755,10 +1959,11 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           ...(parent_id && { parent_id }),
           // FIX-10: Semantic intent tags
           ...(intent_tags.length > 0 && { intent_tags }),
+          ...(scopedRepo && { repo: scopedRepo }),
         });
 
         // Format response with branded display
-        let response = `🐘 Memory Stored\n`;
+        let response = `🌾 Memory Stored\n`;
         response += `━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n`;
         response += `📝 ${content.slice(0, 60)}${content.length > 60 ? "..." : ""}\n`;
         response += `━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n`;
@@ -1779,7 +1984,15 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           limit: rawLimit = 5,
           mode = "hybrid",
           rrf_k,
-        } = args as { query: string; limit?: number; mode?: string; rrf_k?: number };
+          repo,
+        } = args as {
+          query: string;
+          limit?: number;
+          mode?: string;
+          rrf_k?: number;
+          repo?: string;
+        };
+        const scopedRepo = repo?.trim() || DEFAULT_REPO;
 
         if (!query || query.length === 0) {
           return {
@@ -1863,6 +2076,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           limit,
           mode,
           ...(rrf_k !== undefined && { rrf_k: Math.max(1, Math.min(rrf_k, 200)) }),
+          ...(scopedRepo && { repo: scopedRepo }),
         });
 
         const memories = result.memories || [];
@@ -1875,7 +2089,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
             content: [
               {
                 type: "text",
-                text: `🐘 No memories or todos found for: "${query}"\n   Mode: ${mode}`,
+                text: `🌾 No memories or todos found for: "${query}"\n   Mode: ${mode}`,
               },
             ],
           };
@@ -1883,7 +2097,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
 
         // Build formatted response
         const totalCount = memories.length + todos.length;
-        let response = `🐘 Recalled ${totalCount} Results`;
+        let response = `🌾 Recalled ${totalCount} Results`;
         if (memories.length > 0 && todos.length > 0) {
           response += ` (${memories.length} memories, ${todos.length} todos)`;
         }
@@ -2002,6 +2216,62 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         };
       }
 
+      case "recall_by_tags": {
+        const {
+          tags,
+          limit: rawTagLimit = 50,
+          include_derived = false,
+        } = args as {
+          tags: string[];
+          limit?: number;
+          include_derived?: boolean;
+        };
+
+        if (!Array.isArray(tags) || tags.length === 0) {
+          return {
+            content: [
+              {
+                type: "text",
+                text: "Error: 'tags' is required and must contain at least one tag",
+              },
+            ],
+            isError: true,
+          };
+        }
+
+        const tagLimit = Math.max(1, Math.min(Math.floor(rawTagLimit), MAX_LIMIT));
+        const tagResult = await apiCall<{ memories: Memory[]; count: number }>(
+          "/api/recall/tags",
+          "POST",
+          { user_id: USER_ID, tags, limit: tagLimit, include_derived },
+        );
+        const tagMemories = tagResult.memories || [];
+
+        if (tagMemories.length === 0) {
+          return {
+            content: [
+              {
+                type: "text",
+                text: `No memories found matching tags: ${tags.join(", ")}`,
+              },
+            ],
+          };
+        }
+
+        let tagResponse = `Recall by tags: ${tags.join(", ")}\n`;
+        tagResponse += `Found ${tagMemories.length} memories\n\n`;
+        tagMemories.forEach((m, i) => {
+          const content = getContent(m);
+          const memTags = (m.experience?.tags || []).join(", ");
+          tagResponse += `${String(i + 1).padStart(2)}. ${content.slice(0, 150)}${content.length > 150 ? "..." : ""}\n`;
+          tagResponse += `    ${getType(m)} | tags: [${memTags}] | ${m.id}\n\n`;
+        });
+
+        return {
+          content: [{ type: "text", text: tagResponse.trimEnd() }],
+        };
+      }
+
       case "context_summary": {
         const {
           include_decisions = true,
@@ -2027,7 +2297,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         const memories = result.memories || [];
 
         if (memories.length === 0) {
-          let response = `🐘 Context Summary\n`;
+          let response = `🌾 Context Summary\n`;
           response += `━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n`;
           response += `No memories stored yet.\n`;
           response += `Start remembering to build context!`;
@@ -2065,7 +2335,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         }
 
         // Build branded response
-        let response = `🐘 Context Summary\n`;
+        let response = `🌾 Context Summary\n`;
         response += `━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n`;
         response += `Total: ${memories.length} memories │ `;
         response += `📋 ${decisions.length} │ 💡 ${learnings.length} │ 📁 ${context.length} │ 🔄 ${patterns.length} │ ⚠️ ${errors.length}\n`;
@@ -2138,7 +2408,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         const memories = (result.memories || []).slice(0, limit);
 
         if (memories.length === 0) {
-          let response = `🐘 Memory List\n`;
+          let response = `🌾 Memory List\n`;
           response += `━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n`;
           response += `No memories stored yet.`;
           return {
@@ -2153,7 +2423,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           typeCounts[type] = (typeCounts[type] || 0) + 1;
         }
 
-        let response = `🐘 Memory List\n`;
+        let response = `🌾 Memory List\n`;
         response += `━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n`;
         response += `Showing ${memories.length} memories\n`;
         response += `Types: ${Object.entries(typeCounts)
@@ -2195,7 +2465,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
 
         await apiCall(`/api/memory/${id}?user_id=${USER_ID}`, "DELETE");
 
-        let response = `🐘 Memory Deleted\n`;
+        let response = `🌾 Memory Deleted\n`;
         response += `━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n`;
         response += `✓ Removed: ${id}`;
 
@@ -2228,7 +2498,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         const avgImportance =
           result.average_importance ?? result.avg_importance ?? 0;
 
-        let response = `🐘 Memory Statistics\n`;
+        let response = `🌾 Memory Statistics\n`;
         response += `━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n`;
         response += `Total Memories: ${result.total_memories || 0}\n`;
         response += `Graph: ${result.graph_nodes || 0} nodes │ ${result.graph_edges || 0} edges\n`;
@@ -2295,7 +2565,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         const statusIcon = result.is_healthy ? "✓" : "⚠️";
         const healthText = result.is_healthy ? "HEALTHY" : "UNHEALTHY";
 
-        let response = `🐘 Index Verification\n`;
+        let response = `🌾 Index Verification\n`;
         response += `━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n`;
         response += `${statusIcon} ${healthText}\n`;
         response += `━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n`;
@@ -2334,7 +2604,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         const statusIcon = result.is_healthy ? "✓" : "⚠️";
         const statusText = result.success ? "SUCCESS" : "PARTIAL";
 
-        let response = `🐘 Index Repair\n`;
+        let response = `🌾 Index Repair\n`;
         response += `━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n`;
         response += `${statusIcon} ${statusText}\n`;
         response += `━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n`;
@@ -2385,7 +2655,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           },
         );
 
-        let response = `🐘 Backup Created\n`;
+        let response = `🌾 Backup Created\n`;
         response += `━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n`;
 
         if (result.success && result.backup) {
@@ -2441,7 +2711,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           },
         );
 
-        let response = `🐘 Available Backups\n`;
+        let response = `🌾 Available Backups\n`;
         response += `━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n`;
 
         if (result.backups.length === 0) {
@@ -2486,7 +2756,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         const statusIcon = result.is_valid ? "✓" : "✗";
         const statusText = result.is_valid ? "VALID" : "INVALID";
 
-        let response = `🐘 Backup Verification\n`;
+        let response = `🌾 Backup Verification\n`;
         response += `━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n`;
         response += `${statusIcon} Backup #${backup_id}: ${statusText}\n`;
         response += `━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n`;
@@ -2514,7 +2784,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           },
         );
 
-        let response = `🐘 Backup Purge\n`;
+        let response = `🌾 Backup Purge\n`;
         response += `━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n`;
 
         if (result.purged_count === 0) {
@@ -2573,8 +2843,9 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           recency_weight = 0.2,
           max_results = 5,
           memory_types = [],
-          auto_ingest = true,
+          auto_ingest = false,
           rrf_k,
+          repo,
         } = args as {
           context: string;
           semantic_threshold?: number;
@@ -2584,7 +2855,9 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           memory_types?: string[];
           auto_ingest?: boolean;
           rrf_k?: number;
+          repo?: string;
         };
+        const scopedRepo = repo?.trim() || DEFAULT_REPO;
 
         // --- Response types matching ProactiveContextResponse (Rust backend) ---
 
@@ -2703,6 +2976,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
             previous_response: lastProactiveResponse || undefined,
             user_followup: lastProactiveResponse ? cleanedContext : undefined,
             ...(rrf_k !== undefined && { rrf_k: Math.max(1, Math.min(rrf_k, 200)) }),
+            ...(scopedRepo && { repo: scopedRepo }),
           },
         );
 
@@ -2751,7 +3025,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
 
           if (uniqueReminders.length > 0) {
             reminderBlock = `\n\n`;
-            reminderBlock += `🐘━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━🧠\n`;
+            reminderBlock += `🌾━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━🧠\n`;
             reminderBlock += `┃  VELD MEMORY                     REMINDERS (${String(uniqueReminders.length).padStart(2)})  ┃\n`;
             reminderBlock += `┣━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┫\n`;
 
@@ -2947,6 +3221,58 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         };
       }
 
+      case "get_dials": {
+        const dials = await apiCall<Record<string, unknown>>(
+          `/api/dials?user_id=${encodeURIComponent(USER_ID)}`,
+          "GET",
+        );
+        return {
+          content: [
+            {
+              type: "text",
+              text: `🎛️ Cognitive Dials\n${JSON.stringify(dials, null, 2)}`,
+            },
+          ],
+        };
+      }
+
+      case "set_dials": {
+        // Partial update: GET current dials, merge provided fields, PUT the result.
+        const current = await apiCall<Record<string, unknown>>(
+          `/api/dials?user_id=${encodeURIComponent(USER_ID)}`,
+          "GET",
+        );
+        const a = (args ?? {}) as Record<string, unknown>;
+        const fields = [
+          "reconsolidation_enabled",
+          "reconsolidation_window_secs",
+          "re_encode_graph_strengthen",
+          "graph_boost_scale",
+          "re_encode_entity_enrich",
+          "re_encode_embedding_nudge",
+          "embedding_blend",
+          "candidate_count",
+          "rerank_count",
+          "use_reranking",
+        ];
+        for (const f of fields) {
+          if (a[f] !== undefined) current[f] = a[f];
+        }
+        const updated = await apiCall<Record<string, unknown>>(
+          "/api/dials",
+          "PUT",
+          { user_id: USER_ID, dials: current },
+        );
+        return {
+          content: [
+            {
+              type: "text",
+              text: `🎛️ Dials updated\n${JSON.stringify(updated, null, 2)}`,
+            },
+          ],
+        };
+      }
+
       case "reset_token_session": {
         const previousTokens = tokenTracker.getSessionTokens();
         tokenTracker.reset();
@@ -3041,7 +3367,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         const startDate = new Date(result.period.start).toLocaleString();
         const endDate = new Date(result.period.end).toLocaleString();
 
-        let response = `🐘 Consolidation Report\n`;
+        let response = `🌾 Consolidation Report\n`;
         response += `━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n`;
         response += `Period: ${startDate} → ${endDate}\n`;
         response += `Events: ${eventCount} │ Memories: ${stats.total_memories}\n`;
@@ -3364,7 +3690,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           tags,
         });
 
-        let response = `🐘 Reminder Set\n`;
+        let response = `🌾 Reminder Set\n`;
         response += `━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n`;
         response += `ID: ${result.id}\n`;
         response += `Content: ${content}\n`;
@@ -3426,7 +3752,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           };
         }
 
-        let response = `🐘 VELD REMINDERS (${result.count})\n`;
+        let response = `🌾 VELD REMINDERS (${result.count})\n`;
         response += `━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n`;
 
         for (const r of result.reminders) {
@@ -5009,6 +5335,10 @@ async function ensureServerRunning(): Promise<void> {
     "VELD_MAX_CONCURRENT",
     "VELD_REQUEST_TIMEOUT",
     "VELD_WRITE_MODE",
+    "VELD_STORAGE_DURABILITY",
+    "VELD_REDB_CACHE_BYTES",
+    "VELD_ROCKSDB_WRITE_BUFFER_BYTES",
+    "VELD_ROCKSDB_BLOCK_CACHE_BYTES",
     "VELD_OFFLINE",
     "VELD_LAZY_LOAD",
     "VELD_ONNX_THREADS",
@@ -5111,7 +5441,14 @@ async function main() {
   await server.connect(transport);
   console.error("Veld MCP server v0.7.7 running");
   console.error(`Connecting to: ${API_URL}`);
-  console.error(`User ID: ${USER_ID}`);
+  // digest, not the value: VELD_USER_ID often holds an email
+  console.error(
+    `User ID: ${
+      USER_ID === "claude-code"
+        ? "claude-code"
+        : `custom (sha256:${crypto.createHash("sha256").update(USER_ID).digest("hex").slice(0, 8)})`
+    }`,
+  );
   console.error(`Streaming: ${STREAM_ENABLED ? "enabled" : "disabled"}`);
   console.error(
     `Proactive surfacing: ${PROACTIVE_SURFACING ? "enabled" : "disabled (VELD_PROACTIVE=false)"}`,

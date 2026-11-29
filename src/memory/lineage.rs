@@ -16,7 +16,8 @@
 
 use anyhow::Result;
 use chrono::{DateTime, Utc};
-use rocksdb::{IteratorMode, DB};
+#[cfg(feature = "rocksdb")]
+use rocksdb::DB;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
@@ -290,22 +291,37 @@ pub struct LineageStats {
 
 /// The Lineage Graph - stores and infers causal relationships
 pub struct LineageGraph {
-    db: Arc<DB>,
+    /// Default-keyspace rows under `lineage:` prefixes, so this binds the
+    /// DEFAULT keyspace handle — never the `kv` family.
+    store: Arc<dyn crate::storage::KeyValueStore>,
     config: InferenceConfig,
 }
 
 impl LineageGraph {
     /// Create a new lineage graph backed by RocksDB
+    #[cfg(feature = "rocksdb")]
     pub fn new(db: Arc<DB>) -> Self {
         Self {
-            db,
+            store: Arc::new(crate::storage::legacy_rocksdb::RocksDbDefaultKeyValueStore::new(db)),
+            config: InferenceConfig::default(),
+        }
+    }
+
+    /// Bind a handle directly — the constructor a backend-agnostic caller uses.
+    pub fn with_store(store: Arc<dyn crate::storage::KeyValueStore>) -> Self {
+        Self {
+            store,
             config: InferenceConfig::default(),
         }
     }
 
     /// Create with custom inference config
+    #[cfg(feature = "rocksdb")]
     pub fn with_config(db: Arc<DB>, config: InferenceConfig) -> Self {
-        Self { db, config }
+        Self {
+            store: Arc::new(crate::storage::legacy_rocksdb::RocksDbDefaultKeyValueStore::new(db)),
+            config,
+        }
     }
 
     // =========================================================================
@@ -317,15 +333,17 @@ impl LineageGraph {
         // Primary storage
         let key = format!("lineage:edges:{}:{}", user_id, edge.id);
         let value = bincode::serde::encode_to_vec(edge, bincode::config::standard())?;
-        self.db.put(key.as_bytes(), &value)?;
+        self.store.put_bytes(key.as_bytes(), &value)?;
 
         // Index by source (from)
         let from_key = format!("lineage:by_from:{}:{}:{}", user_id, edge.from.0, edge.id);
-        self.db.put(from_key.as_bytes(), edge.id.as_bytes())?;
+        self.store
+            .put_bytes(from_key.as_bytes(), edge.id.as_bytes())?;
 
         // Index by target (to)
         let to_key = format!("lineage:by_to:{}:{}:{}", user_id, edge.to.0, edge.id);
-        self.db.put(to_key.as_bytes(), edge.id.as_bytes())?;
+        self.store
+            .put_bytes(to_key.as_bytes(), edge.id.as_bytes())?;
 
         Ok(())
     }
@@ -333,7 +351,7 @@ impl LineageGraph {
     /// Get an edge by ID
     pub fn get_edge(&self, user_id: &str, edge_id: &str) -> Result<Option<LineageEdge>> {
         let key = format!("lineage:edges:{}:{}", user_id, edge_id);
-        match self.db.get(key.as_bytes())? {
+        match self.store.get_bytes(key.as_bytes())? {
             Some(data) => {
                 let (edge, _): (LineageEdge, _) =
                     bincode::serde::decode_from_slice(&data, bincode::config::standard())?;
@@ -348,14 +366,14 @@ impl LineageGraph {
         if let Some(edge) = self.get_edge(user_id, edge_id)? {
             // Delete indices
             let from_key = format!("lineage:by_from:{}:{}:{}", user_id, edge.from.0, edge_id);
-            self.db.delete(from_key.as_bytes())?;
+            self.store.delete_bytes(from_key.as_bytes())?;
 
             let to_key = format!("lineage:by_to:{}:{}:{}", user_id, edge.to.0, edge_id);
-            self.db.delete(to_key.as_bytes())?;
+            self.store.delete_bytes(to_key.as_bytes())?;
 
             // Delete primary
             let key = format!("lineage:edges:{}:{}", user_id, edge_id);
-            self.db.delete(key.as_bytes())?;
+            self.store.delete_bytes(key.as_bytes())?;
 
             Ok(true)
         } else {
@@ -379,19 +397,8 @@ impl LineageGraph {
     fn get_edges_by_prefix(&self, user_id: &str, prefix: &str) -> Result<Vec<LineageEdge>> {
         let mut edges = Vec::new();
 
-        let iter = self.db.iterator(IteratorMode::From(
-            prefix.as_bytes(),
-            rocksdb::Direction::Forward,
-        ));
-
-        for item in iter {
-            let (key, value) = item?;
-            let key_str = String::from_utf8_lossy(&key);
-
-            if !key_str.starts_with(prefix) {
-                break;
-            }
-
+        // scan_prefix enforces the bound; the hand-written break is gone.
+        for (_key, value) in self.store.scan_prefix(prefix.as_bytes(), None)? {
             let edge_id = String::from_utf8_lossy(&value);
             if let Some(edge) = self.get_edge(user_id, &edge_id)? {
                 edges.push(edge);
@@ -406,19 +413,8 @@ impl LineageGraph {
         let prefix = format!("lineage:edges:{}:", user_id);
         let mut edges = Vec::new();
 
-        let iter = self.db.iterator(IteratorMode::From(
-            prefix.as_bytes(),
-            rocksdb::Direction::Forward,
-        ));
-
-        for item in iter {
-            let (key, value) = item?;
-            let key_str = String::from_utf8_lossy(&key);
-
-            if !key_str.starts_with(&prefix) {
-                break;
-            }
-
+        // scan_prefix enforces the bound; the hand-written break is gone.
+        for (_key, value) in self.store.scan_prefix(prefix.as_bytes(), None)? {
             if let Ok(edge) = bincode::serde::decode_from_slice::<LineageEdge, _>(
                 &value,
                 bincode::config::standard(),
@@ -445,14 +441,14 @@ impl LineageGraph {
     pub fn store_branch(&self, user_id: &str, branch: &LineageBranch) -> Result<()> {
         let key = format!("lineage:branches:{}:{}", user_id, branch.id);
         let value = bincode::serde::encode_to_vec(branch, bincode::config::standard())?;
-        self.db.put(key.as_bytes(), &value)?;
+        self.store.put_bytes(key.as_bytes(), &value)?;
         Ok(())
     }
 
     /// Get a branch by ID
     pub fn get_branch(&self, user_id: &str, branch_id: &str) -> Result<Option<LineageBranch>> {
         let key = format!("lineage:branches:{}:{}", user_id, branch_id);
-        match self.db.get(key.as_bytes())? {
+        match self.store.get_bytes(key.as_bytes())? {
             Some(data) => {
                 let (branch, _): (LineageBranch, _) =
                     bincode::serde::decode_from_slice(&data, bincode::config::standard())?;
@@ -467,19 +463,8 @@ impl LineageGraph {
         let prefix = format!("lineage:branches:{}:", user_id);
         let mut branches = Vec::new();
 
-        let iter = self.db.iterator(IteratorMode::From(
-            prefix.as_bytes(),
-            rocksdb::Direction::Forward,
-        ));
-
-        for item in iter {
-            let (key, value) = item?;
-            let key_str = String::from_utf8_lossy(&key);
-
-            if !key_str.starts_with(&prefix) {
-                break;
-            }
-
+        // scan_prefix enforces the bound; the hand-written break is gone.
+        for (_key, value) in self.store.scan_prefix(prefix.as_bytes(), None)? {
             if let Ok(branch) = bincode::serde::decode_from_slice::<LineageBranch, _>(
                 &value,
                 bincode::config::standard(),
@@ -642,6 +627,236 @@ impl LineageGraph {
                     .relation_confidence
                     .get(&CausalRelation::TriggeredBy)
                     .unwrap_or(&0.75),
+            )),
+
+            // Hook-generated types (CodeEdit, FileAccess, Search, Command), the most common
+            // types from Claude Code hooks.
+
+            // CodeEdit acts like Task (implementation work)
+            (Error, CodeEdit) | (Task, CodeEdit) => Some((
+                CausalRelation::ResolvedBy,
+                *self
+                    .config
+                    .relation_confidence
+                    .get(&CausalRelation::ResolvedBy)
+                    .unwrap_or(&0.85)
+                    * 0.85,
+            )),
+            (CodeEdit, Error) | (Command, Error) => Some((
+                CausalRelation::Caused,
+                *self
+                    .config
+                    .relation_confidence
+                    .get(&CausalRelation::Caused)
+                    .unwrap_or(&0.8)
+                    * 0.80,
+            )),
+            (CodeEdit, Learning) | (Command, Learning) => Some((
+                CausalRelation::ResolvedBy,
+                *self
+                    .config
+                    .relation_confidence
+                    .get(&CausalRelation::ResolvedBy)
+                    .unwrap_or(&0.85)
+                    * 0.80,
+            )),
+            (Decision, CodeEdit) | (Learning, CodeEdit) | (Discovery, CodeEdit) => Some((
+                CausalRelation::InformedBy,
+                *self
+                    .config
+                    .relation_confidence
+                    .get(&CausalRelation::InformedBy)
+                    .unwrap_or(&0.7)
+                    * 0.85,
+            )),
+            (Observation, CodeEdit) | (Conversation, CodeEdit) => Some((
+                CausalRelation::TriggeredBy,
+                *self
+                    .config
+                    .relation_confidence
+                    .get(&CausalRelation::TriggeredBy)
+                    .unwrap_or(&0.75)
+                    * 0.80,
+            )),
+            (CodeEdit, CodeEdit) => Some((
+                CausalRelation::InformedBy,
+                *self
+                    .config
+                    .relation_confidence
+                    .get(&CausalRelation::InformedBy)
+                    .unwrap_or(&0.7)
+                    * 0.75, // sequential edits — weakest same-type
+            )),
+            (CodeEdit, Decision) => Some((
+                CausalRelation::InformedBy,
+                *self
+                    .config
+                    .relation_confidence
+                    .get(&CausalRelation::InformedBy)
+                    .unwrap_or(&0.7)
+                    * 0.80,
+            )),
+            (CodeEdit, Task) => Some((
+                CausalRelation::TriggeredBy,
+                *self
+                    .config
+                    .relation_confidence
+                    .get(&CausalRelation::TriggeredBy)
+                    .unwrap_or(&0.75)
+                    * 0.80,
+            )),
+            (CodeEdit, Discovery) => Some((
+                CausalRelation::TriggeredBy,
+                *self
+                    .config
+                    .relation_confidence
+                    .get(&CausalRelation::TriggeredBy)
+                    .unwrap_or(&0.75)
+                    * 0.75,
+            )),
+
+            // FileAccess and Search act like Observation (research/exploration)
+            (FileAccess, Decision) | (Search, Decision) => Some((
+                CausalRelation::InformedBy,
+                *self
+                    .config
+                    .relation_confidence
+                    .get(&CausalRelation::InformedBy)
+                    .unwrap_or(&0.7)
+                    * 0.80,
+            )),
+            (FileAccess, CodeEdit) | (Search, CodeEdit) => Some((
+                CausalRelation::InformedBy,
+                *self
+                    .config
+                    .relation_confidence
+                    .get(&CausalRelation::InformedBy)
+                    .unwrap_or(&0.7)
+                    * 0.80,
+            )),
+            (FileAccess, Task) | (Search, Task) => Some((
+                CausalRelation::TriggeredBy,
+                *self
+                    .config
+                    .relation_confidence
+                    .get(&CausalRelation::TriggeredBy)
+                    .unwrap_or(&0.75)
+                    * 0.80,
+            )),
+            (FileAccess, Learning) | (Search, Learning) => Some((
+                CausalRelation::TriggeredBy,
+                *self
+                    .config
+                    .relation_confidence
+                    .get(&CausalRelation::TriggeredBy)
+                    .unwrap_or(&0.75)
+                    * 0.80,
+            )),
+            (FileAccess, Discovery) | (Search, Discovery) => Some((
+                CausalRelation::TriggeredBy,
+                *self
+                    .config
+                    .relation_confidence
+                    .get(&CausalRelation::TriggeredBy)
+                    .unwrap_or(&0.75)
+                    * 0.80,
+            )),
+            (FileAccess, Error) | (Search, Error) => Some((
+                CausalRelation::Caused,
+                *self
+                    .config
+                    .relation_confidence
+                    .get(&CausalRelation::Caused)
+                    .unwrap_or(&0.8)
+                    * 0.70, // reading/searching rarely causes errors
+            )),
+            (FileAccess, FileAccess)
+            | (Search, Search)
+            | (FileAccess, Search)
+            | (Search, FileAccess) => Some((
+                CausalRelation::InformedBy,
+                *self
+                    .config
+                    .relation_confidence
+                    .get(&CausalRelation::InformedBy)
+                    .unwrap_or(&0.7)
+                    * 0.70, // sequential research
+            )),
+
+            // Command acts like Task (system action)
+            (Error, Command) | (Task, Command) => Some((
+                CausalRelation::ResolvedBy,
+                *self
+                    .config
+                    .relation_confidence
+                    .get(&CausalRelation::ResolvedBy)
+                    .unwrap_or(&0.85)
+                    * 0.80,
+            )),
+            (Decision, Command) | (Learning, Command) => Some((
+                CausalRelation::InformedBy,
+                *self
+                    .config
+                    .relation_confidence
+                    .get(&CausalRelation::InformedBy)
+                    .unwrap_or(&0.7)
+                    * 0.80,
+            )),
+            (Observation, Command) | (Conversation, Command) => Some((
+                CausalRelation::TriggeredBy,
+                *self
+                    .config
+                    .relation_confidence
+                    .get(&CausalRelation::TriggeredBy)
+                    .unwrap_or(&0.75)
+                    * 0.80,
+            )),
+            (Command, Command) => Some((
+                CausalRelation::InformedBy,
+                *self
+                    .config
+                    .relation_confidence
+                    .get(&CausalRelation::InformedBy)
+                    .unwrap_or(&0.7)
+                    * 0.70,
+            )),
+            (Command, Decision) | (Command, Task) | (Command, CodeEdit) => Some((
+                CausalRelation::TriggeredBy,
+                *self
+                    .config
+                    .relation_confidence
+                    .get(&CausalRelation::TriggeredBy)
+                    .unwrap_or(&0.75)
+                    * 0.75,
+            )),
+            (Command, Discovery) => Some((
+                CausalRelation::TriggeredBy,
+                *self
+                    .config
+                    .relation_confidence
+                    .get(&CausalRelation::TriggeredBy)
+                    .unwrap_or(&0.75)
+                    * 0.75,
+            )),
+
+            // Cross-type hooks: FileAccess/Search → Command and vice versa
+            (FileAccess, Command) | (Search, Command) => Some((
+                CausalRelation::InformedBy,
+                *self
+                    .config
+                    .relation_confidence
+                    .get(&CausalRelation::InformedBy)
+                    .unwrap_or(&0.7)
+                    * 0.75,
+            )),
+            (Command, FileAccess) | (Command, Search) => Some((
+                CausalRelation::TriggeredBy,
+                *self
+                    .config
+                    .relation_confidence
+                    .get(&CausalRelation::TriggeredBy)
+                    .unwrap_or(&0.75)
+                    * 0.70,
             )),
 
             // Default: RelatedTo if same type or generic relation
@@ -1026,12 +1241,16 @@ mod tests {
     use super::*;
     use crate::memory::types::Experience;
     use chrono::Duration;
-    use tempfile::TempDir;
 
-    fn create_test_graph() -> (LineageGraph, TempDir) {
-        let temp_dir = TempDir::new().unwrap();
-        let db = Arc::new(DB::open_default(temp_dir.path()).unwrap());
-        (LineageGraph::new(db), temp_dir)
+    /// Run a store test on every backend. These tests built a rocksdb DB
+    /// directly, so this store had never executed against redb even though
+    /// its constructor has taken either engine.
+    fn on_both_backends(body: fn(LineageGraph)) {
+        let stores = crate::storage::test_support::key_value_stores("lineage_test");
+        crate::storage::test_support::assert_both_backends(&stores);
+        for (_backend, kv, _keyspace) in stores {
+            body(LineageGraph::with_store(kv));
+        }
     }
 
     fn create_test_memory(exp_type: ExperienceType, entities: Vec<&str>) -> Memory {
@@ -1054,7 +1273,10 @@ mod tests {
 
     #[test]
     fn test_store_and_get_edge() {
-        let (graph, _dir) = create_test_graph();
+        on_both_backends(test_store_and_get_edge_body);
+    }
+
+    fn test_store_and_get_edge_body(graph: LineageGraph) {
         let from = MemoryId(Uuid::new_v4());
         let to = MemoryId(Uuid::new_v4());
 
@@ -1068,7 +1290,10 @@ mod tests {
 
     #[test]
     fn test_get_edges_from_and_to() {
-        let (graph, _dir) = create_test_graph();
+        on_both_backends(test_get_edges_from_and_to_body);
+    }
+
+    fn test_get_edges_from_and_to_body(graph: LineageGraph) {
         let from = MemoryId(Uuid::new_v4());
         let to1 = MemoryId(Uuid::new_v4());
         let to2 = MemoryId(Uuid::new_v4());
@@ -1088,8 +1313,10 @@ mod tests {
 
     #[test]
     fn test_infer_error_to_task() {
-        let (graph, _dir) = create_test_graph();
+        on_both_backends(test_infer_error_to_task_body);
+    }
 
+    fn test_infer_error_to_task_body(graph: LineageGraph) {
         // Use same entities for high overlap
         let error = create_test_memory(ExperienceType::Error, vec!["auth", "login"]);
         let mut task = create_test_memory(ExperienceType::Task, vec!["auth", "login"]);
@@ -1104,9 +1331,60 @@ mod tests {
     }
 
     #[test]
-    fn test_infer_learning_to_decision() {
-        let (graph, _dir) = create_test_graph();
+    fn hook_types_infer_causal_relations_instead_of_related_to() {
+        on_both_backends(hook_types_infer_causal_relations_instead_of_related_to_body);
+    }
 
+    fn hook_types_infer_causal_relations_instead_of_related_to_body(graph: LineageGraph) {
+        let pairs = [
+            (
+                ExperienceType::Error,
+                ExperienceType::CodeEdit,
+                CausalRelation::ResolvedBy,
+            ),
+            (
+                ExperienceType::CodeEdit,
+                ExperienceType::Error,
+                CausalRelation::Caused,
+            ),
+            (
+                ExperienceType::Search,
+                ExperienceType::Decision,
+                CausalRelation::InformedBy,
+            ),
+            (
+                ExperienceType::FileAccess,
+                ExperienceType::Task,
+                CausalRelation::TriggeredBy,
+            ),
+            (
+                ExperienceType::Command,
+                ExperienceType::Learning,
+                CausalRelation::ResolvedBy,
+            ),
+            (
+                ExperienceType::Command,
+                ExperienceType::FileAccess,
+                CausalRelation::TriggeredBy,
+            ),
+        ];
+        for (from_type, to_type, expected) in pairs {
+            let from = create_test_memory(from_type.clone(), vec!["auth", "login"]);
+            let mut to = create_test_memory(to_type.clone(), vec!["auth", "login"]);
+            to.created_at = from.created_at + Duration::hours(1);
+            let (relation, _) = graph
+                .infer_relation(&from, &to)
+                .unwrap_or_else(|| panic!("{from_type:?} -> {to_type:?} inferred nothing"));
+            assert_eq!(relation, expected, "{from_type:?} -> {to_type:?}");
+        }
+    }
+
+    #[test]
+    fn test_infer_learning_to_decision() {
+        on_both_backends(test_infer_learning_to_decision_body);
+    }
+
+    fn test_infer_learning_to_decision_body(graph: LineageGraph) {
         let learning = create_test_memory(ExperienceType::Learning, vec!["react", "hooks"]);
         let mut decision =
             create_test_memory(ExperienceType::Decision, vec!["react", "hooks", "state"]);
@@ -1120,8 +1398,10 @@ mod tests {
 
     #[test]
     fn test_no_inference_wrong_order() {
-        let (graph, _dir) = create_test_graph();
+        on_both_backends(test_no_inference_wrong_order_body);
+    }
 
+    fn test_no_inference_wrong_order_body(graph: LineageGraph) {
         let task = create_test_memory(ExperienceType::Task, vec!["auth"]);
         let mut error = create_test_memory(ExperienceType::Error, vec!["auth"]);
         error.created_at = task.created_at - Duration::days(1); // Error BEFORE task
@@ -1133,7 +1413,10 @@ mod tests {
 
     #[test]
     fn test_branch_creation() {
-        let (graph, _dir) = create_test_graph();
+        on_both_backends(test_branch_creation_body);
+    }
+
+    fn test_branch_creation_body(graph: LineageGraph) {
         let branch_point = MemoryId(Uuid::new_v4());
 
         graph.ensure_main_branch("user-1").unwrap();
@@ -1169,7 +1452,10 @@ mod tests {
 
     #[test]
     fn test_confirm_and_reject_edge() {
-        let (graph, _dir) = create_test_graph();
+        on_both_backends(test_confirm_and_reject_edge_body);
+    }
+
+    fn test_confirm_and_reject_edge_body(graph: LineageGraph) {
         let from = MemoryId(Uuid::new_v4());
         let to = MemoryId(Uuid::new_v4());
 
@@ -1191,8 +1477,10 @@ mod tests {
 
     #[test]
     fn test_lineage_stats() {
-        let (graph, _dir) = create_test_graph();
+        on_both_backends(test_lineage_stats_body);
+    }
 
+    fn test_lineage_stats_body(graph: LineageGraph) {
         let from = MemoryId(Uuid::new_v4());
         let to = MemoryId(Uuid::new_v4());
 

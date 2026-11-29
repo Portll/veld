@@ -17,13 +17,13 @@
         "minWidth": 480,
         "minHeight": 360,
         "resizable": true,
-        "visible": false,
-        "decorations": true,
+        "visible": true,
+        "decorations": false,
         "fullscreen": false
       }
     ],
     "security": {
-      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self' ipc: http://ipc.localhost"
+      "csp": null
     }
   },
   "bundle": {

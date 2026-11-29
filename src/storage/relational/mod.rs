@@ -78,12 +78,28 @@
 //! }
 //! ```
 
+pub mod blocking;
+pub mod erased;
+#[cfg(feature = "mssql")]
+pub mod mssql;
+#[cfg(feature = "postgres")]
+pub mod postgres;
 pub mod sqlite;
 pub mod store;
+#[cfg(feature = "postgres")]
+pub mod supabase;
 pub mod types;
 
+pub use blocking::BlockingRelationalStore;
+pub use erased::ErasedRelationalStore;
+#[cfg(feature = "mssql")]
+pub use mssql::MssqlRelationalStore;
+#[cfg(feature = "postgres")]
+pub use postgres::PostgresRelationalStore;
 pub use sqlite::SqliteRelationalStore;
 pub use store::RelationalStore;
+#[cfg(feature = "postgres")]
+pub use supabase::SupabaseRelationalStore;
 pub use types::{
     ColumnError, ColumnMeta, ColumnValue, FromColumn, OwnedColumn, Param, RelationalBackend, Row,
 };

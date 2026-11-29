@@ -39,8 +39,8 @@
 //! - `worktree_path` — `std::env::current_dir()` normalized to forward
 //!   slashes (POSIX form). Same canonical shape on Windows and Unix, so
 //!   memories exported across platforms group correctly by worktree.
-//! - `branch` — `git -C <worktree_path> rev-parse --abbrev-ref HEAD` with a
-//!   1 s wall-clock timeout. `None` on failure / timeout.
+//! - `branch` — `git -C <worktree_path> symbolic-ref --short -q HEAD` with a
+//!   1 s wall-clock timeout. `None` on detached HEAD / failure / timeout.
 //! - `parent_repo` — `git -C <worktree_path> rev-parse --git-common-dir`,
 //!   resolved to its parent directory; `None` if it matches the worktree
 //!   (i.e. the worktree *is* the main clone) or if git failed.
@@ -144,14 +144,21 @@ fn build_session() -> AgentSession {
     let agent_id = detect_agent_id(worktree_str.as_deref());
 
     let (branch, parent_repo) = match worktree_str.as_deref() {
-        Some(dir) => (git_branch(dir), git_parent_repo(dir, worktree_path.as_deref())),
+        Some(dir) => (
+            git_branch(dir),
+            git_parent_repo(dir, worktree_path.as_deref()),
+        ),
         None => (None, None),
     };
 
     let vscode_window_id = env::var("VSCODE_PID")
         .ok()
         .filter(|s| !s.is_empty())
-        .or_else(|| env::var("TERM_PROGRAM_VERSION").ok().filter(|s| !s.is_empty()));
+        .or_else(|| {
+            env::var("TERM_PROGRAM_VERSION")
+                .ok()
+                .filter(|s| !s.is_empty())
+        });
 
     AgentSession {
         worktree_path,
@@ -160,6 +167,15 @@ fn build_session() -> AgentSession {
         vscode_window_id,
         started_at: Some(Utc::now()),
         parent_repo,
+        // Left at their defaults DELIBERATELY. Everything this function can see
+        // belongs to the veld process — its cwd, its git branch, its parent
+        // process — and none of that is the writer. The declared half is filled
+        // in by the request handler from what the caller sent; the verified half
+        // from what the server established about that request. Detecting them
+        // here is not merely unimplemented, it is not possible: a server cannot
+        // see who made an HTTP call by looking at itself.
+        declared: Default::default(),
+        verified: Default::default(),
     }
 }
 
@@ -272,12 +288,13 @@ fn strip_exe(name: &str) -> &str {
 // git probes — bounded shell-out to local git
 // =============================================================================
 
-/// `git -C <dir> rev-parse --abbrev-ref HEAD`, with a 1 s timeout.
+/// `git -C <dir> symbolic-ref --short -q HEAD`, with a 1 s timeout.
 fn git_branch(dir: &str) -> Option<String> {
-    let out = run_git_with_timeout(&["-C", dir, "rev-parse", "--abbrev-ref", "HEAD"])?;
+    // symbolic-ref, not `rev-parse --abbrev-ref`, which exits 128 on an unborn branch (no commits yet).
+    let out = run_git_with_timeout(&["-C", dir, "symbolic-ref", "--short", "-q", "HEAD"])?;
     let trimmed = out.trim();
     if trimmed.is_empty() || trimmed == "HEAD" {
-        // Detached HEAD or empty output — branch is genuinely unknown.
+        // Detached HEAD (exit 1) or empty output — branch is genuinely unknown.
         return None;
     }
     Some(trimmed.to_owned())
@@ -412,7 +429,9 @@ mod tests {
             // Poisoned guard is acceptable — the previous test panicked, but
             // the env is whatever that test left, and we're about to reset
             // it. Either side of the result is a valid guard.
-            let lock = ENV_GUARD.lock().unwrap_or_else(|poison| poison.into_inner());
+            let lock = ENV_GUARD
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
             let original_cwd = env::current_dir().expect("cwd readable");
             let original_agent_id = env::var_os("VELD_AGENT_ID");
             // Tests run on a single thread inside ENV_GUARD; no other code in

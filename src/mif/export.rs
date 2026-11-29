@@ -29,6 +29,10 @@ pub struct ExportOptions {
     pub include_graph: bool,
     pub redact_pii: bool,
     pub since: Option<DateTime<Utc>>,
+    /// The space the corpus's primary vectors are in, for vectors stored before spaces were
+    /// recorded. An exported vector names the space it is in; a reader re-embeds one it cannot
+    /// use instead of comparing it across spaces.
+    pub index_space: Option<crate::embeddings::space::SpaceId>,
 }
 
 /// Build a complete MIF v2 document from veld internals.
@@ -168,11 +172,18 @@ pub fn build_document(
         all_entities.append(&mut extra_entities);
 
         let embeddings = if options.include_embeddings {
-            m.experience.embeddings.as_ref().map(|v| MifEmbedding {
-                model: "minilm-l6-v2".to_string(),
-                dimensions: v.len(),
-                vector: v.clone(),
-                normalized: true,
+            m.experience.embeddings.as_ref().map(|v| {
+                let space = crate::embeddings::space::resolve(
+                    m.experience.embedding_space.as_ref(),
+                    v.len(),
+                    options.index_space.as_ref(),
+                );
+                MifEmbedding {
+                    model: space.model().to_string(),
+                    dimensions: space.dimension(),
+                    vector: v.clone(),
+                    normalized: true,
+                }
             })
         } else {
             None
@@ -483,6 +494,13 @@ fn label_to_string(label: &EntityLabel) -> String {
         EntityLabel::Role => "role".to_string(),
         EntityLabel::Module => "module".to_string(),
         EntityLabel::Other(s) => s.to_lowercase(),
+        EntityLabel::FilePath => "filepath".to_string(),
+        EntityLabel::Commit => "commit".to_string(),
+        EntityLabel::Symbol => "symbol".to_string(),
+        EntityLabel::Session => "session".to_string(),
+        EntityLabel::Agent => "agent".to_string(),
+        EntityLabel::Tool => "tool".to_string(),
+        EntityLabel::Template => "template".to_string(),
     }
 }
 
@@ -558,7 +576,14 @@ fn relation_type_to_string(r: &crate::graph_memory::RelationType) -> String {
         RelationType::AlternativeTo => "alternative_to",
         RelationType::AssignedTo => "assigned_to",
         RelationType::Approves => "approves",
-        RelationType::Custom(s) => return s.to_lowercase(),
+        // Verbatim, NOT lowercased. Import maps any unrecognised name straight
+        // back to Custom(name), so lowercasing here silently renamed the
+        // relation across a round trip: Custom("Subsumes") returned as
+        // Custom("subsumes"), and edge matching compares RelationType exactly.
+        // A backup/restore therefore changed a relation's identity with no
+        // error, and every query filtering on the original spelling stopped
+        // matching. Case is part of the name because the name is user-supplied.
+        RelationType::Custom(s) => return s.clone(),
     }
     .to_string()
 }
@@ -584,4 +609,118 @@ fn todo_priority_to_string(p: &TodoPriority) -> String {
         TodoPriority::None => "none",
     }
     .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::relation_type_to_string;
+    use crate::graph_memory::RelationType;
+    use crate::mif::import::parse_relation_type;
+
+    /// An exported vector names the space it is in, and an import reads it back as that space:
+    /// the exporter used to label every vector `minilm-l6-v2` whatever wrote it.
+    #[test]
+    fn an_exported_vector_names_its_space_and_the_import_reads_it() {
+        use crate::embeddings::space::SpaceId;
+        use crate::memory::types::{Experience, Memory, MemoryId};
+        let nomic = SpaceId::new("nomic-embed-text-v1.5", 8);
+        let mut stamped = Experience {
+            content: "written by nomic".to_string(),
+            ..Default::default()
+        };
+        stamped.set_primary_vector(vec![0.5; 8], nomic.clone());
+        let legacy = Experience {
+            content: "written before spaces were recorded".to_string(),
+            embeddings: Some(vec![0.5; 8]),
+            ..Default::default()
+        };
+        let memories: Vec<std::sync::Arc<Memory>> = [stamped, legacy]
+            .into_iter()
+            .map(|e| {
+                std::sync::Arc::new(Memory::new(
+                    MemoryId(uuid::Uuid::new_v4()),
+                    e,
+                    0.5,
+                    None,
+                    None,
+                    None,
+                    None,
+                ))
+            })
+            .collect();
+        let corpus = SpaceId::new("minilm-l6-v2", 8);
+        let doc = super::build_document(
+            &memories,
+            None,
+            &[],
+            &[],
+            &[],
+            &super::ExportOptions {
+                user_id: "u".to_string(),
+                include_embeddings: true,
+                include_graph: false,
+                redact_pii: false,
+                since: None,
+                index_space: Some(corpus.clone()),
+            },
+        )
+        .unwrap();
+        let models: Vec<&str> = doc
+            .memories
+            .iter()
+            .map(|m| m.embeddings.as_ref().unwrap().model.as_str())
+            .collect();
+        assert!(models.contains(&"nomic-embed-text-v1.5"), "{models:?}");
+        assert!(
+            models.contains(&"minilm-l6-v2"),
+            "a vector with no recorded space is the corpus's: {models:?}"
+        );
+
+        let (prepared, _) = crate::mif::import::prepare_memories(
+            &doc,
+            &Default::default(),
+            &crate::mif::import::ImportOptions {
+                user_id: "u".to_string(),
+                skip_duplicates: false,
+            },
+        );
+        let spaces: Vec<Option<SpaceId>> = prepared
+            .iter()
+            .map(|(_, e, _)| e.embedding_space.clone())
+            .collect();
+        assert!(spaces.contains(&Some(nomic)));
+        assert!(spaces.contains(&Some(corpus)));
+    }
+
+    /// Regression: export lowercased Custom relation names while import maps any
+    /// unrecognised name back to Custom verbatim, so a backup/restore renamed the
+    /// relation — Custom("Subsumes") returned as Custom("subsumes"). Edge matching
+    /// compares RelationType exactly, so every query on the original spelling
+    /// silently stopped matching, with no error at any point.
+    #[test]
+    fn custom_relation_survives_round_trip_with_case_intact() {
+        for name in ["Subsumes", "EntailedBy", "SpecialisationOf", "STPA_Triple"] {
+            let original = RelationType::Custom(name.to_string());
+            let wire = relation_type_to_string(&original);
+            assert_eq!(wire, name, "export must not rewrite a user-supplied name");
+
+            let restored = parse_relation_type(&wire);
+            assert_eq!(
+                restored, original,
+                "round trip changed the relation's identity for {name}"
+            );
+        }
+    }
+
+    /// Built-in relations keep their existing canonical lowercase wire form —
+    /// the fix above must not widen into a format change.
+    #[test]
+    fn builtin_relations_keep_canonical_wire_form() {
+        assert_eq!(relation_type_to_string(&RelationType::PartOf), "part_of");
+        assert_eq!(
+            relation_type_to_string(&RelationType::SupersededBy),
+            "superseded_by"
+        );
+        assert_eq!(parse_relation_type("part_of"), RelationType::PartOf);
+    }
 }

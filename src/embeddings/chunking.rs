@@ -1,7 +1,13 @@
 //! Text Chunking for Long-Content Embeddings
 //!
-//! MiniLM has a 256 token limit. Content beyond this is silently dropped,
-//! making long memories unsearchable by their later content.
+//! MiniLM is configured with a 256 token window, and this module splits longer content so each
+//! piece is separately searchable rather than only the opening of a memory being findable.
+//!
+//! The header used to end "Content beyond this is silently dropped." That was true when written
+//! and is no longer: `minilm.rs` embeds the whole input by pooling across windows, so an
+//! over-length chunk is now blurred rather than cut off. **The sentence is corrected rather than
+//! deleted because it described a real defect that this module did not actually prevent** — see
+//! the measurement on `chunk_size` below.
 //!
 //! This module implements two chunking strategies:
 //!
@@ -40,6 +46,12 @@ static DIALOGUE_TURN_PATTERN: LazyLock<Regex> =
 static SECTION_PATTERN: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?m)^(?:\[.*?\]|#{1,3}\s+\w|Session \d+|---+)").unwrap());
 
+/// Paragraph break: a blank line (possibly holding whitespace)
+static PARAGRAPH_PATTERN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\n\s*\n").unwrap());
+
+/// Sentence end: terminal punctuation followed by whitespace
+static SENTENCE_PATTERN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[.!?]+\s+").unwrap());
+
 /// Chunk configuration for fixed-size chunking
 pub struct ChunkConfig {
     /// Target chunk size in characters (approximate tokens * 4)
@@ -53,14 +65,58 @@ pub struct ChunkConfig {
 impl Default for ChunkConfig {
     fn default() -> Self {
         Self {
-            // ~200 tokens * 4 chars/token = 800 chars
-            // Leave headroom for tokenizer differences
-            chunk_size: 800,
-            // ~50 tokens overlap for context continuity
-            overlap: 200,
-            // Don't create chunks smaller than ~50 tokens
-            min_chunk_size: 200,
+            // DERIVED FROM MEASUREMENT, not from an assumed characters-per-token ratio.
+            //
+            // This was 800, commented "~200 tokens * 4 chars/token ... leave headroom for tokenizer
+            // differences". The headroom ran the wrong way: the assumption fails toward chunks that
+            // are too BIG, because dense text has FEWER chars per token, not more. This corpus is
+            // paths, JSON, SHAs and slugs, and its densest chunks run under 2 chars/token.
+            //
+            // `chunk-audit --sweep` over 300 real memories against the real tokenizer, counting how
+            // many chunks exceed the 256-token window:
+            //
+            //     chunk_size   chunks   over   max tokens
+            //            400     2431      0          248
+            //            480     2046      2          269
+            //            640     1564     10          322
+            //            800     1278     58          412   <- the old value
+            //
+            // 400 is the only value with zero overflow, at 1.9x the vectors. 480 costs 1.6x and
+            // leaves 2 chunks in 2,046 (0.1%) spanning two windows. Since `minilm.rs` now pools
+            // across windows rather than truncating, an over-length chunk is blurred and not lost,
+            // so 0.1% buys a third of the index back. That trade is why this is 480 and not 400,
+            // and the table is here so the next person can pick differently with the same numbers
+            // instead of re-deriving them.
+            chunk_size: 480,
+            // Held at a quarter of chunk_size, the ratio the 800/200 pair used.
+            overlap: 120,
+            // Don't create chunks smaller than ~30 tokens
+            min_chunk_size: 120,
         }
+    }
+}
+
+/// Chunking measured against a model's own tokenizer: `(model, chunk_size, overlap,
+/// min_chunk_size)`. Chunking decides how many vectors a memory gets and so how it ranks, so a
+/// model gets a row only from a `chunk-audit --sweep` over its tokenizer, never from its window
+/// size alone. MiniLM's row is the sweep recorded on `ChunkConfig::default`.
+const MEASURED_CHUNKING: &[(&str, usize, usize, usize)] =
+    &[(crate::embeddings::minilm::MODEL_ID, 480, 120, 120)];
+
+impl ChunkConfig {
+    /// The chunking for vectors in `space`. A model with no measured row gets MiniLM's: its
+    /// 256-token window is the narrowest any supported model has, so those chunks fit every
+    /// supported window, at the cost of more vectors than a wider window needs.
+    pub fn for_space(space: &crate::embeddings::space::SpaceId) -> Self {
+        MEASURED_CHUNKING
+            .iter()
+            .find(|(model, ..)| *model == space.model())
+            .map(|&(_, chunk_size, overlap, min_chunk_size)| Self {
+                chunk_size,
+                overlap,
+                min_chunk_size,
+            })
+            .unwrap_or_default()
     }
 }
 
@@ -73,17 +129,27 @@ pub struct ChunkResult {
     pub original_length: usize,
     /// Whether chunking was needed (content exceeded single chunk)
     pub was_chunked: bool,
+    /// Bytes of the original actually present in some chunk, MEASURED rather than assumed.
+    ///
+    /// The chunk loop can leave a gap: it breaks on `start >= end`, and it force-advances `start`
+    /// when the overlap arithmetic fails to make progress. Neither is hypothetical enough to leave
+    /// unmeasured, and a coverage number that cannot go below 1.0 cannot report either.
+    pub covered_length: usize,
 }
 
 impl ChunkResult {
-    /// Calculate content coverage ratio (1.0 = all content in single chunk)
+    /// Fraction of the original text present in the chunks.
+    ///
+    /// This used to be `1.0`, unconditionally, with the comment "With chunking, we cover
+    /// everything". Its only caller was a test asserting it equals 1.0 — a metric, and a test of
+    /// that metric, that agreed with each other by construction and could not have disagreed with
+    /// anything else. The value it now returns is derived from the spans the chunker actually
+    /// emitted, so a gap shows up as a number below 1.0 instead of as nothing at all.
     pub fn coverage_ratio(&self) -> f32 {
-        if self.chunks.is_empty() {
+        if self.chunks.is_empty() || self.original_length == 0 {
             return 0.0;
         }
-        // With chunking, we cover everything
-        // Without chunking, we might truncate
-        1.0
+        (self.covered_length as f32 / self.original_length as f32).min(1.0)
     }
 }
 
@@ -128,11 +194,16 @@ pub fn chunk_text(text: &str, config: &ChunkConfig) -> ChunkResult {
             chunks: vec![text.to_string()],
             original_length,
             was_chunked: false,
+            covered_length: original_length,
         };
     }
 
     let mut chunks = Vec::new();
     let mut start = 0;
+    // Union of the [start, end) spans emitted, walked in order. `frontier` is the furthest byte
+    // any chunk has reached; anything the loop skips past never gets counted.
+    let mut covered_length = 0usize;
+    let mut frontier = 0usize;
 
     while start < original_length {
         // Calculate end position for this chunk, ensuring valid char boundary
@@ -154,6 +225,10 @@ pub fn chunk_text(text: &str, config: &ChunkConfig) -> ChunkResult {
         }
 
         // Extract chunk (now safe - both start and end are valid char boundaries)
+        if end > frontier {
+            covered_length += end - frontier.max(start);
+            frontier = end;
+        }
         let chunk = text[start..end].trim();
         if chunk.len() >= config.min_chunk_size || chunks.is_empty() {
             chunks.push(chunk.to_string());
@@ -167,19 +242,24 @@ pub fn chunk_text(text: &str, config: &ChunkConfig) -> ChunkResult {
         if end >= original_length {
             break;
         }
-        // Ensure new start is on a valid char boundary
-        start = ceil_char_boundary(text, end.saturating_sub(config.overlap));
-
-        // Ensure we make progress
-        if start <= chunks.len().saturating_sub(1) * (config.chunk_size - config.overlap) {
-            start = ceil_char_boundary(text, end);
-        }
+        // The overlap must never carry the next chunk back to this one's start: a break point
+        // exactly `overlap` bytes in, on a slice too short to emit, otherwise repeats forever while
+        // the last chunk grows without bound.
+        let next = ceil_char_boundary(text, end.saturating_sub(config.overlap));
+        start = if next <= start
+            || next <= chunks.len().saturating_sub(1) * (config.chunk_size - config.overlap)
+        {
+            ceil_char_boundary(text, end)
+        } else {
+            next
+        };
     }
 
     ChunkResult {
         chunks,
         original_length,
         was_chunked: true,
+        covered_length,
     }
 }
 
@@ -318,6 +398,7 @@ pub fn semantic_chunk_text(text: &str, config: &SemanticChunkConfig) -> ChunkRes
             chunks: vec![text.to_string()],
             original_length,
             was_chunked: false,
+            covered_length: original_length,
         };
     }
 
@@ -327,10 +408,22 @@ pub fn semantic_chunk_text(text: &str, config: &SemanticChunkConfig) -> ChunkRes
     // Step 2: Group segments into chunks respecting size constraints
     let chunks = group_segments_into_chunks(segments, config);
 
+    // Semantic chunking groups whole segments rather than slicing spans, so there are no
+    // [start, end) offsets to union the way `chunk_text` does. Summing the emitted bytes is a
+    // WEAKER guarantee, and the weakness is worth naming: it counts content, so a dropped segment
+    // shows up, but it cannot tell a gap from a gap that an overlap elsewhere happens to offset.
+    // A lower bound that can fall is still worth more than a 1.0 that cannot.
+    let covered_length = chunks
+        .iter()
+        .map(String::len)
+        .sum::<usize>()
+        .min(original_length);
+
     ChunkResult {
         chunks,
         original_length,
         was_chunked: true,
+        covered_length,
     }
 }
 
@@ -376,10 +469,9 @@ fn split_into_segments(text: &str, config: &SemanticChunkConfig) -> Vec<Semantic
         }
     } else if config.split_on_paragraphs {
         // Split by paragraphs (double newlines) or section markers
-        let paragraph_pattern = Regex::new(r"\n\s*\n").unwrap();
         let mut last_end = 0;
 
-        for mat in paragraph_pattern.find_iter(text) {
+        for mat in PARAGRAPH_PATTERN.find_iter(text) {
             if mat.start() > last_end {
                 let para_text = text[last_end..mat.start()].trim();
                 if !para_text.is_empty() {
@@ -425,11 +517,10 @@ fn split_into_segments(text: &str, config: &SemanticChunkConfig) -> Vec<Semantic
 
 /// Split text by sentences for fallback
 fn split_by_sentences(text: &str) -> Vec<SemanticSegment> {
-    let sentence_pattern = Regex::new(r"[.!?]+\s+").unwrap();
     let mut segments = Vec::new();
     let mut last_end = 0;
 
-    for mat in sentence_pattern.find_iter(text) {
+    for mat in SENTENCE_PATTERN.find_iter(text) {
         let sentence = text[last_end..mat.end()].trim();
         if !sentence.is_empty() {
             segments.push(SemanticSegment {
@@ -530,8 +621,44 @@ pub fn auto_chunk_text(text: &str) -> ChunkResult {
 }
 
 #[cfg(test)]
+mod space_chunking_tests {
+    use super::*;
+    use crate::embeddings::space::SpaceId;
+
+    #[test]
+    fn the_measured_row_and_the_fallback_agree_with_the_default_today() {
+        let minilm =
+            ChunkConfig::for_space(&SpaceId::new(crate::embeddings::minilm::MODEL_ID, 384));
+        let default = ChunkConfig::default();
+        assert_eq!(
+            (minilm.chunk_size, minilm.overlap, minilm.min_chunk_size),
+            (default.chunk_size, default.overlap, default.min_chunk_size),
+            "the MiniLM row is the measurement Default records"
+        );
+        let unmeasured = ChunkConfig::for_space(&SpaceId::new("nomic-embed-text-v1.5", 768));
+        assert_eq!(unmeasured.chunk_size, default.chunk_size);
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chunk_text_advances_past_a_break_exactly_one_overlap_in() {
+        // From byte 1 the only whitespace at or past `min_chunk_size` is the newline 120 bytes in,
+        // the trimmed slice before it is too short to emit, and the overlap lands back on byte 1.
+        let text = format!("y{}   \n{}", "x".repeat(117), "z".repeat(361));
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(chunk_text(&text, &ChunkConfig::default()));
+        });
+        let result = rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("chunk_text did not terminate");
+        assert!(result.chunks.len() <= 3, "{} chunks", result.chunks.len());
+        assert_eq!(result.covered_length, result.original_length);
+    }
 
     #[test]
     fn test_short_text_no_chunking() {
@@ -676,7 +803,31 @@ mod tests {
 
         assert!(result.was_chunked);
         assert!(result.chunks.len() > 10); // Should have many chunks
+
+        // This assertion used to be the ONLY caller of coverage_ratio(), and coverage_ratio()
+        // returned a hardcoded 1.0 — so it agreed with the function by construction and could not
+        // have caught anything. It now checks a measured value, and the two assertions below make
+        // sure it is a measurement rather than a constant that happens to read 1.0.
         assert_eq!(result.coverage_ratio(), 1.0);
+        assert_eq!(
+            result.covered_length, result.original_length,
+            "chunking left a gap: {} of {} bytes reached a chunk",
+            result.covered_length, result.original_length
+        );
+
+        // Non-vacuity: the value must be able to FALL. A metric whose only observed output is 1.0
+        // is indistinguishable from one that cannot report a problem, which is what this was.
+        let partial = ChunkResult {
+            chunks: vec!["half".to_string()],
+            original_length: 100,
+            was_chunked: true,
+            covered_length: 40,
+        };
+        assert_eq!(
+            partial.coverage_ratio(),
+            0.4,
+            "coverage_ratio must report incomplete coverage, not round it up to 1.0"
+        );
 
         // Verify no chunk exceeds config size significantly
         for chunk in &result.chunks {
@@ -766,6 +917,27 @@ mod tests {
                 found,
                 "Sentence {i} not found in any chunk! Coverage gap detected."
             );
+        }
+    }
+
+    #[test]
+    fn static_split_patterns_match_the_inline_ones() {
+        let text = "First. Second!  Third?\n  \nNext paragraph.\n\nLast one";
+        for (pattern, shared) in [
+            (r"\n\s*\n", &*PARAGRAPH_PATTERN),
+            (r"[.!?]+\s+", &*SENTENCE_PATTERN),
+        ] {
+            let inline: Vec<_> = Regex::new(pattern)
+                .unwrap()
+                .find_iter(text)
+                .map(|m| (m.start(), m.end()))
+                .collect();
+            let cached: Vec<_> = shared
+                .find_iter(text)
+                .map(|m| (m.start(), m.end()))
+                .collect();
+            assert!(!inline.is_empty());
+            assert_eq!(inline, cached, "pattern {pattern}");
         }
     }
 }

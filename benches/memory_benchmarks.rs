@@ -8,10 +8,10 @@
 //! Now includes NER integration for entity extraction benchmarks.
 
 use criterion::{criterion_group, criterion_main, BatchSize, BenchmarkId, Criterion};
-use veld::embeddings::ner::{NerConfig, NeuralNer};
-use veld::memory::{Experience, MemoryConfig, MemorySystem, Query};
 use std::fs;
 use tempfile::TempDir;
+use veld::embeddings::ner::{NerConfig, NeuralNer};
+use veld::memory::{Experience, MemoryConfig, MemorySystem, Query};
 
 /// Helper: Create test memory system
 fn setup_memory_system() -> (MemorySystem, TempDir) {
@@ -725,7 +725,7 @@ fn print_performance_summary() {
     println!("║                     {CYAN}Detailed results:{RESET}  target/criterion/report/index.html                      ║");
     println!("║                     {CYAN}Run benchmarks:{RESET}   cargo bench --bench memory_benchmarks                  ║");
     println!("║                                                                                               ║");
-    println!("║                     {MAGENTA}Learn more:{RESET}       https://veld-rag.com                                    ║");
+    println!("║                     {MAGENTA}Learn more:{RESET}       https://github.com/Portll/veld                                    ║");
     println!("║                     {MAGENTA}GitHub:{RESET}           https://github.com/roshera/veld                ║");
     println!("║                                                                                               ║");
     println!("╚═══════════════════════════════════════════════════════════════════════════════════════════════╝");

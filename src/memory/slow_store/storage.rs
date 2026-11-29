@@ -72,7 +72,7 @@ impl SlowStore {
         impact_score: f32,
         scope: &str,
     ) -> Result<()> {
-        let conn = self.conn.lock();
+        let conn = self.writer();
         let now = Utc::now().to_rfc3339();
         conn.execute(
             "INSERT INTO gap_topologies
@@ -83,7 +83,8 @@ impl SlowStore {
                 confidence = excluded.confidence,
                 embedding_distance = excluded.embedding_distance,
                 impact_score = excluded.impact_score,
-                last_verified = excluded.last_verified",
+                last_verified = excluded.last_verified,
+                resolved_at = NULL",
             params![
                 id,
                 gap_type,
@@ -114,7 +115,7 @@ impl SlowStore {
         impact_score: f32,
         entities_json: &str,
     ) -> Result<()> {
-        let conn = self.conn.lock();
+        let conn = self.writer();
         let now = Utc::now().to_rfc3339();
         conn.execute(
             "INSERT INTO thoughts
@@ -144,7 +145,7 @@ impl SlowStore {
 
     /// Get active (non-dismissed) thoughts, ordered by confidence
     pub fn get_active_thoughts(&self, limit: usize) -> Result<Vec<StoredThought>> {
-        let conn = self.conn.lock();
+        let conn = self.read()?;
         let mut stmt = conn.prepare_cached(
             "SELECT id, kind, scope, confidence, description, hypothesis,
                     evidence_json, impact_score, entities_json, created_at,
@@ -178,7 +179,7 @@ impl SlowStore {
 
     /// Mark a thought as surfaced (increment count)
     pub fn mark_thought_surfaced(&self, thought_id: &str) -> Result<()> {
-        let conn = self.conn.lock();
+        let conn = self.writer();
         conn.execute(
             "UPDATE thoughts SET surfaced_count = surfaced_count + 1 WHERE id = ?1",
             params![thought_id],
@@ -188,7 +189,7 @@ impl SlowStore {
 
     /// Dismiss a thought (user decided it's not useful)
     pub fn dismiss_thought(&self, thought_id: &str) -> Result<()> {
-        let conn = self.conn.lock();
+        let conn = self.writer();
         conn.execute(
             "UPDATE thoughts SET dismissed = 1 WHERE id = ?1",
             params![thought_id],
@@ -198,7 +199,7 @@ impl SlowStore {
 
     /// Mark a gap as resolved (an edge was created that closes it)
     pub fn resolve_gap(&self, gap_id: &str) -> Result<()> {
-        let conn = self.conn.lock();
+        let conn = self.writer();
         let now = Utc::now().to_rfc3339();
         conn.execute(
             "UPDATE gap_topologies SET resolved_at = ?1 WHERE id = ?2",
@@ -209,7 +210,7 @@ impl SlowStore {
 
     /// Get unresolved gaps by type
     pub fn get_unresolved_gaps(&self, gap_type: &str, limit: usize) -> Result<Vec<StoredGap>> {
-        let conn = self.conn.lock();
+        let conn = self.read()?;
         let mut stmt = conn.prepare_cached(
             "SELECT id, gap_type, shape_signature, entities_json, missing_links_json,
                     confidence, embedding_distance, impact_score, detected_at, scope
@@ -239,6 +240,95 @@ impl SlowStore {
         Ok(gaps)
     }
 
+    /// Get all unresolved gaps for a scope (across gap types), most impactful
+    /// first. Scope-filtered to prevent cross-user gap leakage (M5).
+    pub fn get_unresolved_gaps_all(&self, scope: &str, limit: usize) -> Result<Vec<StoredGap>> {
+        let conn = self.read()?;
+        let mut stmt = conn.prepare_cached(
+            "SELECT id, gap_type, shape_signature, entities_json, missing_links_json,
+                    confidence, embedding_distance, impact_score, detected_at, scope
+             FROM gap_topologies
+             WHERE resolved_at IS NULL AND scope = ?1
+             ORDER BY impact_score DESC, confidence DESC
+             LIMIT ?2",
+        )?;
+        let gaps = stmt
+            .query_map(params![scope, limit], |row| {
+                Ok(StoredGap {
+                    id: row.get(0)?,
+                    gap_type: row.get(1)?,
+                    shape_signature: row.get(2)?,
+                    entities_json: row.get(3)?,
+                    missing_links_json: row.get(4)?,
+                    confidence: row.get(5)?,
+                    embedding_distance: row.get(6)?,
+                    impact_score: row.get(7)?,
+                    detected_at: row.get(8)?,
+                    scope: row.get(9)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(gaps)
+    }
+
+    /// Unresolved gaps whose entity set intersects `entity_names`
+    /// (case-insensitive), scope-filtered. The query-in-gap primitive: tells
+    /// whether a query sits in/near a known knowledge gap (M5). Surface only —
+    /// never triggers acquisition (avoids a curiosity feedback loop).
+    pub fn gaps_touching_entities(
+        &self,
+        scope: &str,
+        entity_names: &[String],
+        limit: usize,
+    ) -> Result<Vec<StoredGap>> {
+        if entity_names.is_empty() {
+            return Ok(Vec::new());
+        }
+        let wanted: Vec<String> = entity_names.iter().map(|n| n.to_lowercase()).collect();
+        // Scan the scoped, impact-ordered, bounded unresolved set and match in
+        // Rust against the stored entity names.
+        let candidates = self.get_unresolved_gaps_all(scope, 500)?;
+        let mut hits = Vec::new();
+        for gap in candidates {
+            let matched = serde_json::from_str::<serde_json::Value>(&gap.entities_json)
+                .ok()
+                .and_then(|v| {
+                    v.as_array().map(|arr| {
+                        arr.iter().any(|e| {
+                            e.get("name")
+                                .and_then(|n| n.as_str())
+                                .map(|n| wanted.iter().any(|w| w == &n.to_lowercase()))
+                                .unwrap_or(false)
+                        })
+                    })
+                })
+                .unwrap_or(false);
+            if matched {
+                hits.push(gap);
+                if hits.len() >= limit {
+                    break;
+                }
+            }
+        }
+        Ok(hits)
+    }
+
+    /// Resolve gaps not re-verified since `cutoff_rfc3339` (hysteresis: a gap
+    /// must be absent for the stale window before being marked resolved, so
+    /// transient graph churn does not flap it). Scope-filtered. Returns the
+    /// number resolved. A re-detected gap is re-opened by `store_gap` clearing
+    /// `resolved_at`.
+    pub fn resolve_stale_gaps(&self, scope: &str, cutoff_rfc3339: &str) -> Result<usize> {
+        let conn = self.writer();
+        let now = Utc::now().to_rfc3339();
+        let n = conn.execute(
+            "UPDATE gap_topologies SET resolved_at = ?1
+             WHERE scope = ?2 AND resolved_at IS NULL AND last_verified < ?3",
+            params![now, scope, cutoff_rfc3339],
+        )?;
+        Ok(n)
+    }
+
     // ========================================================================
     // Memory projection table — populated by `SqliteProjection`.
     //
@@ -248,6 +338,44 @@ impl SlowStore {
     // intent-log LSN so a replay can resolve write-skew with a higher-wins
     // rule.
     // ========================================================================
+
+    /// One-off: seal the memory payloads written in plaintext before this store had
+    /// a key (see `veld reseal-journal`). Each row is rewritten through
+    /// [`Self::maybe_encrypt`], bound to its memory id as a fresh write is; rows
+    /// already sealed are left as they are. One transaction: all or nothing.
+    /// Returns (rows read, plaintext rows); a dry run counts and writes nothing.
+    pub fn reseal_plaintext_payloads(&self, dry_run: bool) -> Result<(u64, u64)> {
+        if self.encryptor.is_none() || !self.enc.payload {
+            anyhow::bail!("the slow store has no key, or payload encryption is turned off");
+        }
+        let mut conn = self.writer();
+        let tx = conn.transaction()?;
+        let rows: Vec<(String, String, Vec<u8>)> = {
+            let mut stmt = tx.prepare("SELECT user_id, memory_id, memory_bincode FROM memories")?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            rows
+        };
+        let mut sealed = 0u64;
+        for (user_id, memory_id, payload) in &rows {
+            if crate::keystore::SecretCryptor::is_encrypted(payload) {
+                continue;
+            }
+            sealed += 1;
+            if dry_run {
+                continue;
+            }
+            tx.execute(
+                "UPDATE memories SET memory_bincode = ?1 WHERE user_id = ?2 AND memory_id = ?3",
+                params![self.maybe_encrypt(memory_id, payload)?, user_id, memory_id],
+            )?;
+        }
+        if !dry_run {
+            tx.commit()?;
+        }
+        Ok((rows.len() as u64, sealed))
+    }
 
     /// UPSERT a memory row at a specific LSN. The `ON CONFLICT` clause
     /// keeps the row with the *higher* LSN — so a live write at LSN 7 is
@@ -262,7 +390,10 @@ impl SlowStore {
         memory_bincode: &[u8],
         importance: f32,
     ) -> Result<()> {
-        let conn = self.conn.lock();
+        // Encrypt the payload at rest when a key is configured (parity with the
+        // RocksDB primary store); no-op passthrough otherwise.
+        let stored = self.maybe_encrypt(memory_id, memory_bincode)?;
+        let conn = self.writer();
         let now = Utc::now().to_rfc3339();
         conn.execute(
             "INSERT INTO memories
@@ -274,7 +405,7 @@ impl SlowStore {
                 importance = excluded.importance,
                 updated_at = excluded.updated_at
              WHERE excluded.lsn >= memories.lsn",
-            params![user_id, memory_id, lsn as i64, memory_bincode, importance, now],
+            params![user_id, memory_id, lsn as i64, stored, importance, now],
         )?;
         Ok(())
     }
@@ -296,7 +427,7 @@ impl SlowStore {
         lsn: u64,
         importance: f32,
     ) -> Result<()> {
-        let conn = self.conn.lock();
+        let conn = self.writer();
         let now = Utc::now().to_rfc3339();
         conn.execute(
             "UPDATE memories
@@ -311,7 +442,7 @@ impl SlowStore {
     /// against a non-existent row returns successfully with zero rows
     /// affected.
     pub fn delete_memory(&self, user_id: &str, memory_id: &str) -> Result<()> {
-        let conn = self.conn.lock();
+        let conn = self.writer();
         conn.execute(
             "DELETE FROM memories WHERE user_id = ?1 AND memory_id = ?2",
             params![user_id, memory_id],
@@ -327,9 +458,9 @@ impl SlowStore {
         user_id: &str,
         memory_id: &str,
     ) -> Result<Option<StoredMemoryRow>> {
-        let conn = self.conn.lock();
-        let row = conn
-            .query_row(
+        let row = {
+            let conn = self.read()?;
+            conn.query_row(
                 "SELECT user_id, memory_id, lsn, memory_bincode, importance, updated_at
                  FROM memories
                  WHERE user_id = ?1 AND memory_id = ?2",
@@ -346,14 +477,23 @@ impl SlowStore {
                     })
                 },
             )
-            .optional()?;
-        Ok(row)
+            .optional()?
+        };
+        // Decrypt the payload outside the rusqlite closure (which can't surface
+        // anyhow errors). Marked blobs decrypt; plaintext rows pass through.
+        match row {
+            Some(mut r) => {
+                r.memory_bincode = self.maybe_decrypt(memory_id, r.memory_bincode)?;
+                Ok(Some(r))
+            }
+            None => Ok(None),
+        }
     }
 
     /// Total number of memory rows for a tenant. Used by tests and the
     /// admin dashboard to confirm replay caught up.
     pub fn count_memories(&self, user_id: &str) -> Result<u64> {
-        let conn = self.conn.lock();
+        let conn = self.read()?;
         let count: i64 = conn.query_row(
             "SELECT COUNT(*) FROM memories WHERE user_id = ?1",
             params![user_id],

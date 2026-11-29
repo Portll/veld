@@ -12,10 +12,11 @@ use std::sync::Arc;
 
 use super::state::MultiUserMemoryManager;
 use super::{
-    ab_testing, admin, compression, consolidation, context_blocks, crud, datasets, docs,
-    external_dimensions, facts, files, gap_analysis, graph, health, ingest, integrations, lineage,
-    mif, prompt_gen, query, recall, remember, search, seed, sessions, sleep_time, todos, user_auth,
-    users, visualization, webhooks,
+    ab_testing, admin, compression, consolidation, context_blocks, crud, datasets, dials, docs,
+    external_dimensions, facts, files, gap_analysis, graph, health, ingest, integrations, keys,
+    lineage, memory_ops, mif, prompt_gen, query, recall, remember, replica, replication, search,
+    seed, sessions, sleep_time, spaces, storage_migration, todos, ui, user_admin, user_auth, users,
+    visualization, webhooks,
 };
 
 /// Application state type alias
@@ -36,23 +37,12 @@ pub type AppState = Arc<MultiUserMemoryManager>;
 /// `/metrics` is conditionally public via `ServerConfig::metrics_public` and is
 /// listed in `METRICS_PATH_IF_PUBLIC`; it is not in `PUBLIC_PATHS` because its
 /// presence depends on runtime config.
-pub const PROBE_PATHS: &[&str] = &[
-    "/health",
-    "/health/live",
-    "/health/ready",
-    "/health/index",
-];
+pub const PROBE_PATHS: &[&str] = &["/health", "/health/live", "/health/ready", "/health/index"];
 
 /// Non-probe public paths (no authentication required). See `PROBE_PATHS` for
 /// the security contract and `public_router_has_no_per_user_handlers` for the
 /// enforcement test.
-pub const PUBLIC_PATHS: &[&str] = &[
-    "/api/context/status",
-    "/api/context_status",
-    "/graph/view",
-    "/docs",
-    "/api/admin/reset-rate-limit",
-];
+pub const PUBLIC_PATHS: &[&str] = &["/graph/view", "/docs", "/api/admin/reset-rate-limit"];
 
 /// `/metrics` is mounted on the public router only when
 /// `ServerConfig::metrics_public` is true; otherwise it lives behind auth.
@@ -86,9 +76,6 @@ pub fn build_probe_routes(state: AppState) -> Router {
 ///   - true: mounted here, rate-limited when `public_rate_limit` is true.
 pub fn build_public_routes(state: AppState, metrics_public: bool) -> Router {
     let r = Router::new()
-        // CONTEXT STATUS (GET only - status reads remain public)
-        .route("/api/context/status", get(health::get_context_status))
-        .route("/api/context_status", get(health::get_context_status)) // TUI GET alias
         // GRAPH VISUALIZATION (HTML viewer only — no memory data in the
         // static shell; dynamic data loads via authenticated API calls).
         .route("/graph/view", get(visualization::graph_view))
@@ -96,10 +83,7 @@ pub fn build_public_routes(state: AppState, metrics_public: bool) -> Router {
         // stuck rate limiter can never block its own recovery. The endpoint
         // enforces its own separate auth via X-Admin-API-Key +
         // VELD_ADMIN_API_KEY env var (handlers/admin.rs).
-        .route(
-            "/api/admin/reset-rate-limit",
-            post(admin::reset_rate_limit),
-        );
+        .route("/api/admin/reset-rate-limit", post(admin::reset_rate_limit));
 
     // STATIC DOCS (mdBook output at docs/book/, or VELD_DOCS_DIR). Carries
     // no per-tenant data; safe to mount on the public router. Falls back to
@@ -156,10 +140,7 @@ pub fn build_protected_routes(state: AppState, metrics_public: bool) -> Router {
                 "/api/user_auth/admin/promote",
                 post(user_auth::admin_promote),
             )
-            .route(
-                "/api/user_auth/admin/demote",
-                post(user_auth::admin_demote),
-            )
+            .route("/api/user_auth/admin/demote", post(user_auth::admin_demote))
             // Session revocation — admin "kill all sessions for username"
             // and user "log out every other device".
             .route(
@@ -170,6 +151,81 @@ pub fn build_protected_routes(state: AppState, metrics_public: bool) -> Router {
                 "/api/user_auth/sessions/revoke_mine",
                 post(user_auth::revoke_my_other_sessions),
             )
+            // Self-service: read your account, change your password, rotate your
+            // login recovery codes, end one of your sessions.
+            .route("/api/user_auth/me", get(user_admin::me))
+            .route("/api/user_auth/password", post(user_admin::change_password))
+            .route(
+                "/api/user_auth/recovery_codes",
+                post(user_admin::regenerate_recovery_codes),
+            )
+            .route(
+                "/api/user_auth/sessions/revoke",
+                post(user_admin::revoke_own_session),
+            )
+            // Administering logins: Admin session; every change also needs step-up.
+            .route("/api/user_auth/admin/users", get(user_admin::list_users))
+            .route(
+                "/api/user_auth/admin/users/disable",
+                post(user_admin::disable_user),
+            )
+            .route(
+                "/api/user_auth/admin/users/enable",
+                post(user_admin::enable_user),
+            )
+            .route(
+                "/api/user_auth/admin/users/reset_password",
+                post(user_admin::reset_password),
+            )
+            .route(
+                "/api/user_auth/admin/users/reset_2fa",
+                post(user_admin::reset_2fa),
+            )
+            .route(
+                "/api/user_auth/admin/users/unlock",
+                post(user_admin::unlock_user),
+            )
+            .route(
+                "/api/user_auth/admin/sessions",
+                get(user_admin::list_sessions),
+            )
+            .route(
+                "/api/user_auth/admin/sessions/revoke",
+                post(user_admin::revoke_session),
+            )
+            .route("/api/user_auth/admin/audit", get(user_admin::read_audit))
+            // Key management: the operations of `veld keys`, Admin session plus step-up.
+            .route("/api/user_auth/admin/keys/status", get(keys::status))
+            .route("/api/user_auth/admin/keys/init", post(keys::init))
+            .route(
+                "/api/user_auth/admin/keys/recovery_codes",
+                post(keys::add_recovery_code),
+            )
+            .route("/api/user_auth/admin/keys/revoke", post(keys::revoke))
+            .route(
+                "/api/user_auth/admin/keys/rotate_passphrase",
+                post(keys::rotate_passphrase),
+            )
+            .route(
+                "/api/user_auth/admin/keys/rotate_data_keys",
+                post(keys::rotate_data_keys),
+            )
+            .route(
+                "/api/user_auth/admin/keys/rotate_master_keys",
+                post(keys::rotate_master_keys),
+            )
+            .route(
+                "/api/user_auth/admin/keys/factors",
+                post(keys::enrol_factor),
+            )
+            .route(
+                "/api/user_auth/admin/keys/passkey",
+                post(keys::passkey_start),
+            )
+            .route(
+                "/api/user_auth/admin/keys/passkey/{ticket}",
+                get(keys::passkey_poll),
+            )
             .layer(axum::middleware::from_fn_with_state(
                 state.clone(),
                 user_auth::require_user_session,
@@ -178,6 +234,15 @@ pub fn build_protected_routes(state: AppState, metrics_public: bool) -> Router {
             .route("/api/user_auth/register", post(user_auth::register))
             .route("/api/user_auth/login", post(user_auth::login))
             .route("/api/user_auth/recover", post(user_auth::recover))
+            // The browser page of a passkey enrolment: its ticket is the capability.
+            .route(
+                "/api/user_auth/keys/passkey/{ticket}",
+                get(keys::passkey_page),
+            )
+            .route(
+                "/api/user_auth/keys/passkey/{ticket}/result",
+                post(keys::passkey_result),
+            )
             .merge(session_routes)
     } else {
         Router::new().route(
@@ -186,8 +251,7 @@ pub fn build_protected_routes(state: AppState, metrics_public: bool) -> Router {
         )
     };
 
-    r
-        .merge(user_auth_routes)
+    r.merge(user_auth_routes)
         // =================================================================
         // PER-USER HEALTH (auth required — tenant-bound via
         // resolve_request_user_id; replaces the leaked ?user_id= branches
@@ -196,11 +260,19 @@ pub fn build_protected_routes(state: AppState, metrics_public: bool) -> Router {
         .route("/api/health/ready", get(health::health_ready_user))
         .route("/api/health/index", get(health::health_index_user))
         // =================================================================
-        // CONTEXT SSE + STATUS (auth required — SSE leaks session/token/task info)
+        // CONTEXT SSE + STATUS (auth required — every session's id, model, token counts
+        // and working directory, readable cross-origin when it was public)
         // =================================================================
         .route("/api/context/sse", get(webhooks::context_status_sse))
-        .route("/api/context/status", post(health::update_context_status))
-        .route("/api/context_status", post(health::update_context_status)) // TUI POST alias
+        .route(
+            "/api/context/status",
+            get(health::get_context_status).post(health::update_context_status),
+        )
+        // Alias of /api/context/status, kept for the TUI; same handlers, same shapes.
+        .route(
+            "/api/context_status",
+            get(health::get_context_status).post(health::update_context_status),
+        )
         // =================================================================
         // EXTERNAL WEBHOOKS (auth + rate limited — prevents unauthenticated memory injection)
         // =================================================================
@@ -224,6 +296,12 @@ pub fn build_protected_routes(state: AppState, metrics_public: bool) -> Router {
         // =================================================================
         // RECALL ENDPOINTS
         // =================================================================
+        // =================================================================
+        // INTEGRATED GUI (read-only; user bound from the credential — see handlers/ui.rs)
+        // =================================================================
+        .route("/api/ui/tags", get(ui::ui_tags))
+        .route("/api/ui/recall-log", get(ui::ui_recall_log))
+        .route("/api/ui/knows", get(ui::ui_knows))
         .route("/api/recall", post(recall::recall))
         .route("/api/recall/tracked", post(recall::recall_tracked))
         .route("/api/recall/tags", post(recall::recall_by_tags))
@@ -243,27 +321,56 @@ pub fn build_protected_routes(state: AppState, metrics_public: bool) -> Router {
         .route("/api/prompt/gen", post(prompt_gen::prompt_gen))
         .route("/api/prompt/generate", post(prompt_gen::prompt_gen)) // alias
         .route("/api/entity/resolve", post(prompt_gen::resolve_entity))
-        .route("/api/entity/attribute", post(prompt_gen::set_entity_attribute))
+        .route(
+            "/api/entity/attribute",
+            post(prompt_gen::set_entity_attribute),
+        )
         .route("/api/entity/merge", post(prompt_gen::merge_entities))
         .route("/api/entity/alias", post(prompt_gen::add_entity_alias))
         // =================================================================
         // MEMORY CRUD OPERATIONS
         // =================================================================
+        .route(
+            "/api/memory/by-external-id",
+            get(crud::get_memory_by_external_id),
+        )
         .route("/api/memory/{memory_id}", get(crud::get_memory))
         .route("/api/memories/{memory_id}", get(crud::get_memory)) // Cloudflare compat alias
-        .route("/api/memory/{memory_id}/health", get(crud::get_memory_health)) // FIX-02: observability
+        .route(
+            "/api/memory/{memory_id}/health",
+            get(crud::get_memory_health),
+        ) // FIX-02: observability
         .route("/api/memory/{memory_id}", put(crud::update_memory))
         .route("/api/memory/{memory_id}", delete(crud::delete_memory))
-        .route("/api/forget/{memory_id}", delete(crud::delete_memory)) // OpenAPI alias
+        // Alias of DELETE /api/memory/{memory_id}, kept for the OpenAPI clients; same handler.
+        .route("/api/forget/{memory_id}", delete(crud::delete_memory))
         .route("/api/list/{user_id}", get(crud::list_memories)) // TUI uses this
         .route("/api/memories", post(crud::list_memories_post)) // POST version
         .route("/api/memories", get(crud::list_memories_get)) // Cloudflare compat alias
+        .route("/api/memories/count", get(crud::count_memories)) // filtered count, no rows
         .route("/api/memories/bulk", post(crud::bulk_delete_memories))
         .route("/api/memories/clear", post(crud::clear_all_memories))
         // =================================================================
         // ANCHOR (DECAY RESISTANCE)
         // =================================================================
         .route("/api/anchor", post(crud::anchor_memory))
+        // =================================================================
+        // WIKI RENDER (W-018) — protected; resolves the user via the tenant
+        // binding, never a bare ?user_id= on the public router.
+        // =================================================================
+        .route("/api/wiki/render", post(crud::wiki_render))
+        // =================================================================
+        // FILE ANSWER (A5) — file a synthesis as a derived memory, with the
+        // anti-autophagy guard (W-022: a derived memory can't be cited).
+        // =================================================================
+        .route("/api/file_answer", post(remember::file_answer))
+        // =================================================================
+        // MERGE / SPLIT (J3) — identity-shifting memory ops; split ranges are
+        // character indices, so multibyte content is never cut mid-codepoint
+        // (W-021).
+        // =================================================================
+        .route("/api/memory/merge", post(memory_ops::merge_memories))
+        .route("/api/memory/split", post(memory_ops::split_memory))
         // =================================================================
         // AGENT-DIRECTED TIER MOVES
         // =================================================================
@@ -294,6 +401,27 @@ pub fn build_protected_routes(state: AppState, metrics_public: bool) -> Router {
         )
         .route("/api/storage/stats", get(compression::get_storage_stats))
         // =================================================================
+        // BACKEND MIGRATION (ADR 0006 WP2) — admin key checked in-handler
+        // =================================================================
+        .route("/api/admin/storage/export", post(storage_migration::export))
+        .route("/api/admin/storage/import", post(storage_migration::import))
+        .route(
+            "/api/admin/storage/migrate",
+            post(storage_migration::migrate),
+        )
+        // =================================================================
+        // LIVE REPLICATION — admin key checked in-handler
+        // =================================================================
+        .route("/api/admin/replication/status", get(replication::status))
+        .route("/api/admin/replication/records", get(replication::records))
+        .route("/api/admin/replication/follow", post(replication::follow))
+        .route(
+            "/api/admin/replication/unfollow",
+            post(replication::unfollow),
+        )
+        // Any API key: the role of this process, not of a tenant.
+        .route("/api/replication/role", get(replica::role))
+        // =================================================================
         // ADVANCED SEARCH
         // =================================================================
         .route("/api/search/advanced", post(search::advanced_search))
@@ -311,6 +439,17 @@ pub fn build_protected_routes(state: AppState, metrics_public: bool) -> Router {
         )
         .route("/api/index/rebuild", post(consolidation::rebuild_index))
         .route("/api/index/reembed", post(consolidation::reembed_all))
+        .route(
+            "/api/embeddings/backlog",
+            get(consolidation::get_embedding_backlog),
+        )
+        .route(
+            "/api/embeddings/backlog/drain",
+            post(consolidation::drain_embedding_backlog),
+        )
+        .route("/api/spaces", get(spaces::list_spaces))
+        .route("/api/spaces/align", post(spaces::align_spaces))
+        .route("/api/spaces/retire", post(spaces::retire_space))
         .route(
             "/api/storage/cleanup",
             post(consolidation::cleanup_corrupted),
@@ -349,6 +488,9 @@ pub fn build_protected_routes(state: AppState, metrics_public: bool) -> Router {
         .route("/api/facts/search", post(facts::search_facts))
         .route("/api/facts/by-entity", post(facts::facts_by_entity))
         .route("/api/facts/stats", post(facts::get_facts_stats))
+        .route("/api/facts/narratives", post(facts::fact_narratives))
+        .route("/api/facts/preview-purge", post(facts::facts_preview_purge))
+        .route("/api/facts/purge", post(facts::facts_purge))
         // =================================================================
         // TEMPORAL FACTS
         // =================================================================
@@ -417,7 +559,19 @@ pub fn build_protected_routes(state: AppState, metrics_public: bool) -> Router {
             post(graph::rebuild_user_graph),
         )
         .route("/api/graph/entity/find", post(graph::find_entity))
+        // The graph had five ways to add an entity and none to remove one, so anything
+        // that reached the entity namespace was permanent. Protected router: API key
+        // required, and the handler binds user_id to the authenticated tenant.
+        .route("/api/graph/entity/delete", delete(graph::delete_entity))
         .route("/api/graph/entities/all", post(graph::get_all_entities))
+        .route(
+            "/api/graph/entities/frequency",
+            post(graph::get_entity_frequency),
+        )
+        .route(
+            "/api/graph/tags/stamped-cores",
+            post(graph::get_stamped_cores),
+        )
         .route(
             "/api/graph/relationship/invalidate",
             post(graph::invalidate_relationship),
@@ -430,7 +584,10 @@ pub fn build_protected_routes(state: AppState, metrics_public: bool) -> Router {
         .route("/api/gap/analyze", post(gap_analysis::analyze_gaps))
         .route("/api/gap/stats", post(gap_analysis::gap_stats))
         .route("/api/gap/voronoi", post(gap_analysis::voronoi_analysis))
-        .route("/api/gap/persistence", post(gap_analysis::persistence_analysis))
+        .route(
+            "/api/gap/persistence",
+            post(gap_analysis::persistence_analysis),
+        )
         .route("/api/gap/mapper", post(gap_analysis::mapper_analysis))
         // =================================================================
         // KNOWLEDGE GRAPH (BASIC)
@@ -463,10 +620,12 @@ pub fn build_protected_routes(state: AppState, metrics_public: bool) -> Router {
         .route("/api/todos", post(todos::list_todos))
         .route("/api/todos/list", post(todos::list_todos)) // TUI compatibility
         .route("/api/todos/add", post(todos::create_todo))
-        .route("/api/todos/update", post(todos::update_todo))
-        .route("/api/todos/complete", post(todos::complete_todo))
-        .route("/api/todos/delete", post(todos::delete_todo))
-        .route("/api/todos/reorder", post(todos::reorder_todo))
+        // Flat aliases have no path capture, so they name the todo in the body (`todo_id`)
+        // and cannot bind the path-style handlers, whose Path extractor refuses them.
+        .route("/api/todos/update", post(todos::update_todo_flat))
+        .route("/api/todos/complete", post(todos::complete_todo_flat))
+        .route("/api/todos/delete", post(todos::delete_todo_flat))
+        .route("/api/todos/reorder", post(todos::reorder_todo_flat))
         .route("/api/todos/due", post(todos::list_due_todos))
         .route("/api/todos/{todo_id}", get(todos::get_todo))
         .route("/api/todos/{todo_id}", delete(todos::delete_todo)) // TUI uses DELETE
@@ -474,8 +633,14 @@ pub fn build_protected_routes(state: AppState, metrics_public: bool) -> Router {
         .route("/api/todos/{todo_id}/complete", post(todos::complete_todo)) // TUI path style
         .route("/api/todos/{todo_id}/reorder", post(todos::reorder_todo)) // TUI path style
         .route("/api/todos/{todo_id}/subtasks", get(todos::list_subtasks))
-        .route("/api/todos/{todo_id}/dependents", get(todos::list_dependents))
-        .route("/api/todos/{todo_id}/dependency_chain", get(todos::dependency_chain))
+        .route(
+            "/api/todos/{todo_id}/dependents",
+            get(todos::list_dependents),
+        )
+        .route(
+            "/api/todos/{todo_id}/dependency_chain",
+            get(todos::dependency_chain),
+        )
         .route("/api/todos/ready", post(todos::list_ready_todos))
         .route(
             "/api/todos/{todo_id}/comments",
@@ -606,12 +771,21 @@ pub fn build_protected_routes(state: AppState, metrics_public: bool) -> Router {
         .route("/api/ab/summary", get(ab_testing::get_ab_summary))
         // =================================================================
         // EXTERNAL DIMENSION PUSH (GRAPH TOPOLOGICAL HEALTH)
-        // Sleight integration — accepts topology scores from evaluator
+        // Spine integration — accepts topology scores from evaluator
         // =================================================================
+        .route(
+            "/api/spine/dimensions",
+            post(external_dimensions::push_dimensions),
+        )
+        // deprecated alias: /api/sleight/dimensions is retained until callers
+        // drain onto /api/spine/dimensions, then remove it
         .route(
             "/api/sleight/dimensions",
             post(external_dimensions::push_dimensions),
         )
+        // Cognitive dials — runtime tuning (reconsolidation layers + retrieval knobs)
+        .route("/api/dials", get(dials::get_dials).put(dials::set_dials))
+        .route("/api/dials/schema", get(dials::get_dials_schema))
         // backward-compat aliases
         .route(
             "/api/external/dimensions",
@@ -660,6 +834,14 @@ pub fn build_protected_routes(state: AppState, metrics_public: bool) -> Router {
         .route("/api/import/mif", post(mif::import_mif))
         .route("/api/mif/adapters", get(mif::list_adapters))
         // =================================================================
+        // REPLICA GUARD — a follower refuses writes and unreplicated reads
+        // (handlers/replica.rs classifies every route above)
+        // =================================================================
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            replica::guard,
+        ))
+        // =================================================================
         // STATE
         // =================================================================
         .with_state(state)
@@ -702,13 +884,19 @@ mod public_router_structural_guard {
     use super::*;
 
     fn router_source() -> String {
-        std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/handlers/router.rs"))
-            .expect("read router.rs")
+        std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/src/handlers/router.rs"
+        ))
+        .expect("read router.rs")
     }
 
     fn health_source() -> String {
-        std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/handlers/health.rs"))
-            .expect("read health.rs")
+        std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/src/handlers/health.rs"
+        ))
+        .expect("read health.rs")
     }
 
     fn extract_routed_paths(source: &str, fn_name: &str) -> Vec<String> {
@@ -739,15 +927,65 @@ mod public_router_structural_guard {
         }
         let body = &after[body_start..=body_end];
 
+        // THE FIRST ARGUMENT IS NOT ALWAYS A STRING LITERAL, and assuming it was
+        // is what broke this guard. `build_public_routes` contains
+        // `r.route(METRICS_PATH_IF_PUBLIC, …)` — an identifier. The original loop
+        // ran `rest.find('"')` unbounded from the `.route(`, so on that call it
+        // reached PAST the const into a later call's literal. Two outcomes, both
+        // bad: with a literal further down it SILENTLY recorded the wrong path
+        // for this route and dropped a real one; with none left it panicked
+        // ("opening quote in .route call"), which is how this test has been
+        // failing. A guard that can quietly report the wrong route table is worse
+        // than one that dies, so the search is now BOUNDED to a single call and
+        // identifiers are resolved rather than skipped.
+        //
+        // Resolution is deliberate, not clever: the only non-literal permitted is
+        // a `const … : &str = "…";` declared in this same file, which is exactly
+        // what the const-drift rule is about. Anything else fails loudly, because
+        // silently omitting a route is the failure mode this whole module exists
+        // to prevent.
+        let resolve_const = |ident: &str| -> String {
+            let decl = format!("const {}: &str = \"", ident);
+            let at = source
+                .get(..)
+                .and_then(|s| s.find(&decl))
+                .unwrap_or_else(|| {
+                    panic!(
+                        "`.route({ident}, …)` in `{fn_name}` is neither a string literal nor a \
+                     `const {ident}: &str` declared in router.rs — the structural guard cannot \
+                     resolve it, and skipping it would let a public route go unchecked"
+                    )
+                });
+            let after_decl = &source[at + decl.len()..];
+            let end = after_decl.find('"').expect("closing quote on const decl");
+            after_decl[..end].to_string()
+        };
+
         let mut paths = Vec::new();
         let mut rest = body;
         while let Some(idx) = rest.find(".route(") {
             rest = &rest[idx + ".route(".len()..];
-            let q1 = rest.find('"').expect("opening quote in .route call");
-            let after_q1 = &rest[q1 + 1..];
-            let q2 = after_q1.find('"').expect("closing quote in .route call");
-            paths.push(after_q1[..q2].to_string());
-            rest = &after_q1[q2 + 1..];
+            // Bound the argument to THIS call: everything up to the next `.route(`.
+            let window_end = rest.find(".route(").unwrap_or(rest.len());
+            let window = &rest[..window_end];
+            let arg = window.trim_start();
+            if let Some(stripped) = arg.strip_prefix('"') {
+                let q2 = stripped.find('"').expect("closing quote in .route call");
+                paths.push(stripped[..q2].to_string());
+            } else {
+                // An identifier: read up to the argument separator.
+                let ident: String = arg
+                    .chars()
+                    .take_while(|c| c.is_alphanumeric() || *c == '_')
+                    .collect();
+                assert!(
+                    !ident.is_empty(),
+                    "unparseable first argument to `.route(` in `{fn_name}`: {:?}",
+                    &arg[..arg.len().min(40)]
+                );
+                paths.push(resolve_const(&ident));
+            }
+            rest = &rest[window_end..];
         }
         paths.sort();
         paths.dedup();
@@ -771,8 +1009,25 @@ mod public_router_structural_guard {
         // the conditional `/metrics` branch, so check both shapes by parsing
         // the function once and treating `METRICS_PATH_IF_PUBLIC` as the only
         // permitted extra path.
+        // NOT EVERY PUBLIC PATH IS MOUNTED BY THIS BUILDER, and assuming so was the
+        // guard's second wrong assumption. `/docs` is public — it belongs in
+        // PUBLIC_PATHS — but it is mounted by `handlers::docs` via
+        // `nest_service("/docs", …)` / `.route("/docs", …)`, added by 0dfa490
+        // (2026-05-29) after this guard was written. Subtracting it here keeps the
+        // drift check meaningful for everything `build_public_routes` DOES own,
+        // instead of failing permanently on a path it was never responsible for.
+        //
+        // Anything added to this list must be a path that is genuinely public AND
+        // genuinely mounted elsewhere — it is an exemption from THIS builder's
+        // check, not from the public-path contract.
+        const MOUNTED_BY_ANOTHER_BUILDER: &[&str] = &["/docs"];
+
         let routed = extract_routed_paths(&router_source(), "build_public_routes");
-        let mut declared: Vec<String> = PUBLIC_PATHS.iter().map(|s| s.to_string()).collect();
+        let mut declared: Vec<String> = PUBLIC_PATHS
+            .iter()
+            .filter(|p| !MOUNTED_BY_ANOTHER_BUILDER.contains(p))
+            .map(|s| s.to_string())
+            .collect();
         declared.push(METRICS_PATH_IF_PUBLIC.to_string());
         declared.sort();
         assert_eq!(
@@ -794,9 +1049,9 @@ mod public_router_structural_guard {
         ];
         let src = health_source();
         for sig in PUBLIC_PROBE_HANDLERS {
-            let start = src.find(sig).unwrap_or_else(|| {
-                panic!("public probe handler `{}` not found in health.rs", sig)
-            });
+            let start = src
+                .find(sig)
+                .unwrap_or_else(|| panic!("public probe handler `{}` not found in health.rs", sig));
             // Walk braces to find the matching close of THIS function only.
             let after = &src[start..];
             let body_start = after.find('{').expect("function body opening brace");

@@ -13,15 +13,15 @@
   <a href="https://crates.io/crates/veld"><img src="https://img.shields.io/crates/v/veld.svg" alt="crates.io"></a>
   <a href="https://www.npmjs.com/package/@veld/memory-mcp"><img src="https://img.shields.io/npm/v/@veld/memory-mcp.svg?logo=npm" alt="npm"></a>
   <a href="https://pypi.org/project/veld/"><img src="https://img.shields.io/pypi/v/veld.svg" alt="PyPI"></a>
-  <a href="https://hub.docker.com/r/varunveld/veld"><img src="https://img.shields.io/docker/pulls/varunveld/veld.svg?logo=docker" alt="Docker"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-BUSL--1.1-blue.svg" alt="License"></a>
+  <a href="https://github.com/Portll/veld/pkgs/container/veld"><img src="https://img.shields.io/badge/ghcr.io-portll%2Fveld-2496ED?logo=docker" alt="Container image"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Evaluation-blue.svg" alt="License"></a>
   <a href="https://discord.gg/HrpzXqTtEp"><img src="https://img.shields.io/discord/1471830549818642432?logo=discord&label=Discord&color=5865F2" alt="Discord"></a>
 </p>
 
 ---
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/Portll/veld/main/assets/Veld_preview.gif" width="800" alt="Veld - Agentic Memory Demo — Claude Code with persistent memory and TUI dashboard">
+  <img src="https://raw.githubusercontent.com/Portll/veld/main/assets/dashboard.png" width="800" alt="Veld TUI dashboard — memory and edge counts, todos, and a live activity feed">
 </p>
 
 AI agents forget everything between sessions. Robots lose context between missions. They repeat mistakes, miss patterns, and treat every interaction like the first one.
@@ -122,7 +122,7 @@ That's it. The MCP server auto-downloads the backend binary and starts it. No Do
 
 ```bash
 # 1. Start the server
-docker run -d -p 3030:3030 -v veld-data:/data varunveld/veld
+docker run -d -p 3030:3030 -v veld-data:/data ghcr.io/portll/veld
 
 # 2. Add to Claude Code
 claude mcp add veld -- npx -y @veld/memory-mcp
@@ -180,7 +180,7 @@ let results = memory.recall("user-1", "user preferences", 5)?;
 ### Docker
 
 ```bash
-docker run -d -p 3030:3030 -v veld-data:/data varunveld/veld
+docker run -d -p 3030:3030 -v veld-data:/data ghcr.io/portll/veld
 ```
 
 ## What It Does
@@ -199,7 +199,7 @@ Working Memory ──overflow──▶ Session Memory ──importance──▶ 
   (100 items)                  (100 MB)                      (backend-selected store)
 ```
 
-The storage migration is underway: `redb` is the default backend target, while RocksDB remains the legacy compatibility engine until the backend abstraction lands.
+Long-term memory is stored in RocksDB by default. redb is built in as a second engine (`VELD_STORAGE_BACKEND=redb`); `veld migrate` moves a store between the two, verified record by record. See [ADR 0007](docs/src/decisions/0007-rocksdb-default-engine.md).
 
 This is based on [Cowan's working memory model](https://doi.org/10.1177/0963721409359277) and [Wixted's memory decay research](https://doi.org/10.1111/j.1467-9280.2004.00687.x). The neuroscience isn't a gimmick — it's why the system gets better with use instead of just accumulating data.
 
@@ -222,14 +222,17 @@ Single binary. No GPU required. Content-hash dedup ensures identical memories ar
 veld tui
 ```
 
+The screenshots below are captured from the `demo` profile, which is seeded from this repository's
+own documentation: `node scripts/seed-demo.mjs --reset`, then `node scripts/screenshots/shoot.mjs`.
+
 <p align="center">
-  <img src="https://raw.githubusercontent.com/Portll/veld/main/assets/recall.png" width="700" alt="Veld Recall">
+  <img src="https://raw.githubusercontent.com/Portll/veld/main/assets/recall.png" width="700" alt="Semantic recall over the demo profile, ranked by relevance">
 </p>
 
-<p align="center"><i>Semantic recall with hybrid search — relevance scores, memory tiers, and activity feed</i></p>
+<p align="center"><i>Semantic recall with hybrid search — relevance scores, memory types, tags and ages</i></p>
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/Portll/veld/main/assets/projects-todos.jpg" width="700" alt="Veld Projects & Todos">
+  <img src="https://raw.githubusercontent.com/Portll/veld/main/assets/projects-todos.png" width="700" alt="Projects and todos with per-project progress and causal lineage">
 </p>
 
 <p align="center"><i>GTD task management — projects, todos, comments, and causal lineage</i></p>
@@ -273,7 +276,7 @@ documented and auto-generated in the [docs site](https://portll.github.io/veld/r
 
 160+ endpoints on `http://localhost:3030`. All `/api/*` endpoints require `X-API-Key` header.
 
-[Full API reference →](https://www.veld.com/docs/api)
+[Full API reference →](https://github.com/Portll/veld#api)
 
 <details>
 <summary>Quick examples</summary>
@@ -388,11 +391,13 @@ Linux x86_64 · Linux ARM64 · macOS Apple Silicon · macOS Intel · Windows x86
 ```bash
 VELD_ENV=production              # Production mode
 VELD_API_KEYS=key1,key2,key3     # Comma-separated API keys
-VELD_ENCRYPTION_KEY=<32-byte-key> # Required if you want encrypted memory content at rest
+VELD_KEYSTORE_PATH=/var/lib/veld/keystore.json # Enables encrypted memory content at rest
+VELD_MASTER_PASSPHRASE=<passphrase>            # Unseals the keystore (required when VELD_KEYSTORE_PATH is set)
 VELD_HOST=127.0.0.1              # Bind address (default: localhost)
 VELD_PORT=3030                   # Port (default: 3030)
 VELD_MEMORY_PATH=/var/lib/veld  # Data directory
 VELD_REQUEST_TIMEOUT=60          # Request timeout in seconds
+VELD_GAP_TIMEOUT=300             # Request timeout for /api/gap/* in seconds
 VELD_MAX_CONCURRENT=200          # Max concurrent requests
 VELD_RATE_LIMIT=4000             # Enabled by default in production unless explicitly set to 0
 VELD_CORS_ORIGINS=https://app.example.com
@@ -418,7 +423,7 @@ The bundled pre-commit hook scans staged files for obvious API keys, private key
 ```yaml
 services:
   veld:
-    image: varunveld/veld:latest
+    image: ghcr.io/portll/veld:latest
     environment:
       - VELD_ENV=production
       - VELD_HOST=0.0.0.0
@@ -469,10 +474,17 @@ memory.example.com {
 
 ## License
 
-Business Source License 1.1 (BUSL-1.1)
+veld is published under the **Veld Evaluation Licence** (see [LICENSE](LICENSE)): install,
+run, read and assess it on your own hardware, nothing more. Internal business use is licensed
+under the **PolyForm Internal Use License 1.0.0** by written agreement. Portll intends to
+release veld 2.0 under **AGPL-3.0-or-later**; that is a stated intention, not a grant. See
+[LICENSING.md](LICENSING.md).
+
+A derivative work of [shodh-memory](https://github.com/varun29ankuS/shodh-memory)
+(Apache-2.0); upstream portions remain under Apache-2.0 — see [NOTICE](NOTICE).
 
 ---
 
 <p align="center">
-  <a href="https://registry.modelcontextprotocol.io/v0/servers?search=veld">MCP Registry</a> · <a href="https://hub.docker.com/r/varunveld/veld">Docker Hub</a> · <a href="https://pypi.org/project/veld/">PyPI</a> · <a href="https://www.npmjs.com/package/@veld/memory-mcp">npm</a> · <a href="https://crates.io/crates/veld">crates.io</a> · <a href="https://www.veld.com">Docs</a>
+  <a href="https://registry.modelcontextprotocol.io/v0/servers?search=veld">MCP Registry</a> · <a href="https://github.com/Portll/veld/pkgs/container/veld">Container image</a> · <a href="https://pypi.org/project/veld/">PyPI</a> · <a href="https://www.npmjs.com/package/@veld/memory-mcp">npm</a> · <a href="https://crates.io/crates/veld">crates.io</a> · <a href="https://github.com/Portll/veld">Docs</a>
 </p>

@@ -9,10 +9,41 @@ pub const MAX_USER_ID_LENGTH: usize = 128;
 pub const MAX_CONTENT_LENGTH: usize = 50_000; // 50KB
 pub const MAX_PATTERN_LENGTH: usize = 256; // Max regex pattern length
 pub const MAX_ENTITY_LENGTH: usize = 256; // Max entity name length
+pub const MAX_REPO_LENGTH: usize = 200; // Max repository slug length, in chars
 #[allow(unused)] // Public API - available for validation
 pub const MAX_METADATA_SIZE: usize = 10_000; // Max metadata JSON size (10KB)
 #[allow(unused)] // Public API - available for validation
 pub const MAX_ENTITIES_PER_MEMORY: usize = 50; // Max entities per memory
+
+/// Directories under the data root that are not tenants: shared stores, backups, the
+/// instance registry (on macOS the config directory holding `instances/` is the data
+/// root) and the replication follower's cursors. A user_id naming one would open a
+/// tenant's stores inside it.
+pub const RESERVED_DATA_DIRS: &[&str] = &[
+    "audit_logs",
+    "audit_logs.pre_cf_migration",
+    "backups",
+    "feedback",
+    "feedback.pre_cf_migration",
+    "semantic_facts",
+    "files",
+    "files.pre_cf_migration",
+    "prospective",
+    "prospective.pre_cf_migration",
+    "todos",
+    "todos.pre_cf_migration",
+    "shared",
+    "instances",
+    "replication",
+    "collective",
+];
+
+/// Case-insensitive, because the default macOS filesystem is.
+pub fn is_reserved_data_dir(name: &str) -> bool {
+    RESERVED_DATA_DIRS
+        .iter()
+        .any(|dir| dir.eq_ignore_ascii_case(name))
+}
 
 /// Validate user_id
 pub fn validate_user_id(user_id: &str) -> Result<()> {
@@ -71,6 +102,13 @@ pub fn validate_user_id(user_id: &str) -> Result<()> {
                 user_id
             ));
         }
+    }
+
+    if is_reserved_data_dir(user_id) {
+        return Err(anyhow!(
+            "user_id names a reserved data directory, not a tenant: {}",
+            user_id
+        ));
     }
 
     Ok(())
@@ -226,6 +264,27 @@ pub fn validate_entity(entity: &str) -> Result<()> {
     Ok(())
 }
 
+/// Validate a repository slug and return it trimmed.
+pub fn validate_repo(repo: &str) -> Result<String> {
+    let repo = repo.trim();
+    if repo.is_empty() {
+        return Err(anyhow!("repo cannot be empty"));
+    }
+
+    let chars = repo.chars().count();
+    if chars > MAX_REPO_LENGTH {
+        return Err(anyhow!(
+            "repo too long: {chars} chars (max: {MAX_REPO_LENGTH})"
+        ));
+    }
+
+    if repo.chars().any(|c| c.is_control()) {
+        return Err(anyhow!("repo contains control characters"));
+    }
+
+    Ok(repo.to_string())
+}
+
 /// Validate entities list
 #[allow(unused)] // Public API - available for validation
 pub fn validate_entities(entities: &[String]) -> Result<()> {
@@ -313,6 +372,15 @@ mod tests {
     }
 
     #[test]
+    fn reserved_data_directories_are_not_user_ids() {
+        for name in ["instances", "Instances", "replication", "todos", "shared"] {
+            assert!(validate_user_id(name).is_err(), "{name} must be refused");
+        }
+        assert!(validate_user_id("instance").is_ok());
+        assert!(validate_user_id("replication-bench").is_ok());
+    }
+
+    #[test]
     fn test_path_traversal_prevention() {
         assert!(validate_user_id("user..admin").is_err()); // path traversal
         assert!(validate_user_id("..").is_err()); // pure traversal
@@ -334,6 +402,22 @@ mod tests {
     fn test_invalid_content() {
         assert!(validate_content("", false).is_err()); // empty not allowed
         assert!(validate_content(&"x".repeat(100_000), false).is_err()); // too long
+    }
+
+    #[test]
+    fn repo_is_trimmed_and_bounded() {
+        assert_eq!(validate_repo("  acme/one\n").unwrap(), "acme/one");
+        assert_eq!(
+            validate_repo(&"é".repeat(MAX_REPO_LENGTH))
+                .unwrap()
+                .chars()
+                .count(),
+            MAX_REPO_LENGTH
+        );
+        assert!(validate_repo("").is_err());
+        assert!(validate_repo(" \t ").is_err());
+        assert!(validate_repo(&"a".repeat(MAX_REPO_LENGTH + 1)).is_err());
+        assert!(validate_repo("acme/\u{0}one").is_err());
     }
 
     #[test]
