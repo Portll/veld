@@ -22,6 +22,11 @@ use std::collections::HashSet;
 
 use crate::memory::hybrid_search::RefinerMode;
 
+/// A fraction dial clamped to `0..=1`; a non-finite value is dropped so the default applies.
+fn unit_interval(x: f32) -> Option<f32> {
+    x.is_finite().then(|| x.clamp(0.0, 1.0))
+}
+
 /// Default labile-window length — mirrors [`crate::constants::RECONSOLIDATION_LABILE_WINDOW_SECS`].
 fn default_window_secs() -> i64 {
     crate::constants::RECONSOLIDATION_LABILE_WINDOW_SECS
@@ -202,6 +207,25 @@ pub struct CognitiveDials {
     /// asked in the words of a reply reaches the turn that caused it.
     #[serde(default)]
     pub neighbour_expansion_predecessor: Option<bool>,
+
+    /// The fraction of its parent's fused score a successor joins the pool at. `None`
+    /// keeps [`crate::constants::NEIGHBOUR_EXPANSION_SCORE_DECAY`]; sanitised to `0..=1`.
+    #[serde(default)]
+    pub neighbour_expansion_decay: Option<f32>,
+
+    /// The fraction of its parent's fused score a predecessor joins the pool at. `None`
+    /// keeps [`crate::constants::NEIGHBOUR_EXPANSION_SCORE_DECAY`] when the cross-encoder
+    /// runs and [`crate::constants::NEIGHBOUR_EXPANSION_PREDECESSOR_DECAY_UNRERANKED`]
+    /// when it does not: with nothing to re-sort the pool, a predecessor at 0.95 of the
+    /// rank-1 hit takes rank 2 on no signal of its own. Sanitised to `0..=1`.
+    #[serde(default)]
+    pub neighbour_expansion_predecessor_decay: Option<f32>,
+
+    /// Whether a predecessor is only lifted, never added: it is returned only when it is
+    /// already in the fused pool. `None` keeps the engine default, which is off.
+    #[serde(default)]
+    pub neighbour_expansion_predecessor_lift_only: Option<bool>,
+
     /// Fused candidates kept for the cross-encoder layer (recall Layer 4's truncation).
     /// `None` keeps 30, or 50 for a decomposed query; the pool never drops below
     /// `rerank_count`. Raising `rerank_count` alone cannot reach gold that the truncation
@@ -761,6 +785,9 @@ impl Default for CognitiveDials {
             neighbour_expansion: None,
             neighbour_expansion_top: None,
             neighbour_expansion_predecessor: None,
+            neighbour_expansion_decay: None,
+            neighbour_expansion_predecessor_decay: None,
+            neighbour_expansion_predecessor_lift_only: None,
             rerank_pool: None,
             rerank_model: None,
             rrf_weights: None,
@@ -825,6 +852,10 @@ impl CognitiveDials {
             self.neighbour_expansion_top =
                 Some(n.clamp(1, crate::constants::NEIGHBOUR_EXPANSION_TOP_MAX));
         }
+        self.neighbour_expansion_decay = self.neighbour_expansion_decay.and_then(unit_interval);
+        self.neighbour_expansion_predecessor_decay = self
+            .neighbour_expansion_predecessor_decay
+            .and_then(unit_interval);
         if let Some(p) = self.rerank_pool {
             self.rerank_pool = Some(p.clamp(10, 500));
         }
@@ -961,6 +992,42 @@ impl CognitiveDials {
         self.neighbour_expansion_enabled() && self.neighbour_expansion_predecessor.unwrap_or(true)
     }
 
+    /// Whether the cross-encoder dial is on (`use_reranking`, else
+    /// [`crate::constants::RERANK_ENABLED_DEFAULT`]).
+    #[inline]
+    pub fn rerank_enabled(&self) -> bool {
+        self.use_reranking
+            .unwrap_or(crate::constants::RERANK_ENABLED_DEFAULT)
+    }
+
+    /// The fraction of its parent's score a successor enters the pool at.
+    #[inline]
+    pub fn neighbour_expansion_successor_decay(&self) -> f32 {
+        self.neighbour_expansion_decay
+            .and_then(unit_interval)
+            .unwrap_or(crate::constants::NEIGHBOUR_EXPANSION_SCORE_DECAY)
+    }
+
+    /// The fraction of its parent's score a predecessor enters the pool at: the dial, else
+    /// the reranked or unreranked default.
+    #[inline]
+    pub fn neighbour_expansion_predecessor_decay_value(&self) -> f32 {
+        self.neighbour_expansion_predecessor_decay
+            .and_then(unit_interval)
+            .unwrap_or(if self.rerank_enabled() {
+                crate::constants::NEIGHBOUR_EXPANSION_SCORE_DECAY
+            } else {
+                crate::constants::NEIGHBOUR_EXPANSION_PREDECESSOR_DECAY_UNRERANKED
+            })
+    }
+
+    /// Whether a predecessor may only lift a candidate already in the pool.
+    #[inline]
+    pub fn neighbour_expansion_predecessor_lift_only_enabled(&self) -> bool {
+        self.neighbour_expansion_predecessor_lift_only
+            .unwrap_or(false)
+    }
+
     /// Cross-encoder share of the Layer 5.3 blend for a query shape: `ce_blend` when set,
     /// else the shape's own dial, else its `constants::CE_BLEND_*` default.
     pub fn ce_share(&self, shape: crate::memory::query_parser::RerankShape) -> f32 {
@@ -1067,6 +1134,15 @@ impl CognitiveDials {
         }
         if let Some(v) = env_bool("VELD_DIALS_NEIGHBOUR_EXPANSION_PREDECESSOR") {
             d.neighbour_expansion_predecessor = Some(v);
+        }
+        if let Some(v) = env_parse::<f32>("VELD_DIALS_NEIGHBOUR_EXPANSION_DECAY") {
+            d.neighbour_expansion_decay = Some(v);
+        }
+        if let Some(v) = env_parse::<f32>("VELD_DIALS_NEIGHBOUR_EXPANSION_PREDECESSOR_DECAY") {
+            d.neighbour_expansion_predecessor_decay = Some(v);
+        }
+        if let Some(v) = env_bool("VELD_DIALS_NEIGHBOUR_EXPANSION_PREDECESSOR_LIFT_ONLY") {
+            d.neighbour_expansion_predecessor_lift_only = Some(v);
         }
         if let Some(v) = env_parse::<usize>("VELD_DIALS_RERANK_POOL") {
             d.rerank_pool = Some(v);
@@ -1223,6 +1299,10 @@ mod tests {
         );
         assert!(d.neighbour_expansion_predecessor.is_none());
         assert!(d.neighbour_expansion_predecessor_enabled());
+        assert!(d.neighbour_expansion_decay.is_none());
+        assert!(d.neighbour_expansion_predecessor_decay.is_none());
+        assert!(d.neighbour_expansion_predecessor_lift_only.is_none());
+        assert!(!d.neighbour_expansion_predecessor_lift_only_enabled());
         assert!(d.turn_derivation.is_none());
         assert!(d.turn_derivation_enabled());
         assert!(d.use_mmr.is_none());
@@ -1454,6 +1534,48 @@ mod tests {
             ..Default::default()
         };
         assert!(on.neighbour_expansion_predecessor_enabled());
+    }
+
+    #[test]
+    fn the_predecessor_decay_follows_the_rerank_dial_until_set() {
+        use crate::constants::{
+            NEIGHBOUR_EXPANSION_PREDECESSOR_DECAY_UNRERANKED as UNRERANKED,
+            NEIGHBOUR_EXPANSION_SCORE_DECAY as RERANKED,
+        };
+        let off = CognitiveDials {
+            use_reranking: Some(false),
+            ..Default::default()
+        };
+        assert_eq!(
+            off.neighbour_expansion_predecessor_decay_value(),
+            UNRERANKED
+        );
+        assert_eq!(off.neighbour_expansion_successor_decay(), RERANKED);
+        let on = CognitiveDials {
+            use_reranking: Some(true),
+            ..Default::default()
+        };
+        assert_eq!(on.neighbour_expansion_predecessor_decay_value(), RERANKED);
+        let set = CognitiveDials {
+            use_reranking: Some(false),
+            neighbour_expansion_predecessor_decay: Some(0.3),
+            neighbour_expansion_decay: Some(0.8),
+            ..Default::default()
+        };
+        assert_eq!(set.neighbour_expansion_predecessor_decay_value(), 0.3);
+        assert_eq!(set.neighbour_expansion_successor_decay(), 0.8);
+    }
+
+    #[test]
+    fn a_neighbour_decay_is_clamped_to_the_unit_interval() {
+        let d = CognitiveDials {
+            neighbour_expansion_decay: Some(1.5),
+            neighbour_expansion_predecessor_decay: Some(f32::NAN),
+            ..Default::default()
+        }
+        .sanitized();
+        assert_eq!(d.neighbour_expansion_decay, Some(1.0));
+        assert_eq!(d.neighbour_expansion_predecessor_decay, None);
     }
 
     /// The reranker dials round-trip through the JSON the `/api/dials` routes carry, and

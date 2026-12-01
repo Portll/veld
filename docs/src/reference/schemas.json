@@ -5266,6 +5266,42 @@
           ]
         },
         {
+          "name": "neighbour_expansion_decay",
+          "type": "Option<f32>",
+          "required": false,
+          "notes": [
+            "default when absent"
+          ],
+          "doc": "The fraction of its parent's fused score a successor joins the pool at. `None` keeps [`crate::constants::NEIGHBOUR_EXPANSION_SCORE_DECAY`]; sanitised to `0..=1`.",
+          "refs": [
+            "Option"
+          ]
+        },
+        {
+          "name": "neighbour_expansion_predecessor_decay",
+          "type": "Option<f32>",
+          "required": false,
+          "notes": [
+            "default when absent"
+          ],
+          "doc": "The fraction of its parent's fused score a predecessor joins the pool at. `None` keeps [`crate::constants::NEIGHBOUR_EXPANSION_SCORE_DECAY`] when the cross-encoder runs and [`crate::constants::NEIGHBOUR_EXPANSION_PREDECESSOR_DECAY_UNRERANKED`] when it does not: with nothing to re-sort the pool, a predecessor at 0.95 of the rank-1 hit takes rank 2 on no signal of its own. Sanitised to `0..=1`.",
+          "refs": [
+            "Option"
+          ]
+        },
+        {
+          "name": "neighbour_expansion_predecessor_lift_only",
+          "type": "Option<bool>",
+          "required": false,
+          "notes": [
+            "default when absent"
+          ],
+          "doc": "Whether a predecessor is only lifted, never added: it is returned only when it is already in the fused pool. `None` keeps the engine default, which is off.",
+          "refs": [
+            "Option"
+          ]
+        },
+        {
           "name": "rerank_pool",
           "type": "Option<usize>",
           "required": false,

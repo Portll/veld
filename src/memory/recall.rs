@@ -5754,20 +5754,26 @@ impl super::MemorySystem {
     /// first `neighbour_expansion_top` candidates in `ranked` that is a live conversation
     /// turn with a positive score, the turns recorded as following it (and, under
     /// `neighbour_expansion_predecessor`, the turn it follows) are returned at the parent's
-    /// score times [`crate::constants::NEIGHBOUR_EXPANSION_SCORE_DECAY`].
+    /// score times the leg's decay (`neighbour_expansion_decay`,
+    /// `neighbour_expansion_predecessor_decay`). Under
+    /// `neighbour_expansion_predecessor_lift_only` a predecessor not already in `ranked` is
+    /// left out.
     ///
     /// A neighbour already in `ranked` at that score or above is left out. One below it is
     /// returned, so the caller lifts it: a turn already in the pool but under the cut is
-    /// as far from the cross-encoder as one that is not in the pool at all. The first
-    /// (best-ranked) parent to reach a neighbour scores it. Empty when the dial is off.
+    /// as far from the cross-encoder as one that is not in the pool at all. A neighbour two
+    /// parents reach keeps the higher score. Empty when the dial is off.
     /// `ranked` must be in rank order; the result is in parent order.
     pub(crate) fn neighbour_candidates(&self, ranked: &[(MemoryId, f32)]) -> Vec<(MemoryId, f32)> {
-        let (enabled, top, with_predecessor) = {
+        let (enabled, top, with_predecessor, successor_decay, predecessor_decay, lift_only) = {
             let dials = self.cognitive_dials.read();
             (
                 dials.neighbour_expansion_enabled(),
                 dials.neighbour_expansion_top_n(),
                 dials.neighbour_expansion_predecessor_enabled(),
+                dials.neighbour_expansion_successor_decay(),
+                dials.neighbour_expansion_predecessor_decay_value(),
+                dials.neighbour_expansion_predecessor_lift_only_enabled(),
             )
         };
         if !enabled || ranked.is_empty() {
@@ -5776,7 +5782,8 @@ impl super::MemorySystem {
 
         let held: std::collections::HashMap<&MemoryId, f32> =
             ranked.iter().map(|(id, score)| (id, *score)).collect();
-        let mut claimed: HashSet<MemoryId> = HashSet::new();
+        let mut claimed: std::collections::HashMap<MemoryId, usize> =
+            std::collections::HashMap::new();
         let mut out: Vec<(MemoryId, f32)> = Vec::new();
         let (mut successors, mut predecessors) = (0u64, 0u64);
 
@@ -5790,8 +5797,6 @@ impl super::MemorySystem {
             if !super::index_text::applies(&parent.experience) {
                 continue;
             }
-            let score = parent_score * crate::constants::NEIGHBOUR_EXPANSION_SCORE_DECAY;
-
             let mut neighbours: Vec<(MemoryId, bool)> = self
                 .live_turn_successors(parent_id)
                 .into_iter()
@@ -5809,12 +5814,24 @@ impl super::MemorySystem {
             }
 
             for (id, is_predecessor) in neighbours {
-                if !claimed.insert(id.clone()) {
+                let current = held.get(&id).copied();
+                if is_predecessor && lift_only && current.is_none() {
                     continue;
                 }
-                if held.get(&id).is_some_and(|current| *current >= score) {
+                let decay = if is_predecessor {
+                    predecessor_decay
+                } else {
+                    successor_decay
+                };
+                let score = parent_score * decay;
+                if current.is_some_and(|current| current >= score) {
                     continue;
                 }
+                if let Some(&at) = claimed.get(&id) {
+                    out[at].1 = out[at].1.max(score);
+                    continue;
+                }
+                claimed.insert(id.clone(), out.len());
                 if is_predecessor {
                     predecessors += 1;
                 } else {
@@ -7625,6 +7642,7 @@ mod neighbour_expansion_tests {
     use tempfile::TempDir;
 
     const DECAY: f32 = crate::constants::NEIGHBOUR_EXPANSION_SCORE_DECAY;
+    const UNRERANKED: f32 = crate::constants::NEIGHBOUR_EXPANSION_PREDECESSOR_DECAY_UNRERANKED;
 
     fn fresh_system() -> (MemorySystem, TempDir) {
         let tmp = TempDir::new().expect("temp dir");
@@ -7693,22 +7711,29 @@ mod neighbour_expansion_tests {
         assert!(got.contains(&(reply, 0.5 * DECAY)), "{got:?}");
     }
 
+    /// The reply is the question's successor and the follow-up's predecessor.
     #[test]
-    fn the_best_ranked_parent_scores_a_shared_neighbour() {
+    fn a_shared_neighbour_keeps_the_higher_score() {
         let (sys, _tmp) = fresh_system();
         let (question, reply, follow_up) = conversation(&sys);
         sys.set_cognitive_dials(CognitiveDials {
-            neighbour_expansion_predecessor: Some(true),
+            use_reranking: Some(true),
             ..Default::default()
         });
-        // The reply is the question's successor and the follow-up's predecessor.
-        let got = sys.neighbour_candidates(&[(follow_up, 0.6), (question, 0.5)]);
+        let got = sys.neighbour_candidates(&[(follow_up.clone(), 0.6), (question.clone(), 0.5)]);
         assert_eq!(
             got.iter().filter(|(id, _)| *id == reply).count(),
             1,
             "{got:?}"
         );
-        assert!(got.contains(&(reply, 0.6 * DECAY)), "{got:?}");
+        assert!(got.contains(&(reply.clone(), 0.6 * DECAY)), "{got:?}");
+
+        sys.set_cognitive_dials(CognitiveDials {
+            use_reranking: Some(false),
+            ..Default::default()
+        });
+        let got = sys.neighbour_candidates(&[(follow_up, 0.6), (question, 0.5)]);
+        assert!(got.contains(&(reply, 0.5 * DECAY)), "{got:?}");
     }
 
     #[test]
@@ -7748,7 +7773,10 @@ mod neighbour_expansion_tests {
         let (sys, _tmp) = fresh_system();
         let (question, reply, _) = conversation(&sys);
         let got = sys.neighbour_candidates(&[(reply.clone(), 0.5)]);
-        assert!(got.contains(&(question.clone(), 0.5 * DECAY)), "{got:?}");
+        assert!(
+            got.contains(&(question.clone(), 0.5 * UNRERANKED)),
+            "{got:?}"
+        );
         sys.set_cognitive_dials(CognitiveDials {
             neighbour_expansion_predecessor: Some(false),
             ..Default::default()
@@ -7758,6 +7786,33 @@ mod neighbour_expansion_tests {
             !alone.iter().any(|(id, _)| *id == question),
             "the dial off runs the successor leg alone: {alone:?}"
         );
+    }
+
+    #[test]
+    fn the_predecessor_enters_at_the_reranked_decay_when_the_cross_encoder_runs() {
+        let (sys, _tmp) = fresh_system();
+        let (question, reply, _) = conversation(&sys);
+        sys.set_cognitive_dials(CognitiveDials {
+            use_reranking: Some(true),
+            ..Default::default()
+        });
+        let got = sys.neighbour_candidates(&[(reply, 0.5)]);
+        assert!(got.contains(&(question, 0.5 * DECAY)), "{got:?}");
+    }
+
+    #[test]
+    fn a_lift_only_predecessor_is_lifted_but_never_added() {
+        let (sys, _tmp) = fresh_system();
+        let (question, reply, follow_up) = conversation(&sys);
+        sys.set_cognitive_dials(CognitiveDials {
+            neighbour_expansion_predecessor_lift_only: Some(true),
+            ..Default::default()
+        });
+        let added = sys.neighbour_candidates(&[(reply.clone(), 0.5)]);
+        assert!(!added.iter().any(|(id, _)| *id == question), "{added:?}");
+        assert!(added.iter().any(|(id, _)| *id == follow_up), "{added:?}");
+        let lifted = sys.neighbour_candidates(&[(reply, 0.5), (question.clone(), 0.01)]);
+        assert!(lifted.contains(&(question, 0.5 * UNRERANKED)), "{lifted:?}");
     }
 
     #[test]
