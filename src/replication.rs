@@ -13,7 +13,9 @@
 //! Scope and limits, stated rather than implied:
 //! - One direction. A follower is read-only: `handlers::replica` refuses client
 //!   writes, its recall makes no usage writes and its maintenance changes no
-//!   record, so only the frames applied here write. Two instances following each
+//!   record, so only the frames applied here write, and its own embedder's work on
+//!   them: the embed queue, and the space migration after that embedder changes,
+//!   which promotes the vectors the leader's frames left here before it embeds. Two instances following each
 //!   other would echo frames forever, so `follow` refuses a source that reports
 //!   following us.
 //! - Memories only. The follower applies the five [`IntentPayload`] variants,
@@ -575,9 +577,17 @@ pub struct Replication {
     followers: parking_lot::Mutex<FollowerTable>,
     /// This instance's TLS URL, sent to its leader on every poll.
     advertised_url: RwLock<Option<String>>,
+    /// Held by a follower around every store write it makes on its own (a page applied, a
+    /// batch of its space migration), so no page lands between a batch's read of a memory
+    /// and its write of it. Taken before any tenant's memory lock.
+    replica_writes: parking_lot::Mutex<()>,
 }
 
 impl Replication {
+    pub fn lock_replica_writes(&self) -> parking_lot::MutexGuard<'_, ()> {
+        self.replica_writes.lock()
+    }
+
     pub fn status(&self) -> FollowStatus {
         self.follow.read().clone()
     }
@@ -1249,6 +1259,7 @@ pub fn apply_replicated_page(
     if frames.is_empty() {
         return Ok(0);
     }
+    let _writes = manager.replication.lock_replica_writes();
     let remembered = remembered_in(&frames);
     let memory_sys = manager.get_user_memory(user_id)?;
     // An update of a memory this follower does not hold, and the page does not store, is
@@ -2312,6 +2323,70 @@ mod tests {
             stored.experience.embedding_space.as_ref(),
             Some(&own.primary)
         );
+    }
+
+    /// A follower whose embedder changed re-embeds on its own: the migration promotes the
+    /// vector the leader's frame kept in the follower's new space without encoding, indexes
+    /// it, and journals the memory as it now stands.
+    #[test]
+    fn a_follower_migration_promotes_the_kept_vector_and_journals_it() {
+        let (manager, _tmp) = crate::handlers::test_helpers::TestHarness::fresh_manager();
+        manager
+            .replication
+            .follow(
+                &manager.base_path,
+                "http://127.0.0.1:9",
+                "admin",
+                Some("key"),
+            )
+            .unwrap();
+        let follower = manager.get_user_memory("u").unwrap();
+        let own = follower.read().slot_spaces();
+        let dim = own.primary.dimension();
+        let leader_space = SpaceId::new("leader-model", dim);
+        let own_vector: Vec<f32> = (0..dim)
+            .map(|i| if i % 2 == 0 { 1.0 } else { -1.0 } / (dim as f32).sqrt())
+            .collect();
+        let (mut memory, _) = unstamped_snapshot(unit(dim));
+        memory
+            .experience
+            .keep_vector(own.primary.clone(), own_vector.clone());
+        let frame = IntentPayload::Remember {
+            user_id: "u".into(),
+            memory_id: memory.id.0.to_string(),
+            memory_bincode: bincode::serde::encode_to_vec(&memory, bincode::config::standard())
+                .unwrap(),
+            schema_version: Some(payload::CURRENT_PAYLOAD_SCHEMA_VERSION),
+        };
+        let leader = SlotSpaces {
+            primary: leader_space.clone(),
+            secondary: None,
+        };
+        apply_replicated_page(&manager, "u", vec![(7, frame)], Some(&leader)).unwrap();
+        follower.read().test_begin_reembed(leader_space);
+
+        manager.drain_embedding_backlogs(64, false);
+
+        let stored = follower.read().get_memory(&memory.id).unwrap();
+        assert_eq!(stored.experience.embeddings.as_ref(), Some(&own_vector));
+        assert_eq!(
+            stored.experience.primary_space(None).as_ref(),
+            Some(&own.primary)
+        );
+        assert!(!follower.read().test_vector_ids(&memory.id).is_empty());
+        assert!(follower
+            .read()
+            .space_migration()
+            .is_some_and(|m| m.is_finished()));
+
+        let writer = manager.get_user_journaled_writer("u").unwrap();
+        let last = writer.lock().log().iter().unwrap().last().unwrap().unwrap();
+        let (_, journaled) = payload::decode_record(&last).unwrap();
+        let IntentPayload::Update { memory_bincode, .. } = journaled else {
+            panic!("{journaled:?}");
+        };
+        let journaled = crate::memory::storage::decode_memory_snapshot(&memory_bincode).unwrap();
+        assert_eq!(journaled.experience.embeddings.as_ref(), Some(&own_vector));
     }
 
     #[test]

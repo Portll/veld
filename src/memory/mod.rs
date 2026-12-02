@@ -7214,24 +7214,60 @@ impl MemorySystem {
     ) -> Result<Option<space_migration::MigrationStep>> {
         let started = std::time::Instant::now();
         let mut total: Option<space_migration::MigrationStep> = None;
-        while let Some(step) = self.retriever.run_space_migration(batch)? {
+        while let Some(step) = self.space_migration_batch(batch)? {
             let t = total.get_or_insert_with(Default::default);
-            t.walked += step.walked;
-            t.changed += step.changed;
-            t.failed += step.failed;
-            t.finished = step.finished;
-            t.stopped = step.stopped.clone();
-            t.rewritten.extend(step.rewritten.iter().cloned());
-            if step.finished || step.stopped.is_some() || started.elapsed() >= budget {
+            t.absorb(step);
+            if t.ends_tick() {
+                break;
+            }
+            self.bridge_space_migration()?;
+            if started.elapsed() >= budget {
                 break;
             }
         }
-        if total.as_ref().is_some_and(|t| t.changed > 0) {
-            if let Err(e) = self.retriever.save() {
-                tracing::warn!("space migration: index save failed: {e}");
-            }
+        if let Some(t) = &total {
+            self.save_migrated_index(t);
         }
         Ok(total)
+    }
+
+    /// One batch of the corpus's space migration, leaving the vector index unsaved and the
+    /// bridge unfitted; see [`retrieval::RetrievalEngine::run_space_migration`]. A caller looping
+    /// over batches calls [`Self::bridge_space_migration`] after each that did not end the tick,
+    /// and saves once at the end with [`Self::save_migrated_index`].
+    pub fn space_migration_batch(
+        &self,
+        batch: usize,
+    ) -> Result<Option<space_migration::MigrationStep>> {
+        self.retriever.migrate_space_batch(batch)
+    }
+
+    /// See [`retrieval::RetrievalEngine::prepare_space_batch`].
+    pub fn prepare_space_batch(&self, batch: usize) -> Result<retrieval::PreparedBatch> {
+        self.retriever.prepare_space_batch(batch)
+    }
+
+    /// [`Self::space_migration_batch`] with vectors [`Self::prepare_space_batch`] embedded.
+    pub fn space_migration_batch_prepared(
+        &self,
+        batch: usize,
+        prepared: retrieval::PreparedBatch,
+    ) -> Result<Option<space_migration::MigrationStep>> {
+        self.retriever.migrate_space_batch_prepared(batch, prepared)
+    }
+
+    /// See [`retrieval::RetrievalEngine::bridge_space_migration`].
+    pub fn bridge_space_migration(&self) -> Result<()> {
+        self.retriever.bridge_space_migration()
+    }
+
+    pub fn save_migrated_index(&self, total: &space_migration::MigrationStep) {
+        if total.changed == 0 {
+            return;
+        }
+        if let Err(e) = self.retriever.save() {
+            tracing::warn!("space migration: index save failed: {e}");
+        }
     }
 
     /// Retire an embedding space; see [`retrieval::RetrievalEngine::retire_space`].
@@ -7265,27 +7301,10 @@ impl MemorySystem {
                 }
             }
         };
-        let batch = std::env::var("VELD_SPACE_MIGRATION_BATCH")
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok())
-            .filter(|n| *n > 0)
-            .unwrap_or(128);
-        let budget = std::time::Duration::from_secs(
-            std::env::var("VELD_SPACE_MIGRATION_TICK_SECS")
-                .ok()
-                .and_then(|v| v.parse::<u64>().ok())
-                .unwrap_or(20),
-        );
+        let (batch, budget) = space_migration::tick_settings();
         match self.run_space_migration(batch, budget) {
             Ok(Some(step)) => {
-                tracing::info!(
-                    walked = step.walked,
-                    changed = step.changed,
-                    failed = step.failed,
-                    finished = step.finished,
-                    stopped = step.stopped.as_deref().unwrap_or(""),
-                    "Embedding space migration tick"
-                );
+                space_migration::log_tick(&step);
                 note(step.rewritten, &mut rewritten);
             }
             Ok(None) => {}
@@ -8856,6 +8875,13 @@ impl MemorySystem {
     #[cfg(test)]
     pub(crate) fn test_vector_ids(&self, id: &MemoryId) -> Vec<u32> {
         self.retriever.vector_ids_of(id)
+    }
+
+    /// Test-only: record a re-embed migration from `from` into this corpus's own space, as a
+    /// tenant open does after the embedder changed.
+    #[cfg(test)]
+    pub(crate) fn test_begin_reembed(&self, from: SpaceId) {
+        self.retriever.test_begin_reembed(from);
     }
 
     /// Test-only: the dimension the primary index holds.

@@ -92,6 +92,9 @@ pub struct RetrievalEngine {
     vector_index: Arc<RwLock<VamanaIndex>>,
     /// Lock order: 2 - Primary memory ID ↔ vector ID mapping
     id_mapping: Arc<RwLock<IdMapping>>,
+    /// Chunk vectors a migration batch embedded before it took its replica write lock, by
+    /// chunk text, in the space named; held only while the batch indexes.
+    prepared_chunks: parking_lot::Mutex<Option<(SpaceId, HashMap<String, Vec<f32>>)>>,
     /// Lock order: 3 - One index per space other than the primary's, by space. Today the
     /// secondary embedder's space; any space a query can reach has one.
     space_indexes: RwLock<std::collections::BTreeMap<SpaceId, Arc<SpaceIndex>>>,
@@ -136,6 +139,35 @@ fn replace_primary(memory: &mut Memory, vector: Vec<f32>, space: SpaceId) {
     if let Some((old, old_space)) = displaced {
         memory.experience.keep_vector(old_space, old);
     }
+}
+
+/// Vectors embedded for a migration batch ahead of it: each memory's primary with the text it
+/// was embedded from, and the chunk vectors its index entries need, all in `space`.
+#[derive(Debug, Default)]
+pub struct PreparedBatch {
+    space: Option<SpaceId>,
+    vectors: HashMap<MemoryId, (String, Vec<f32>)>,
+    chunks: HashMap<String, Vec<f32>>,
+}
+
+impl PreparedBatch {
+    pub fn len(&self) -> usize {
+        self.vectors.len() + self.chunks.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.vectors.is_empty() && self.chunks.is_empty()
+    }
+}
+
+fn holds_vector_in(memory: &Memory, space: &SpaceId) -> bool {
+    let experience = &memory.experience;
+    experience.primary_space(None).as_ref() == Some(space)
+        || experience.secondary_space(None).as_ref() == Some(space)
+        || experience
+            .other_vectors
+            .iter()
+            .any(|kept| kept.space == *space)
 }
 
 /// The error a cancelled primary swap stops with.
@@ -358,6 +390,7 @@ impl RetrievalEngine {
             embedder: arc_swap::ArcSwap::new(embedder),
             vector_index: Arc::new(RwLock::new(vector_index)),
             id_mapping: Arc::new(RwLock::new(id_mapping)),
+            prepared_chunks: parking_lot::Mutex::new(None),
             space_indexes: RwLock::new(space_indexes),
             space_codec,
             leg_depths: RwLock::new(std::collections::HashMap::new()),
@@ -622,6 +655,118 @@ impl RetrievalEngine {
     /// batch, so a kill anywhere costs at most this batch, which is idempotent to redo; an
     /// embedder that does not answer stops the batch without moving the cursor.
     pub fn run_space_migration(&self, limit: usize) -> Result<Option<MigrationStep>> {
+        let step = self.migrate_space_batch(limit)?;
+        if step.as_ref().is_some_and(|s| !s.ends_tick()) {
+            self.bridge_space_migration()?;
+        }
+        Ok(step)
+    }
+
+    /// Once the migration has re-embedded enough memories, fit the map from its new space back
+    /// into the old one; see [`Self::bridge_back`]. Apart from the batch, since a fit over a
+    /// wide space runs for minutes and writes nothing a batch or a replicated page contends on.
+    pub fn bridge_space_migration(&self) -> Result<()> {
+        let migrations = SpaceMigrationStore::with_kv(self.storage.key_value_store());
+        if let Some(mut m) = migrations.load()? {
+            if m.kind == MigrationKind::Reembed && !m.is_finished() {
+                self.bridge_back(&mut m, &migrations);
+            }
+        }
+        Ok(())
+    }
+
+    /// [`Self::run_space_migration`] without the bridge fit.
+    pub fn migrate_space_batch(&self, limit: usize) -> Result<Option<MigrationStep>> {
+        self.migrate_space_batch_prepared(limit, PreparedBatch::default())
+    }
+
+    /// Embed the next migration batch's memories that hold no vector in the space being
+    /// migrated to, without writing anything, so a follower can encode before it takes its
+    /// replica write lock: an encode of a batch runs for minutes on a large model.
+    pub fn prepare_space_batch(&self, limit: usize) -> Result<PreparedBatch> {
+        use crate::embeddings::chunking::{chunk_text, ChunkConfig};
+
+        let migrations = SpaceMigrationStore::with_kv(self.storage.key_value_store());
+        let to = self.index_space();
+        let Some(m) = migrations
+            .load()?
+            .filter(|m| m.kind == MigrationKind::Reembed && !m.is_finished() && m.to == to)
+        else {
+            return Ok(PreparedBatch::default());
+        };
+        let chunk_config = ChunkConfig::for_space(&to);
+        let mut ids = Vec::new();
+        let mut texts = Vec::new();
+        let mut chunk_texts: Vec<String> = Vec::new();
+        for id in self.next_migration_batch(&m, limit)? {
+            let Ok(memory) = self.storage.get(&id) else {
+                continue;
+            };
+            if memory.is_forgotten() {
+                continue;
+            }
+            let primary_in_to = memory.experience.primary_space(None).as_ref() == Some(&to);
+            if primary_in_to && self.is_indexed(&id) {
+                continue;
+            }
+            let text = Self::extract_searchable_text(&memory);
+            let chunked = chunk_text(&text, &chunk_config);
+            if chunked.was_chunked {
+                chunk_texts.extend(chunked.chunks);
+            }
+            if !holds_vector_in(&memory, &to) {
+                texts.push(text);
+                ids.push(id);
+            }
+        }
+
+        let embedder = self.embedder();
+        let mut prepared = PreparedBatch {
+            space: Some(to.clone()),
+            ..Default::default()
+        };
+        if !texts.is_empty() {
+            let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
+            let vectors = embedder.encode_batch(&refs)?;
+            prepared.vectors = ids
+                .into_iter()
+                .zip(texts.into_iter().zip(vectors))
+                .filter(|(_, (_, vector))| vector.len() == to.dimension())
+                .collect();
+        }
+        chunk_texts.sort();
+        chunk_texts.dedup();
+        for group in chunk_texts.chunks(STAGED_CHUNK_BATCH) {
+            let refs: Vec<&str> = group.iter().map(String::as_str).collect();
+            let vectors = embedder.encode_batch(&refs)?;
+            prepared.chunks.extend(
+                group
+                    .iter()
+                    .cloned()
+                    .zip(vectors)
+                    .filter(|(_, vector)| vector.len() == to.dimension()),
+            );
+        }
+        Ok(prepared)
+    }
+
+    fn next_migration_batch(&self, m: &SpaceMigration, limit: usize) -> Result<Vec<MemoryId>> {
+        let mut ids = self.storage.get_all_ids()?;
+        ids.sort();
+        let start = m
+            .cursor
+            .as_ref()
+            .map_or(0, |cursor| ids.partition_point(|id| id <= cursor));
+        Ok(ids[start..].iter().take(limit.max(1)).cloned().collect())
+    }
+
+    /// [`Self::migrate_space_batch`], taking the vector [`Self::prepare_space_batch`] embedded
+    /// for each memory whose text has not changed since.
+    pub fn migrate_space_batch_prepared(
+        &self,
+        limit: usize,
+        mut prepared: PreparedBatch,
+    ) -> Result<Option<MigrationStep>> {
         let migrations = SpaceMigrationStore::with_kv(self.storage.key_value_store());
         let Some(mut m) = migrations.load()? else {
             return Ok(None);
@@ -638,13 +783,7 @@ impl RetrievalEngine {
             m.to = self.index_space();
             m.cursor = None;
         }
-        let mut ids = self.storage.get_all_ids()?;
-        ids.sort();
-        let start = m
-            .cursor
-            .as_ref()
-            .map_or(0, |cursor| ids.partition_point(|id| id <= cursor));
-        let batch: Vec<MemoryId> = ids[start..].iter().take(limit.max(1)).cloned().collect();
+        let batch = self.next_migration_batch(&m, limit)?;
         let mut step = MigrationStep::default();
         if batch.is_empty() {
             m.finished_at = Some(chrono::Utc::now());
@@ -663,6 +802,9 @@ impl RetrievalEngine {
         }
 
         let to = m.to.clone();
+        if prepared.space.as_ref() != Some(&to) {
+            prepared = PreparedBatch::default();
+        }
         let from = m.from.clone();
         let reembed = m.kind == MigrationKind::Reembed;
         let mut loaded: Vec<(Memory, bool)> = Vec::with_capacity(batch.len());
@@ -731,27 +873,25 @@ impl RetrievalEngine {
                 }
             }
         }
-        let mut reindex: Vec<usize> = Vec::new();
-        if !to_embed.is_empty() {
-            let owned: Vec<String> = to_embed
-                .iter()
-                .map(|&i| Self::extract_searchable_text(&loaded[i].0))
-                .collect();
-            let texts: Vec<&str> = owned.iter().map(String::as_str).collect();
-            match self.embedder().encode_batch(&texts) {
-                Ok(vectors) => {
-                    for (&i, vector) in to_embed.iter().zip(vectors) {
-                        if vector.len() != to.dimension() {
-                            step.failed += 1;
-                            continue;
-                        }
-                        let space = self.embedder().primary_space_for(&vector);
-                        replace_primary(&mut loaded[i].0, vector, space);
-                        loaded[i].1 = true;
-                        step.changed += 1;
-                        reindex.push(i);
-                    }
+        let mut embedded: Vec<(usize, Vec<f32>)> = Vec::with_capacity(to_embed.len());
+        let mut unprepared: Vec<usize> = Vec::new();
+        let mut unprepared_texts: Vec<String> = Vec::new();
+        for &i in &to_embed {
+            let text = Self::extract_searchable_text(&loaded[i].0);
+            match prepared.vectors.remove(&loaded[i].0.id) {
+                Some((prepared_text, vector)) if prepared_text == text => {
+                    embedded.push((i, vector))
                 }
+                _ => {
+                    unprepared.push(i);
+                    unprepared_texts.push(text);
+                }
+            }
+        }
+        if !unprepared.is_empty() {
+            let texts: Vec<&str> = unprepared_texts.iter().map(String::as_str).collect();
+            match self.embedder().encode_batch(&texts) {
+                Ok(vectors) => embedded.extend(unprepared.into_iter().zip(vectors)),
                 Err(e) => {
                     m.last_error = Some(format!("{e:#}"));
                     migrations.save(&m)?;
@@ -760,10 +900,23 @@ impl RetrievalEngine {
                 }
             }
         }
+        let mut reindex: Vec<usize> = Vec::new();
+        for (i, vector) in embedded {
+            if vector.len() != to.dimension() {
+                step.failed += 1;
+                continue;
+            }
+            let space = self.embedder().primary_space_for(&vector);
+            replace_primary(&mut loaded[i].0, vector, space);
+            loaded[i].1 = true;
+            step.changed += 1;
+            reindex.push(i);
+        }
         if !reembed {
             step.changed = loaded.iter().filter(|(_, dirty)| *dirty).count();
         }
 
+        *self.prepared_chunks.lock() = Some((to.clone(), std::mem::take(&mut prepared.chunks)));
         for (i, (memory, dirty)) in loaded.iter().enumerate() {
             if !*dirty {
                 continue;
@@ -782,6 +935,7 @@ impl RetrievalEngine {
                 }
             }
         }
+        *self.prepared_chunks.lock() = None;
 
         step.walked = batch.len();
         m.cursor = batch.last().cloned();
@@ -790,10 +944,6 @@ impl RetrievalEngine {
         m.failed += step.failed;
         m.last_error = None;
         migrations.save(&m)?;
-
-        if reembed {
-            self.bridge_back(&mut m, &migrations);
-        }
         Ok(Some(step))
     }
 
@@ -1608,6 +1758,17 @@ impl RetrievalEngine {
         self.index_space.read().clone()
     }
 
+    /// Test-only: record a re-embed migration from `from` into the index space.
+    #[cfg(test)]
+    pub(crate) fn test_begin_reembed(&self, from: SpaceId) {
+        let mut migration =
+            SpaceMigration::new(MigrationKind::Reembed, Some(from), self.index_space(), 0);
+        migration.bridge_tried = true;
+        SpaceMigrationStore::with_kv(self.storage.key_value_store())
+            .save(&migration)
+            .unwrap();
+    }
+
     /// The space of the secondary index, when there is one.
     pub fn secondary_index_space(&self) -> Option<&SpaceId> {
         self.secondary_index_space.as_ref()
@@ -1659,6 +1820,36 @@ impl RetrievalEngine {
         );
     }
 
+    /// The chunks' vectors: those a migration batch prepared, the rest embedded now.
+    fn chunk_embeddings(&self, chunks: &[String]) -> Result<Vec<Vec<f32>>> {
+        let space = self.index_space();
+        let mut vectors: Vec<Option<Vec<f32>>> = {
+            let prepared = self.prepared_chunks.lock();
+            let held = prepared
+                .as_ref()
+                .filter(|(prepared_space, _)| *prepared_space == space)
+                .map(|(_, held)| held);
+            chunks
+                .iter()
+                .map(|chunk| held.and_then(|held| held.get(chunk).cloned()))
+                .collect()
+        };
+        let missing: Vec<usize> = (0..chunks.len())
+            .filter(|&i| vectors[i].is_none())
+            .collect();
+        if !missing.is_empty() {
+            let texts: Vec<&str> = missing.iter().map(|&i| chunks[i].as_str()).collect();
+            let embedded = self
+                .embedder()
+                .encode_batch(&texts)
+                .context("Failed to generate chunk embedding")?;
+            for (i, vector) in missing.into_iter().zip(embedded) {
+                vectors[i] = Some(vector);
+            }
+        }
+        Ok(vectors.into_iter().flatten().collect())
+    }
+
     /// Embed `memory` into the in-memory primary index and every other space's index and
     /// return its primary vector ids; nothing is persisted.
     fn insert_vectors(&self, memory: &Memory) -> Result<Vec<u32>> {
@@ -1671,11 +1862,7 @@ impl RetrievalEngine {
         let vector_ids = if chunk_result.was_chunked {
             // Long content: embed each chunk separately
             // Pre-compute all embeddings OUTSIDE the write lock to avoid blocking searches
-            let chunks: Vec<&str> = chunk_result.chunks.iter().map(String::as_str).collect();
-            let embeddings: Vec<Vec<f32>> = self
-                .embedder()
-                .encode_batch(&chunks)
-                .context("Failed to generate chunk embedding")?;
+            let embeddings = self.chunk_embeddings(&chunk_result.chunks)?;
 
             // Insert pre-computed vectors under a short write lock
             let mut ids = Vec::with_capacity(embeddings.len());
@@ -4827,6 +5014,124 @@ mod space_tests {
         assert!(back.is_some(), "the map back was fitted");
         assert!(b.space_migration().unwrap().bridge_tried);
         assert!(b.spaces().contains(&SpaceId::new("model-a", DIM)));
+    }
+
+    /// A follower runs each batch under its replica write lock, so a batch must not carry the
+    /// bridge fit, which runs for minutes over a wide space: the fit waits for its own call.
+    #[test]
+    fn a_migration_batch_leaves_the_bridge_to_its_own_call() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = store(tmp.path());
+        let a = Stub::new("model-a", DIM);
+        for n in 0..300 {
+            let content = format!("batched migration memory {n} about topic {}", n % 13);
+            let mut m = memory(&content, None);
+            m.experience
+                .set_primary_vector(a.encode(&content).unwrap(), SpaceId::new("model-a", DIM));
+            store.store(&m).unwrap();
+        }
+        markers(tmp.path(), &a.id, DIM);
+        drop(engine(&store, tmp.path(), a, None));
+
+        let b = engine(&store, tmp.path(), Stub::new("model-b", DIM), None);
+        for _ in 0..4 {
+            b.migrate_space_batch(64).unwrap();
+        }
+        assert_eq!(b.space_migration().unwrap().changed, 256);
+        assert!(!b.space_migration().unwrap().bridge_tried);
+
+        b.bridge_space_migration().unwrap();
+        assert!(b.space_migration().unwrap().bridge_tried);
+    }
+
+    /// A follower embeds a batch before its replica write lock and applies it under the lock;
+    /// a replicated page landing in between can change a memory, whose prepared vector is then
+    /// stale and must be re-embedded rather than applied.
+    #[test]
+    fn a_prepared_vector_is_applied_only_to_the_text_it_was_embedded_from() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = store(tmp.path());
+        let a = Stub::new("model-a", DIM);
+        let mut held = Vec::new();
+        for content in ["prepared and unchanged", "prepared then edited"] {
+            let mut m = memory(content, None);
+            m.experience
+                .set_primary_vector(a.encode(content).unwrap(), SpaceId::new("model-a", DIM));
+            store.store(&m).unwrap();
+            held.push(m);
+        }
+        markers(tmp.path(), &a.id, DIM);
+        drop(engine(&store, tmp.path(), a, None));
+        let model_b = Stub::new("model-b", DIM);
+        let b = engine(&store, tmp.path(), model_b.clone(), None);
+
+        let mut prepared = b.prepare_space_batch(8).unwrap();
+        assert_eq!(prepared.len(), 2);
+        let sentinel = vec![0.25; DIM];
+        prepared.vectors.get_mut(&held[0].id).unwrap().1 = sentinel.clone();
+        let mut edited = store.get(&held[1].id).unwrap();
+        edited.experience.content = "edited by a replicated page".to_string();
+        store.update(&edited).unwrap();
+
+        let step = b
+            .migrate_space_batch_prepared(8, prepared)
+            .unwrap()
+            .unwrap();
+        assert_eq!(step.changed, 2);
+        let unchanged = store.get(&held[0].id).unwrap();
+        assert_eq!(
+            unchanged.experience.embeddings.as_deref(),
+            Some(&sentinel[..])
+        );
+        let edited = store.get(&held[1].id).unwrap();
+        let fresh = model_b
+            .encode(&RetrievalEngine::extract_searchable_text(&edited))
+            .unwrap();
+        assert_eq!(edited.experience.embeddings, Some(fresh));
+    }
+
+    /// Indexing a long memory embeds each of its chunks; a prepared batch carries those too,
+    /// so the batch under the replica write lock embeds nothing.
+    #[test]
+    fn a_prepared_batch_indexes_a_long_memory_without_the_embedder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = store(tmp.path());
+        let a = Stub::new("model-a", DIM);
+        let content: String = (0..1500)
+            .map(|n| format!("passage{n} covers topic{} ", n % 37))
+            .collect();
+        let mut long = memory(&content, None);
+        long.experience
+            .set_primary_vector(a.encode(&content).unwrap(), SpaceId::new("model-a", DIM));
+        store.store(&long).unwrap();
+        markers(tmp.path(), &a.id, DIM);
+        drop(engine(&store, tmp.path(), a, None));
+
+        let prepared = engine(&store, tmp.path(), Stub::new("model-b", DIM), None)
+            .prepare_space_batch(8)
+            .unwrap();
+        assert!(
+            prepared.chunks.len() > 1,
+            "the memory is long enough to chunk"
+        );
+
+        let down = engine(&store, tmp.path(), Stub::failing("model-b", DIM), None);
+        let step = down
+            .migrate_space_batch_prepared(8, prepared)
+            .unwrap()
+            .unwrap();
+        assert_eq!(step.stopped, None);
+        assert_eq!(step.changed, 1);
+        let indexed = down
+            .id_mapping
+            .read()
+            .memory_to_vectors
+            .get(&long.id)
+            .map_or(0, Vec::len);
+        assert!(
+            indexed > 1,
+            "indexed by its {indexed} prepared chunk vectors"
+        );
     }
 
     #[test]
