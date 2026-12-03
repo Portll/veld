@@ -8,7 +8,7 @@
 //! - Time-based decay: Unused associations naturally weaken
 
 use anyhow::{Context, Result};
-use parking_lot::RwLock;
+use parking_lot::{Mutex, MutexGuard, RwLock, RwLockWriteGuard};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -67,6 +67,7 @@ pub fn is_space_mismatch(error: &anyhow::Error) -> bool {
 ///
 /// To prevent deadlocks, locks MUST be acquired in ascending order:
 ///
+/// 0. `primary_write_gate` - taken by every writer of `vector_index` and by `save`
 /// 1. `vector_index` - Primary vector similarity search index (384d)
 /// 2. `id_mapping` - Primary memory ID ↔ vector ID mapping
 /// 3. `space_indexes` - one index per non-primary space. The map's own lock is held only to
@@ -87,6 +88,11 @@ pub struct RetrievalEngine {
     vector_index_failures: std::sync::atomic::AtomicU64,
     storage: Arc<dyn crate::storage::PrimaryMemoryStore>,
     embedder: Arc<CompetitiveEmbedder>,
+    /// Lock order: 0. Held by `save` while it writes the primary index out, and taken before
+    /// every write lock on `vector_index` (see [`Self::write_primary`]). A writer waits here
+    /// rather than on `vector_index`: parked on that fair lock, it blocks every new search
+    /// until the save ends (40 to 310 s for a 3.2 GB index, 2026-12-03).
+    primary_write_gate: Mutex<()>,
     /// Lock order: 1 - Acquire first
     vector_index: Arc<RwLock<VamanaIndex>>,
     /// Lock order: 2 - Primary memory ID ↔ vector ID mapping
@@ -115,6 +121,27 @@ pub struct RetrievalEngine {
     /// Shared consolidation event buffer for introspection
     /// Records edge formation, strengthening, and pruning events
     consolidation_events: Option<Arc<RwLock<ConsolidationEventBuffer>>>,
+}
+
+/// The primary index under its write lock, taken through the save gate. The index lock is
+/// released before the gate.
+struct PrimaryWrite<'a> {
+    index: RwLockWriteGuard<'a, VamanaIndex>,
+    _gate: MutexGuard<'a, ()>,
+}
+
+impl std::ops::Deref for PrimaryWrite<'_> {
+    type Target = VamanaIndex;
+
+    fn deref(&self) -> &VamanaIndex {
+        &self.index
+    }
+}
+
+impl std::ops::DerefMut for PrimaryWrite<'_> {
+    fn deref_mut(&mut self) -> &mut VamanaIndex {
+        &mut self.index
+    }
 }
 
 /// What retiring a space removed.
@@ -275,6 +302,7 @@ impl RetrievalEngine {
             vector_index_failures: std::sync::atomic::AtomicU64::new(0),
             storage,
             embedder,
+            primary_write_gate: Mutex::new(()),
             vector_index: Arc::new(RwLock::new(vector_index)),
             id_mapping: Arc::new(RwLock::new(id_mapping)),
             space_indexes: RwLock::new(space_indexes),
@@ -934,7 +962,7 @@ impl RetrievalEngine {
         loaded_index.config.search_list_size = 100;
         let needs_compaction = loaded_index.needs_compaction();
         {
-            let mut index = self.vector_index.write();
+            let mut index = self.write_primary();
             let mut id_mapping = self.id_mapping.write();
             *index = loaded_index;
             id_mapping.clear();
@@ -988,6 +1016,16 @@ impl RetrievalEngine {
             }
         }
         (sampled, mismatched)
+    }
+
+    /// The primary index for writing. Every write lock on `vector_index` is taken here, after
+    /// the save gate, so a writer that arrives during a save waits without blocking searches.
+    fn write_primary(&self) -> PrimaryWrite<'_> {
+        let gate = self.primary_write_gate.lock();
+        PrimaryWrite {
+            index: self.vector_index.write(),
+            _gate: gate,
+        }
     }
 
     /// The saved index stops being authoritative the moment stored mappings start to change.
@@ -1070,7 +1108,7 @@ impl RetrievalEngine {
         }
 
         let built = id_mapping.len();
-        *self.vector_index.write() = index;
+        *self.write_primary() = index;
         *self.id_mapping.write() = id_mapping;
         info!(
             built,
@@ -1089,7 +1127,7 @@ impl RetrievalEngine {
         let mut fresh = self.fresh_index()?;
 
         // LOCK ORDERING: vector_index (1) before id_mapping (2)
-        let mut index = self.vector_index.write();
+        let mut index = self.write_primary();
         let mut id_mapping = self.id_mapping.write();
         let mut members: Vec<(MemoryId, Vec<u32>)> = id_mapping
             .memory_to_vectors
@@ -1145,8 +1183,10 @@ impl RetrievalEngine {
 
         let vamana_path = index_path.join(VAMANA_INDEX_FILE);
 
-        // LOCK ORDERING: Always acquire vector_index (1) before id_mapping (2). The mapping
-        // is only counted: holding it through the save would stall every insert.
+        // LOCK ORDERING: the gate (0), then vector_index (1) before id_mapping (2). The mapping
+        // is only counted: holding it through the save would stall every insert. The gate keeps
+        // writers off `vector_index` until the file is written, so searches read on through it.
+        let gate = self.primary_write_gate.lock();
         let vector_index = self.vector_index.read();
         let vector_count = self.id_mapping.read().len();
         if vector_count > 0 {
@@ -1174,6 +1214,7 @@ impl RetrievalEngine {
         }
         // Release primary locks before acquiring secondary
         drop(vector_index);
+        drop(gate);
 
         // LOCK ORDERING: each space index after the primary's, one at a time.
         for index in self.space_index_list() {
@@ -1356,7 +1397,7 @@ impl RetrievalEngine {
 
             // Insert pre-computed vectors under a short write lock
             let mut ids = Vec::with_capacity(embeddings.len());
-            let mut index = self.vector_index.write();
+            let mut index = self.write_primary();
             for embedding in embeddings {
                 let vector_id = index
                     .add_vector(embedding)
@@ -1400,7 +1441,7 @@ impl RetrievalEngine {
                     .context("Failed to generate embedding")?,
             };
 
-            let mut index = self.vector_index.write();
+            let mut index = self.write_primary();
             let vector_id = index
                 .add_vector(embedding)
                 .context("Failed to add vector to index")?;
@@ -4540,5 +4581,61 @@ mod space_tests {
             .unwrap()
             .expect("a space row for the secondary");
         assert_eq!(row.stored_space, Some(SpaceId::new("model-t", 6)));
+    }
+
+    /// A save holds the gate and a read lock on the primary while it writes the file. A
+    /// write that arrives then must wait at the gate: parked on the index lock instead, it
+    /// would block every later search until the save finished.
+    #[test]
+    fn a_write_during_a_save_leaves_searches_running() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let store = store(tmp.path());
+        let a = Stub::new("model-a", DIM);
+        let engine = Arc::new(engine(&store, tmp.path(), a.clone(), None));
+        let indexed = memory("indexed before the save", Some(a.encode("x").unwrap()));
+        store.store(&indexed).unwrap();
+        engine.index_memory(&indexed).unwrap();
+        let late = memory("written during the save", Some(a.encode("y").unwrap()));
+        store.store(&late).unwrap();
+
+        let gate = engine.primary_write_gate.lock();
+        let saving = engine.vector_index.read();
+
+        let writer = {
+            let engine = Arc::clone(&engine);
+            let late = late.clone();
+            std::thread::spawn(move || engine.index_memory(&late))
+        };
+        std::thread::sleep(Duration::from_millis(200));
+
+        let (sent, answered) = mpsc::channel();
+        let searcher = {
+            let engine = Arc::clone(&engine);
+            let query = Query {
+                query_embedding: Some(a.encode("x").unwrap()),
+                ..Default::default()
+            };
+            std::thread::spawn(move || {
+                let found = engine.search_ids(&query, 5).map(|hits| hits.len());
+                let _ = sent.send(found);
+            })
+        };
+        let found = answered.recv_timeout(Duration::from_secs(10));
+        let writer_waited = !writer.is_finished();
+        drop(saving);
+        drop(gate);
+
+        assert_eq!(
+            found.expect("the search waited for the save").unwrap(),
+            1,
+            "the search answers from the index as it stood"
+        );
+        assert!(writer_waited, "the write waits for the save");
+        writer.join().unwrap().unwrap();
+        searcher.join().unwrap();
+        assert!(engine.is_indexed(&late.id));
     }
 }
