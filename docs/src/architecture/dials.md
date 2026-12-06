@@ -101,7 +101,7 @@ score by default, and Layer 4.54 demotes a memory once whatever the signal.
 flowchart LR
     ENV[VELD_DIALS_*<br/>env vars] -->|from_env| INIT[Seed at startup]
     KV[(KV store<br/>per-user blob)] -->|deserialize + overlay| INIT
-    INIT --> ARC[Arc&lt;RwLock&lt;CognitiveDials&gt;&gt;]
+    INIT --> ARC["Arc<RwLock<CognitiveDials>>"]
     ARC --> HS[hybrid_search_engine.attach_dials]
     ARC --> MS[MemorySystem]
     PUT[PUT /api/dials] -->|sanitize + stamp updated_at| ARC

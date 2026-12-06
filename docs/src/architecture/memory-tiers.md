@@ -13,7 +13,7 @@ stateDiagram-v2
     Archive --> LongTerm: explicit unarchive
     Working --> [*]: forget / decay to zero
     Session --> [*]: forget
-    LongTerm --> [*]: forget (anchored: never)
+    LongTerm --> [*]: forget — anchored, never
 ```
 
 ```rust
