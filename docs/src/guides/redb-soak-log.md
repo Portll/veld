@@ -1,6 +1,11 @@
-# 0007 — redb live soak log
+# redb live soak log
 
-Evidence for the last open gate in [ADR 0007](0007-rocksdb-default-engine.md): fourteen days of
+> This is evidence, not a decision. It lived in `docs/src/decisions/` as
+> `0007-redb-soak-log.md`, where it collided with ADR 0007's id and failed the
+> ADR frontmatter lint — which is what stopped the release workflow from
+> building a release at all.
+
+Evidence for the last open gate in [ADR 0007](../decisions/0007-rocksdb-default-engine.md): fourteen days of
 redb serving live data with no boot-guard refusal and no decode failure.
 
 ## Vehicle
