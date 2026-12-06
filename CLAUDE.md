@@ -1,7 +1,7 @@
 # Veld — Agentic Memory: Project Instructions
 
 > Product: **Veld — Agentic Memory**. Crate / package IDs remain `veld`.
-> Repository: https://github.com/Portll/veld • License: AGPL-3.0-or-later (PolyForm Internal Use by agreement — see LICENSING.md) • Cargo version: see `Cargo.toml` (`0.7.x` line at time of writing).
+> Repository: https://github.com/Portll/veld • License: AGPL-3.0-or-later (PolyForm Internal Use by agreement — see LICENSING.md) • Cargo version: see `Cargo.toml` (`0.8.2` at time of writing).
 > Branch status (per [PROGRESS.md](PROGRESS.md)): first packaged release cut (repo moved to `Portll/veld`, CI added); the `0.7.x` line on `main` is stabilizing toward a clean `v0.8`. `v0.9` is the public-release target; redb stays a second engine until the gates in [ADR 0007](docs/src/decisions/0007-rocksdb-default-engine.md) hold.
 
 ---

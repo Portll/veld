@@ -18,7 +18,7 @@ still owed, ranks it when the next session starts, and lets the old and irreleva
 a single Rust binary against files on your own disk. There is no cloud service, no API key to a
 third party, and no external database.
 
-Current version: `0.8.4`. `main` is the development branch and moves many times a day; build from a
+Current version: `0.8.2`. `main` is the development branch and moves many times a day; build from a
 tag for anything you depend on.
 
 ---
