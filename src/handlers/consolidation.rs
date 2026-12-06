@@ -1222,7 +1222,16 @@ pub async fn restore_backup(
         })
         .await
         .map_err(|e| AppError::Internal(anyhow::anyhow!("restore task failed: {e}")))?
-        .map_err(AppError::Internal)?
+        .map_err(|e| {
+            // The tenant was busy, not broken: 503, so the caller retries.
+            if e.downcast_ref::<crate::handlers::state::RestoreLockTimeout>()
+                .is_some()
+            {
+                AppError::ServiceUnavailable(e.to_string())
+            } else {
+                AppError::Internal(e)
+            }
+        })?
     };
 
     state.log_event(

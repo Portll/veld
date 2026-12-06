@@ -158,6 +158,27 @@ pub struct PrimaryEmbedderInfo {
     pub reason: String,
 }
 
+/// Embeddings produced by the fallback path because the embedder was
+/// unavailable.
+///
+/// A process-wide count, because the harm is process-wide: a fallback vector
+/// has the right dimension and the wrong meaning, so recall degrades to
+/// lexical noise and every memory written while the counter climbs is
+/// permanently embedded with it. The count is what `/health` reports, because
+/// the failure is otherwise invisible — the write succeeds and the vector has
+/// the right shape.
+static EMBEDDER_FALLBACKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Record that an embedding was produced by the fallback path.
+pub fn record_embedder_fallback() {
+    EMBEDDER_FALLBACKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// How many embeddings this process produced by the fallback path.
+pub fn embedder_fallbacks() -> u64 {
+    EMBEDDER_FALLBACKS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 static PRIMARY_EMBEDDER: std::sync::OnceLock<PrimaryEmbedderInfo> = std::sync::OnceLock::new();
 
 pub fn record_primary_embedder(info: PrimaryEmbedderInfo) {

@@ -234,6 +234,10 @@ impl ResilientEmbedder {
     /// Generate fallback embedding using simplified hash-based approach
     fn generate_fallback(&self, text: &str) -> Vec<f32> {
         self.total_fallbacks.fetch_add(1, Ordering::Relaxed);
+        // The process-wide count is what `/health` reports: the harm is not
+        // one embedder's, it is every memory written while the embedder was
+        // unavailable.
+        crate::embeddings::record_embedder_fallback();
 
         // Use the same hash-based approach as simplified mode
         use std::collections::hash_map::DefaultHasher;

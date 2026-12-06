@@ -494,6 +494,18 @@ impl Drop for TenantOpenWaiter<'_> {
     }
 }
 
+/// The tenant's init lock was held for longer than a restore is willing to
+/// wait.
+///
+/// Its own type, so the HTTP layer can answer 503 rather than 500: the
+/// tenant is busy, not broken, and the caller should retry rather than treat
+/// it as a server fault.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("timed out waiting for the tenant's {which} lock")]
+pub struct RestoreLockTimeout {
+    pub which: &'static str,
+}
+
 impl MultiUserMemoryManager {
     pub fn new(base_path: std::path::PathBuf, server_config: ServerConfig) -> Result<Self> {
         std::fs::create_dir_all(&base_path)?;
@@ -4301,6 +4313,10 @@ impl MultiUserMemoryManager {
         max_lsn: Option<u64>,
     ) -> Result<Vec<String>> {
         const RELEASE_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+        // How long a restore waits for the tenant's init locks before giving
+        // up. Long enough for a store close, short enough that the caller
+        // gets an answer inside the request timeout.
+        const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
         // Work a recent write started can still hold the tenant and may need its graph to
         // finish, so it is let go before the tenant's open locks are taken.
         self.evict_user_and_wait_for_release(user_id, RELEASE_WAIT)?;
@@ -4317,8 +4333,17 @@ impl MultiUserMemoryManager {
             .entry(user_id.to_string())
             .or_insert_with(|| Arc::new(parking_lot::Mutex::new(())))
             .clone();
-        let _memory_guard = memory_lock.lock();
-        let _graph_guard = graph_lock.lock();
+        // The wait is BOUNDED. `parking_lot::Mutex::lock` has no timeout: a
+        // restore that waits on a tenant's init lock waits until the request
+        // timeout, and every concurrent write for that tenant waits with it —
+        // a stall that looks exactly like a healthy server. A bounded wait
+        // turns that into a 503 the caller can act on.
+        let _memory_guard = memory_lock
+            .try_lock_for(LOCK_WAIT)
+            .ok_or_else(|| anyhow::Error::new(RestoreLockTimeout { which: "memory" }))?;
+        let _graph_guard = graph_lock
+            .try_lock_for(LOCK_WAIT)
+            .ok_or_else(|| anyhow::Error::new(RestoreLockTimeout { which: "graph" }))?;
         self.evict_user_and_wait_for_release(user_id, RELEASE_WAIT)?;
 
         let restored = self.restore_user_stores(user_id, backup_id, max_lsn)?;
@@ -5143,7 +5168,16 @@ impl MultiUserMemoryManager {
                 );
             }
             Err(e) => {
-                tracing::warn!("Failed to add episode: {}", e);
+                // The memory is stored and the episode is not: the two stores
+                // now disagree, and the memory is invisible to episodic
+                // recall. A warning says it happened; the counter says it is
+                // still happening, and `/health` carries the count.
+                crate::metrics::record_write_divergence("episodic_graph");
+                tracing::error!(
+                    error = %e,
+                    memory_id = %memory_id.0,
+                    "failed to add episode: the memory is stored but the episodic record is not"
+                );
             }
         }
 

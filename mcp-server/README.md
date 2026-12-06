@@ -10,7 +10,7 @@
 
 <p align="center">
   <a href="https://www.npmjs.com/package/@veld/memory-mcp"><img src="https://img.shields.io/npm/v/@veld/memory-mcp" alt="npm"></a>
-  <a href="https://github.com/Portll/veld/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue" alt="License"></a>
+  <a href="https://github.com/Portll/veld/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0-blue" alt="License"></a>
 </p>
 
 <p align="center">
@@ -288,5 +288,5 @@ The backend server runs locally and stores all data on your machine. No cloud de
 
 ## License
 
-Veld Evaluation Licence; PolyForm Internal Use License 1.0.0 by agreement; AGPL-3.0-or-later intended at veld 2.0. See LICENSING.md in the repository root.
+AGPL-3.0-or-later; PolyForm Internal Use License 1.0.0 by agreement. See LICENSING.md in the repository root.
 See [LICENSING.md](../LICENSING.md).

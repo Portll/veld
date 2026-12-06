@@ -11,7 +11,7 @@ class Veld < Formula
   desc "Cognitive memory system for AI agents — local, private, neuroscience-inspired"
   homepage "https://github.com/Portll/veld"
   version "0.7.7"
-  license "BUSL-1.1"
+  license "AGPL-3.0-or-later"
 
   # Release assets are raw, unpackaged binaries (matching install.sh / install.ps1).
   # Homebrew handles a single-file `url:` correctly — the file lands in the cellar

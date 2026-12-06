@@ -13,7 +13,30 @@ use prometheus::{
     Histogram, HistogramOpts, HistogramVec, IntCounter, IntCounterVec, IntGauge, IntGaugeVec, Opts,
     Registry,
 };
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, OnceLock};
+
+/// Writes that landed in the primary store but not in a derived store.
+///
+/// A counter, not a log line. The log is read by whoever happens to be
+/// looking; the question this answers — "is this process quietly diverging?" —
+/// is asked by a probe, not a person. `/health` carries the count.
+static WRITE_DIVERGENCES: AtomicU64 = AtomicU64::new(0);
+
+/// Record a divergence: the primary store holds the write, a derived store
+/// does not. The write is not lost, but the two stores now disagree.
+pub fn record_write_divergence(kind: &str) {
+    WRITE_DIVERGENCES.fetch_add(1, Ordering::Relaxed);
+    tracing::error!(
+        kind,
+        "write divergence: the primary store holds the write, a derived store does not"
+    );
+}
+
+/// How many write divergences this process has recorded.
+pub fn write_divergences() -> u64 {
+    WRITE_DIVERGENCES.load(Ordering::Relaxed)
+}
 
 /// Metrics initialization result
 static METRICS_INIT: OnceLock<Result<(), MetricsError>> = OnceLock::new();

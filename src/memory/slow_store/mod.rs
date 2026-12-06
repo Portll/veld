@@ -578,6 +578,22 @@ impl SlowStore {
         conn
     }
 
+    /// Run a write against the projection connection, latching the store when
+    /// the write failed because the disk could not take it.
+    ///
+    /// The slow store is a store like any other: a full disk fails its
+    /// writes, and until it was latched those failures left `/health`
+    /// reporting a healthy process while the projection silently stopped
+    /// advancing. A successful write clears the latch, exactly as it does for
+    /// the primary store.
+    pub(crate) fn write<T>(
+        &self,
+        op: impl FnOnce(&rusqlite::Connection) -> Result<T>,
+    ) -> Result<T> {
+        let conn = self.writer();
+        crate::storage::write_latch::guard_path(&self.path, || op(&conn))
+    }
+
     /// Check out a pooled read-only connection. All read paths use this instead
     /// of locking the write `conn`, so reads run concurrently with the writer
     /// (and with one another) under WAL rather than serializing on one mutex.

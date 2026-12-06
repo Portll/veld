@@ -6,7 +6,50 @@ use regex::Regex;
 
 /// Maximum lengths for security
 pub const MAX_USER_ID_LENGTH: usize = 128;
-pub const MAX_CONTENT_LENGTH: usize = 50_000; // 50KB
+/// The default maximum content length, in BYTES.
+///
+/// Bytes, not characters: a CJK document is rejected at roughly a third of
+/// this many characters, and the error message says bytes so the caller is
+/// not misled about which limit it hit.
+pub const DEFAULT_MAX_CONTENT_LENGTH: usize = 50_000;
+
+/// The maximum content length in bytes, read at call time.
+///
+/// Read at call time, never cached at module load: a cached read defeats every
+/// test and every operator who sets the variable afterwards. The variable name
+/// is written out here rather than passed in, so
+/// `docs/generators/src/bin/gen-config-ref.rs` — which matches literal
+/// `env::var("VELD_…")` — lists it.
+pub fn max_content_length() -> usize {
+    std::env::var("VELD_MAX_CONTENT_BYTES")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|v| *v > 0)
+        .unwrap_or(DEFAULT_MAX_CONTENT_LENGTH)
+}
+
+/// The content exceeded the configured cap.
+///
+/// Its own type, so the HTTP layer can answer 413 instead of 400. "Too large"
+/// and "malformed" are different answers and a client cannot act on one of
+/// them: a 400 says fix your request, a 413 says split it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ContentTooLarge {
+    pub size: usize,
+    pub max: usize,
+}
+
+impl std::fmt::Display for ContentTooLarge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "content too long: {} bytes (max: {} bytes)",
+            self.size, self.max
+        )
+    }
+}
+
+impl std::error::Error for ContentTooLarge {}
 pub const MAX_PATTERN_LENGTH: usize = 256; // Max regex pattern length
 pub const MAX_ENTITY_LENGTH: usize = 256; // Max entity name length
 pub const MAX_REPO_LENGTH: usize = 200; // Max repository slug length, in chars
@@ -153,12 +196,12 @@ pub fn validate_content(content: &str, allow_empty: bool) -> Result<()> {
         return Err(anyhow!("content cannot be empty"));
     }
 
-    if content.len() > MAX_CONTENT_LENGTH {
-        return Err(anyhow!(
-            "content too long: {} bytes (max: {})",
-            content.len(),
-            MAX_CONTENT_LENGTH
-        ));
+    let max = max_content_length();
+    if content.len() > max {
+        return Err(anyhow::Error::new(ContentTooLarge {
+            size: content.len(),
+            max,
+        }));
     }
 
     Ok(())
@@ -402,6 +445,33 @@ mod tests {
     fn test_invalid_content() {
         assert!(validate_content("", false).is_err()); // empty not allowed
         assert!(validate_content(&"x".repeat(100_000), false).is_err()); // too long
+    }
+
+    /// The cap is a knob, not a constant: an operator who needs a bigger
+    /// memory must not have to rebuild the binary.
+    #[test]
+    fn the_content_cap_is_read_at_call_time() {
+        // SAFETY: single-threaded test body; the variable is process-global and
+        // restored before the assertion.
+        unsafe { std::env::set_var("VELD_MAX_CONTENT_BYTES", "64") };
+        let capped = max_content_length();
+        let too_long = validate_content(&"x".repeat(65), false);
+        unsafe { std::env::remove_var("VELD_MAX_CONTENT_BYTES") };
+        assert_eq!(capped, 64);
+        assert!(too_long.is_err(), "65 bytes must exceed a 64-byte cap");
+    }
+
+    /// Oversize carries its own type, so the HTTP layer can answer 413 rather
+    /// than 400: "too large" and "malformed" are different answers.
+    #[test]
+    fn oversize_content_carries_its_own_error_type() {
+        let err = validate_content(&"x".repeat(DEFAULT_MAX_CONTENT_LENGTH + 1), false)
+            .expect_err("one byte over the cap must be rejected");
+        let too_large = err
+            .downcast_ref::<ContentTooLarge>()
+            .expect("the error must be a ContentTooLarge");
+        assert_eq!(too_large.size, DEFAULT_MAX_CONTENT_LENGTH + 1);
+        assert_eq!(too_large.max, DEFAULT_MAX_CONTENT_LENGTH);
     }
 
     #[test]

@@ -313,6 +313,32 @@ pub enum ExperienceType {
     /// Filtered from normal recall, surfaces via dedicated reminder queries
     /// or when context triggers via spreading activation
     Intention,
+    /// An episode: something that HAPPENED, in sequence, rather than a fact
+    /// that is true.
+    ///
+    /// Added last, because bincode writes a variant as its position and a
+    /// variant inserted anywhere but the end re-labels every stored value after
+    /// it. See `src/storage/stored_enums.rs`.
+    Episodic,
+}
+
+impl ExperienceType {
+    /// The episode source this experience type records under, when it records
+    /// an episode at all.
+    ///
+    /// The API names what the WRITER meant and the graph names where the
+    /// episode came from. Two vocabularies for one concept is how "episodic"
+    /// ended up accepted by neither: the API had no such type and the graph
+    /// had no such source. This is the one place that maps between them.
+    pub fn episode_source(self) -> Option<crate::graph_memory::EpisodeSource> {
+        use crate::graph_memory::EpisodeSource;
+        match self {
+            Self::Episodic => Some(EpisodeSource::Event),
+            Self::Conversation => Some(EpisodeSource::Message),
+            Self::Observation => Some(EpisodeSource::Observation),
+            _ => None,
+        }
+    }
 }
 
 /// Default experience type for minimal API calls

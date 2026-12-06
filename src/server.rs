@@ -65,6 +65,22 @@ pub struct ServerRunConfig {
 /// # Safety
 /// Environment variables are set **before** the tokio runtime is created, so no
 /// threads exist yet. This avoids the `set_var` unsoundness on multi-threaded runtimes.
+
+/// The size of tokio's blocking pool.
+///
+/// Read at call time, so an operator can raise it without a rebuild. The
+/// default is the request limit plus headroom: every in-flight request can
+/// have one blocking task outstanding, and the pool must not be the thing
+/// that queues them. The floor keeps a small request limit from starving
+/// the background work (replay, reconciliation, backups) that shares the
+/// pool.
+fn blocking_threads(max_concurrent_requests: usize) -> usize {
+    std::env::var("VELD_MAX_BLOCKING_THREADS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|v| *v > 0)
+        .unwrap_or_else(|| max_concurrent_requests.saturating_mul(2).max(64))
+}
 pub fn run(config: ServerRunConfig) -> Result<()> {
     let file_limit = raise_open_file_limit();
     let rate_limit_env_set = std::env::var("VELD_RATE_LIMIT").is_ok();
@@ -124,9 +140,19 @@ pub fn run(config: ServerRunConfig) -> Result<()> {
         std::env::set_var("VELD_RATE_LIMIT", effective_rate_limit.to_string());
     }
 
-    // Build and enter the tokio runtime
+    // Build and enter the tokio runtime.
+    //
+    // The blocking pool is SIZED, not left at tokio's default of 512. The
+    // write path spawns a blocking task per stage — 31 sites in
+    // `handlers/remember.rs` alone — and the server admits
+    // `max_concurrent_requests` concurrent requests. Past the pool's size,
+    // `spawn_blocking` queues indefinitely: writes hang, no latch is raised,
+    // and `/health` keeps reporting a healthy process. A pool that is too
+    // small turns a slow disk into a stalled server; one that is too large
+    // turns a slow disk into a fork bomb.
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
+        .max_blocking_threads(blocking_threads(config.max_concurrent))
         .build()
         .expect("Failed to build tokio runtime");
     let result = runtime.block_on(async_main(file_limit));

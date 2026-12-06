@@ -260,19 +260,22 @@ async fn health_endpoint() {
     let h = Harness::new();
     let (status, body) = json_of(h.app(), authed_get("/health")).await;
     assert_eq!(status, StatusCode::OK);
-    assert!(
-        body.get("status").is_some(),
-        "health response needs 'status' field"
-    );
-    let census = &body["tenants_with_data"];
+    // The VALUE, not just the presence of the field: a handler that reported
+    // "healthy" for a latched store would satisfy a presence check.
     assert_eq!(
-        census["rocksdb"].as_u64(),
-        Some(0),
+        body["status"], "healthy",
+        "a fresh install with no latched store must report healthy: {body}"
+    );
+    // The public route reports WHETHER there is tenant data, never how many
+    // tenants there are: it is unauthenticated, and the count is a census.
+    assert_eq!(
+        body["has_tenant_data"].as_bool(),
+        Some(false),
         "fresh install has no tenant data: {body}"
     );
     assert!(
-        census["measured_at"].is_string(),
-        "census must say when it was measured: {body}"
+        body.get("tenants_with_data").is_none(),
+        "the public route must not carry a tenant census: {body}"
     );
 }
 

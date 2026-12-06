@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 authors = ["Portll <john@portll.net>"]
 description = "Lightweight terminal status monitor for a Veld server"
-license = "LicenseRef-Veld-Evaluation-1.0"
+license = "AGPL-3.0-or-later"
 
 [[bin]]
 name = "veld-status"

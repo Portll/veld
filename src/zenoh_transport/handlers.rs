@@ -358,8 +358,17 @@ pub async fn handle_remember(sample: Sample, manager: Arc<MultiUserMemoryManager
     // Parallel NER + YAKE extraction (same as HTTP handler)
     let ner = manager.get_neural_ner();
     let yake = manager.get_keyword_extractor();
-    let content_for_ner = req.content.clone();
-    let content_for_yake = req.content.clone();
+    // Redact BEFORE extraction: a credential must not reach the graph, the
+    // vector index or the plaintext store by another route.
+    let (redacted_content, redaction) = crate::redaction::redact_content_for_storage(&req.content);
+    if redaction.total() > 0 {
+        tracing::warn!(
+            total = redaction.total(),
+            "credentials redacted from zenoh memory content before storage"
+        );
+    }
+    let content_for_ner = redacted_content.clone();
+    let content_for_yake = redacted_content.clone();
 
     let (ner_result, yake_result) = tokio::join!(
         tokio::task::spawn_blocking(move || {
@@ -448,7 +457,7 @@ pub async fn handle_remember(sample: Sample, manager: Arc<MultiUserMemoryManager
     );
 
     let experience = Experience {
-        content: req.content.clone(),
+        content: redacted_content,
         experience_type,
         entities: merged_entities.clone(),
         tags: merged_entities,
@@ -1276,6 +1285,13 @@ pub async fn handle_mission_start(sample: Sample, manager: Arc<MultiUserMemoryMa
         Some(desc) => format!("Mission started: {} — {}", req.mission_id, desc),
         None => format!("Mission started: {}", req.mission_id),
     };
+    let (content, redaction) = crate::redaction::redact_content_for_storage(&content);
+    if redaction.total() > 0 {
+        warn!(
+            total = redaction.total(),
+            "credentials redacted from mission-start content before storage"
+        );
+    }
 
     let user_mem = match manager.get_user_memory_async(&user_id).await {
         Ok(m) => m,
@@ -1386,6 +1402,14 @@ pub async fn handle_mission_end(sample: Sample, manager: Arc<MultiUserMemoryMana
         ),
     };
 
+    let (content, redaction) = crate::redaction::redact_content_for_storage(&content);
+    if redaction.total() > 0 {
+        warn!(
+            total = redaction.total(),
+            "credentials redacted from mission-end content before storage"
+        );
+    }
+
     let user_mem = match manager.get_user_memory_async(&user_id).await {
         Ok(m) => m,
         Err(e) => {
@@ -1400,6 +1424,7 @@ pub async fn handle_mission_end(sample: Sample, manager: Arc<MultiUserMemoryMana
     let reward = req.reward;
     let journal = Arc::clone(&manager);
     let journal_user_id = user_id.clone();
+
     let _ = tokio::task::spawn_blocking(move || {
         let experience = Experience {
             content,

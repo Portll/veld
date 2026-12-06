@@ -4,7 +4,7 @@ version = "0.1.91"
 edition = "2021"
 description = "Terminal UI for Veld - real-time visualization"
 authors = ["Veld"]
-license = "LicenseRef-Veld-Evaluation-1.0"
+license = "AGPL-3.0-or-later"
 
 [[bin]]
 name = "veld-tui"

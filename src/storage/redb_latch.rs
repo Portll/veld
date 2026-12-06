@@ -75,7 +75,7 @@ impl LatchingBackend {
         let result = op(&self.file);
 
         if let Err(err) = &result {
-            if write_latch::is_enospc(&err.to_string()) {
+            if write_latch::classify_disk_fault(&anyhow::anyhow!("{err}")).is_some() {
                 let err = anyhow::anyhow!("redb could not write its file: {err}");
                 let _ = self.open_file.no_space.set(err.to_string());
                 write_latch::latch_until_reopened(

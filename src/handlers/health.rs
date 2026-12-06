@@ -38,9 +38,14 @@ pub struct HealthResponse {
     /// running server was on hash-bigram vectors and nothing on this endpoint said so.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub embedder: Option<crate::embeddings::PrimaryEmbedderInfo>,
-    /// Tenants holding data on each backend at boot. `users_count` over an empty
-    /// store is the 2026-09-10 outage; this is what tells the two apart.
-    pub tenants_with_data: crate::storage::boot_guard::BackendCensus,
+    /// Whether any tenant holds data, at boot.
+    ///
+    /// A BOOLEAN, not the census. `users_count` over an empty store is the
+    /// 2026-09-10 outage, and "is there data" is what tells the two apart — but
+    /// this route is unauthenticated, and the count itself is a tenant census
+    /// handed to any caller. The full census is on the authenticated
+    /// `/api/health/index` route.
+    pub has_tenant_data: bool,
     /// Embedding spaces across the users in cache, summed by space: memories each index holds,
     /// backlog rows waiting for a vector in the space, and memories stored in it that an index
     /// in another space refused. Space ids name models and widths, never a tenant.
@@ -63,20 +68,58 @@ pub struct HealthResponse {
     /// unauthenticated, and `LatchSnapshot` documents why no path ships.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub write_latch: Vec<crate::storage::write_latch::LatchSnapshot>,
+    /// Embeddings produced by the fallback path because the embedder was
+    /// unavailable.
+    ///
+    /// Non-zero means recall quality is degraded: a fallback vector has the
+    /// right dimension and the wrong meaning, so recall falls back to lexical
+    /// noise, and every memory written while the counter climbs is
+    /// permanently embedded with it. The write still succeeds, so this is the
+    /// only place the degradation is visible.
+    pub embedder_fallbacks: u64,
+    /// Whether the store is encrypted at rest: `enabled` or `disabled`.
+    ///
+    /// The README's "your disk, your keys" is a claim about the DEFAULT
+    /// configuration, and the default configuration is plaintext unless
+    /// `VELD_KEYSTORE_PATH` is set. Reporting the posture is the difference
+    /// between a claim and a fact.
+    pub encryption_at_rest: &'static str,
+    /// Writes that landed in the primary store but not in a derived store.
+    ///
+    /// The count, not the detail: the detail is in the log, and a body that
+    /// carries it would leak the shape of a tenant's writes to an
+    /// unauthenticated caller.
+    pub write_divergences: u64,
 }
 
 /// `status` and the latch detail from one rule, so the handler and its tests
 /// cannot disagree about what "degraded" means.
+///
+/// The status code is part of that rule, not a separate decision. `/health`
+/// used to answer 200 with `"status": "degraded"` in the body, which is a
+/// signal no orchestrator reads: a Kubernetes probe or a load balancer sees
+/// 200 OK while every write on that node returns 503 `STORAGE_WRITE_LATCHED`.
+/// A latched store means writes are failing *now*, so the endpoint that
+/// reports the process's health has to fail with it. `/health/live` stays the
+/// liveness probe (the process is alive) and `/health/ready` keeps its own
+/// narrower rule (see [`ready_decision`]).
 fn write_latch_fields(
     latch: &crate::storage::write_latch::WriteLatch,
-) -> (String, Vec<crate::storage::write_latch::LatchSnapshot>) {
+) -> (
+    StatusCode,
+    String,
+    Vec<crate::storage::write_latch::LatchSnapshot>,
+) {
     let latched = latch.snapshot();
-    let status = if latched.is_empty() {
-        "healthy"
+    if latched.is_empty() {
+        (StatusCode::OK, "healthy".to_string(), latched)
     } else {
-        "degraded"
-    };
-    (status.to_string(), latched)
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "degraded".to_string(),
+            latched,
+        )
+    }
 }
 
 /// Readiness of the process, not of one tenant: 503 while the shared stores are
@@ -100,37 +143,63 @@ fn ready_decision(
     }
 }
 
-/// Main health check endpoint
-pub async fn health(State(state): State<AppState>) -> Json<HealthResponse> {
+/// Main health check endpoint.
+///
+/// Returns **503** when any store is latched: a latched store is refusing
+/// writes, so the process is not healthy even though it is alive and
+/// answering. `/health/live` is the liveness probe and stays 200; this is the
+/// one an orchestrator should point its readiness check at.
+pub async fn health(State(state): State<AppState>) -> (StatusCode, Json<HealthResponse>) {
     let users_in_cache = state.users_in_cache();
     let user_evictions = state.user_evictions();
     let config = state.server_config();
-    let (status, write_latch) = write_latch_fields(crate::storage::write_latch::global());
+    let (mut code, status, write_latch) = write_latch_fields(crate::storage::write_latch::global());
     let (embedding_spaces, orphaned_corpora, space_migrations) = embedding_spaces(&state);
     let status = if orphaned_corpora > 0 {
+        // "degraded" and a 200 are the same defect this endpoint existed to
+        // fix: a body field no orchestrator reads. A degraded process fails.
+        code = StatusCode::SERVICE_UNAVAILABLE;
         "degraded".to_string()
     } else {
         status
     };
 
-    Json(HealthResponse {
-        status,
-        version: env!("VELD_VERSION_FULL").to_string(),
-        build: env!("VELD_BUILD_NUMBER").to_string(),
-        built_at: env!("VELD_BUILD_TIMESTAMP").to_string(),
-        requested_storage_backend: config.requested_storage_backend.to_string(),
-        effective_storage_backend: config.effective_storage_backend.to_string(),
-        users_count: state.list_users().len(),
-        users_in_cache,
-        user_evictions,
-        max_cache_size: config.max_users_in_memory,
-        embedder: crate::embeddings::primary_embedder_info(),
-        tenants_with_data: state.backend_census.clone(),
-        embedding_spaces,
-        orphaned_corpora,
-        space_migrations,
-        write_latch,
-    })
+    (
+        code,
+        Json(HealthResponse {
+            status,
+            version: env!("VELD_VERSION_FULL").to_string(),
+            build: env!("VELD_BUILD_NUMBER").to_string(),
+            built_at: env!("VELD_BUILD_TIMESTAMP").to_string(),
+            requested_storage_backend: config.requested_storage_backend.to_string(),
+            effective_storage_backend: config.effective_storage_backend.to_string(),
+            users_count: state.list_users().len(),
+            users_in_cache,
+            user_evictions,
+            max_cache_size: config.max_users_in_memory,
+            embedder: crate::embeddings::primary_embedder_info(),
+            has_tenant_data: !state.backend_census.is_empty(),
+            embedding_spaces,
+            orphaned_corpora,
+            space_migrations,
+            write_latch,
+            embedder_fallbacks: crate::embeddings::embedder_fallbacks(),
+            encryption_at_rest: encryption_at_rest(),
+            write_divergences: crate::metrics::write_divergences(),
+        }),
+    )
+}
+
+/// Whether the store is encrypted at rest.
+///
+/// `enabled` when a keystore is configured. The keystore is what seals the
+/// records, so its absence is the absence of encryption — there is no
+/// separate switch to get wrong.
+fn encryption_at_rest() -> &'static str {
+    match std::env::var("VELD_KEYSTORE_PATH") {
+        Ok(p) if !p.trim().is_empty() => "enabled",
+        _ => "disabled",
+    }
 }
 
 fn is_zero(n: &usize) -> bool {
@@ -852,8 +921,8 @@ mod write_latch_reporting {
 
     /// Every field but `status` / `write_latch` is filler — the assertions are
     /// about the two the latch decides.
-    fn response_json(latch: &WriteLatch) -> serde_json::Value {
-        let (status, write_latch) = write_latch_fields(latch);
+    fn response_json(latch: &WriteLatch) -> (StatusCode, serde_json::Value) {
+        let (code, status, write_latch) = write_latch_fields(latch);
         let response = HealthResponse {
             status,
             version: "test".to_string(),
@@ -866,17 +935,19 @@ mod write_latch_reporting {
             user_evictions: 0,
             max_cache_size: 0,
             embedder: None,
-            tenants_with_data: crate::storage::boot_guard::BackendCensus {
-                rocksdb: 0,
-                redb: None,
-                measured_at: chrono::Utc::now(),
-            },
+            has_tenant_data: false,
             embedding_spaces: Vec::new(),
             orphaned_corpora: 0,
             space_migrations: Vec::new(),
             write_latch,
+            embedder_fallbacks: 0,
+            encryption_at_rest: "disabled",
+            write_divergences: 0,
         };
-        serde_json::to_value(&response).expect("HealthResponse serializes")
+        (
+            code,
+            serde_json::to_value(&response).expect("HealthResponse serializes"),
+        )
     }
 
     fn latch_at(latch: &WriteLatch, path: &str) {
@@ -885,9 +956,27 @@ mod write_latch_reporting {
 
     #[test]
     fn an_unlatched_store_serializes_as_healthy_with_no_latch_field() {
-        let body = response_json(&WriteLatch::new());
+        let (code, body) = response_json(&WriteLatch::new());
+        assert_eq!(code, StatusCode::OK);
         assert_eq!(body["status"], "healthy");
         assert!(body.get("write_latch").is_none());
+    }
+
+    /// The regression this endpoint existed to fail: a latched store used to
+    /// answer 200 with "degraded" in the body, so a probe saw a healthy
+    /// process while every write returned 503.
+    #[test]
+    fn a_latched_store_answers_503_not_200() {
+        let latch = WriteLatch::new();
+        latch_at(&latch, "/var/lib/veld/users/tenant-a/storage");
+
+        let (code, body) = response_json(&latch);
+        assert_eq!(
+            code,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "a latched store must fail the health endpoint, not report itself in the body"
+        );
+        assert_eq!(body["status"], "degraded");
     }
 
     #[test]
@@ -895,7 +984,7 @@ mod write_latch_reporting {
         let latch = WriteLatch::new();
         latch_at(&latch, "/var/lib/veld/users/tenant-a/storage");
 
-        let body = response_json(&latch);
+        let (_code, body) = response_json(&latch);
         assert_eq!(body["status"], "degraded");
         let reported = body["write_latch"]
             .as_array()
@@ -920,7 +1009,7 @@ mod write_latch_reporting {
         latch_at(&latch, a);
         latch_at(&latch, b);
 
-        let body = response_json(&latch);
+        let (_code, body) = response_json(&latch);
         assert_eq!(body["status"], "degraded");
         assert_eq!(
             body["write_latch"].as_array().expect("array").len(),
@@ -929,7 +1018,7 @@ mod write_latch_reporting {
         );
 
         latch.note_write_ok(Path::new(a));
-        let body = response_json(&latch);
+        let (_code, body) = response_json(&latch);
         assert_eq!(
             body["status"], "degraded",
             "a write landing on one store says nothing about the other"
@@ -961,7 +1050,7 @@ mod write_latch_reporting {
             .context("Failed to put memory 4c1f0b9e-77a2-4d35-9f10-8e2b6d4a1c33 in RocksDB"),
         );
 
-        let body = response_json(&latch);
+        let (_code, body) = response_json(&latch);
         let latch_field = serde_json::to_string(&body["write_latch"]).expect("serializes");
         let whole_body = serde_json::to_string(&body).expect("serializes");
 
@@ -1057,7 +1146,7 @@ mod write_latch_reporting {
                 .snapshot_at(store)
                 .unwrap_or_else(|| panic!("{site}: the refusal did not latch its store"));
 
-            let body = response_json(latch);
+            let (_code, body) = response_json(latch);
             assert_eq!(body["status"], "degraded", "{site}");
             let entry = body["write_latch"]
                 .as_array()
@@ -1297,7 +1386,7 @@ mod write_latch_reporting {
                 "{site}: a poisoned redb handle is hard at once"
             );
 
-            let body = response_json(latch);
+            let (_code, body) = response_json(latch);
             assert_eq!(body["status"], "degraded", "{site}");
             let entry = body["write_latch"]
                 .as_array()
