@@ -158,6 +158,14 @@ on:
         default: 'on'
         type: choice
         options: ['on', 'off']
+      dials:
+        description: >-
+          Space-separated VELD_DIALS_<NAME>=<value> overrides for an ablation arm, e.g.
+          VELD_DIALS_USE_RERANKING=true VELD_DIALS_NEIGHBOUR_EXPANSION_PREDECESSOR_DECAY=0.3.
+          Each is read by CognitiveDials::from_env; a name must match ^VELD_DIALS_[A-Z_]+$ and a
+          value ^[A-Za-z0-9_.,-]*$. Not gated: pair it with record=true.
+        required: false
+        default: ''
 
 permissions:
   contents: read
@@ -298,6 +306,22 @@ jobs:
 
       - name: Build recall-eval
         run: cargo build --release --bin recall-eval ${{ matrix.features }}
+
+      - name: Apply dial overrides
+        if: github.event.inputs.dials != ''
+        env:
+          DIALS: ${{ github.event.inputs.dials }}
+        run: |
+          set -euo pipefail
+          set -f
+          for pair in $DIALS; do
+            if ! [[ "$pair" =~ ^VELD_DIALS_[A-Z_]+=[A-Za-z0-9_.,-]*$ ]]; then
+              echo "::error::dials: '$pair' is not VELD_DIALS_<NAME>=<value>"
+              exit 1
+            fi
+            echo "$pair" >> "$GITHUB_ENV"
+            echo "dial override: $pair"
+          done
 
       - name: Run the LoCoMo gate
         id: run

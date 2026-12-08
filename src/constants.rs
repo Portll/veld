@@ -1263,6 +1263,12 @@ pub const NEIGHBOUR_EXPANSION_TOP_MAX: usize = 50;
 /// neighbour would land past rank 20.
 pub const NEIGHBOUR_EXPANSION_SCORE_DECAY: f32 = 0.95;
 
+/// Fraction of a ranked turn's fused score its predecessor enters the pool at when
+/// the cross-encoder does not run. Nothing re-sorts the pool then, so a predecessor at
+/// 0.95 of the rank-1 hit takes rank 2 on no signal of its own; at RRF k = 20 a fused
+/// score 0.6 of rank 1's sits near rank 10, so it fills the pool's tail instead.
+pub const NEIGHBOUR_EXPANSION_PREDECESSOR_DECAY_UNRERANKED: f32 = 0.6;
+
 /// Successors taken per ranked turn. A turn is normally answered once; two keeps a
 /// turn two writers both threaded onto, and the bound stops one hub turn flooding
 /// the pool.
