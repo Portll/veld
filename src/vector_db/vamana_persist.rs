@@ -321,7 +321,15 @@ impl VamanaIndex {
             let vectors = self.vectors.read();
             let deleted_ids = self.deleted_ids.read();
             let vector_data: Vec<f32> = match &*vectors {
-                VectorStorage::Memory(vecs) => vecs.iter().flatten().copied().collect(),
+                // Sized up front: a flattened iterator reports no length, so collect() grew the
+                // buffer by doubling, to 4 GB for a 3.2 GB index, copying it at each step.
+                VectorStorage::Memory(vecs) => {
+                    let mut data = Vec::with_capacity(vecs.iter().map(Vec::len).sum());
+                    for vector in vecs.iter() {
+                        data.extend_from_slice(vector);
+                    }
+                    data
+                }
                 VectorStorage::Mmap {
                     mmap,
                     dimension,

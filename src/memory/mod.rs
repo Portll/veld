@@ -49,6 +49,8 @@ pub mod recall_events;
 pub mod relation_extraction;
 pub mod replay;
 pub mod retrieval;
+mod save_gate;
+mod save_throttle;
 pub mod segmentation;
 pub mod session_detect;
 pub mod sessions;
@@ -7457,10 +7459,8 @@ impl MemorySystem {
         if let Err(e) = self.refresh_space_registry() {
             tracing::warn!("space registry: could not write: {e}");
         }
-        if report.drained > 0 {
-            if let Err(e) = self.retriever.save() {
-                tracing::warn!("embedding backlog: index save after drain failed: {e}");
-            }
+        if let Err(e) = self.retriever.save_after_drain(report.drained) {
+            tracing::warn!("embedding backlog: index save after drain failed: {e}");
         }
         Ok((report, rewritten))
     }
