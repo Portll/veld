@@ -1,4 +1,4 @@
-// Writes one runner job per knowledge-base target into the Qwen bank.   node gen-kb.mjs [kbId ...]
+// Writes one runner job per knowledge-base target into the lane bank.  node gen-kb.mjs [kbId ...]
 import * as PATHS from '../paths.mjs';
 import { writeFileSync, readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
