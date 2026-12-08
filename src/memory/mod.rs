@@ -8071,6 +8071,7 @@ impl MemorySystem {
                 .write()
                 .add_shared(Arc::clone(&memory))?;
 
+            let deferred = matches!(vector_indexing, VectorIndexing::Deferred);
             match vector_indexing {
                 VectorIndexing::Indexed => {}
                 VectorIndexing::Deferred => {
@@ -8083,7 +8084,7 @@ impl MemorySystem {
 
             // The external_id is bound to this memory now; the graph needs no write lock.
             drop(write_guard);
-            self.add_memory_to_graph(&memory, true, false);
+            self.add_memory_to_graph(&memory, !deferred, false);
 
             self.bm25_index_direct(&memory, bm25);
             self.bm25_commit_direct(bm25);
@@ -12062,6 +12063,44 @@ mod lifecycle_tests {
             assert!(
                 system.long_term_memory.get(&old.id).unwrap().compressed,
                 "{backend}: the heavy cycle compresses an aged record"
+            );
+        }
+    }
+
+    /// The embed queue gives an upsert-created memory its vectors, so the request makes no
+    /// embedder call: a slow embedder shared with the queue's drain stalled every create.
+    #[test]
+    fn an_upsert_create_leaves_entity_names_unembedded_for_the_queue() {
+        for (backend, mut system, _tmp) in systems() {
+            let graph_dir = TempDir::new().expect("graph dir");
+            let graph = Arc::new(parking_lot::RwLock::new(
+                crate::graph_memory::GraphMemory::new(graph_dir.path(), None).unwrap(),
+            ));
+            system.set_graph_memory(graph.clone());
+
+            let (_, updated) = system
+                .upsert(
+                    "linear:VELD-2".to_string(),
+                    Experience {
+                        content: "Kestrel owns the deploy window.".to_string(),
+                        entities: vec!["Kestrel".to_string()],
+                        ..Default::default()
+                    },
+                    ChangeType::ContentUpdated,
+                    None,
+                    None,
+                )
+                .unwrap();
+            assert!(!updated, "{backend}");
+
+            let entity = graph
+                .read()
+                .find_entity_by_name("Kestrel")
+                .unwrap()
+                .unwrap_or_else(|| panic!("{backend}: the create adds its entity to the graph"));
+            assert!(
+                entity.name_embedding.is_none(),
+                "{backend}: the create embedded an entity name on the request"
             );
         }
     }
