@@ -6529,13 +6529,13 @@ impl MultiUserMemoryManager {
             let started = std::time::Instant::now();
             let mut total = crate::memory::space_migration::MigrationStep::default();
             loop {
-                let prepared = memory
-                    .read()
-                    .prepare_space_batch(batch)
-                    .unwrap_or_else(|e| {
-                        tracing::debug!(user = %user_id, "Embedding space migration prepare failed: {e:#}");
-                        Default::default()
-                    });
+                let prepared = match memory.read().prepare_space_batch(batch) {
+                    Ok(prepared) => prepared,
+                    Err(e) => {
+                        tracing::warn!(user = %user_id, "Embedding space migration prepare failed: {e:#}");
+                        break;
+                    }
+                };
                 let step = {
                     let _writes = self.replication.lock_replica_writes();
                     memory
