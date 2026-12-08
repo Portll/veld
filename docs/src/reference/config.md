@@ -6,7 +6,7 @@
 
 # Configuration Reference
 
-Veld is configured via environment variables. The generator scanned `src/**/*.rs` and found **186** distinct `VELD_*` and `SHODH_*` variables, read directly or through a named constant.
+Veld is configured via environment variables. The generator scanned `src/**/*.rs` and found **187** distinct `VELD_*` and `SHODH_*` variables, read directly or through a named constant.
 
 | Variable | Default | First seen in |
 |---|---|---|
@@ -80,6 +80,7 @@ Veld is configured via environment variables. The generator scanned `src/**/*.rs
 | `VELD_EMBEDDING_API_URL` | — | `src/embeddings/http_embedder.rs` |
 | `VELD_EMBED_BACKLOG_BATCH` | — | `src/server.rs` |
 | `VELD_EMBED_BACKLOG_INTERVAL_SECS` | — | `src/server.rs` |
+| `VELD_EMBED_BACKLOG_SAVE_INTERVAL_SECS` | — | `src/memory/save_throttle.rs` |
 | `VELD_EMBED_BATCH` | — | `src/server.rs` |
 | `VELD_EMBED_QUEUE_INTERVAL_MS` | — | `src/server.rs` |
 | `VELD_EMBED_TIMEOUT_MS` | — | `src/embeddings/minilm.rs` |

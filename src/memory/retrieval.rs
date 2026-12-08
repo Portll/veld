@@ -8,17 +8,20 @@
 //! - Time-based decay: Unused associations naturally weaken
 
 use anyhow::{Context, Result};
-use parking_lot::{Mutex, MutexGuard, RwLock, RwLockWriteGuard};
+use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Instant;
 use tracing::{info, warn};
 
 use super::embedding_backlog::{BacklogKey, EmbeddingBacklogStore};
 use super::introspection::ConsolidationEventBuffer;
 use super::recall::order_score_ties_by_content;
+use super::save_gate::{GatedWrite, SaveGate};
+use super::save_throttle::SaveThrottle;
 pub(crate) use super::space_index::IdMapping;
 use super::space_index::{ExactVectors, SpaceCodec, SpaceIndex, SpaceIndexHealth};
 use super::space_legs::{self, Leg, LegDepth, LegHits, LegIndex, LegKind};
@@ -89,10 +92,9 @@ pub struct RetrievalEngine {
     storage: Arc<dyn crate::storage::PrimaryMemoryStore>,
     embedder: Arc<CompetitiveEmbedder>,
     /// Lock order: 0. Held by `save` while it writes the primary index out, and taken before
-    /// every write lock on `vector_index` (see [`Self::write_primary`]). A writer waits here
-    /// rather than on `vector_index`: parked on that fair lock, it blocks every new search
-    /// until the save ends (40 to 310 s for a 3.2 GB index, 2026-12-03).
-    primary_write_gate: Mutex<()>,
+    /// every write lock on `vector_index` (see [`Self::write_primary`]).
+    primary_write_gate: SaveGate,
+    drain_saves: SaveThrottle,
     /// Lock order: 1 - Acquire first
     vector_index: Arc<RwLock<VamanaIndex>>,
     /// Lock order: 2 - Primary memory ID ↔ vector ID mapping
@@ -121,27 +123,6 @@ pub struct RetrievalEngine {
     /// Shared consolidation event buffer for introspection
     /// Records edge formation, strengthening, and pruning events
     consolidation_events: Option<Arc<RwLock<ConsolidationEventBuffer>>>,
-}
-
-/// The primary index under its write lock, taken through the save gate. The index lock is
-/// released before the gate.
-struct PrimaryWrite<'a> {
-    index: RwLockWriteGuard<'a, VamanaIndex>,
-    _gate: MutexGuard<'a, ()>,
-}
-
-impl std::ops::Deref for PrimaryWrite<'_> {
-    type Target = VamanaIndex;
-
-    fn deref(&self) -> &VamanaIndex {
-        &self.index
-    }
-}
-
-impl std::ops::DerefMut for PrimaryWrite<'_> {
-    fn deref_mut(&mut self) -> &mut VamanaIndex {
-        &mut self.index
-    }
 }
 
 /// What retiring a space removed.
@@ -302,7 +283,8 @@ impl RetrievalEngine {
             vector_index_failures: std::sync::atomic::AtomicU64::new(0),
             storage,
             embedder,
-            primary_write_gate: Mutex::new(()),
+            primary_write_gate: SaveGate::default(),
+            drain_saves: SaveThrottle::from_env(),
             vector_index: Arc::new(RwLock::new(vector_index)),
             id_mapping: Arc::new(RwLock::new(id_mapping)),
             space_indexes: RwLock::new(space_indexes),
@@ -1020,12 +1002,8 @@ impl RetrievalEngine {
 
     /// The primary index for writing. Every write lock on `vector_index` is taken here, after
     /// the save gate, so a writer that arrives during a save waits without blocking searches.
-    fn write_primary(&self) -> PrimaryWrite<'_> {
-        let gate = self.primary_write_gate.lock();
-        PrimaryWrite {
-            index: self.vector_index.write(),
-            _gate: gate,
-        }
+    fn write_primary(&self) -> GatedWrite<'_, VamanaIndex> {
+        self.primary_write_gate.write(&self.vector_index)
     }
 
     /// The saved index stops being authoritative the moment stored mappings start to change.
@@ -1186,7 +1164,7 @@ impl RetrievalEngine {
         // LOCK ORDERING: the gate (0), then vector_index (1) before id_mapping (2). The mapping
         // is only counted: holding it through the save would stall every insert. The gate keeps
         // writers off `vector_index` until the file is written, so searches read on through it.
-        let gate = self.primary_write_gate.lock();
+        let gate = self.primary_write_gate.hold();
         let vector_index = self.vector_index.read();
         let vector_count = self.id_mapping.read().len();
         if vector_count > 0 {
@@ -1226,6 +1204,16 @@ impl RetrievalEngine {
             }
         }
 
+        self.drain_saves.saved(Instant::now());
+        Ok(())
+    }
+
+    /// Save after a backlog drain that indexed `drained` vectors, once the throttle's interval
+    /// has passed. Called on every drain tick, so a quiet tick saves what an earlier one left.
+    pub fn save_after_drain(&self, drained: usize) -> Result<()> {
+        if self.drain_saves.due(drained, Instant::now()) {
+            self.save()?;
+        }
         Ok(())
     }
 
@@ -4601,7 +4589,7 @@ mod space_tests {
         let late = memory("written during the save", Some(a.encode("y").unwrap()));
         store.store(&late).unwrap();
 
-        let gate = engine.primary_write_gate.lock();
+        let gate = engine.primary_write_gate.hold();
         let saving = engine.vector_index.read();
 
         let writer = {
