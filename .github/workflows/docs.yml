@@ -16,6 +16,7 @@ on:
       - 'src/**'
       - 'mcp-server/**'
       - 'CLAUDE.md'
+      - '.github/workflows/docs.yml'
   workflow_dispatch:
 
 jobs:
@@ -48,6 +49,12 @@ jobs:
         run: |
           cargo install --locked mdbook --version "^0.4"
           cargo install --locked mdbook-mermaid mdbook-toc
+
+      # bindgen (via librocksdb-sys) needs libclang, which the runner image does not carry.
+      - name: Install LLVM
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y llvm-dev libclang-dev clang
 
       - name: Build veld (for gen-cli-ref + smoke test)
         # Builds the main binary so gen-cli-ref can `veld --help` it.
