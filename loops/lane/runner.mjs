@@ -1,4 +1,4 @@
-// Drains the PL/I job bank through one local Qwen host: build the prompt from the job and the
+// Drains the PL/I job bank through one lane host: build the prompt from the job and the
 // feat/pli head, get the draft, gate it in a throwaway worktree, and queue a repair when it fails.
 //
 //   node runner.mjs --host local|m4 [--once]
@@ -6,6 +6,7 @@
 // bank/<id>.json is the job; state/<id>.json its status; out/<id>/ the prompt, reply, files and
 // gate; ledger.jsonl one row per run; status.json the queue and its ready buffer in minutes.
 import * as PATHS from '../paths.mjs';
+import { laneModel } from '../model.mjs';
 import { readFileSync, writeFileSync, mkdirSync, mkdtempSync, existsSync, readdirSync, rmSync, appendFileSync, openSync, closeSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
@@ -131,6 +132,7 @@ function queue() {
   const blocked = pending.filter((x) => !ready.includes(x));
   const minutes = (xs) => xs.reduce((n, { j }) => n + estimateMin(j, rows), 0);
   const count = (st) => all.filter(({ s }) => s.status === st).length;
+  const runHours = +(rows.reduce((n, r) => n + (r.sec || 0), 0) / 3600).toFixed(2);
   return {
     ready, blocked,
     status: {
@@ -138,7 +140,8 @@ function queue() {
       readyJobs: ready.length, readyMin: minutes(ready), lanes: lanes(), readyWallMin: Math.round(minutes(ready) / lanes()), blockedJobs: blocked.length, blockedMin: minutes(blocked),
       running: all.filter(({ s }) => s.status === 'running').map(({ j, s }) => ({ id: j.id, host: s.host, since: s.startedAt })),
       passedAwaitingReview: count('passed'), failed: count('failed'), landed: count('landed'), dropped: count('dropped'),
-      runs: rows.length, qwenHours: +(rows.reduce((n, r) => n + (r.sec || 0), 0) / 3600).toFixed(2),
+      // `veld tui` reads the hours as qwenHours.
+      runs: rows.length, runHours, qwenHours: runHours,
       next: ready.slice(0, 8).map(({ j }) => j.id),
     },
   };
@@ -170,14 +173,15 @@ async function exportLaneLoop(status) {
   for (const f of Object.values(byFamily)) f.passRate = f.runs - f.errors ? +(f.passed / (f.runs - f.errors)).toFixed(3) : null;
   const landed = reviews.filter((r) => r.status === 'landed');
   const outcome = (r) => (r.status === 'passed' || r.status === 'kb-accepted' ? 'passed' : r.status === 'error' ? 'error' : 'failed');
+  // The id is the snapshot's file name in ~/.config/veld/loops, which the views already hold.
   writeLoop('qwen-lane', {
     kind: 'lane',
-    title: 'Qwen work lanes (local and m4)',
+    title: 'Model work lanes (local and m4)',
     lanes: status.lanes,
     counts: {
       runs: runs.length, passed: runs.filter((r) => outcome(r) === 'passed').length, failed: runs.filter((r) => outcome(r) === 'failed').length,
       errors: runs.filter((r) => outcome(r) === 'error').length, landed: landed.length, dropped: reviews.filter((r) => r.status === 'dropped').length,
-      readyJobs: status.readyJobs, readyWallMin: status.readyWallMin, qwenHours: status.qwenHours,
+      readyJobs: status.readyJobs, readyWallMin: status.readyWallMin, runHours: status.runHours, qwenHours: status.qwenHours,
     },
     rates: {
       gatePass: runs.length ? +(runs.filter((r) => outcome(r) === 'passed').length / Math.max(1, runs.filter((r) => outcome(r) !== 'error').length)).toFixed(3) : null,
@@ -516,7 +520,7 @@ function gate(job, files, outDir) {
 // Groq's free tier admits a request only when its prompt and max_tokens fit the minute's 8K tokens;
 // spine's runner clamps max_tokens and waits out 429s. gpt-oss reasons at low, qwen at none.
 function draftGroq(job) {
-  const model = job.model || 'qwen/qwen3.8-27b';
+  const model = job.model || laneModel();
   const env = {
     ...process.env, SPINE_LLM_LEDGER: '/Users/portll/.spine/llm-runs.jsonl', SPINE_LLM_MAX_TOKENS: String(job.maxTokens || 4000),
     SPINE_LLM_RATE_WAIT_MS: '240000', SPINE_PROMPTS_DIR: PATHS.SPINE_PROMPTS_DIR, SPINE_LLM_TEMPERATURE: '0.2',
@@ -531,7 +535,7 @@ async function spineRun(extraEnv = {}) {
   const { localRun } = await import(join(PATHS.SPINE_REPO, 'lane', 'hosts.mjs'));
   const cfg = loadConfig();
   const id = HOSTS[HOST].spine;
-  return { id, slots: Number(cfg.hosts[id]?.slots) || 1, run: await localRun(cfg, id, 'qwen/qwen3.8-27b', extraEnv) };
+  return { id, slots: Number(cfg.hosts[id]?.slots) || 1, run: await localRun(cfg, id, laneModel(), extraEnv) };
 }
 
 async function draft(job) {
