@@ -11172,6 +11172,19 @@ mod vector_index_reopen_tests {
         format!("{filler}The finding that matters is the {needle}.")
     }
 
+    #[cfg(unix)]
+    fn file_identity(path: &std::path::Path) -> u64 {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(path).expect("saved index").ino()
+    }
+
+    #[cfg(not(unix))]
+    fn file_identity(path: &std::path::Path) -> std::time::SystemTime {
+        std::fs::metadata(path)
+            .and_then(|m| m.modified())
+            .expect("saved index")
+    }
+
     fn finds(sys: &MemorySystem, query: &str, target: &MemoryId) -> bool {
         let query = Query {
             query_text: Some(query.to_string()),
@@ -11244,7 +11257,13 @@ mod vector_index_reopen_tests {
                     "reopened from the saved index: {needle}"
                 );
             }
+            let saved = file_identity(&tmp.path().join("vector_index").join("vamana.idx"));
             sys.flush_storage().expect("flush");
+            assert_eq!(
+                file_identity(&tmp.path().join("vector_index").join("vamana.idx")),
+                saved,
+                "an index unchanged since its load is not saved again"
+            );
         }
 
         std::fs::remove_file(&marker).expect("remove marker");
