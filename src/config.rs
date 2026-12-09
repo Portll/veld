@@ -134,9 +134,10 @@ impl std::str::FromStr for StorageDurability {
 // Eventual because RocksDB, the default engine (ADR 0007), has never synced a write unless asked.
 pub const DEFAULT_STORAGE_DURABILITY: StorageDurability = StorageDurability::Eventual;
 
-/// redb's own page-cache default, which every redb database opened with before
-/// `VELD_REDB_CACHE_BYTES` existed. It is a ceiling per database file, filled as pages are read.
-pub const DEFAULT_REDB_CACHE_BYTES: usize = 1024 * 1024 * 1024;
+/// Page cache per redb database file, a ceiling filled as pages are read; a tenth of it is
+/// redb's write buffer. redb's own default is 1 GiB.
+// 64 MiB: a 196k-memory tenant held 1.15 GB resident at 1 GiB, and 64 MiB cut that with no loss observed.
+pub const DEFAULT_REDB_CACHE_BYTES: usize = 64 * 1024 * 1024;
 
 /// Block cache a RocksDB memory store opens with when no shared cache is supplied
 /// (standalone and CLI use; the server supplies one shared cache for every store).
@@ -2405,11 +2406,11 @@ mod tests {
     #[test]
     fn byte_count_variables_parse_and_fall_back_on_invalid_values() {
         let tuned = tuning_from(&[
-            ("VELD_REDB_CACHE_BYTES", "67108864"),
+            ("VELD_REDB_CACHE_BYTES", "134217728"),
             ("VELD_ROCKSDB_WRITE_BUFFER_BYTES", " 4194304 "),
             ("VELD_ROCKSDB_BLOCK_CACHE_BYTES", "33554432"),
         ]);
-        assert_eq!(tuned.redb_cache_bytes, 64 * 1024 * 1024);
+        assert_eq!(tuned.redb_cache_bytes, 128 * 1024 * 1024);
         assert_eq!(tuned.rocksdb_write_buffer_bytes, 4 * 1024 * 1024);
         assert_eq!(tuned.rocksdb_block_cache_bytes, Some(32 * 1024 * 1024));
         assert_eq!(
