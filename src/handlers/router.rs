@@ -437,6 +437,10 @@ pub fn build_protected_routes(state: AppState, metrics_public: bool) -> Router {
             "/api/index/repair",
             post(consolidation::repair_vector_index),
         )
+        .route(
+            "/api/index/repair/mode",
+            get(consolidation::get_repair_mode).post(consolidation::set_repair_mode),
+        )
         .route("/api/index/rebuild", post(consolidation::rebuild_index))
         .route("/api/index/reembed", post(consolidation::reembed_all))
         .route(

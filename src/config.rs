@@ -1624,6 +1624,14 @@ pub fn print_env_help() {
     );
     println!("                                    or a standalone store's own (default: {DEFAULT_ROCKSDB_STANDALONE_BLOCK_CACHE_BYTES})");
     println!();
+    println!("Vector Index:");
+    println!(
+        "  VELD_ORPHAN_REPAIR    - on, off or pause: whether the orphan repair runs (default: on)."
+    );
+    println!("                          off = no repair starts on its own, POST /api/index/repair still runs;");
+    println!("                          pause = a running repair waits before its next memory.");
+    println!("                          Changed at runtime from loopback with POST /api/index/repair/mode.");
+    println!();
     println!("  RUST_LOG               - Log level (e.g., info, debug, trace)");
     println!();
 }

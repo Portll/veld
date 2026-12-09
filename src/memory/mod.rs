@@ -38,6 +38,7 @@ pub mod llm;
 pub mod llm_refiner;
 pub mod mapper;
 pub mod merge;
+pub mod orphan_repair;
 pub mod pacing;
 pub mod pattern_detection;
 pub mod persistence;
@@ -1507,7 +1508,19 @@ impl MemorySystem {
             );
         }
 
-        if orphaned_count > 0 && !migrating {
+        let repair = orphan_repair::control();
+        if orphaned_count > 0
+            && !migrating
+            && !repair.may_start(orphan_repair::RepairTrigger::Automatic)
+        {
+            tracing::warn!(
+                storage_count,
+                indexed_count,
+                orphaned_count,
+                mode = %repair.mode(),
+                "Orphaned memories at startup; orphan repair is not on, so they wait for a maintenance repair"
+            );
+        } else if orphaned_count > 0 && !migrating {
             tracing::warn!(
                 storage_count = storage_count,
                 indexed_count = indexed_count,
@@ -1524,6 +1537,23 @@ impl MemorySystem {
                 for memory in all_memories {
                     if indexed_ids.contains(&memory.id) {
                         continue; // Already indexed
+                    }
+
+                    let boundary =
+                        repair.at_boundary(orphan_repair::RepairTrigger::Automatic, || {
+                            if repaired > 0 {
+                                if let Err(e) = retriever.save() {
+                                    tracing::error!("Failed to persist repair progress: {}", e);
+                                }
+                            }
+                        });
+                    if boundary == orphan_repair::Boundary::Stop {
+                        tracing::info!(
+                            repaired,
+                            failed,
+                            "Orphan repair turned off; startup repair stopped"
+                        );
+                        break;
                     }
 
                     // Skip absurdly large memories (>1MB) - likely binary data or log dumps
@@ -6789,6 +6819,14 @@ impl MemorySystem {
     ///
     /// Returns: (total_storage, indexed, repaired, failed)
     pub fn repair_vector_index(&self) -> Result<(usize, usize, usize, usize)> {
+        self.repair_vector_index_as(orphan_repair::RepairTrigger::Requested)
+    }
+
+    /// [`Self::repair_vector_index`], honouring the orphan repair mode before each memory.
+    fn repair_vector_index_as(
+        &self,
+        trigger: orphan_repair::RepairTrigger,
+    ) -> Result<(usize, usize, usize, usize)> {
         let all_memories = self.long_term_memory.get_all()?;
         let total_storage = all_memories.len();
         let indexed_before = self.retriever.len();
@@ -6803,6 +6841,18 @@ impl MemorySystem {
             // Check if memory is already indexed
             if indexed_ids.contains(&memory.id) {
                 continue;
+            }
+
+            let boundary = orphan_repair::control().at_boundary(trigger, || {
+                if repaired > 0 {
+                    if let Err(e) = self.retriever.save() {
+                        tracing::error!("Failed to persist repair progress: {}", e);
+                    }
+                }
+            });
+            if boundary == orphan_repair::Boundary::Stop {
+                tracing::info!(repaired, failed, "Orphan repair turned off; repair stopped");
+                break;
             }
 
             // Memory is orphaned - try to index it
@@ -7582,7 +7632,16 @@ impl MemorySystem {
             .unwrap_or(0);
         let index_count = health.total_vectors.saturating_sub(health.deleted_count);
 
-        if storage_count > index_count {
+        let repair = orphan_repair::control();
+        if storage_count > index_count && !repair.may_start(orphan_repair::RepairTrigger::Automatic)
+        {
+            tracing::debug!(
+                storage_count,
+                index_count,
+                mode = %repair.mode(),
+                "Potential orphaned memories left for later: orphan repair is not on"
+            );
+        } else if storage_count > index_count {
             // Potential orphans detected - run repair
             let orphan_estimate = storage_count - index_count;
             if orphan_estimate > 0 {
@@ -7592,7 +7651,7 @@ impl MemorySystem {
                     storage_count,
                     index_count
                 );
-                match self.repair_vector_index() {
+                match self.repair_vector_index_as(orphan_repair::RepairTrigger::Automatic) {
                     Ok((_, _, repaired, failed)) => {
                         if repaired > 0 || failed > 0 {
                             tracing::info!(

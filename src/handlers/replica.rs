@@ -180,6 +180,9 @@ pub const ROUTES: &[(&str, &str, Access)] = &[
     // Both write the vector index and its id mappings from the stored records, never a
     // record: the index is this instance's own projection. Reembed rewrites records.
     ("POST", "/api/index/repair", Local),
+    // A process switch, not tenant state: a follower repairs its own index.
+    ("GET", "/api/index/repair/mode", Read),
+    ("POST", "/api/index/repair/mode", Local),
     ("POST", "/api/index/rebuild", Local),
     ("POST", "/api/index/reembed", Write),
     ("GET", "/api/embeddings/backlog", Read),
@@ -758,6 +761,8 @@ mod tests {
                 "/api/search/multimodal" | "/api/search/robotics" => json!({"mode": "hybrid"}),
                 "/api/search/advanced" => json!({"entity_name": "harbour"}),
                 "/api/spaces/align" => json!({"from": "minilm@384", "to": "nomic@768"}),
+                // The mode this process already runs in: the sweep must not change it.
+                "/api/index/repair/mode" => return json!({"mode": "on"}),
                 _ => json!({}),
             };
             let mut body = shared.clone();
@@ -810,6 +815,11 @@ mod tests {
                 .header("x-api-key", TEST_API_KEY)
                 .header(ADMIN_API_KEY_HEADER, ADMIN_KEY)
                 .header(CONTENT_TYPE, "application/json")
+                // An operator on this machine, as the loopback-only routes require.
+                .extension(axum::extract::ConnectInfo(std::net::SocketAddr::from((
+                    [127, 0, 0, 1],
+                    40_112,
+                ))))
                 .body(if method == "GET" {
                     Body::empty()
                 } else {
