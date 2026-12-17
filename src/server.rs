@@ -318,6 +318,7 @@ async fn async_main(file_limit: FileLimit) -> Result<()> {
     // VELD_RELATIONAL_BACKEND is set; otherwise the manager runs
     // rusqlite-only, exactly as before.
     let relational = build_relational_backend().await?;
+    crate::embeddings::load_runtime_primary(&server_config.storage_path);
     let mut manager_inner = crate::handlers::MultiUserMemoryManager::new(
         server_config.storage_path.clone(),
         server_config.clone(),
@@ -381,6 +382,10 @@ async fn async_main(file_limit: FileLimit) -> Result<()> {
         replication_shutdown.clone(),
     ));
     start_embedding_backlog_drainer(Arc::clone(&manager));
+    {
+        let manager = Arc::clone(&manager);
+        tokio::task::spawn_blocking(move || crate::handlers::embedder_swap::resume(&manager));
+    }
     start_embed_queue_drainer(Arc::clone(&manager));
 
     // Start backup scheduler if enabled
@@ -642,6 +647,7 @@ async fn async_main(file_limit: FileLimit) -> Result<()> {
     shutdown_signal_with_drain().await;
     SHUTTING_DOWN.store(true, std::sync::atomic::Ordering::Release);
     replication_shutdown.cancel();
+    manager_for_shutdown.embedder_swap.cancel();
 
     // Tell the servers to stop accepting new connections
     stop_serving.cancel();
