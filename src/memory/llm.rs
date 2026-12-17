@@ -114,7 +114,7 @@ pub struct HttpLlmConsolidator {
 impl HttpLlmConsolidator {
     /// Build a consolidator with explicit configuration.
     pub fn new(endpoint: String, api_key: String, model: String) -> Result<Self> {
-        let client = reqwest::blocking::Client::builder()
+        let client = crate::tls::blocking_http_client_builder()
             .user_agent("veld-llm/1.0")
             .timeout(Duration::from_secs(60))
             .build()?;

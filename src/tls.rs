@@ -7,15 +7,16 @@
 //! peer address is capped in the handshakes and connections it may hold. The
 //! certificate reloads when its files change and on SIGHUP, without a restart.
 //!
-//! Crypto is rustls on ring, named explicitly: the tree carries no aws-lc-rs and the
-//! process-default provider is never consulted.
+//! Crypto is rustls on aws-lc-rs, named explicitly, with hybrid X25519MLKEM768 the
+//! preferred key exchange. The same provider is installed as the process default for
+//! the HTTP clients: build them with [`http_client_builder`] and its siblings.
 
 use std::collections::HashMap;
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, Once};
 use std::task::{Context as TaskContext, Poll};
 use std::time::{Duration, SystemTime};
 
@@ -57,7 +58,42 @@ pub const MAX_CONNECTIONS_PER_PEER: usize = 64;
 pub const RELOAD_POLL_INTERVAL: Duration = Duration::from_secs(30);
 
 static PROVIDER: LazyLock<Arc<CryptoProvider>> =
-    LazyLock::new(|| Arc::new(rustls::crypto::ring::default_provider()));
+    LazyLock::new(|| Arc::new(rustls::crypto::aws_lc_rs::default_provider()));
+
+/// The provider every TLS connection here uses.
+pub fn provider() -> Arc<CryptoProvider> {
+    Arc::clone(&PROVIDER)
+}
+
+/// Install [`provider`] as the process default. reqwest 0.12 is built without a
+/// provider and panics at `build()` without one, so every client goes through here.
+pub fn install_default_provider() {
+    static INSTALL: Once = Once::new();
+    INSTALL.call_once(|| {
+        // Err means one is already installed; that one stands.
+        let _ = CryptoProvider::clone(&PROVIDER).install_default();
+    });
+}
+
+pub fn http_client_builder() -> reqwest::ClientBuilder {
+    install_default_provider();
+    reqwest::Client::builder()
+}
+
+pub fn http_client() -> reqwest::Client {
+    http_client_builder().build().expect("TLS backend initialises")
+}
+
+pub fn blocking_http_client_builder() -> reqwest::blocking::ClientBuilder {
+    install_default_provider();
+    reqwest::blocking::Client::builder()
+}
+
+pub fn blocking_http_client() -> reqwest::blocking::Client {
+    blocking_http_client_builder()
+        .build()
+        .expect("TLS backend initialises")
+}
 
 /// A request extension present only on requests that arrived over the TLS listener.
 /// It is added by a layer on that listener's copy of the router, so a client cannot
@@ -104,7 +140,7 @@ fn server_config(
 ) -> Result<rustls::ServerConfig> {
     let builder = rustls::ServerConfig::builder_with_provider(Arc::clone(&PROVIDER))
         .with_safe_default_protocol_versions()
-        .context("the ring provider offers no default TLS version")?;
+        .context("the aws-lc-rs provider offers no default TLS version")?;
     let builder = match client_ca {
         None => builder.with_no_client_auth(),
         Some(path) => {
@@ -647,6 +683,35 @@ mod tests {
         params.not_after = rcgen::date_time_ymd(year, 5, 17);
         let key = rcgen::KeyPair::generate().unwrap();
         params.self_signed(&key).unwrap().der().to_vec()
+    }
+
+    #[test]
+    fn every_http_client_is_built_through_this_module() {
+        // Built elsewhere, a client panics unless something installed the provider first.
+        let calls = ["Client::new(", "Client::builder(", "ClientBuilder::new("];
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut found = Vec::new();
+        for dir in ["src", "tests", "benches", "examples"] {
+            for entry in walkdir::WalkDir::new(root.join(dir)).into_iter().flatten() {
+                let path = entry.path();
+                if path.extension().is_none_or(|e| e != "rs") || path.ends_with("src/tls.rs") {
+                    continue;
+                }
+                let text = std::fs::read_to_string(path).unwrap_or_default();
+                for (n, line) in text.lines().enumerate() {
+                    if line.contains("reqwest::") && calls.iter().any(|c| line.contains(c)) {
+                        found.push(format!("{}:{}", path.display(), n + 1));
+                    }
+                }
+            }
+        }
+        assert!(found.is_empty(), "build these through veld::tls: {found:?}");
+    }
+
+    #[test]
+    fn the_provider_prefers_hybrid_x25519mlkem768() {
+        let first = provider().kx_groups.first().map(|g| g.name());
+        assert_eq!(first, Some(rustls::NamedGroup::X25519MLKEM768));
     }
 
     #[test]

@@ -970,7 +970,7 @@ fn handle_init() -> Result<()> {
 }
 
 fn handle_spaces(action: SpacesAction, api_url: &str, api_key: &str, user_id: &str) -> Result<()> {
-    let client = reqwest::blocking::Client::builder()
+    let client = veld::tls::blocking_http_client_builder()
         .timeout(std::time::Duration::from_secs(600))
         .build()?;
     let response = match &action {
@@ -1006,7 +1006,7 @@ fn handle_spaces(action: SpacesAction, api_url: &str, api_key: &str, user_id: &s
 }
 
 fn handle_status(api_url: &str, api_key: &str) -> Result<()> {
-    let client = reqwest::blocking::Client::builder()
+    let client = veld::tls::blocking_http_client_builder()
         .timeout(std::time::Duration::from_secs(3))
         .build()?;
 
@@ -1367,7 +1367,7 @@ fn handle_doctor() -> Result<()> {
     }
 
     // 6. Server health (if running)
-    let client = reqwest::blocking::Client::builder()
+    let client = veld::tls::blocking_http_client_builder()
         .timeout(std::time::Duration::from_secs(2))
         .build()?;
 
@@ -1640,7 +1640,7 @@ struct AsyncApiClient {
 impl AsyncApiClient {
     fn new(base_url: String, api_key: String, user_id: String) -> Self {
         Self {
-            client: reqwest::Client::new(),
+            client: veld::tls::http_client(),
             base_url,
             api_key,
             user_id,
@@ -1692,13 +1692,13 @@ impl BlockingApiClient {
         api_key: String,
         timeout: Option<std::time::Duration>,
     ) -> Self {
-        let mut builder = reqwest::blocking::Client::builder();
+        let mut builder = veld::tls::blocking_http_client_builder();
         if let Some(timeout) = timeout {
             builder = builder.timeout(timeout);
         }
         let client = builder
             .build()
-            .unwrap_or_else(|_| reqwest::blocking::Client::new());
+            .unwrap_or_else(|_| veld::tls::blocking_http_client());
         Self {
             client,
             base_url,
@@ -2642,7 +2642,7 @@ async fn handle_claude_launch(port: u16, args: Vec<String>) -> Result<()> {
     let server_url = format!("http://127.0.0.1:{port}");
 
     // Check if server is running
-    let client = reqwest::Client::builder()
+    let client = veld::tls::http_client_builder()
         .timeout(std::time::Duration::from_secs(2))
         .build()?;
 

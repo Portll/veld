@@ -199,7 +199,7 @@ pub struct AnthropicRewriter {
 
 impl AnthropicRewriter {
     pub fn new(api_key: impl Into<String>, model: impl Into<String>) -> Result<Self> {
-        let client = reqwest::Client::builder()
+        let client = crate::tls::http_client_builder()
             .timeout(Duration::from_secs(120))
             .build()
             .map_err(|e| anyhow!("build reqwest client: {e}"))?;

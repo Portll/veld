@@ -175,10 +175,10 @@ axum = { version = "0.8", features = ["json", "ws"] }
 tower = { version = "0.5", features = ["limit", "buffer", "load-shed"] }
 tower-http = { version = "0.7", features = ["cors", "fs", "timeout"] }
 
-# Native TLS listener (VELD_TLS_*). ring is named on every crate because rustls and
-# tokio-rustls default to aws-lc-rs, which this tree does not carry.
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
-tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
+# TLS, listener and clients: rustls on aws-lc-rs, hybrid X25519MLKEM768 preferred.
+# ring has no ML-KEM, so no crate here may enable it.
+rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs"] }
 arc-swap = "1.9"  # The TLS certificate a reload swaps in under live handshakes
 
 # Optional: compile-time docs embedding for self-contained release binaries.
@@ -205,7 +205,7 @@ lz4 = "1.28"
 redb = { version = "2", optional = true }
 rusqlite = { version = "0.32", features = ["bundled"] }  # SQLite slow store for gap topology queries (WAL mode)
 # W4 foundation — backend-agnostic relational executor (SQLite today, Postgres/Supabase next).
-sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio-rustls", "sqlite"] }
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "tls-rustls-aws-lc-rs", "sqlite"] }
 # W4 MSSQL backend (optional, heavy — gated behind the `mssql` feature).
 # tiberius is the de-facto MSSQL Rust client (sqlx has no maintained MSSQL
 # driver); it ships its own TDS protocol stack. tokio-util/compat adapts a
@@ -316,10 +316,11 @@ totp-rs = { version = "5.6", default-features = false, features = ["otpauth"] }
 
 # External integrations (SHO-40)
 hmac = "0.12"
-reqwest = { version = "0.12", default-features = false, features = ["json", "blocking", "rustls-tls"] }
+# No provider of its own: clients are built through veld::tls, which installs aws-lc-rs.
+reqwest = { version = "0.12", default-features = false, features = ["json", "blocking", "rustls-tls-webpki-roots-no-provider"] }
 
 # Auto-download for models and ONNX runtime
-ureq = { version = "3.0", features = ["json"] }
+ureq = { version = "3.6", features = ["json"] }  # 3.6 defaults to aws-lc-rs
 zip = { version = "9.1", default-features = false, features = ["deflate"] }
 flate2 = "1.1"
 
@@ -343,8 +344,8 @@ zenoh = { version = "1.1", default-features = false, features = ["transport_tcp"
 criterion = { version = "0.8", features = ["html_reports"] }
 http-body-util = "0.1"
 proptest = "1"
-# Certificates for the TLS listener tests; ring named so no default can bring in aws-lc-rs.
-rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
+# Certificates for the TLS listener tests, on the same provider as rustls.
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
 serde-reflection = "0.6.0"
 tempfile = "3.24"
 # A WebSocket client for the /api/stream tests: the version axum's `ws` feature already builds.
