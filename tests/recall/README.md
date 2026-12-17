@@ -32,13 +32,14 @@ measured the embedder at cosine 0.979 between twins and 51% correct. Diagnostic,
 ## Which project or branch is asking (`scoped`)
 
 `scoped` holds 204 questions over 222 memories, built by `benchmarks/build_scoped_suite.py`.
-The fixtures are checked in; `recall-eval` does not read them yet, and recall takes no scope.
+Recall takes no scope yet, so `recall-eval --suite scoped` reads the scope-blind floor.
+Diagnostic, not gated: `gh workflow run recall.yml -f suite=scoped -f record=true`.
 
 A gold memory has twins: the same sentence in other projects, or on the other branch of one
 project, differing only in its value. Project and branch are in the memory's tags
 (`project:<name>`, `branch:<name>`) and in each case's `scope`, never in the memory's text or in
-the question, so only scope separates a gold from its twins. The case id's third part names
-the kind:
+the question, so only scope separates a gold from its twins. Each kind is its own category
+(`scope_project`, `scope_branch`, `scope_cross`), so the report gives each its own row:
 
 | Kind | Cases | What it asks | p@1 with scope ignored |
 | --- | --- | --- | --- |
