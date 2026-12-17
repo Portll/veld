@@ -83,6 +83,14 @@ The `scoped` recall suite measures it (`tests/recall/README.md`). With the dial 
 suite reads p@1 0.167 on `scope_project`, 0.500 on `scope_branch` and 1.000 on `scope_cross`
 (run 49986137665, 2026-12-17, both engines): the floor a retriever that ignores scope scores.
 
+Retrieval competition respects the same places. Two memories recorded in different
+repositories, or on different branches of one repository, do not compete: before this, a
+competition between two projects' answers to the same question deleted one of them ahead of
+the scope preference (in run 50011222902, at `scope_boost` 0.3, the gold led its twins in 29 of
+33 missed `scope_project` cases until competition removed it). A memory with no repository,
+and a pair where one side names no branch, compete as before. `competition_place` in
+`disabled_signals` restores the old behaviour for an ablation arm.
+
 ### Objective lensing
 
 `objective_kappa` (`VELD_TUNE_OBJECTIVE_KAPPA`, default `0`, off, range 0 to 2) weighs what the

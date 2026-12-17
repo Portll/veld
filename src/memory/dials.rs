@@ -1306,6 +1306,7 @@ mod tests {
             "query_coverage",
             "people_density",
             "scope",
+            "competition_place",
             "objective",
             "prf",
             "duplicate_derank",

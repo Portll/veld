@@ -250,7 +250,11 @@ impl super::MemorySystem {
             .cognitive_dials
             .read()
             .signal_opted_in("competition_demote");
-        let _ = Self::compete_memories(&mut memories, competition_mode, demote);
+        let respect_place = self
+            .cognitive_dials
+            .read()
+            .signal_enabled("competition_place");
+        let _ = Self::compete_memories(&mut memories, competition_mode, demote, respect_place);
 
         memories.truncate(query.max_results);
 
@@ -4456,8 +4460,13 @@ impl super::MemorySystem {
             .cognitive_dials
             .read()
             .signal_opted_in("competition_demote");
+        // [signal: competition_place] On by default; disable for an ablation arm.
+        let respect_place = self
+            .cognitive_dials
+            .read()
+            .signal_enabled("competition_place");
         let (competitions_detected, memories_eliminated) =
-            Self::compete_memories(&mut memories, competition_mode, demote);
+            Self::compete_memories(&mut memories, competition_mode, demote, respect_place);
         if competitions_detected > 0 {
             tracing::info!(
                 mode = ?competition_mode,
@@ -5593,10 +5602,15 @@ impl super::MemorySystem {
     /// [`crate::constants::COMPETITION_LOSER_DEMOTION`] and marked with its opponent, and the
     /// list is re-sorted; without it the loser is removed. Returns the competitions detected
     /// and the memories removed.
+    ///
+    /// With `respect_place`, two memories recorded in different repositories, or on different
+    /// branches of one repository, never compete: each states what holds where it was written,
+    /// so neither supersedes the other. A memory with no repository competes as before.
     fn compete_memories(
         memories: &mut Vec<SharedMemory>,
         mode: CompetitionMode,
         demote: bool,
+        respect_place: bool,
     ) -> (usize, usize) {
         use crate::constants::{
             COMPETITION_ENTITY_OVERLAP_MIN, COMPETITION_LOSER_DEMOTION, COMPETITION_MAX_PAIRS,
@@ -5647,6 +5661,11 @@ impl super::MemorySystem {
                     .intersection(&entity_sets[right_idx])
                     .count();
                 if overlap_count < COMPETITION_ENTITY_OVERLAP_MIN {
+                    continue;
+                }
+                if respect_place
+                    && recorded_in_different_places(&memories[left_idx], &memories[right_idx])
+                {
                     continue;
                 }
 
@@ -6484,6 +6503,23 @@ pub(crate) fn query_token_matches_entity(token: &str, entity: &str) -> bool {
             .next_back()
             .is_none_or(|c| !c.is_alphanumeric())
     })
+}
+
+/// Whether two memories were recorded in different repositories, or on different branches of
+/// the same repository. False when either has no repository, or when the repository matches
+/// and either names no branch: only a stated difference keeps two memories apart.
+fn recorded_in_different_places(left: &Memory, right: &Memory) -> bool {
+    fn place(memory: &Memory) -> Option<(&str, Option<&str>)> {
+        let context = memory.experience.context.as_ref()?;
+        Some((context.repo_slug()?, context.repo_branch()))
+    }
+    match (place(left), place(right)) {
+        (Some((left_repo, left_branch)), Some((right_repo, right_branch))) => {
+            left_repo != right_repo
+                || matches!((left_branch, right_branch), (Some(l), Some(r)) if l != r)
+        }
+        _ => false,
+    }
 }
 
 /// The cosine two candidates must reach to compete: the pool's median pair cosine plus
@@ -8491,6 +8527,7 @@ mod candidate_projection_tests {
             &mut demoted,
             CompetitionMode::ResolveStrongest,
             true,
+            true,
         );
         assert_eq!((detected, removed), (1, 0));
         assert_eq!(demoted.len(), 2);
@@ -8505,8 +8542,63 @@ mod candidate_projection_tests {
             &mut dropped,
             CompetitionMode::ResolveStrongest,
             false,
+            true,
         );
         assert_eq!((removed, dropped.len()), (1, 1));
+    }
+
+    #[test]
+    fn memories_recorded_in_different_places_do_not_compete() {
+        use crate::memory::types::CompetitionMode;
+        let placed = |content: &str, score: f32, place: Option<(&str, Option<&str>)>| {
+            let mut m = memory(content, &["rate limit", "API"]);
+            m.experience.embeddings = Some(vec![0.6, 0.8]);
+            m.set_score(score);
+            if let Some((repo, branch)) = place {
+                let mut context = crate::memory::context::ContextBuilder::new().build();
+                context.set_repo_on_branch(repo.to_string(), branch.map(str::to_string));
+                m.experience.context = Some(context);
+            }
+            Arc::new(m)
+        };
+        let run = |a: Option<(&str, Option<&str>)>, b: Option<(&str, Option<&str>)>, respect| {
+            let mut pair: Vec<SharedMemory> = vec![
+                placed("The API rate limit is 600 per key", 0.9, a),
+                placed("The API rate limit is 120 per key", 0.8, b),
+            ];
+            let (detected, removed) = crate::memory::MemorySystem::compete_memories(
+                &mut pair,
+                CompetitionMode::ResolveStrongest,
+                false,
+                respect,
+            );
+            (detected, removed, pair.len())
+        };
+
+        let one = Some(("acme/one", None));
+        let two = Some(("acme/two", None));
+        assert_eq!(run(one, two, true), (0, 0, 2), "different repositories");
+        assert_eq!(
+            run(
+                Some(("acme/one", Some("main"))),
+                Some(("acme/one", Some("feature/x"))),
+                true
+            ),
+            (0, 0, 2),
+            "different branches of one repository"
+        );
+        assert_eq!(run(one, one, true), (1, 1, 1), "same repository");
+        assert_eq!(
+            run(Some(("acme/one", Some("main"))), one, true),
+            (1, 1, 1),
+            "one side names no branch"
+        );
+        assert_eq!(
+            run(one, None, true),
+            (1, 1, 1),
+            "one side has no repository"
+        );
+        assert_eq!(run(one, two, false), (1, 1, 1), "signal disabled");
     }
 }
 
