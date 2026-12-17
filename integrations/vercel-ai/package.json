@@ -54,6 +54,6 @@
     "url": "https://github.com/Portll/veld/issues"
   },
   "engines": {
-    "node": ">=22"
+    "node": ">=22.20.0"
   }
 }

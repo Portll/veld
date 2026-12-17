@@ -19,7 +19,7 @@ cd /your/app
 npm install ai zod /path/to/veld/integrations/vercel-ai
 ```
 
-`ai` (^7) and `zod` (^3.25.76 or ^4) are peer dependencies. Node 22 or later.
+`ai` (^7) and `zod` (^3.25.76 or ^4) are peer dependencies. Node 22.20 or later (Node 26 recommended).
 
 ## Configure
 
