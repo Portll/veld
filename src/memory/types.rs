@@ -6623,7 +6623,7 @@ mod space_vector_tests {
 
 #[cfg(test)]
 mod query_filter_tests {
-    use super::{Experience, Memory, MemoryId, Place, Query};
+    use super::{Experience, Memory, MemoryId, Place, Query, RecallScope, RichContext};
 
     #[test]
     fn has_selective_filters_ignores_defaults_and_empty_tags() {
