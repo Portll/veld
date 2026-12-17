@@ -23,7 +23,7 @@ import {
   GetPromptRequestSchema,
   ListResourceTemplatesRequestSchema,
 } from "@modelcontextprotocol/sdk/types.js";
-import { spawn, ChildProcess } from "child_process";
+import { spawn, execFile, ChildProcess } from "child_process";
 import * as path from "path";
 import * as fs from "fs";
 import * as crypto from "crypto";
@@ -43,10 +43,14 @@ import {
 import { TokenTracker } from "./token-tracking";
 import {
   autoStreamText,
+  branchFromAbbrevRef,
   extractStringContextFromArgs,
   formatResetTokenSessionText,
   formatTokenStatusText,
+  readScopeFields,
+  resolveRepoAndBranch,
   shouldAppendProactiveContext,
+  writeScopeFields,
 } from "./index-helpers";
 
 const __filename =
@@ -60,6 +64,42 @@ const API_URL = process.env.VELD_API_URL || "http://127.0.0.1:3030";
 const WS_URL = API_URL.replace(/^http/, "ws") + "/api/stream";
 const USER_ID = process.env.VELD_USER_ID || "claude-code";
 const DEFAULT_REPO = process.env.VELD_REPO?.trim() || undefined;
+
+// The branch checked out in this server's working directory, paired with DEFAULT_REPO. Asked of
+// git with a short timeout and never awaited past it; any failure (no git, not a repository,
+// detached HEAD) means no branch. Cached briefly, since a long-lived server outlives checkouts.
+const GIT_BRANCH_TIMEOUT_MS = 1500;
+const GIT_BRANCH_CACHE_MS = 30_000;
+let branchCache: { at: number; branch: string | undefined } | null = null;
+
+function detectBranch(dir: string): Promise<string | undefined> {
+  return new Promise((resolve) => {
+    try {
+      execFile(
+        "git",
+        ["-C", dir, "rev-parse", "--abbrev-ref", "HEAD"],
+        { encoding: "utf-8", timeout: GIT_BRANCH_TIMEOUT_MS, windowsHide: true },
+        (error, stdout) => resolve(error ? undefined : branchFromAbbrevRef(stdout)),
+      );
+    } catch {
+      resolve(undefined);
+    }
+  });
+}
+
+async function defaultBranch(): Promise<string | undefined> {
+  if (!DEFAULT_REPO) return undefined;
+  const now = Date.now();
+  if (branchCache && now - branchCache.at < GIT_BRANCH_CACHE_MS) return branchCache.branch;
+  const branch = await detectBranch(process.cwd());
+  branchCache = { at: now, branch };
+  return branch;
+}
+
+/** The repository and branch for a tool call: its explicit `repo`, else VELD_REPO with the detected branch. */
+async function repoAndBranch(explicitRepo: string | undefined): Promise<{ repo?: string; branch?: string }> {
+  return resolveRepoAndBranch(explicitRepo, DEFAULT_REPO, await defaultBranch());
+}
 
 // Detect whether the server is local (safe for auto-generated keys)
 function isLocalServer(): boolean {
@@ -745,7 +785,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
             repo: {
               type: "string",
               description:
-                "Repository this memory belongs to (e.g. 'Portll/veld'). Defaults to VELD_REPO.",
+                "Repository this memory belongs to (e.g. 'Portll/veld'). Defaults to VELD_REPO; with the default, the branch checked out in the server's working directory is recorded too.",
             },
           },
           required: ["content"],
@@ -784,7 +824,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
             repo: {
               type: "string",
               description:
-                "Return only memories from this repository. Defaults to VELD_REPO; todos are not scoped.",
+                "Return only memories from this repository (a hard filter). Defaults to VELD_REPO; todos are not scoped. The same repository is also sent as the recall scope, with the branch checked out in the server's working directory when the repository is VELD_REPO, so memories from the current branch rank higher.",
             },
           },
           required: ["query"],
@@ -1084,7 +1124,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
             repo: {
               type: "string",
               description:
-                "Surface only memories from this repository. Defaults to VELD_REPO.",
+                "Surface only memories from this repository (a hard filter). Defaults to VELD_REPO. The same repository is also sent as the scope, with the branch checked out in the server's working directory when the repository is VELD_REPO, so memories from the current branch rank higher and auto-ingested memories record that branch.",
             },
           },
           required: ["context"],
@@ -1920,7 +1960,6 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           intent_tags?: string[];
           repo?: string;
         };
-        const scopedRepo = repo?.trim() || DEFAULT_REPO;
 
         if (!content || content.length === 0) {
           return {
@@ -1945,6 +1984,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           };
         }
 
+        const scoped = await repoAndBranch(repo);
         const result = await apiCall<{ id: string }>("/api/remember", "POST", {
           user_id: USER_ID,
           content,
@@ -1964,7 +2004,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           ...(parent_id && { parent_id }),
           // FIX-10: Semantic intent tags
           ...(intent_tags.length > 0 && { intent_tags }),
-          ...(scopedRepo && { repo: scopedRepo }),
+          ...writeScopeFields(scoped.repo, scoped.branch),
         });
 
         // Format response with branded display
@@ -1997,7 +2037,6 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           rrf_k?: number;
           repo?: string;
         };
-        const scopedRepo = repo?.trim() || DEFAULT_REPO;
 
         if (!query || query.length === 0) {
           return {
@@ -2075,13 +2114,14 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           lineage_count?: number;
         }
 
+        const scoped = await repoAndBranch(repo);
         const result = await apiCall<RecallResponse>("/api/recall", "POST", {
           user_id: USER_ID,
           query,
           limit,
           mode,
           ...(rrf_k !== undefined && { rrf_k: Math.max(1, Math.min(rrf_k, 200)) }),
-          ...(scopedRepo && { repo: scopedRepo }),
+          ...readScopeFields(scoped.repo, scoped.branch),
         });
 
         const memories = result.memories || [];
@@ -2874,7 +2914,6 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           rrf_k?: number;
           repo?: string;
         };
-        const scopedRepo = repo?.trim() || DEFAULT_REPO;
 
         // --- Response types matching ProactiveContextResponse (Rust backend) ---
 
@@ -2977,6 +3016,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
 
         // Single API call to the full proactive context pipeline:
         // feedback loop, coactivation, segmented ingest, semantic todos, context reminders
+        const scoped = await repoAndBranch(repo);
         const result = await apiCall<ProactiveContextResponse>(
           "/api/proactive_context",
           "POST",
@@ -2993,7 +3033,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
             previous_response: lastProactiveResponse || undefined,
             user_followup: lastProactiveResponse ? cleanedContext : undefined,
             ...(rrf_k !== undefined && { rrf_k: Math.max(1, Math.min(rrf_k, 200)) }),
-            ...(scopedRepo && { repo: scopedRepo }),
+            ...readScopeFields(scoped.repo, scoped.branch),
           },
         );
 

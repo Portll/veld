@@ -120,3 +120,76 @@ export function autoStreamText(
         : "";
   return text.length >= AUTO_STREAM_MIN_LENGTH ? text : null;
 }
+
+const MAX_SCOPE_VALUE_CHARS = 200;
+const SCOPE_CONTROL_CHARS = /[\u0000-\u001f\u007f-\u009f]/;
+
+/**
+ * A repository slug or branch name as the server accepts it: trimmed, non-empty, at most 200
+ * characters, no control characters. Anything else is undefined, so a value this server derives
+ * (VELD_REPO, the git branch) is left out of the request instead of failing it with a 400.
+ */
+export function cleanScopeValue(value: string | null | undefined): string | undefined {
+  const trimmed = value?.trim();
+  if (!trimmed) return undefined;
+  if ([...trimmed].length > MAX_SCOPE_VALUE_CHARS || SCOPE_CONTROL_CHARS.test(trimmed)) {
+    return undefined;
+  }
+  return trimmed;
+}
+
+/** The branch named by `git rev-parse --abbrev-ref HEAD` output; undefined for a detached HEAD ("HEAD") or no output. */
+export function branchFromAbbrevRef(output: string | null | undefined): string | undefined {
+  const name = output?.trim();
+  return name && name !== "HEAD" ? name : undefined;
+}
+
+function asciiLower(value: string): string {
+  return value.replace(/[A-Z]/g, (c) => c.toLowerCase());
+}
+
+/**
+ * The repository a tool call is about, and the branch to pair with it.
+ *
+ * An explicit `repo` argument is sent trimmed, as given, so the server still judges it and a bad
+ * filter fails loudly rather than widening to every repository. Otherwise the default repository
+ * (VELD_REPO) is used when it is valid. The detected branch is the working directory's, which is
+ * the default repository's checkout, so it is paired only with that repository (compared ASCII
+ * case-insensitively, as the server compares slugs).
+ */
+export function resolveRepoAndBranch(
+  explicitRepo: string | undefined,
+  defaultRepo: string | undefined,
+  defaultBranch: string | undefined,
+): { repo?: string; branch?: string } {
+  const explicit = explicitRepo?.trim();
+  const cleanDefault = cleanScopeValue(defaultRepo);
+  const repo = explicit || cleanDefault;
+  if (!repo) return {};
+  const branch =
+    cleanDefault && asciiLower(repo) === asciiLower(cleanDefault)
+      ? cleanScopeValue(defaultBranch)
+      : undefined;
+  return branch ? { repo, branch } : { repo };
+}
+
+/** `repo` and `branch` for a write. A branch is sent only with a repo: the server refuses it alone. */
+export function writeScopeFields(
+  repo: string | undefined,
+  branch: string | undefined,
+): { repo?: string; branch?: string } {
+  if (!repo) return {};
+  return branch ? { repo, branch } : { repo };
+}
+
+/**
+ * `repo` and `scope` for a read. `repo` is the server's hard filter; `scope` says where the
+ * question is asked from, so the scope_boost dial prefers that repository and branch.
+ */
+export function readScopeFields(
+  repo: string | undefined,
+  branch: string | undefined,
+): { repo?: string; scope?: { repo: string; branch?: string } } {
+  if (!repo) return {};
+  return { repo, scope: branch ? { repo, branch } : { repo } };
+}
