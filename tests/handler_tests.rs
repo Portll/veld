@@ -1983,6 +1983,285 @@ async fn recall_scope_prefers_the_askers_branch_and_hides_nothing() {
     }
 }
 
+// ── change records (docs/src/architecture/change-records.md) ──
+
+/// One unit of version-control history: a Git commit or a Nota ring.
+struct ChangeRecord<'a> {
+    /// `owner/name` for Git, the repository slug for Nota.
+    repo: &'a str,
+    /// The full commit sha or ring id: the last segment of `external_id`.
+    id: &'a str,
+    short_id: &'a str,
+    /// The branch the commit is filed under, or the ring's tree.
+    branch: Option<&'a str>,
+    /// The commit author name, or the gardener's id.
+    author: &'a str,
+    /// RFC 3339: the commit author date, or the ring's date.
+    date: &'a str,
+    subject: &'a str,
+    body: Option<&'a str>,
+    intent: Option<&'a str>,
+    files: &'a [&'a str],
+}
+
+/// The content layout of a change record; `word` is `Commit` or `Ring`.
+fn change_record_content(word: &str, record: &ChangeRecord) -> String {
+    let mut content = format!("{word} {}", record.short_id);
+    if let Some(branch) = record.branch {
+        content.push_str(" on ");
+        content.push_str(branch);
+    }
+    content.push_str(" of ");
+    content.push_str(record.repo);
+    content.push_str(" by ");
+    content.push_str(record.author);
+    content.push_str("\n\n");
+    content.push_str(record.subject);
+    if let Some(body) = record.body {
+        content.push_str("\n\n");
+        content.push_str(body);
+    }
+    if let Some(intent) = record.intent {
+        content.push_str("\n\nIntent: ");
+        content.push_str(intent);
+    }
+    if !record.files.is_empty() {
+        content.push_str("\n\nFiles changed:\n");
+        content.push_str(&record.files.join("\n"));
+    }
+    content
+}
+
+/// The upsert body of a change record from `source` (`git` or `nota`), whose unit is
+/// `unit` (`commit` or `ring`) and whose content starts with `word`.
+fn change_record_upsert(
+    user: &str,
+    source: &str,
+    unit: &str,
+    word: &str,
+    record: &ChangeRecord,
+) -> serde_json::Value {
+    let mut req = json!({
+        "user_id": user,
+        "external_id": format!("{source}:{}:{}", record.repo, record.id),
+        "content": change_record_content(word, record),
+        "tags": [source, unit],
+        "repo": record.repo,
+        "changed_by": record.author,
+        "created_at": record.date,
+    });
+    if let Some(branch) = record.branch {
+        req["branch"] = json!(branch);
+    }
+    if let Some(intent) = record.intent {
+        req["change_reason"] = json!(intent);
+    }
+    req
+}
+
+fn git_change_record(user: &str, commit: &ChangeRecord) -> serde_json::Value {
+    change_record_upsert(user, "git", "commit", "Commit", commit)
+}
+
+fn nota_change_record(user: &str, ring: &ChangeRecord) -> serde_json::Value {
+    change_record_upsert(user, "nota", "ring", "Ring", ring)
+}
+
+const QUOKKA_COMMIT_SHA: &str = "3f9c2a7e5b1d4c8f0a6e2b9d7c3f1a5e8b0d4c26";
+
+fn quokka_commit(branch: Option<&str>) -> ChangeRecord<'_> {
+    ChangeRecord {
+        repo: "acme/one",
+        id: QUOKKA_COMMIT_SHA,
+        short_id: "3f9c2a7",
+        branch,
+        author: "Ada Quill",
+        date: "2026-12-01T09:30:00Z",
+        subject: "Quokka lantern relay: retry three times before paging",
+        body: Some("The relay paged on the first timeout, which woke the rota for blips."),
+        intent: Some("stop paging the rota for transient relay timeouts"),
+        files: &["src/relay.rs", "docs/relay.md"],
+    }
+}
+
+#[tokio::test]
+async fn a_change_record_resent_unchanged_is_one_memory() {
+    let h = Harness::new();
+    let user = "change-record-resend";
+    let commit = quokka_commit(Some("main"));
+    let external_id = format!("git:acme/one:{QUOKKA_COMMIT_SHA}");
+
+    let (status, first) = json_of(
+        h.app(),
+        authed_post("/api/upsert", git_change_record(user, &commit)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    assert_eq!(first["was_update"], json!(false), "{first}");
+    assert_eq!(first["version"], json!(1), "{first}");
+
+    let (status, second) = json_of(
+        h.app(),
+        authed_post("/api/upsert", git_change_record(user, &commit)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{second}");
+    assert_eq!(second["id"], first["id"], "{second}");
+    assert_eq!(second["success"], json!(true), "{second}");
+    // A resend is an update, not a no-op: it is recorded as a revision.
+    assert_eq!(second["was_update"], json!(true), "{second}");
+    assert_eq!(second["version"], json!(2), "{second}");
+
+    let stored = the_one(&h, user, &external_id);
+    assert_eq!(
+        Some(stored.id.0.to_string().as_str()),
+        first["id"].as_str(),
+        "the stored memory is the one both responses name"
+    );
+    assert_eq!(
+        stored.experience.content,
+        change_record_content("Commit", &commit)
+    );
+    assert_eq!(stored.history.len(), 1, "{:?}", stored.history);
+    assert_eq!(
+        stored.history[0].previous_content,
+        stored.experience.content
+    );
+}
+
+#[tokio::test]
+async fn a_change_record_stores_its_repository_branch_author_reason_and_date() {
+    let h = Harness::new();
+    let user = "change-record-fields";
+    let external_id = format!("git:acme/one:{QUOKKA_COMMIT_SHA}");
+    let date: veld::chrono::DateTime<veld::chrono::Utc> = "2026-12-01T09:30:00Z".parse().unwrap();
+
+    let filed = quokka_commit(Some("release/2.4"));
+    let (status, body) = json_of(
+        h.app(),
+        authed_post("/api/upsert", git_change_record(user, &filed)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let stored = the_one(&h, user, &external_id);
+    let ctx = stored.experience.context.as_ref().expect("context");
+    assert_eq!(ctx.repo_slug(), Some("acme/one"));
+    assert_eq!(ctx.repo_branch(), Some("release/2.4"));
+    assert_eq!(stored.created_at, date);
+    assert_eq!(stored.when.encoded_at, Some(date));
+    for tag in ["git", "commit"] {
+        assert!(
+            stored.experience.tags.iter().any(|t| t == tag),
+            "{tag} missing from {:?}",
+            stored.experience.tags
+        );
+    }
+
+    // A created memory keeps neither changed_by nor change_reason; an update records both
+    // on the revision it appends to history. The same commit filed under another branch
+    // changes the content's first line, so this resend is a content change.
+    let refiled = quokka_commit(Some("main"));
+    let (status, body) = json_of(
+        h.app(),
+        authed_post("/api/upsert", git_change_record(user, &refiled)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["was_update"], json!(true), "{body}");
+
+    let stored = the_one(&h, user, &external_id);
+    let ctx = stored.experience.context.as_ref().expect("context");
+    assert_eq!(ctx.repo_slug(), Some("acme/one"));
+    assert_eq!(ctx.repo_branch(), Some("main"));
+    assert_eq!(stored.created_at, date);
+    assert_eq!(
+        stored.experience.content,
+        change_record_content("Commit", &refiled)
+    );
+    assert_eq!(stored.history.len(), 1, "{:?}", stored.history);
+    let revision = &stored.history[0];
+    assert_eq!(
+        revision.previous_content,
+        change_record_content("Commit", &filed)
+    );
+    assert_eq!(revision.changed_by.as_deref(), Some("Ada Quill"));
+    assert_eq!(
+        revision.change_reason.as_deref(),
+        Some("stop paging the rota for transient relay timeouts")
+    );
+}
+
+#[tokio::test]
+async fn a_tree_recalls_its_own_ring_first_and_still_sees_the_other_trees() {
+    let h = Harness::new();
+    let user = "change-record-trees";
+    // The same ring but for its value, on two trees of one habitat: only the asker's tree
+    // says which one is meant.
+    let mut ids = Vec::new();
+    for (tree, ring_id, limit) in [
+        ("main", "r7c1d0e4a", "three"),
+        ("refactor-auth", "r91b4aa2f", "seven"),
+    ] {
+        let subject = format!("Wombat beacon relay: the handshake retry limit is {limit}.");
+        let ring = ChangeRecord {
+            repo: "quokka-habitat",
+            id: ring_id,
+            short_id: &ring_id[..7],
+            branch: Some(tree),
+            author: "g-ada",
+            date: "2026-12-02T14:00:00Z",
+            subject: &subject,
+            body: None,
+            intent: Some("bound the beacon handshake"),
+            files: &["beacon/handshake.rs"],
+        };
+        let (status, body) = json_of(
+            h.app(),
+            authed_post("/api/upsert", nota_change_record(user, &ring)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["was_update"], json!(false), "{body}");
+        ids.push(body["id"].as_str().expect("id").to_string());
+    }
+    wait_for_background_work(&h).await;
+    let [main, refactor]: [String; 2] = ids.try_into().unwrap();
+
+    let (status, mut dials) =
+        json_of(h.app(), authed_get(&format!("/api/dials?user_id={user}"))).await;
+    assert_eq!(status, StatusCode::OK, "{dials}");
+    dials["scope_boost"] = json!(0.3);
+    let (status, body) = json_of(
+        h.app(),
+        authed_put("/api/dials", json!({"user_id": user, "dials": dials})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    for (tree, first) in [("refactor-auth", &refactor), ("main", &main)] {
+        let (status, body) = json_of(
+            h.app(),
+            authed_post(
+                "/api/recall",
+                json!({"user_id": user, "query": "wombat beacon relay handshake retry limit",
+                       "limit": 10, "competition_mode": "coexist",
+                       "scope": {"repo": "quokka-habitat", "branch": tree}}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let ranked = ids_in(&body);
+        assert_eq!(ranked.first(), Some(first), "asked from {tree}: {body:#}");
+        for id in [&main, &refactor] {
+            assert!(
+                ranked.contains(id),
+                "{id} hidden when asked from {tree}: {body:#}"
+            );
+        }
+    }
+}
+
 // ═══════════════════════════════════════════════════════════════════════
 // recall.rs
 // ═══════════════════════════════════════════════════════════════════════
