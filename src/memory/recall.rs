@@ -250,7 +250,11 @@ impl super::MemorySystem {
             .cognitive_dials
             .read()
             .signal_opted_in("competition_demote");
-        let _ = Self::compete_memories(&mut memories, competition_mode, demote);
+        let respect_place = self
+            .cognitive_dials
+            .read()
+            .signal_enabled("competition_place");
+        let _ = Self::compete_memories(&mut memories, competition_mode, demote, respect_place);
 
         memories.truncate(query.max_results);
 
@@ -4456,8 +4460,13 @@ impl super::MemorySystem {
             .cognitive_dials
             .read()
             .signal_opted_in("competition_demote");
+        // [signal: competition_place] On by default; disable for an ablation arm.
+        let respect_place = self
+            .cognitive_dials
+            .read()
+            .signal_enabled("competition_place");
         let (competitions_detected, memories_eliminated) =
-            Self::compete_memories(&mut memories, competition_mode, demote);
+            Self::compete_memories(&mut memories, competition_mode, demote, respect_place);
         if competitions_detected > 0 {
             tracing::info!(
                 mode = ?competition_mode,
@@ -5593,10 +5602,15 @@ impl super::MemorySystem {
     /// [`crate::constants::COMPETITION_LOSER_DEMOTION`] and marked with its opponent, and the
     /// list is re-sorted; without it the loser is removed. Returns the competitions detected
     /// and the memories removed.
+    ///
+    /// With `respect_place`, two memories recorded in different repositories, or on different
+    /// branches of one repository, never compete: each states what holds where it was written,
+    /// so neither supersedes the other. A memory with no repository competes as before.
     fn compete_memories(
         memories: &mut Vec<SharedMemory>,
         mode: CompetitionMode,
         demote: bool,
+        respect_place: bool,
     ) -> (usize, usize) {
         use crate::constants::{
             COMPETITION_ENTITY_OVERLAP_MIN, COMPETITION_LOSER_DEMOTION, COMPETITION_MAX_PAIRS,
@@ -5647,6 +5661,11 @@ impl super::MemorySystem {
                     .intersection(&entity_sets[right_idx])
                     .count();
                 if overlap_count < COMPETITION_ENTITY_OVERLAP_MIN {
+                    continue;
+                }
+                if respect_place
+                    && recorded_in_different_places(&memories[left_idx], &memories[right_idx])
+                {
                     continue;
                 }
 
@@ -5815,20 +5834,26 @@ impl super::MemorySystem {
     /// first `neighbour_expansion_top` candidates in `ranked` that is a live conversation
     /// turn with a positive score, the turns recorded as following it (and, under
     /// `neighbour_expansion_predecessor`, the turn it follows) are returned at the parent's
-    /// score times [`crate::constants::NEIGHBOUR_EXPANSION_SCORE_DECAY`].
+    /// score times the leg's decay (`neighbour_expansion_decay`,
+    /// `neighbour_expansion_predecessor_decay`). Under
+    /// `neighbour_expansion_predecessor_lift_only` a predecessor not already in `ranked` is
+    /// left out.
     ///
     /// A neighbour already in `ranked` at that score or above is left out. One below it is
     /// returned, so the caller lifts it: a turn already in the pool but under the cut is
-    /// as far from the cross-encoder as one that is not in the pool at all. The first
-    /// (best-ranked) parent to reach a neighbour scores it. Empty when the dial is off.
+    /// as far from the cross-encoder as one that is not in the pool at all. A neighbour two
+    /// parents reach keeps the higher score. Empty when the dial is off.
     /// `ranked` must be in rank order; the result is in parent order.
     pub(crate) fn neighbour_candidates(&self, ranked: &[(MemoryId, f32)]) -> Vec<(MemoryId, f32)> {
-        let (enabled, top, with_predecessor) = {
+        let (enabled, top, with_predecessor, successor_decay, predecessor_decay, lift_only) = {
             let dials = self.cognitive_dials.read();
             (
                 dials.neighbour_expansion_enabled(),
                 dials.neighbour_expansion_top_n(),
                 dials.neighbour_expansion_predecessor_enabled(),
+                dials.neighbour_expansion_successor_decay(),
+                dials.neighbour_expansion_predecessor_decay_value(),
+                dials.neighbour_expansion_predecessor_lift_only_enabled(),
             )
         };
         if !enabled || ranked.is_empty() {
@@ -5837,7 +5862,8 @@ impl super::MemorySystem {
 
         let held: std::collections::HashMap<&MemoryId, f32> =
             ranked.iter().map(|(id, score)| (id, *score)).collect();
-        let mut claimed: HashSet<MemoryId> = HashSet::new();
+        let mut claimed: std::collections::HashMap<MemoryId, usize> =
+            std::collections::HashMap::new();
         let mut out: Vec<(MemoryId, f32)> = Vec::new();
         let (mut successors, mut predecessors) = (0u64, 0u64);
 
@@ -5851,8 +5877,6 @@ impl super::MemorySystem {
             if !super::index_text::applies(&parent.experience) {
                 continue;
             }
-            let score = parent_score * crate::constants::NEIGHBOUR_EXPANSION_SCORE_DECAY;
-
             let mut neighbours: Vec<(MemoryId, bool)> = self
                 .live_turn_successors(parent_id)
                 .into_iter()
@@ -5870,12 +5894,24 @@ impl super::MemorySystem {
             }
 
             for (id, is_predecessor) in neighbours {
-                if !claimed.insert(id.clone()) {
+                let current = held.get(&id).copied();
+                if is_predecessor && lift_only && current.is_none() {
                     continue;
                 }
-                if held.get(&id).is_some_and(|current| *current >= score) {
+                let decay = if is_predecessor {
+                    predecessor_decay
+                } else {
+                    successor_decay
+                };
+                let score = parent_score * decay;
+                if current.is_some_and(|current| current >= score) {
                     continue;
                 }
+                if let Some(&at) = claimed.get(&id) {
+                    out[at].1 = out[at].1.max(score);
+                    continue;
+                }
+                claimed.insert(id.clone(), out.len());
                 if is_predecessor {
                     predecessors += 1;
                 } else {
@@ -6484,6 +6520,23 @@ pub(crate) fn query_token_matches_entity(token: &str, entity: &str) -> bool {
             .next_back()
             .is_none_or(|c| !c.is_alphanumeric())
     })
+}
+
+/// Whether two memories were recorded in different repositories, or on different branches of
+/// the same repository. False when either has no repository, or when the repository matches
+/// and either names no branch: only a stated difference keeps two memories apart.
+fn recorded_in_different_places(left: &Memory, right: &Memory) -> bool {
+    fn place(memory: &Memory) -> Option<(&str, Option<&str>)> {
+        let context = memory.experience.context.as_ref()?;
+        Some((context.repo_slug()?, context.repo_branch()))
+    }
+    match (place(left), place(right)) {
+        (Some((left_repo, left_branch)), Some((right_repo, right_branch))) => {
+            left_repo != right_repo
+                || matches!((left_branch, right_branch), (Some(l), Some(r)) if l != r)
+        }
+        _ => false,
+    }
 }
 
 /// The cosine two candidates must reach to compete: the pool's median pair cosine plus
@@ -7692,6 +7745,7 @@ mod neighbour_expansion_tests {
     use tempfile::TempDir;
 
     const DECAY: f32 = crate::constants::NEIGHBOUR_EXPANSION_SCORE_DECAY;
+    const UNRERANKED: f32 = crate::constants::NEIGHBOUR_EXPANSION_PREDECESSOR_DECAY_UNRERANKED;
 
     fn fresh_system() -> (MemorySystem, TempDir) {
         let tmp = TempDir::new().expect("temp dir");
@@ -7760,22 +7814,29 @@ mod neighbour_expansion_tests {
         assert!(got.contains(&(reply, 0.5 * DECAY)), "{got:?}");
     }
 
+    /// The reply is the question's successor and the follow-up's predecessor.
     #[test]
-    fn the_best_ranked_parent_scores_a_shared_neighbour() {
+    fn a_shared_neighbour_keeps_the_higher_score() {
         let (sys, _tmp) = fresh_system();
         let (question, reply, follow_up) = conversation(&sys);
         sys.set_cognitive_dials(CognitiveDials {
-            neighbour_expansion_predecessor: Some(true),
+            use_reranking: Some(true),
             ..Default::default()
         });
-        // The reply is the question's successor and the follow-up's predecessor.
-        let got = sys.neighbour_candidates(&[(follow_up, 0.6), (question, 0.5)]);
+        let got = sys.neighbour_candidates(&[(follow_up.clone(), 0.6), (question.clone(), 0.5)]);
         assert_eq!(
             got.iter().filter(|(id, _)| *id == reply).count(),
             1,
             "{got:?}"
         );
-        assert!(got.contains(&(reply, 0.6 * DECAY)), "{got:?}");
+        assert!(got.contains(&(reply.clone(), 0.6 * DECAY)), "{got:?}");
+
+        sys.set_cognitive_dials(CognitiveDials {
+            use_reranking: Some(false),
+            ..Default::default()
+        });
+        let got = sys.neighbour_candidates(&[(follow_up, 0.6), (question, 0.5)]);
+        assert!(got.contains(&(reply, 0.5 * DECAY)), "{got:?}");
     }
 
     #[test]
@@ -7811,20 +7872,50 @@ mod neighbour_expansion_tests {
     }
 
     #[test]
-    fn the_predecessor_comes_in_only_under_its_dial() {
+    fn the_predecessor_comes_in_by_default_and_its_dial_switches_it_off() {
         let (sys, _tmp) = fresh_system();
         let (question, reply, _) = conversation(&sys);
-        let alone = sys.neighbour_candidates(&[(reply.clone(), 0.5)]);
+        let got = sys.neighbour_candidates(&[(reply.clone(), 0.5)]);
         assert!(
-            !alone.iter().any(|(id, _)| *id == question),
-            "the predecessor leg is off by default: {alone:?}"
+            got.contains(&(question.clone(), 0.5 * UNRERANKED)),
+            "{got:?}"
         );
         sys.set_cognitive_dials(CognitiveDials {
-            neighbour_expansion_predecessor: Some(true),
+            neighbour_expansion_predecessor: Some(false),
+            ..Default::default()
+        });
+        let alone = sys.neighbour_candidates(&[(reply, 0.5)]);
+        assert!(
+            !alone.iter().any(|(id, _)| *id == question),
+            "the dial off runs the successor leg alone: {alone:?}"
+        );
+    }
+
+    #[test]
+    fn the_predecessor_enters_at_the_reranked_decay_when_the_cross_encoder_runs() {
+        let (sys, _tmp) = fresh_system();
+        let (question, reply, _) = conversation(&sys);
+        sys.set_cognitive_dials(CognitiveDials {
+            use_reranking: Some(true),
             ..Default::default()
         });
         let got = sys.neighbour_candidates(&[(reply, 0.5)]);
         assert!(got.contains(&(question, 0.5 * DECAY)), "{got:?}");
+    }
+
+    #[test]
+    fn a_lift_only_predecessor_is_lifted_but_never_added() {
+        let (sys, _tmp) = fresh_system();
+        let (question, reply, follow_up) = conversation(&sys);
+        sys.set_cognitive_dials(CognitiveDials {
+            neighbour_expansion_predecessor_lift_only: Some(true),
+            ..Default::default()
+        });
+        let added = sys.neighbour_candidates(&[(reply.clone(), 0.5)]);
+        assert!(!added.iter().any(|(id, _)| *id == question), "{added:?}");
+        assert!(added.iter().any(|(id, _)| *id == follow_up), "{added:?}");
+        let lifted = sys.neighbour_candidates(&[(reply, 0.5), (question.clone(), 0.01)]);
+        assert!(lifted.contains(&(question, 0.5 * UNRERANKED)), "{lifted:?}");
     }
 
     #[test]
@@ -8491,6 +8582,7 @@ mod candidate_projection_tests {
             &mut demoted,
             CompetitionMode::ResolveStrongest,
             true,
+            true,
         );
         assert_eq!((detected, removed), (1, 0));
         assert_eq!(demoted.len(), 2);
@@ -8505,8 +8597,63 @@ mod candidate_projection_tests {
             &mut dropped,
             CompetitionMode::ResolveStrongest,
             false,
+            true,
         );
         assert_eq!((removed, dropped.len()), (1, 1));
+    }
+
+    #[test]
+    fn memories_recorded_in_different_places_do_not_compete() {
+        use crate::memory::types::CompetitionMode;
+        let placed = |content: &str, score: f32, place: Option<(&str, Option<&str>)>| {
+            let mut m = memory(content, &["rate limit", "API"]);
+            m.experience.embeddings = Some(vec![0.6, 0.8]);
+            m.set_score(score);
+            if let Some((repo, branch)) = place {
+                let mut context = crate::memory::context::ContextBuilder::new().build();
+                context.set_repo_on_branch(repo.to_string(), branch.map(str::to_string));
+                m.experience.context = Some(context);
+            }
+            Arc::new(m)
+        };
+        let run = |a: Option<(&str, Option<&str>)>, b: Option<(&str, Option<&str>)>, respect| {
+            let mut pair: Vec<SharedMemory> = vec![
+                placed("The API rate limit is 600 per key", 0.9, a),
+                placed("The API rate limit is 120 per key", 0.8, b),
+            ];
+            let (detected, removed) = crate::memory::MemorySystem::compete_memories(
+                &mut pair,
+                CompetitionMode::ResolveStrongest,
+                false,
+                respect,
+            );
+            (detected, removed, pair.len())
+        };
+
+        let one = Some(("acme/one", None));
+        let two = Some(("acme/two", None));
+        assert_eq!(run(one, two, true), (0, 0, 2), "different repositories");
+        assert_eq!(
+            run(
+                Some(("acme/one", Some("main"))),
+                Some(("acme/one", Some("feature/x"))),
+                true
+            ),
+            (0, 0, 2),
+            "different branches of one repository"
+        );
+        assert_eq!(run(one, one, true), (1, 1, 1), "same repository");
+        assert_eq!(
+            run(Some(("acme/one", Some("main"))), one, true),
+            (1, 1, 1),
+            "one side names no branch"
+        );
+        assert_eq!(
+            run(one, None, true),
+            (1, 1, 1),
+            "one side has no repository"
+        );
+        assert_eq!(run(one, two, false), (1, 1, 1), "signal disabled");
     }
 }
 
