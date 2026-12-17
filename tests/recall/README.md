@@ -32,8 +32,11 @@ measured the embedder at cosine 0.979 between twins and 51% correct. Diagnostic,
 ## Which project or branch is asking (`scoped`)
 
 `scoped` holds 204 questions over 222 memories, built by `benchmarks/build_scoped_suite.py`.
-Recall takes no scope yet, so `recall-eval --suite scoped` reads the scope-blind floor.
-Diagnostic, not gated: `gh workflow run recall.yml -f suite=scoped -f record=true`.
+Each case carries the `scope` its question is asked from, passed to recall as `Query::scope`,
+and the harness records each memory's `project:` and `branch:` tags as its repository and
+branch. The `scope_boost` dial is 0 by default, so a plain run reads the scope-blind floor.
+Diagnostic, not gated: `gh workflow run recall.yml -f suite=scoped -f record=true`, with
+`-f scope_boost=0.15` to measure a weight.
 
 A gold memory has twins: the same sentence in other projects, or on the other branch of one
 project, differing only in its value. Project and branch are in the memory's tags

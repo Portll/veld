@@ -409,6 +409,9 @@ pub struct MultiUserMemoryManager {
     /// every tenant store shares the flag, so recall makes no usage writes and
     /// maintenance changes no record.
     pub replication: Arc<crate::replication::Replication>,
+
+    /// The primary-embedder swap in force, if any, and its progress.
+    pub embedder_swap: Arc<super::embedder_swap::EmbedderSwap>,
 }
 
 /// How many tenants [`MultiUserMemoryManager::close_all_tenants`] closes at once.
@@ -876,6 +879,7 @@ impl MultiUserMemoryManager {
                 &base_path_for_floors,
             )),
             replication: Arc::default(),
+            embedder_swap: Arc::default(),
         };
 
         info!("Running initial audit log rotation...");
@@ -2954,7 +2958,7 @@ impl MultiUserMemoryManager {
             if mem.experience.content == new_content {
                 return Ok(false); // no real change
             }
-            mem.experience.content = new_content;
+            mem.experience.replace_content(new_content);
             mem.experience.clear_primary_vector(); // force re-embed / re-index
             guard.update_memory_journaled(&mem)?;
             bincode::serde::encode_to_vec(&mem, bincode::config::standard())
@@ -6505,8 +6509,8 @@ impl MultiUserMemoryManager {
 
     /// Drain every cached user's embedding backlog, reconciling first when asked. Only users
     /// already in the cache: loading a cold user is seconds of work that a tick must not do.
-    /// Nothing on a follower: an embedding is part of the record, and its leader's frames
-    /// carry the one the leader computes.
+    /// A follower drains no backlog, since an embedding is part of the record and its
+    /// leader's frames carry the one the leader computes, but it runs its own space migration.
     pub fn drain_embedding_backlogs(
         &self,
         limit_per_user: usize,
@@ -6517,9 +6521,13 @@ impl MultiUserMemoryManager {
     )> {
         let mut out = Vec::new();
         if !self.replication.client_writes_allowed() {
+            self.run_follower_space_migrations();
             return out;
         }
         for user_id in self.list_cached_users() {
+            if self.embedder_swap.is_moving(&user_id) {
+                continue;
+            }
             let Some(memory) = self.user_memories.get(&user_id) else {
                 continue;
             };
@@ -6550,6 +6558,72 @@ impl MultiUserMemoryManager {
             out.push((user_id, result));
         }
         out
+    }
+
+    /// One tick of each cached tenant's space migration on a follower. A follower whose
+    /// embedder changed re-walks its corpus like a leader does, and the leader's frames have
+    /// already left its vectors in the leader's spaces here as kept vectors, so a follower
+    /// moving to its leader's embedder promotes them rather than re-embedding. Each batch runs
+    /// under the replica write lock, taken before the tenant's memory lock as page apply takes it;
+    /// the encode and the bridge fit, each minutes on a large model, run outside it so pages
+    /// keep landing.
+    pub fn run_follower_space_migrations(&self) {
+        let (batch, budget) = crate::memory::space_migration::tick_settings();
+        for user_id in self.list_cached_users() {
+            let Some(memory) = self.user_memories.get(&user_id) else {
+                continue;
+            };
+            if !memory
+                .read()
+                .space_migration()
+                .is_some_and(|m| !m.is_finished())
+            {
+                continue;
+            }
+            let started = std::time::Instant::now();
+            let mut total = crate::memory::space_migration::MigrationStep::default();
+            loop {
+                let prepared = match memory.read().prepare_space_batch(batch) {
+                    Ok(prepared) => prepared,
+                    Err(e) => {
+                        tracing::warn!(user = %user_id, "Embedding space migration prepare failed: {e:#}");
+                        break;
+                    }
+                };
+                let step = {
+                    let _writes = self.replication.lock_replica_writes();
+                    memory
+                        .read()
+                        .space_migration_batch_prepared(batch, prepared)
+                };
+                match step {
+                    Ok(Some(step)) => total.absorb(step),
+                    Ok(None) => break,
+                    Err(e) => {
+                        tracing::warn!(user = %user_id, "Embedding space migration tick failed: {e:#}");
+                        break;
+                    }
+                }
+                if total.ends_tick() {
+                    break;
+                }
+                if let Err(e) = memory.read().bridge_space_migration() {
+                    tracing::warn!(user = %user_id, "Embedding space migration bridge failed: {e:#}");
+                }
+                if started.elapsed() >= budget {
+                    break;
+                }
+            }
+            memory.read().save_migrated_index(&total);
+            crate::memory::space_migration::log_tick(&total);
+            crate::handlers::remember::journal_stored(
+                self,
+                &memory,
+                &user_id,
+                &total.rewritten,
+                crate::handlers::remember::SnapshotKind::Update,
+            );
+        }
     }
 }
 

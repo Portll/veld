@@ -31,6 +31,7 @@ use veld::{
 // ═══════════════════════════════════════════════════════════════════════
 
 const TEST_KEY: &str = "handler-smoke-test-key";
+const TEST_ADMIN_KEY: &str = "handler-smoke-admin-key";
 static ENV_INIT: Once = Once::new();
 
 fn init_env() {
@@ -38,9 +39,11 @@ fn init_env() {
         // SAFETY: called once before any parallel tests start.
         unsafe {
             std::env::set_var("VELD_API_KEYS", TEST_KEY);
+            std::env::set_var("VELD_ADMIN_API_KEY", TEST_ADMIN_KEY);
             // The detached cross-encoder pre-warm races this binary's exit (its own
             // cfg!(test) guard does not apply to an integration test's dependency).
             std::env::set_var("VELD_LAZY_CROSS_ENCODER", "1");
+            std::env::set_var("VELD_EMBEDDER_SWAP_TARGET_WAIT_SECS", "0");
         }
     });
 }
@@ -645,6 +648,153 @@ async fn recall_by_tags_matches_derived_tags_only_when_asked() {
 }
 
 #[tokio::test]
+async fn recall_by_tags_applies_all_tags_before_the_limit() {
+    let h = Harness::new();
+    for (content, tags, created_at) in [
+        (
+            "Veld keeps RocksDB as the default engine.",
+            vec!["kind:decision", "project:veld"],
+            "2026-01-01T00:00:00Z",
+        ),
+        (
+            "Spine renders each context block once.",
+            vec!["kind:decision", "project:spine"],
+            "2026-02-01T00:00:00Z",
+        ),
+        (
+            "Spine dedupes corrections across blocks.",
+            vec!["kind:decision", "project:spine"],
+            "2026-03-01T00:00:00Z",
+        ),
+        (
+            "Veld status note with no decision in it.",
+            vec!["project:veld"],
+            "2026-04-01T00:00:00Z",
+        ),
+    ] {
+        let (status, body) = json_of(
+            h.app(),
+            authed_post(
+                "/api/remember",
+                json!({
+                    "user_id": "all-tags-user",
+                    "content": content,
+                    "tags": tags,
+                    "created_at": created_at
+                }),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "remember failed: {body}");
+    }
+    let recall = |request: serde_json::Value| {
+        let mut body = json!({"user_id": "all-tags-user", "limit": 1});
+        body.as_object_mut()
+            .expect("request object")
+            .extend(request.as_object().expect("extra object").clone());
+        authed_post("/api/recall/tags", body)
+    };
+    let contents = |body: &serde_json::Value| -> Vec<String> {
+        body["memories"]
+            .as_array()
+            .expect("memories array")
+            .iter()
+            .map(|m| {
+                m["experience"]["content"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string()
+            })
+            .collect()
+    };
+
+    let (status, any_and_all) = json_of(
+        h.app(),
+        recall(json!({"tags": ["kind:decision"], "all_tags": ["project:veld"]})),
+    )
+    .await;
+    let (_, all_only) = json_of(
+        h.app(),
+        recall(json!({"all_tags": ["KIND:decision", "project:veld"]})),
+    )
+    .await;
+    let (empty_status, _) = json_of(h.app(), recall(json!({"tags": [], "all_tags": []}))).await;
+
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "recall by tags failed: {any_and_all}"
+    );
+    assert_eq!(
+        contents(&any_and_all),
+        ["Veld keeps RocksDB as the default engine."]
+    );
+    assert_eq!(
+        contents(&all_only),
+        ["Veld keeps RocksDB as the default engine."]
+    );
+    assert_eq!(empty_status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn recall_by_tags_all_tags_honours_include_derived() {
+    let h = Harness::new();
+    let (status, body) = json_of(
+        h.app(),
+        authed_post(
+            "/api/remember",
+            json!({
+                "user_id": "derived-all-tags-user",
+                "content": "The quokka migration moved the quokka ledger onto the quokka cluster in Wellington.",
+                "tags": ["caller-chosen"]
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "remember failed: {body}");
+    let recall = |all_tags: Vec<&str>, include_derived: bool| {
+        authed_post(
+            "/api/recall/tags",
+            json!({
+                "user_id": "derived-all-tags-user",
+                "all_tags": all_tags,
+                "include_derived": include_derived
+            }),
+        )
+    };
+    let (_, by_caller_tag) = json_of(h.app(), recall(vec!["caller-chosen"], false)).await;
+    let derived = by_caller_tag["memories"][0]["experience"]["tags"]
+        .as_array()
+        .expect("stored tags")
+        .iter()
+        .filter_map(|t| t.as_str())
+        .find(|t| !t.eq_ignore_ascii_case("caller-chosen"))
+        .unwrap_or_else(|| panic!("no derived tag was stored: {by_caller_tag}"))
+        .to_string();
+
+    let (_, default_match) = json_of(
+        h.app(),
+        recall(vec!["caller-chosen", derived.as_str()], false),
+    )
+    .await;
+    let (_, derived_match) = json_of(
+        h.app(),
+        recall(vec!["caller-chosen", derived.as_str()], true),
+    )
+    .await;
+
+    assert_eq!(by_caller_tag["count"], 1, "{by_caller_tag}");
+    assert_eq!(
+        default_match["count"], 0,
+        "derived `{derived}`: {default_match}"
+    );
+    assert_eq!(
+        derived_match["count"], 1,
+        "derived `{derived}`: {derived_match}"
+    );
+}
+
+#[tokio::test]
 async fn unknown_memory_type_is_rejected_not_stored_as_observation() {
     let h = Harness::new();
     let (status, body) = json_of(
@@ -1177,6 +1327,106 @@ async fn recall_with_repo_returns_only_that_repos_memories() {
 }
 
 #[tokio::test]
+async fn fast_recall_returns_memories_without_side_lookups() {
+    let h = Harness::new();
+    let user = "fast-recall";
+    let [billing, _, _] = remember_across_repos(&h, user).await;
+    let query = "quokka lantern protocol billing worker retries";
+    for (uri, req) in [
+        ("/api/todos/add", json!({"user_id": user, "content": query})),
+        (
+            "/api/remind",
+            json!({"user_id": user, "content": "Check the quokka billing pager.",
+                   "trigger": {"type": "context", "keywords": ["quokka"]}}),
+        ),
+    ] {
+        let (status, body) = json_of(h.app(), authed_post(uri, req)).await;
+        assert!(status.is_success(), "{uri}: {body}");
+    }
+    let recall = |fast: bool| {
+        authed_post(
+            "/api/recall",
+            json!({"user_id": user, "query": query, "limit": 10, "fast": fast,
+                   "competition_mode": "coexist"}),
+        )
+    };
+
+    let (status, full) = json_of(h.app(), recall(false)).await;
+    assert_eq!(status, StatusCode::OK, "{full}");
+    for side in ["todos", "triggered_reminders"] {
+        assert!(
+            full[side].as_array().is_some_and(|v| !v.is_empty()),
+            "{side} missing from the full recall: {full:#}"
+        );
+    }
+
+    let (status, fast) = json_of(h.app(), recall(true)).await;
+    assert_eq!(status, StatusCode::OK, "{fast}");
+    assert!(ids_in(&fast).contains(&billing), "{fast:#}");
+    for side in [
+        "todos",
+        "facts",
+        "triggered_reminders",
+        "lineage",
+        "derived_answer",
+    ] {
+        assert!(
+            fast.get(side).is_none_or(|v| v.is_null()),
+            "{side} in a fast recall: {fast:#}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn recall_min_score_drops_the_tail_and_rejects_out_of_range() {
+    let h = Harness::new();
+    let user = "min-score-recall";
+    remember_across_repos(&h, user).await;
+    let recall = |min_score: Option<f32>| {
+        let mut req = json!({"user_id": user, "query": "quokka lantern billing worker retries",
+                             "limit": 10, "competition_mode": "coexist"});
+        if let Some(floor) = min_score {
+            req["min_score"] = json!(floor);
+        }
+        authed_post("/api/recall", req)
+    };
+    let scored = |body: &serde_json::Value| -> Vec<(String, f64)> {
+        body["memories"]
+            .as_array()
+            .expect("memories array")
+            .iter()
+            .map(|m| {
+                let id = m["id"].as_str().expect("id").to_string();
+                (id, m["score"].as_f64().expect("score"))
+            })
+            .collect()
+    };
+
+    let (status, unfloored) = json_of(h.app(), recall(None)).await;
+    assert_eq!(status, StatusCode::OK, "{unfloored}");
+    let unfloored = scored(&unfloored);
+    assert!(
+        unfloored.iter().filter(|(_, s)| *s < 0.99).count() >= 1,
+        "the fixture needs a tail below the top score: {unfloored:?}"
+    );
+
+    let (status, floored) = json_of(h.app(), recall(Some(1.0))).await;
+    assert_eq!(status, StatusCode::OK, "{floored}");
+    let floored = scored(&floored);
+    assert!(!floored.is_empty(), "the top result reads 1.0");
+    assert!(
+        floored.len() < unfloored.len(),
+        "{floored:?} vs {unfloored:?}"
+    );
+    assert!(floored.iter().all(|(_, s)| *s >= 1.0), "{floored:?}");
+
+    for bad in [-0.1_f32, 1.5] {
+        let (status, body) = json_of(h.app(), recall(Some(bad))).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "min_score {bad}: {body}");
+    }
+}
+
+#[tokio::test]
 async fn proactive_context_with_repo_surfaces_no_other_repo() {
     let h = Harness::new();
     let user = "repo-proactive";
@@ -1246,6 +1496,195 @@ async fn upsert_stores_repo_and_an_update_without_one_keeps_it() {
 }
 
 #[tokio::test]
+async fn recall_scope_prefers_the_askers_repository_and_hides_nothing() {
+    let h = Harness::new();
+    let user = "scope-recall";
+    // The same sentence but for its value, in two repositories: nothing in a question
+    // that names neither says which one is meant.
+    let mut ids = Vec::new();
+    for (repo, limit) in [("acme/one", "three"), ("acme/two", "seven")] {
+        let (status, body) = json_of(
+            h.app(),
+            authed_post(
+                "/api/remember",
+                json!({"user_id": user, "repo": repo,
+                       "content": format!("Quokka lantern protocol: the retry limit is {limit}.")}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        ids.push(body["id"].as_str().expect("id").to_string());
+    }
+    wait_for_background_work(&h).await;
+    let [one, two]: [String; 2] = ids.try_into().unwrap();
+
+    let ask = |scope: Option<&'static str>| {
+        let mut req = json!({"user_id": user, "query": "quokka lantern protocol retry limit",
+                             "limit": 10, "competition_mode": "coexist"});
+        if let Some(repo) = scope {
+            req["scope"] = json!({"repo": repo, "branch": "main"});
+        }
+        authed_post("/api/recall", req)
+    };
+
+    // With the dial at its default of 0, a scope changes nothing.
+    let (status, unscoped) = json_of(h.app(), ask(None)).await;
+    assert_eq!(status, StatusCode::OK, "{unscoped}");
+    let (status, scoped_off) = json_of(h.app(), ask(Some("acme/two"))).await;
+    assert_eq!(status, StatusCode::OK, "{scoped_off}");
+    assert_eq!(ids_in(&scoped_off), ids_in(&unscoped), "{scoped_off:#}");
+
+    let (status, mut dials) =
+        json_of(h.app(), authed_get(&format!("/api/dials?user_id={user}"))).await;
+    assert_eq!(status, StatusCode::OK, "{dials}");
+    dials["scope_boost"] = json!(0.3);
+    let (status, body) = json_of(
+        h.app(),
+        authed_put("/api/dials", json!({"user_id": user, "dials": dials})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    for (repo, first) in [("acme/one", &one), ("Acme/Two", &two)] {
+        let (status, body) = json_of(h.app(), ask(Some(repo))).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let ranked = ids_in(&body);
+        assert_eq!(ranked.first(), Some(first), "asked from {repo}: {body:#}");
+        for id in [&one, &two] {
+            assert!(
+                ranked.contains(id),
+                "{id} hidden when asked from {repo}: {body:#}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_invalid_scope_is_rejected() {
+    let h = Harness::new();
+    let user = "scope-invalid";
+    for scope in [
+        json!({"repo": ""}),
+        json!({"repo": "acme/one", "branch": "  "}),
+        json!({"repo": "acme/\u{7}one"}),
+    ] {
+        for (uri, req) in [
+            (
+                "/api/recall",
+                json!({"user_id": user, "query": "scoped", "scope": scope}),
+            ),
+            (
+                "/api/proactive_context",
+                json!({"user_id": user, "context": "What was scoped badly here?", "scope": scope}),
+            ),
+        ] {
+            let (status, body) = json_of(h.app(), authed_post(uri, req)).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{uri} {scope}: {body}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_objective_with_the_dial_at_its_default_changes_nothing_and_never_hides() {
+    let h = Harness::new();
+    let user = "objective-recall";
+    let mut ids = Vec::new();
+    for content in [
+        "Quokka lantern protocol: the relay retry limit is three.",
+        "Quokka harbour protocol: the ledger retry limit is seven.",
+    ] {
+        let (status, body) = json_of(
+            h.app(),
+            authed_post(
+                "/api/remember",
+                json!({"user_id": user, "content": content}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        ids.push(body["id"].as_str().expect("id").to_string());
+    }
+    wait_for_background_work(&h).await;
+
+    let ask = |objective: Option<&'static str>| {
+        let mut req = json!({"user_id": user, "query": "quokka protocol retry limit",
+                             "limit": 10, "competition_mode": "coexist"});
+        if let Some(objective) = objective {
+            req["objective"] = json!(objective);
+        }
+        authed_post("/api/recall", req)
+    };
+    let objective = "Plan: relay hardening\nTask: raise the lantern relay retry limit";
+
+    // With the dial at its default of 0, an objective changes nothing.
+    let (status, plain) = json_of(h.app(), ask(None)).await;
+    assert_eq!(status, StatusCode::OK, "{plain}");
+    let (status, with_objective) = json_of(h.app(), ask(Some(objective))).await;
+    assert_eq!(status, StatusCode::OK, "{with_objective}");
+    assert_eq!(
+        ids_in(&with_objective),
+        ids_in(&plain),
+        "{with_objective:#}"
+    );
+
+    let (status, body) = json_of(
+        h.app(),
+        authed_post(
+            "/api/proactive_context",
+            json!({"user_id": user, "context": "What is the quokka protocol retry limit?",
+                   "objective": objective}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    // At the strongest weight it still hides nothing: lensing weighs edges, never drops one.
+    let (status, mut dials) =
+        json_of(h.app(), authed_get(&format!("/api/dials?user_id={user}"))).await;
+    assert_eq!(status, StatusCode::OK, "{dials}");
+    dials["objective_kappa"] = json!(2.0);
+    let (status, body) = json_of(
+        h.app(),
+        authed_put("/api/dials", json!({"user_id": user, "dials": dials})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, lensed) = json_of(h.app(), ask(Some(objective))).await;
+    assert_eq!(status, StatusCode::OK, "{lensed}");
+    let ranked = ids_in(&lensed);
+    for id in &ids {
+        assert!(ranked.contains(id), "{id} hidden by the lens: {lensed:#}");
+    }
+}
+
+#[tokio::test]
+async fn an_invalid_objective_is_rejected() {
+    let h = Harness::new();
+    let user = "objective-invalid";
+    for objective in [
+        json!(""),
+        json!(" \n\t "),
+        json!("task\u{7}title"),
+        json!("o".repeat(2001)),
+    ] {
+        for (uri, req) in [
+            (
+                "/api/recall",
+                json!({"user_id": user, "query": "objective", "objective": objective}),
+            ),
+            (
+                "/api/proactive_context",
+                json!({"user_id": user, "context": "What was the objective here?",
+                       "objective": objective}),
+            ),
+        ] {
+            let (status, body) = json_of(h.app(), authed_post(uri, req)).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{uri} {objective}: {body}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn an_invalid_repo_is_rejected() {
     let h = Harness::new();
     let user = "repo-invalid";
@@ -1290,6 +1729,258 @@ async fn an_invalid_repo_is_rejected() {
     assert_eq!(body["created"], json!(1), "{body}");
     assert_eq!(body["failed"], json!(1), "{body}");
     assert_eq!(body["errors"][0]["index"], json!(0), "{body}");
+}
+
+fn branch_of(memory: &veld::memory::Memory) -> Option<String> {
+    memory
+        .experience
+        .context
+        .as_ref()
+        .and_then(|c| c.repo_branch())
+        .map(str::to_string)
+}
+
+fn stored_by_id(h: &Harness, user: &str, id: &str) -> veld::memory::Memory {
+    let memory = h.mgr.get_user_memory(user).expect("memory");
+    let guard = memory.read();
+    guard
+        .get_memory(&veld::memory::MemoryId(
+            veld::uuid::Uuid::parse_str(id).unwrap(),
+        ))
+        .expect("stored")
+}
+
+#[tokio::test]
+async fn remember_with_repo_and_branch_stores_both() {
+    let h = Harness::new();
+    let user = "branch-remember";
+    let (status, body) = json_of(
+        h.app(),
+        authed_post(
+            "/api/remember",
+            json!({"user_id": user, "repo": "acme/one", "branch": " release/2.x ",
+                   "content": "Quokka lantern protocol: the release train leaves on Thursdays."}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let stored = stored_by_id(&h, user, body["id"].as_str().expect("id"));
+    assert_eq!(repo_of(&stored).as_deref(), Some("acme/one"));
+    assert_eq!(branch_of(&stored).as_deref(), Some("release/2.x"));
+
+    let (status, body) = json_of(
+        h.app(),
+        authed_post(
+            "/api/remember/batch",
+            json!({"user_id": user, "memories": [
+                {"content": "Batch item on a branch.", "repo": "acme/one", "branch": "main"},
+                {"content": "Batch item in a repository with no branch.", "repo": "acme/one"}
+            ]}),
+        ),
+    )
+    .await;
+    assert!(status.is_success(), "{body}");
+    assert_eq!(body["created"], json!(2), "{body}");
+    let ids: Vec<&str> = body["memory_ids"]
+        .as_array()
+        .expect("memory_ids")
+        .iter()
+        .map(|id| id.as_str().expect("id"))
+        .collect();
+    let branches: Vec<(Option<String>, Option<String>)> = ids
+        .iter()
+        .map(|id| {
+            let stored = stored_by_id(&h, user, id);
+            (repo_of(&stored), branch_of(&stored))
+        })
+        .collect();
+    assert!(
+        branches.contains(&(Some("acme/one".into()), Some("main".into()))),
+        "{branches:?}"
+    );
+    assert!(
+        branches.contains(&(Some("acme/one".into()), None)),
+        "{branches:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_branch_without_a_repo_or_an_invalid_branch_is_rejected() {
+    let h = Harness::new();
+    let user = "branch-invalid";
+    let too_long = "b".repeat(201);
+    let cases: [(Option<&str>, &str); 5] = [
+        (None, "main"),
+        (Some("acme/one"), ""),
+        (Some("acme/one"), "   "),
+        (Some("acme/one"), too_long.as_str()),
+        (Some("acme/one"), "ma\u{7}in"),
+    ];
+    for (repo, branch) in cases {
+        for (uri, mut req) in [
+            (
+                "/api/remember",
+                json!({"user_id": user, "content": "Branched badly.", "branch": branch}),
+            ),
+            (
+                "/api/upsert",
+                json!({"user_id": user, "external_id": "ext-bad", "content": "Branched badly.",
+                       "branch": branch}),
+            ),
+        ] {
+            if let Some(repo) = repo {
+                req["repo"] = json!(repo);
+            }
+            let (status, body) = json_of(h.app(), authed_post(uri, req)).await;
+            assert_eq!(
+                status,
+                StatusCode::BAD_REQUEST,
+                "{uri} {repo:?} {branch:?}: {body}"
+            );
+            assert!(
+                body.to_string().contains("'branch'"),
+                "{uri} {repo:?} {branch:?}: the error names the field: {body}"
+            );
+        }
+    }
+    assert!(upserted(&h, user, "ext-bad").is_empty());
+
+    let (status, body) = json_of(
+        h.app(),
+        authed_post(
+            "/api/remember/batch",
+            json!({"user_id": user, "memories": [
+                {"content": "Batch item on a branch of no repository.", "branch": "main"},
+                {"content": "Batch item on an empty branch.", "repo": "acme/one", "branch": " "},
+                {"content": "Batch item branched well.", "repo": "acme/one", "branch": "main"}
+            ]}),
+        ),
+    )
+    .await;
+    assert!(status.is_success(), "{body}");
+    assert_eq!(body["created"], json!(1), "{body}");
+    assert_eq!(body["failed"], json!(2), "{body}");
+    assert_eq!(body["errors"][0]["index"], json!(0), "{body}");
+    assert!(
+        body["errors"][0]["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("branch requires repo")),
+        "{body}"
+    );
+    assert_eq!(body["errors"][1]["index"], json!(1), "{body}");
+}
+
+#[tokio::test]
+async fn upsert_replaces_the_branch_with_its_repo_and_keeps_both_when_sent_neither() {
+    let h = Harness::new();
+    let user = "branch-upsert";
+    let upsert = |content: &str, repo: Option<&str>, branch: Option<&str>| {
+        let mut req = json!({"user_id": user, "external_id": "ext-branch", "content": content});
+        if let Some(repo) = repo {
+            req["repo"] = json!(repo);
+        }
+        if let Some(branch) = branch {
+            req["branch"] = json!(branch);
+        }
+        authed_post("/api/upsert", req)
+    };
+    let place = |h: &Harness| {
+        let stored = the_one(h, user, "ext-branch");
+        (repo_of(&stored), branch_of(&stored))
+    };
+    let on =
+        |repo: &str, branch: Option<&str>| (Some(repo.to_string()), branch.map(str::to_string));
+
+    let (status, body) = json_of(
+        h.app(),
+        upsert("First pass.", Some("acme/one"), Some("main")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(place(&h), on("acme/one", Some("main")));
+
+    // Neither sent: both kept.
+    let (status, body) = json_of(h.app(), upsert("Second pass.", None, None)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["was_update"], json!(true), "{body}");
+    assert_eq!(place(&h), on("acme/one", Some("main")));
+
+    // A branch alone cannot move the memory off its repository's branch.
+    let (status, body) = json_of(h.app(), upsert("Third pass.", None, Some("release"))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(place(&h), on("acme/one", Some("main")));
+
+    // Repo and branch: both replaced.
+    let (status, body) = json_of(
+        h.app(),
+        upsert("Fourth pass.", Some("acme/one"), Some("release")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(place(&h), on("acme/one", Some("release")));
+
+    // A repo with no branch replaces the repository and clears the branch, even when the
+    // repository is the same one: the branch belonged to the place the repo replaced.
+    let (status, body) = json_of(h.app(), upsert("Fifth pass.", Some("acme/one"), None)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(place(&h), on("acme/one", None));
+}
+
+#[tokio::test]
+async fn recall_scope_prefers_the_askers_branch_and_hides_nothing() {
+    let h = Harness::new();
+    let user = "scope-branch-recall";
+    // The same sentence but for its value, on two branches of one repository: only the
+    // asker's branch says which one is meant.
+    let mut ids = Vec::new();
+    for (branch, limit) in [("main", "three"), ("release", "seven")] {
+        let (status, body) = json_of(
+            h.app(),
+            authed_post(
+                "/api/remember",
+                json!({"user_id": user, "repo": "acme/one", "branch": branch,
+                       "content": format!("Quokka lantern protocol: the retry limit is {limit}.")}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        ids.push(body["id"].as_str().expect("id").to_string());
+    }
+    wait_for_background_work(&h).await;
+    let [main, release]: [String; 2] = ids.try_into().unwrap();
+
+    let (status, mut dials) =
+        json_of(h.app(), authed_get(&format!("/api/dials?user_id={user}"))).await;
+    assert_eq!(status, StatusCode::OK, "{dials}");
+    dials["scope_boost"] = json!(0.3);
+    let (status, body) = json_of(
+        h.app(),
+        authed_put("/api/dials", json!({"user_id": user, "dials": dials})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    for (branch, first) in [("release", &release), ("main", &main)] {
+        let (status, body) = json_of(
+            h.app(),
+            authed_post(
+                "/api/recall",
+                json!({"user_id": user, "query": "quokka lantern protocol retry limit",
+                       "limit": 10, "competition_mode": "coexist",
+                       "scope": {"repo": "Acme/One", "branch": branch}}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let ranked = ids_in(&body);
+        assert_eq!(ranked.first(), Some(first), "asked from {branch}: {body:#}");
+        for id in [&main, &release] {
+            assert!(
+                ranked.contains(id),
+                "{id} hidden when asked from {branch}: {body:#}"
+            );
+        }
+    }
 }
 
 // ═══════════════════════════════════════════════════════════════════════
@@ -3652,4 +4343,53 @@ async fn a_declared_file_path_is_recalled_by_its_file_name() {
             );
         }
     }
+}
+
+fn admin_request(method: Method, uri: &str, body: Option<serde_json::Value>) -> Request<Body> {
+    Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("content-type", "application/json")
+        .header("x-api-key", TEST_KEY)
+        .header("x-admin-api-key", TEST_ADMIN_KEY)
+        .body(body.map_or_else(Body::empty, |b| Body::from(serde_json::to_vec(&b).unwrap())))
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_swap_is_accepted_before_its_target_is_probed_and_fails_on_its_own_thread() {
+    let h = Harness::new();
+    let target = "http://127.0.0.1:9#unreachable-swap-target";
+    let (status, body) = json_of(
+        h.app(),
+        admin_request(
+            Method::POST,
+            "/api/admin/embedder/swap",
+            Some(json!({"id": target})),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(body["target"], json!(target));
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let swap = loop {
+        let (status, body) = json_of(
+            h.app(),
+            admin_request(Method::GET, "/api/admin/embedder/swap", None),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        if body["swap"]["state"] != json!("running") {
+            break body["swap"].clone();
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the probe never ended: {body}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    };
+    assert_eq!(swap["state"], json!("failed"), "{swap}");
+    let reason = swap["last_error"].as_str().expect("last_error");
+    assert!(reason.contains("unavailable"), "{reason}");
 }

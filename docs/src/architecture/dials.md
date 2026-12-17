@@ -62,6 +62,52 @@ rungs below it are unchanged. Turns placed are counted in
 `veld_recall_neighbour_candidates_total{direction="successor"|"predecessor"}`,
 and the gold funnel records the leg's own list as the `neighbour` stage.
 
+### Scope preference
+
+`scope_boost` (`VELD_TUNE_SCOPE_BOOST`, default `0`, off) weighs where a question is asked
+from. A caller that sends `scope` (`{"repo": ..., "branch": ...}` on `` `POST /api/recall` ``
+and `` `POST /api/proactive_context` ``) has every candidate from that repository multiplied by
+`1 + scope_boost * agreement` at recall Layer 5.375: agreement is 1 on the asker's branch, or
+in the repository when the scope names no branch, and 0.5 in the repository off that branch.
+It is a preference and hides nothing; `repo` on the same routes is the filter. A memory's
+repository and branch are the `repo` and `branch` it was written with. `` `POST /api/remember` ``,
+`` `POST /api/remember/batch` `` (per item) and `` `POST /api/upsert` `` take `branch` beside
+`repo`; a branch without a repo is refused (a 400, or a failed item in a batch). An upsert
+update that sends `repo` replaces the repository and branch together, so one sent without
+`branch` clears the stored branch, and an update that sends neither keeps both. Memories that
+`` `POST /api/proactive_context` `` auto-ingests into its `repo` record the branch of its
+`scope` when the scope names the same repository. A memory written with no branch scores the
+half step whenever the scope names one.
+
+The `scoped` recall suite measures it (`tests/recall/README.md`). With the dial at 0 the
+suite reads p@1 0.167 on `scope_project`, 0.500 on `scope_branch` and 1.000 on `scope_cross`
+(run 49986137665, 2026-12-17, both engines): the floor a retriever that ignores scope scores.
+
+### Objective lensing
+
+`objective_kappa` (`VELD_TUNE_OBJECTIVE_KAPPA`, default `0`, off, range 0 to 2) weighs what the
+caller is working on in the graph leg. A caller that sends `objective` (free text such as the
+active plan and task title, at most 2000 characters, on `` `POST /api/recall` `` and
+`` `POST /api/proactive_context` ``) has each edge of the personalized PageRank walk multiplied
+by `1 + objective_kappa * a`, where `a` is the mean alignment of the edge's two endpoint
+entities with the objective. An entity's alignment is the share of its name's content stems
+(stopwords dropped, English stemmer) that the objective's content stems contain: `lantern`
+against "fix the lantern relays" is 1, `lantern harbour` is 0.5, an entity the objective does
+not name is 0.
+
+It is a field and not a filter. The walk reaches the same entities and edges it does without
+an objective, and an edge between two entities the objective does not name keeps its whole
+weight; what moves is the share of each entity's out-flow its edges carry. With an objective
+set, the walk reads each entity its edges touch once more to read its name, at most
+`RECALL_PPR_MAX_NODES` (2000) entity reads per recall. With no objective, or the dial at 0,
+no entity is read for it and the walk is unchanged.
+
+Alignment is lexical. Entities carry a stored `name_embedding`, but only those written while
+the embedder was reachable and not deferred, in whichever space was current then, so an
+embedding alignment would read some entities as unaligned for reasons unrelated to the
+objective; stems hold for every entity. Synonyms the objective does not spell out are not
+matched. No value has been measured; the `disabled_signals` id is `objective`.
+
 ### Candidate-generation switches
 
 | Dial | Env | Default | What it switches |

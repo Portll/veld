@@ -82,6 +82,16 @@ impl CompetitiveEmbedder {
         }
     }
 
+    /// This embedder with `primary` in place of its own, keeping the secondary and every map.
+    pub fn with_primary(&self, primary: Arc<dyn Embedder>) -> Self {
+        Self {
+            primary,
+            secondary: self.secondary.clone(),
+            secondary_dim: self.secondary_dim,
+            bridges: RwLock::new(self.bridges.read().clone()),
+        }
+    }
+
     /// Create a primary-only competitive embedder (no secondary model).
     pub fn primary_only(primary: Arc<dyn Embedder>) -> Self {
         Self {

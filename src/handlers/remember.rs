@@ -470,6 +470,11 @@ pub struct RememberRequest {
     /// scoped to it.
     #[serde(default)]
     pub repo: Option<String>,
+    /// Branch of `repo` this memory was written on, e.g. `"main"`. Recorded on the same
+    /// [`crate::memory::facets::Place::Repo`] and preferred by recall's `scope` when it names
+    /// the same branch. Only meaningful with `repo`: a branch without one is refused (400).
+    #[serde(default)]
+    pub branch: Option<String>,
 }
 
 /// Remember response
@@ -550,6 +555,10 @@ pub struct BatchMemoryItem {
     /// Per-item repository — see [`RememberRequest::repo`]. An invalid one fails its item.
     #[serde(default)]
     pub repo: Option<String>,
+    /// Per-item branch — see [`RememberRequest::branch`]. An invalid one, or one without
+    /// `repo`, fails its item.
+    #[serde(default)]
+    pub branch: Option<String>,
 }
 
 /// Error detail for batch item
@@ -598,9 +607,15 @@ pub struct UpsertRequest {
     /// See [`RememberRequest::entities`]. On an update the graph episode is rebuilt from these.
     #[serde(default)]
     pub entities: Vec<DeclaredEntityInput>,
-    /// See [`RememberRequest::repo`]. On update a provided repo replaces the stored one.
+    /// See [`RememberRequest::repo`]. On update a provided repo replaces the stored
+    /// repository and branch together, so a repo sent without `branch` clears the stored
+    /// branch; an update that sends neither keeps both.
     #[serde(default)]
     pub repo: Option<String>,
+    /// See [`RememberRequest::branch`]. Only meaningful with `repo`: a branch without one is
+    /// refused (400), so a stored branch cannot be changed apart from its repository.
+    #[serde(default)]
+    pub branch: Option<String>,
 }
 
 fn default_change_type() -> String {
@@ -749,6 +764,7 @@ pub fn build_rich_context(
     preceding_memory_id: Option<String>,
     declared_writer: Option<crate::memory::facets::DeclaredWriter>,
     repo: Option<String>,
+    branch: Option<String>,
 ) -> Option<RichContext> {
     let has_explicit_context = emotional_valence.is_some()
         || emotional_arousal.is_some()
@@ -773,8 +789,10 @@ pub fn build_rich_context(
     if let Some(declared) = declared_writer {
         ctx.session.declared = declared;
     }
+    // A branch is recorded only on its repository's place; without a repository it has
+    // nowhere to live, and the write routes refuse that combination before reaching here.
     if let Some(repo) = repo {
-        ctx.set_repo(repo);
+        ctx.set_repo_on_branch(repo, branch);
     }
     // The server's own half. `received_at` is the one writer fact that needs no
     // trust at all — this process observed it. It is deliberately not the
@@ -1204,6 +1222,8 @@ pub async fn remember(
         .map(validation::validate_repo)
         .transpose()
         .map_validation_err("repo")?;
+    let branch = validation::validate_write_branch(repo.as_deref(), req.branch.as_deref())
+        .map_validation_err("branch")?;
 
     // ── Ingest pipeline: extract clean text from structured formats ──────
     let (processed_content, ingest_tags) = if req.filename.is_some() || {
@@ -1360,6 +1380,7 @@ pub async fn remember(
         req.preceding_memory_id.clone(),
         req.writer.clone(),
         repo,
+        branch,
     );
 
     let experience = Experience {
@@ -1986,6 +2007,16 @@ pub async fn batch_remember(
                 continue;
             }
         }
+        match validation::validate_write_branch(item.repo.as_deref(), item.branch.as_deref()) {
+            Ok(branch) => item.branch = branch,
+            Err(e) => {
+                validation_errors.push(BatchErrorItem {
+                    index,
+                    error: e.to_string(),
+                });
+                continue;
+            }
+        }
         // Deduplicate within the batch: skip items with identical content
         let content_hash = {
             use std::hash::{Hash, Hasher};
@@ -2182,6 +2213,7 @@ pub async fn batch_remember(
                     item.preceding_memory_id.clone(),
                     item.writer.clone(),
                     item.repo.clone(),
+                    item.branch.clone(),
                 );
 
                 let experience = Experience {
@@ -2681,6 +2713,8 @@ pub async fn upsert_memory(
         .map(validation::validate_repo)
         .transpose()
         .map_validation_err("repo")?;
+    let branch = validation::validate_write_branch(repo.as_deref(), req.branch.as_deref())
+        .map_validation_err("branch")?;
 
     let experience_type = parse_experience_type(req.memory_type.as_ref())?;
 
@@ -2796,7 +2830,7 @@ pub async fn upsert_memory(
 
     // Built the way `remember` builds it, so an upsert-created record carries the same
     // AgentSession facet, declared writer, received_at stamp and episode context. Only the
-    // episode id, writer and repo are fields upsert accepts; the other hints stay unset.
+    // episode id, writer, repo and branch are fields upsert accepts; the other hints stay unset.
     let context = build_rich_context(
         None,
         None,
@@ -2808,6 +2842,7 @@ pub async fn upsert_memory(
         None,
         req.writer.clone(),
         repo.clone(),
+        branch.clone(),
     );
 
     let experience = Experience {
@@ -2834,6 +2869,7 @@ pub async fn upsert_memory(
         episode_id: req.episode_id.clone(),
         writer: req.writer.clone(),
         repo,
+        branch,
     };
 
     let store_start = std::time::Instant::now();

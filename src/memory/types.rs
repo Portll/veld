@@ -499,8 +499,22 @@ impl RichContext {
         })
     }
 
+    /// The branch recorded with this memory's repository, when the writer gave one.
+    pub fn repo_branch(&self) -> Option<&str> {
+        self.place.places.iter().find_map(|place| match place {
+            Place::Repo { branch, .. } => branch.as_deref(),
+            _ => None,
+        })
+    }
+
     /// Scope this memory to `slug`, replacing any repository it was scoped to before.
     pub fn set_repo(&mut self, slug: String) {
+        self.set_repo_on_branch(slug, None);
+    }
+
+    /// Scope this memory to `slug` and record the branch it was written on, replacing any
+    /// repository it was scoped to before.
+    pub fn set_repo_on_branch(&mut self, slug: String, branch: Option<String>) {
         self.place
             .places
             .retain(|place| !matches!(place, Place::Repo { .. }));
@@ -508,7 +522,7 @@ impl RichContext {
             0,
             Place::Repo {
                 slug,
-                branch: None,
+                branch,
                 commit: None,
                 remote: None,
                 pull_request: None,
@@ -1438,6 +1452,12 @@ impl Experience {
     pub fn clear_primary_vector(&mut self) {
         self.embeddings = None;
         self.embedding_space = None;
+    }
+
+    /// Replace the content. Kept vectors describe the content they were made from, so they go.
+    pub fn replace_content(&mut self, content: String) {
+        self.content = content;
+        self.other_vectors.clear();
     }
 
     /// Drop the secondary vector and its space.
@@ -2506,7 +2526,7 @@ impl Memory {
         });
 
         // Update content
-        self.experience.content = new_content;
+        self.experience.replace_content(new_content);
         self.version += 1;
 
         self.version
@@ -3580,6 +3600,42 @@ impl LayerMode {
     }
 }
 
+/// Where a question is asked from: the repository the asker is working in and, when known,
+/// the branch. Recall prefers memories from the same place and never hides the rest; the
+/// filter is [`Query::repo`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecallScope {
+    /// Repository slug, compared ASCII case-insensitively.
+    pub repo: String,
+    /// Branch the asker has checked out, compared exactly.
+    pub branch: Option<String>,
+}
+
+impl RecallScope {
+    /// How far a memory's recorded place agrees with this scope, in `[0, 1]`.
+    ///
+    /// `1.0` in the scope's repository and, when the scope names a branch, on that branch;
+    /// `0.5` in the repository but on another branch or with no branch recorded; `0.0`
+    /// in another repository or with no repository recorded. The half step is what
+    /// separates two memories of one repository that differ only in their branch.
+    pub fn agreement(&self, context: Option<&RichContext>) -> f32 {
+        let Some(context) = context else {
+            return 0.0;
+        };
+        if !context
+            .repo_slug()
+            .is_some_and(|slug| slug.eq_ignore_ascii_case(&self.repo))
+        {
+            return 0.0;
+        }
+        match &self.branch {
+            None => 1.0,
+            Some(branch) if context.repo_branch() == Some(branch.as_str()) => 1.0,
+            Some(_) => 0.5,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Query {
     // === User Context ===
@@ -3597,6 +3653,11 @@ pub struct Query {
     /// Pre-extracted entity names, so a harness can hold NER constant while
     /// varying the stages under test.
     pub ner_entities: Option<Vec<String>>,
+    /// Latency-bounded recall for prompt hooks: the vector and BM25 legs only, whatever
+    /// `layers` says. Spreading activation, query decomposition, cross-encoder and
+    /// ontology rerank, and the fact layers are skipped; they are the stages that take a
+    /// recall past a hook's budget.
+    pub fast: bool,
 
     // === Evidence ===
     /// Who is recalling (session id, tool name, ingest id). Named on every synapse
@@ -3642,6 +3703,15 @@ pub struct Query {
     /// Filter by repository slug, ASCII case-insensitive. A memory with no repository does
     /// not match.
     pub repo: Option<String>,
+    /// Where the question is asked from. A preference, not a filter: memories from this
+    /// repository and branch are lifted by the `scope_boost` dial (Layer 5.375), and with the
+    /// dial at `0` the field changes nothing.
+    pub scope: Option<RecallScope>,
+    /// What the caller is working on, as free text (a plan and task title, say). A field,
+    /// not a filter: the graph walk conducts more strongly along edges between entities the
+    /// objective names, weighed by the `objective_kappa` dial, and with the dial at `0` the
+    /// field changes nothing.
+    pub objective: Option<String>,
     /// Filter by pattern_id (for finding similar situations)
     pub pattern_id: Option<String>,
     /// Filter by terrain type
@@ -3754,6 +3824,7 @@ impl Default for Query {
             query_embedding: None,
             layers: None,
             ner_entities: None,
+            fast: false,
             time_range: None,
             as_of: None,
             experience_types: None,
@@ -3769,6 +3840,8 @@ impl Default for Query {
             severity: None,
             tags: None,
             repo: None,
+            scope: None,
+            objective: None,
             pattern_id: None,
             terrain_type: None,
             confidence_range: None,
@@ -3803,6 +3876,16 @@ impl Query {
     /// The ablation rung this query runs at. None means the full pipeline.
     pub fn layer_mode(&self) -> LayerMode {
         self.layers.unwrap_or(LayerMode::Full)
+    }
+
+    /// Does this query run the given stage: its rung allows it, and a fast query keeps
+    /// only the vector and BM25 legs.
+    pub fn runs(&self, stage: LayerMode) -> bool {
+        let skipped_when_fast = matches!(
+            stage,
+            LayerMode::PlusSpreading | LayerMode::PlusRerank | LayerMode::PlusFacts
+        );
+        self.layer_mode().allows(stage) && !(self.fast && skipped_when_fast)
     }
 
     /// Check if a memory matches all query filters
@@ -6568,7 +6651,31 @@ mod space_vector_tests {
 
 #[cfg(test)]
 mod query_filter_tests {
-    use super::{Experience, Memory, MemoryId, Place, Query};
+    use super::{Experience, LayerMode, Memory, MemoryId, Place, Query, RecallScope, RichContext};
+
+    #[test]
+    fn a_fast_query_runs_only_the_vector_and_bm25_legs() {
+        let fast = Query {
+            fast: true,
+            ..Default::default()
+        };
+        assert!(fast.runs(LayerMode::VamanaOnly));
+        assert!(fast.runs(LayerMode::PlusBm25));
+        for skipped in [
+            LayerMode::PlusSpreading,
+            LayerMode::PlusRerank,
+            LayerMode::PlusFacts,
+        ] {
+            assert!(!fast.runs(skipped), "{skipped:?}");
+            assert!(Query::default().runs(skipped), "{skipped:?}");
+        }
+        let vamana_only = Query {
+            fast: true,
+            layers: Some(LayerMode::VamanaOnly),
+            ..Default::default()
+        };
+        assert!(!vamana_only.runs(LayerMode::PlusBm25));
+    }
 
     #[test]
     fn has_selective_filters_ignores_defaults_and_empty_tags() {
@@ -6614,6 +6721,46 @@ mod query_filter_tests {
             None,
             None,
         )
+    }
+
+    #[test]
+    fn scope_agreement_is_whole_on_the_branch_half_off_it_and_none_elsewhere() {
+        let context_on = |repo: &str, branch: Option<&str>| {
+            let mut memory = memory_in(None);
+            let ctx = memory.experience.context.as_mut().expect("context");
+            ctx.set_repo_on_branch(repo.to_string(), branch.map(str::to_string));
+            memory.experience.context
+        };
+        let on_release = RecallScope {
+            repo: "Acme/One".into(),
+            branch: Some("release".into()),
+        };
+        let release = context_on("acme/one", Some("release"));
+        let main = context_on("acme/one", Some("main"));
+        let no_branch = context_on("acme/one", None);
+        let elsewhere = context_on("acme/two", Some("release"));
+        assert_eq!(on_release.agreement(release.as_ref()), 1.0);
+        assert_eq!(on_release.agreement(main.as_ref()), 0.5);
+        assert_eq!(on_release.agreement(no_branch.as_ref()), 0.5);
+        assert_eq!(on_release.agreement(elsewhere.as_ref()), 0.0);
+        assert_eq!(
+            on_release.agreement(memory_in(None).experience.context.as_ref()),
+            0.0,
+            "a memory in no repository agrees with no scope"
+        );
+        assert_eq!(on_release.agreement(None), 0.0);
+
+        let any_branch = RecallScope {
+            repo: "acme/one".into(),
+            branch: None,
+        };
+        assert_eq!(any_branch.agreement(main.as_ref()), 1.0);
+        assert_eq!(any_branch.agreement(no_branch.as_ref()), 1.0);
+        assert_eq!(any_branch.agreement(elsewhere.as_ref()), 0.0);
+        assert_eq!(
+            release.as_ref().and_then(RichContext::repo_branch),
+            Some("release")
+        );
     }
 
     #[test]

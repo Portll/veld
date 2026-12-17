@@ -54,12 +54,15 @@ impl super::MemorySystem {
 
     /// Embed `text` as a query in the primary space and cache it under `query_hash`.
     fn embed_query(&self, text: &str, query_hash: [u8; 32]) -> Result<Vec<f32>> {
-        let embedding = self
-            .embedder
-            .as_ref()
+        let embedder = self.embedder();
+        let embedding = embedder
             .encode_for_query(text)
             .context("Failed to generate query embedding")?;
-        self.query_cache.insert(query_hash, embedding.clone());
+        self.query_cache.insert(
+            &embedder.primary_space_for(&embedding),
+            query_hash,
+            embedding.clone(),
+        );
         EMBEDDING_CACHE_QUERY_SIZE.set(self.query_cache.entry_count() as i64);
         Ok(embedding)
     }
@@ -366,7 +369,7 @@ impl super::MemorySystem {
     ///
     /// Returns memories that have ANY of the specified tags, newest first.
     pub fn recall_by_tags(&self, tags: &[String], limit: usize) -> Result<Vec<Memory>> {
-        self.recall_by_tags_matching(tags, limit, false)
+        self.recall_by_tag_filter(tags, &[], limit, false)
     }
 
     /// As [`Self::recall_by_tags`], but a memory matches only through a tag its writer chose
@@ -374,19 +377,32 @@ impl super::MemorySystem {
     /// from its content. A memory with no ledger row predates the ledger and still matches: its
     /// sources are unknown, not derived.
     pub fn recall_by_authored_tags(&self, tags: &[String], limit: usize) -> Result<Vec<Memory>> {
-        self.recall_by_tags_matching(tags, limit, true)
+        self.recall_by_tag_filter(tags, &[], limit, true)
     }
 
-    fn recall_by_tags_matching(
+    /// Memories carrying ANY tag in `any_of` and EVERY tag in `all_of`, newest first. An empty
+    /// `any_of` adds no constraint of its own; with both empty nothing matches. The conjunction
+    /// applies before `limit`, so a narrow pair such as `kind:decision` with `project:veld` is
+    /// not starved by the newest memories carrying only one of them. `authored_only` is as in
+    /// [`Self::recall_by_authored_tags`] and holds for every tag in `all_of`.
+    pub fn recall_by_tag_filter(
         &self,
-        tags: &[String],
+        any_of: &[String],
+        all_of: &[String],
         limit: usize,
         authored_only: bool,
     ) -> Result<Vec<Memory>> {
-        let criteria = storage::SearchCriteria::ByTags(tags.to_vec());
-        let mut memories = self.advanced_search(criteria)?;
+        let seed = match (any_of, all_of) {
+            ([], [first, ..]) => vec![first.clone()],
+            _ => any_of.to_vec(),
+        };
+        let mut memories = self.advanced_search(storage::SearchCriteria::ByTags(seed))?;
+        let required: Vec<String> = all_of.iter().map(|tag| tag.to_lowercase()).collect();
+        if !required.is_empty() {
+            memories.retain(|memory| carries_every_tag(&memory.experience.tags, &required));
+        }
         if authored_only {
-            memories.retain(|memory| self.matches_an_authored_tag(memory, tags));
+            memories.retain(|memory| self.matches_authored_tags(memory, any_of, &required));
         }
         // A broad tag matches far more than `limit`; truncating in id order returned the same
         // arbitrary lowest-UUID slice on every call, never the recent memories a caller wants.
@@ -404,14 +420,26 @@ impl super::MemorySystem {
         Ok(memories)
     }
 
-    fn matches_an_authored_tag(&self, memory: &Memory, tags: &[String]) -> bool {
+    fn matches_authored_tags(
+        &self,
+        memory: &Memory,
+        any_of: &[String],
+        all_of_lowercase: &[String],
+    ) -> bool {
         match self.tag_source_store.get(&memory.id) {
-            Ok(Some(sources)) => sources.tags.iter().any(|sourced| {
-                sourced.source.is_authored()
-                    && tags
+            Ok(Some(sources)) => {
+                let authored: HashSet<String> = sources
+                    .tags
+                    .iter()
+                    .filter(|sourced| sourced.source.is_authored())
+                    .map(|sourced| sourced.tag.to_lowercase())
+                    .collect();
+                let matches_any = any_of.is_empty()
+                    || any_of
                         .iter()
-                        .any(|tag| tag.eq_ignore_ascii_case(&sourced.tag))
-            }),
+                        .any(|tag| authored.contains(&tag.to_lowercase()));
+                matches_any && all_of_lowercase.iter().all(|tag| authored.contains(tag))
+            }
             Ok(None) => true,
             Err(error) => {
                 tracing::warn!(
@@ -488,7 +516,7 @@ impl super::MemorySystem {
         }
         crate::metrics::RECALL_DATE_WINDOW_QUERIES_TOTAL.inc();
 
-        let index_space = self.retriever.index_space().clone();
+        let index_space = self.retriever.index_space();
         let similarity = |mem: &Memory| -> f32 {
             let mut best = 0.0f32;
             if !query_embedding.is_empty() {
@@ -669,14 +697,13 @@ impl super::MemorySystem {
         let use_graph = matches!(
             query.retrieval_mode,
             RetrievalMode::Hybrid | RetrievalMode::Associative | RetrievalMode::Causal
-        ) && query
-            .layer_mode()
-            .allows(crate::memory::types::LayerMode::PlusSpreading);
+        ) && query.runs(crate::memory::types::LayerMode::PlusSpreading);
         let onto_confident = onto_intent.confidence >= crate::constants::ONTOLOGICAL_MIN_CONFIDENCE;
 
         // Query words resolved to graph entities once, for the ontology density gate below
         // and Layer 2. Only the nouns and path-shaped words seed Layer 2's walk; adjectives
-        // and verbs count toward the density that weighs the graph leg in fusion.
+        // and verbs count toward the density that weighs the graph leg in fusion. A fast
+        // query runs neither Layer 2 nor the ontology rerank, so it reads no graph here.
         //
         // Every graph read on the recall path is recursive: `/api/relevant` and
         // `/api/stream` call recall while holding this graph's read guard, and a plain read
@@ -684,7 +711,7 @@ impl super::MemorySystem {
         let resolved_entities: Option<ResolvedQueryEntities> = self
             .graph_memory
             .as_ref()
-            .filter(|_| use_graph || onto_confident)
+            .filter(|_| use_graph || (onto_confident && !query.fast))
             .map(|graph| {
                 let focal_words: Vec<&str> = query_analysis
                     .focal_entities
@@ -719,7 +746,7 @@ impl super::MemorySystem {
         // Compute graph density for ontological gating (consistent with Layer 2 in graph_retrieval.rs).
         // Dense/young graphs have too many noisy L1 edges for type filtering to help.
         // Short-circuit: skip the RocksDB density lookups entirely when confidence is too low.
-        let (graph_density_for_rerank, use_ontology_rerank) = if !onto_confident {
+        let (graph_density_for_rerank, use_ontology_rerank) = if !onto_confident || query.fast {
             (None, false)
         } else if let Some(graph) = self.graph_memory.as_ref() {
             let g = graph.read_recursive();
@@ -734,9 +761,7 @@ impl super::MemorySystem {
             };
             let use_rerank = !density
                 .is_some_and(|d| d >= crate::constants::ONTOLOGICAL_DENSITY_THRESHOLD)
-                && query
-                    .layer_mode()
-                    .allows(crate::memory::types::LayerMode::PlusRerank);
+                && query.runs(crate::memory::types::LayerMode::PlusRerank);
             (density, use_rerank)
         } else {
             (None, false)
@@ -757,9 +782,7 @@ impl super::MemorySystem {
 
         let attribute_boost_ids: HashSet<MemoryId> = match &query_type {
             query_parser::QueryType::Attribute(attr_query)
-                if query
-                    .layer_mode()
-                    .allows(crate::memory::types::LayerMode::PlusBm25) =>
+                if query.runs(crate::memory::types::LayerMode::PlusBm25) =>
             {
                 tracing::debug!(
                     "Layer 0.5: Attribute query detected - entity='{}', attribute='{}', synonyms={:?}",
@@ -861,9 +884,7 @@ impl super::MemorySystem {
 
         // A PlusFacts stage, like Layer 0.7: below that rung it contributes nothing.
         let temporal_fact_boost_ids: HashSet<MemoryId> = if temporal_gate
-            && query
-                .layer_mode()
-                .allows(crate::memory::types::LayerMode::PlusFacts)
+            && query.runs(crate::memory::types::LayerMode::PlusFacts)
         {
             if let Some(user_id) = query
                 .user_id
@@ -1070,9 +1091,7 @@ impl super::MemorySystem {
                 std::collections::HashMap::new();
 
             // Layer 0.7 is a PlusFacts stage; below that rung it contributes nothing.
-            let facts_allowed = query
-                .layer_mode()
-                .allows(crate::memory::types::LayerMode::PlusFacts)
+            let facts_allowed = query.runs(crate::memory::types::LayerMode::PlusFacts)
                 && !super::ablation::fact_layers_disabled();
 
             if let Some(user_id) = &query.user_id.clone().filter(|_| facts_allowed) {
@@ -1118,7 +1137,7 @@ impl super::MemorySystem {
         let (query_embedding, query_embedding_secondary) = self.query_vectors(query_text, query)?;
         // The space each query vector is in. A stored vector is compared with a query only in
         // the space both are in, and every space a query vector exists for is searched.
-        let index_space = self.retriever.index_space().clone();
+        let index_space = self.retriever.index_space();
         let space_queries: Vec<(SpaceId, Vec<f32>)> = self
             .retriever
             .secondary_index_space()
@@ -1220,6 +1239,26 @@ impl super::MemorySystem {
                     .map(|r| r.all.as_slice())
                     .unwrap_or_default();
 
+                // Objective lensing: an objective (what the caller is working on) makes
+                // the walk conduct more strongly along edges between entities it names, each
+                // edge's weight multiplied by `1 + objective_kappa * a`, `a` the mean
+                // alignment of its endpoints. A field, never a filter: every edge the walk
+                // takes unlensed it still takes. Built once per recall from the objective's
+                // stems; with no objective or the weight at 0 there is no lens and the walk
+                // is the unlensed one.
+                // [signal: objective] Gated by the disabled_signals dial; the weight is 0 by
+                // default.
+                let objective_lens = query.objective.as_deref().and_then(|objective| {
+                    let dials = self.cognitive_dials.read();
+                    if !dials.signal_enabled("objective") {
+                        return None;
+                    }
+                    let kappa = dials
+                        .objective_kappa
+                        .unwrap_or(crate::constants::OBJECTIVE_KAPPA);
+                    crate::memory::graph_retrieval::ObjectiveLens::new(objective, kappa)
+                });
+
                 // The graph guard covers the walk and the episode reads only; the candidate
                 // records are read after it is released.
                 let (d, leg_weights, pool, seed_count) = {
@@ -1262,7 +1301,11 @@ impl super::MemorySystem {
                         let restart = crate::memory::graph_retrieval::seed_restart_weights(&seeds);
                         let seed_set: HashSet<uuid::Uuid> = seeds.iter().map(|s| s.uuid).collect();
                         let walked = crate::memory::graph_retrieval::personalized_pagerank(
-                            &g, &restart, intent, now,
+                            &g,
+                            &restart,
+                            intent,
+                            objective_lens.as_ref(),
+                            now,
                         )
                         .and_then(|ppr| {
                             let pool = crate::memory::graph_retrieval::ppr_episode_pool(
@@ -1297,6 +1340,8 @@ impl super::MemorySystem {
                                     expanded = ppr.expanded,
                                     edge_reads = ppr.edge_reads,
                                     activated = ppr.mass.len(),
+                                    aligned = ppr.aligned,
+                                    lensed = objective_lens.is_some(),
                                     pool = pool.len(),
                                     "Layer 2: personalized PageRank"
                                 );
@@ -1434,6 +1479,8 @@ impl super::MemorySystem {
             severity: query.severity.clone(),
             tags: query.tags.clone(),
             repo: query.repo.clone(),
+            scope: query.scope.clone(),
+            objective: query.objective.clone(),
             pattern_id: query.pattern_id.clone(),
             terrain_type: query.terrain_type.clone(),
             confidence_range: query.confidence_range,
@@ -1445,6 +1492,7 @@ impl super::MemorySystem {
             rrf_k: query.rrf_k,
             rerank_count: query.rerank_count,
             dual_index: query.dual_index,
+            fast: query.fast,
         };
 
         // ===========================================================================
@@ -1458,7 +1506,7 @@ impl super::MemorySystem {
         let vector_only = !query
             .layer_mode()
             .allows(crate::memory::types::LayerMode::PlusSpreading);
-        let sub_queries = if vector_only {
+        let sub_queries = if vector_only || query.fast {
             vec![query_text.to_string()]
         } else {
             query_parser::decompose_query(query_text, &query_analysis)
@@ -1503,23 +1551,11 @@ impl super::MemorySystem {
                 let sub_embedding = if is_original {
                     query_embedding.clone()
                 } else {
-                    let sub_hash = Self::sha256_hash(sub_q);
-                    if let Some(cached) = self.query_cache.get(&sub_hash) {
-                        cached.clone()
-                    } else {
-                        match self.embedder.as_ref().encode_for_query(sub_q) {
-                            Ok(emb) => {
-                                self.query_cache.insert(sub_hash, emb.clone());
-                                emb
-                            }
-                            Err(e) => {
-                                tracing::warn!(
-                                    "Layer 3: Failed to embed sub-query '{}': {}",
-                                    sub_q,
-                                    e
-                                );
-                                continue;
-                            }
+                    match self.recall_query_embedding(sub_q) {
+                        Ok(emb) => emb,
+                        Err(e) => {
+                            tracing::warn!("Layer 3: Failed to embed sub-query '{}': {}", sub_q, e);
+                            continue;
                         }
                     }
                 };
@@ -1548,6 +1584,8 @@ impl super::MemorySystem {
                     severity: query.severity.clone(),
                     tags: query.tags.clone(),
                     repo: query.repo.clone(),
+                    scope: query.scope.clone(),
+                    objective: query.objective.clone(),
                     pattern_id: query.pattern_id.clone(),
                     terrain_type: query.terrain_type.clone(),
                     confidence_range: query.confidence_range,
@@ -1559,6 +1597,7 @@ impl super::MemorySystem {
                     rrf_k: query.rrf_k,
                     rerank_count: query.rerank_count,
                     dual_index: query.dual_index,
+                    fast: query.fast,
                 };
 
                 let sub_results = self
@@ -1644,23 +1683,11 @@ impl super::MemorySystem {
             // including it would re-introduce the dilution we're trying to fix)
             let mut sub_embeddings: Vec<Vec<f32>> = Vec::with_capacity(sub_queries.len() - 1);
             for sub_q in sub_queries.iter().skip(1) {
-                let sub_hash = Self::sha256_hash(sub_q);
-                let emb = if let Some(cached) = self.query_cache.get(&sub_hash) {
-                    cached.clone()
-                } else {
-                    match self.embedder.as_ref().encode_for_query(sub_q) {
-                        Ok(e) => {
-                            self.query_cache.insert(sub_hash, e.clone());
-                            e
-                        }
-                        Err(e) => {
-                            tracing::warn!(
-                                "Layer 3.1: Failed to embed sub-query '{}': {}",
-                                sub_q,
-                                e
-                            );
-                            continue;
-                        }
+                let emb = match self.recall_query_embedding(sub_q) {
+                    Ok(e) => e,
+                    Err(e) => {
+                        tracing::warn!("Layer 3.1: Failed to embed sub-query '{}': {}", sub_q, e);
+                        continue;
                     }
                 };
                 sub_embeddings.push(emb);
@@ -1846,9 +1873,7 @@ impl super::MemorySystem {
             let bm25_query_text = query_parser::expand_abstract_terms_for_bm25(query_text);
             let bm25_query_ref: &str = bm25_query_text.as_deref().unwrap_or(query_text);
 
-            let bm25_allowed = query
-                .layer_mode()
-                .allows(crate::memory::types::LayerMode::PlusBm25);
+            let bm25_allowed = query.runs(crate::memory::types::LayerMode::PlusBm25);
             let hybrid_search_results = if bm25_allowed {
                 self.hybrid_search
                     .search_with_dynamic_weights(
@@ -2939,10 +2964,12 @@ impl super::MemorySystem {
             // it, so a reply that shares no word with the query reaches the
             // cross-encoder and is judged on its own text. After every fused-score
             // adjustment, before the cut it has to survive. Full pipeline only, so the
-            // layer-attribution rungs below Full measure what they did before.
+            // layer-attribution rungs below Full measure what they did before. A fast query
+            // skips it: it reads each top result's turn neighbours from storage.
             let neighbours = if query
                 .layer_mode()
                 .allows(crate::memory::types::LayerMode::Full)
+                && !query.fast
             {
                 self.neighbour_candidates(&res)
             } else {
@@ -3649,9 +3676,7 @@ impl super::MemorySystem {
         if memories.len() > 1
             && ce_w >= crate::constants::CE_BLEND_SKIP_BELOW
             && layer53_use_reranking.unwrap_or(crate::constants::RERANK_ENABLED_DEFAULT)
-            && query
-                .layer_mode()
-                .allows(crate::memory::types::LayerMode::PlusRerank)
+            && query.runs(crate::memory::types::LayerMode::PlusRerank)
         {
             if let Some(reranker) = self.hybrid_search.reranker() {
                 // An explicit rerank_count (dial or query) is the budget; absent one, the
@@ -3909,6 +3934,42 @@ impl super::MemorySystem {
             );
         }
         crate::memory::gold_funnel::record("coverage_people", memories.iter().map(|m| &m.id));
+
+        // =====================================================================
+        // LAYER 5.375: SCOPE PREFERENCE
+        // =====================================================================
+        // A question asked from inside a repository rarely names it, and the same fact is
+        // often recorded in several. A candidate from the asker's repository is multiplied by
+        // `1 + scope_boost * agreement`, with agreement 1 on the asker's branch and 0.5 in the
+        // repository off it (`RecallScope::agreement`). Multiplicative and on the full list
+        // before truncation, like the two layers above: it orders candidates the query cannot
+        // tell apart and cannot lift an unrelated memory over a strong match. Never a filter;
+        // `Query::repo` is the filter.
+        // [signal: scope] Gated by the disabled_signals dial; the weight is 0 by default.
+        let scope_boost = dials_snapshot
+            .scope_boost
+            .unwrap_or(crate::constants::SCOPE_BOOST);
+        if let Some(scope) = query
+            .scope
+            .as_ref()
+            .filter(|_| scope_boost > 0.0 && dials_snapshot.signal_enabled("scope"))
+        {
+            let mut lifted = 0usize;
+            for mem in memories.iter_mut() {
+                let agreement = scope.agreement(mem.experience.context.as_ref());
+                if agreement > 0.0 {
+                    let base = mem.score.unwrap_or(0.0);
+                    let mut cloned: Memory = mem.as_ref().clone();
+                    cloned.set_score(base * (1.0 + scope_boost * agreement));
+                    *mem = Arc::new(cloned);
+                    lifted += 1;
+                }
+            }
+            if lifted > 0 {
+                memories.sort_by(|a, b| b.score.unwrap_or(0.0).total_cmp(&a.score.unwrap_or(0.0)));
+                tracing::debug!(lifted, scope_boost, "Layer 5.375: scope preference");
+            }
+        }
 
         // =====================================================================
         // LAYER 5.38: NEAR-EXACT DUPLICATE DE-RANK
@@ -5151,7 +5212,7 @@ impl super::MemorySystem {
                 None
             };
 
-        let secondary_space = self.embedder.secondary_space();
+        let secondary_space = self.embedder().secondary_space();
         let mut known_secondary = None;
         let mut secondary_to_embed = None;
         if let Some(space) = &secondary_space {
@@ -5163,7 +5224,7 @@ impl super::MemorySystem {
 
         let embed_primary = || self.embed_query(query_text, query_hash);
         let embed_secondary = |space: &SpaceId| -> Option<Vec<f32>> {
-            match self.embedder.encode_secondary_query(query_text) {
+            match self.embedder().encode_secondary_query(query_text) {
                 Ok(Some(vector)) => {
                     self.query_cache
                         .insert_in(space, query_hash, vector.clone());
@@ -5337,7 +5398,7 @@ impl super::MemorySystem {
                 query_text,
                 query,
                 &graph_guard,
-                self.embedder.as_ref(),
+                self.embedder().as_ref(),
                 graph_density,
                 Some(&query_type),
                 Some(&ontological_intent),
@@ -6326,6 +6387,12 @@ impl super::MemorySystem {
         // Rebuild result preserving MMR order but keeping original scores
         selected.iter().map(|&idx| memories[idx].clone()).collect()
     }
+}
+
+/// Lowercased to match the tag index, which both engines key by `to_lowercase`.
+fn carries_every_tag(carried: &[String], required_lowercase: &[String]) -> bool {
+    let carried: HashSet<String> = carried.iter().map(|tag| tag.to_lowercase()).collect();
+    required_lowercase.iter().all(|tag| carried.contains(tag))
 }
 
 /// Dates make a memory relevant to a question about time, not to every question; ungated,
@@ -8161,7 +8228,7 @@ mod vector_rung_tests {
         assert!(sys.retriever.has_mapping(&indexed));
         assert!(sys.retriever.remove_memory(&unindexed));
 
-        let index_space = sys.retriever.index_space().clone();
+        let index_space = sys.retriever.index_space();
         let hits = sys.unindexed_tier_hits(&query, &index_space, &[], &HashSet::new());
         let ids: Vec<&MemoryId> = hits.iter().map(|(id, _)| id).collect();
         assert_eq!(ids, vec![&unindexed]);

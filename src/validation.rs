@@ -53,6 +53,7 @@ impl std::error::Error for ContentTooLarge {}
 pub const MAX_PATTERN_LENGTH: usize = 256; // Max regex pattern length
 pub const MAX_ENTITY_LENGTH: usize = 256; // Max entity name length
 pub const MAX_REPO_LENGTH: usize = 200; // Max repository slug length, in chars
+pub const MAX_OBJECTIVE_LENGTH: usize = 2_000; // Max recall objective length, in chars
 #[allow(unused)] // Public API - available for validation
 pub const MAX_METADATA_SIZE: usize = 10_000; // Max metadata JSON size (10KB)
 #[allow(unused)] // Public API - available for validation
@@ -328,6 +329,70 @@ pub fn validate_repo(repo: &str) -> Result<String> {
     Ok(repo.to_string())
 }
 
+/// Validate a branch name and return it trimmed: non-empty, at most [`MAX_REPO_LENGTH`]
+/// chars, no control characters.
+pub fn validate_branch(branch: &str) -> Result<String> {
+    let branch = branch.trim();
+    if branch.is_empty() {
+        return Err(anyhow!("branch cannot be empty"));
+    }
+    let chars = branch.chars().count();
+    if chars > MAX_REPO_LENGTH {
+        return Err(anyhow!(
+            "branch too long: {chars} chars (max: {MAX_REPO_LENGTH})"
+        ));
+    }
+    if branch.chars().any(|c| c.is_control()) {
+        return Err(anyhow!("branch contains control characters"));
+    }
+    Ok(branch.to_string())
+}
+
+/// Validate the branch a write records with its repository. A branch belongs to a
+/// repository, so a branch without `repo` is refused rather than dropped; otherwise it is
+/// checked by [`validate_branch`] and comes back trimmed.
+pub fn validate_write_branch(repo: Option<&str>, branch: Option<&str>) -> Result<Option<String>> {
+    match (repo, branch) {
+        (_, None) => Ok(None),
+        (None, Some(_)) => Err(anyhow!("branch requires repo")),
+        (Some(_), Some(branch)) => validate_branch(branch).map(Some),
+    }
+}
+
+/// Validate where a question is asked from: a repository slug under [`validate_repo`]'s
+/// rules and, when given, a branch name under [`validate_branch`]'s. Both come back trimmed.
+pub fn validate_scope(repo: &str, branch: Option<&str>) -> Result<(String, Option<String>)> {
+    let repo = validate_repo(repo)?;
+    let branch = branch
+        .map(validate_branch)
+        .transpose()
+        .map_err(|e| anyhow!("scope {e}"))?;
+    Ok((repo, branch))
+}
+
+/// Validate what a recall's caller says it is working on, and return it trimmed. Free text
+/// such as a plan and task title: newlines and tabs are kept, other control characters are
+/// refused, and it is at most [`MAX_OBJECTIVE_LENGTH`] chars.
+pub fn validate_objective(objective: &str) -> Result<String> {
+    let objective = objective.trim();
+    if objective.is_empty() {
+        return Err(anyhow!("objective cannot be empty"));
+    }
+    let chars = objective.chars().count();
+    if chars > MAX_OBJECTIVE_LENGTH {
+        return Err(anyhow!(
+            "objective too long: {chars} chars (max: {MAX_OBJECTIVE_LENGTH})"
+        ));
+    }
+    if objective
+        .chars()
+        .any(|c| c.is_control() && c != '\n' && c != '\t')
+    {
+        return Err(anyhow!("objective contains control characters"));
+    }
+    Ok(objective.to_string())
+}
+
 /// Validate entities list
 #[allow(unused)] // Public API - available for validation
 pub fn validate_entities(entities: &[String]) -> Result<()> {
@@ -488,6 +553,62 @@ mod tests {
         assert!(validate_repo(" \t ").is_err());
         assert!(validate_repo(&"a".repeat(MAX_REPO_LENGTH + 1)).is_err());
         assert!(validate_repo("acme/\u{0}one").is_err());
+    }
+
+    #[test]
+    fn a_branch_is_trimmed_non_empty_bounded_and_free_of_control_characters() {
+        assert_eq!(validate_branch(" release/2.x\n").unwrap(), "release/2.x");
+        assert_eq!(
+            validate_branch(&"é".repeat(MAX_REPO_LENGTH)).unwrap(),
+            "é".repeat(MAX_REPO_LENGTH)
+        );
+        assert!(validate_branch("").is_err());
+        assert!(validate_branch(" \t ").is_err());
+        assert!(validate_branch(&"b".repeat(MAX_REPO_LENGTH + 1)).is_err());
+        assert!(validate_branch("ma\u{7}in").is_err());
+    }
+
+    #[test]
+    fn a_write_branch_needs_a_repo() {
+        assert_eq!(validate_write_branch(None, None).unwrap(), None);
+        assert_eq!(validate_write_branch(Some("acme/one"), None).unwrap(), None);
+        assert_eq!(
+            validate_write_branch(Some("acme/one"), Some(" main ")).unwrap(),
+            Some("main".to_string())
+        );
+        let err = validate_write_branch(None, Some("main")).unwrap_err();
+        assert!(err.to_string().contains("repo"), "{err}");
+        assert!(validate_write_branch(Some("acme/one"), Some("  ")).is_err());
+    }
+
+    #[test]
+    fn a_scope_is_a_valid_repo_and_an_optional_valid_branch() {
+        assert_eq!(
+            validate_scope(" acme/one ", Some(" release/2.x\n")).unwrap(),
+            ("acme/one".to_string(), Some("release/2.x".to_string()))
+        );
+        assert_eq!(
+            validate_scope("acme/one", None).unwrap(),
+            ("acme/one".to_string(), None)
+        );
+        assert!(validate_scope("", Some("main")).is_err());
+        assert!(validate_scope("acme/one", Some("  ")).is_err());
+        assert!(validate_scope("acme/one", Some("ma\u{7}in")).is_err());
+        assert!(validate_scope("acme/one", Some(&"b".repeat(MAX_REPO_LENGTH + 1))).is_err());
+    }
+
+    #[test]
+    fn an_objective_is_trimmed_free_text_without_control_characters() {
+        assert_eq!(
+            validate_objective("  Plan: recall lensing\n\tTask: objective dial \n").unwrap(),
+            "Plan: recall lensing\n\tTask: objective dial"
+        );
+        assert!(validate_objective("").is_err());
+        assert!(validate_objective(" \n\t ").is_err());
+        assert!(validate_objective("task\u{0}title").is_err());
+        assert!(validate_objective("task\rtitle").is_err());
+        assert!(validate_objective(&"o".repeat(MAX_OBJECTIVE_LENGTH)).is_ok());
+        assert!(validate_objective(&"o".repeat(MAX_OBJECTIVE_LENGTH + 1)).is_err());
     }
 
     #[test]
