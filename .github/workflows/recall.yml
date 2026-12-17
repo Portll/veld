@@ -38,7 +38,7 @@ on:
           among unthreaded project notes. directional asks who did what to whom over
           role-swapped twin memories made of the same words (chance is 50% p@1). scoped asks
           questions whose gold has twins in other projects or on another branch that differ only
-          in their value (scope-blind p@1 is 1/6 and 1/2). All four are diagnostic and ungated.
+          in their value (scope-blind p@1 is 1/6 and 1/2; the scope_boost input is its dial). All four are diagnostic and ungated.
         required: false
         default: 'locomo-gate'
         type: choice
@@ -89,6 +89,13 @@ on:
         description: >-
           Cross-encoder share of the final blend for every query shape (ce_blend dial, 0..1);
           empty keeps each shape's own share. Not gated: pair it with record=true.
+        required: false
+        default: ''
+      scope_boost:
+        description: >-
+          Layer 5.375 scope preference weight (scope_boost dial, 0..1); empty keeps the shipped
+          0, which is off. It acts only on cases that carry a scope, which today is the scoped
+          suite, and the report does not record it: read it from this run's inputs.
         required: false
         default: ''
       fusion:
@@ -321,6 +328,7 @@ jobs:
           VELD_DIALS_RERANK_COUNT: ${{ github.event.inputs.rerank_count || '' }}
           VELD_DIALS_RERANK_POOL: ${{ github.event.inputs.rerank_pool || '' }}
           VELD_TUNE_CE_BLEND: ${{ github.event.inputs.ce_blend || '' }}
+          VELD_TUNE_SCOPE_BOOST: ${{ github.event.inputs.scope_boost || '' }}
           VELD_DIALS_FUSION: ${{ github.event.inputs.fusion || '' }}
           VELD_DIALS_GRAPH_CANDIDATES_ONLY: ${{ github.event.inputs.graph_candidates_only || '' }}
           VELD_DIALS_DISABLE_SIGNALS: ${{ github.event.inputs.disable_signals || '' }}

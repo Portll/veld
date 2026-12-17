@@ -317,6 +317,10 @@ pub struct CognitiveDials {
     /// `constants::PEOPLE_BOOST_MAX`.
     #[serde(default)]
     pub people_boost_max: Option<f32>,
+    /// Layer 5.375 scope preference weight for memories from the repository and branch a
+    /// question is asked from; `0` disables. Default `constants::SCOPE_BOOST`.
+    #[serde(default)]
+    pub scope_boost: Option<f32>,
     /// Pseudo-relevance feedback leg. Default `constants::PRF_ENABLED_DEFAULT`.
     #[serde(default)]
     pub use_prf: Option<bool>,
@@ -624,6 +628,17 @@ pub const RECALL_SLIDER_SPECS: &[RecallSliderSpec] = &[
         step: 0.05,
     },
     RecallSliderSpec {
+        id: "scope_boost",
+        group: "Weights",
+        label: "Scope preference",
+        default: 0.0,
+        rec_lo: 0.05,
+        rec_hi: 0.3,
+        abs_lo: 0.0,
+        abs_hi: 1.0,
+        step: 0.05,
+    },
+    RecallSliderSpec {
         id: "prf_docs",
         group: "Expansion",
         label: "PRF documents",
@@ -779,6 +794,7 @@ impl Default for CognitiveDials {
             ce_top_margin: None,
             query_coverage_weight: None,
             people_boost_max: None,
+            scope_boost: None,
             use_prf: None,
             prf_docs: None,
             prf_terms: None,
@@ -871,6 +887,7 @@ impl CognitiveDials {
         cl(&mut self.ce_top_margin, 0.0, 1.0);
         cl(&mut self.query_coverage_weight, 0.0, 0.9);
         cl(&mut self.people_boost_max, 0.0, 1.0);
+        cl(&mut self.scope_boost, 0.0, 1.0);
         cl(&mut self.prf_weight, 0.0, 2.0);
         self.prf_docs = self.prf_docs.map(|v| v.clamp(1, 20));
         self.prf_terms = self.prf_terms.map(|v| v.clamp(1, 30));
@@ -1103,6 +1120,7 @@ impl CognitiveDials {
         d.query_coverage_weight =
             env_parse::<f32>("VELD_TUNE_QUERY_COVERAGE_WEIGHT").or(d.query_coverage_weight);
         d.people_boost_max = env_parse::<f32>("VELD_TUNE_PEOPLE_BOOST_MAX").or(d.people_boost_max);
+        d.scope_boost = env_parse::<f32>("VELD_TUNE_SCOPE_BOOST").or(d.scope_boost);
         if let Some(v) = env_bool("VELD_DIALS_USE_PRF") {
             d.use_prf = Some(v);
         }
@@ -1268,6 +1286,7 @@ mod tests {
             "hebbian",
             "query_coverage",
             "people_density",
+            "scope",
             "prf",
             "duplicate_derank",
             "entity_overlap",

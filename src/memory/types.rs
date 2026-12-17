@@ -499,8 +499,22 @@ impl RichContext {
         })
     }
 
+    /// The branch recorded with this memory's repository, when the writer gave one.
+    pub fn repo_branch(&self) -> Option<&str> {
+        self.place.places.iter().find_map(|place| match place {
+            Place::Repo { branch, .. } => branch.as_deref(),
+            _ => None,
+        })
+    }
+
     /// Scope this memory to `slug`, replacing any repository it was scoped to before.
     pub fn set_repo(&mut self, slug: String) {
+        self.set_repo_on_branch(slug, None);
+    }
+
+    /// Scope this memory to `slug` and record the branch it was written on, replacing any
+    /// repository it was scoped to before.
+    pub fn set_repo_on_branch(&mut self, slug: String, branch: Option<String>) {
         self.place
             .places
             .retain(|place| !matches!(place, Place::Repo { .. }));
@@ -508,7 +522,7 @@ impl RichContext {
             0,
             Place::Repo {
                 slug,
-                branch: None,
+                branch,
                 commit: None,
                 remote: None,
                 pull_request: None,
@@ -3580,6 +3594,42 @@ impl LayerMode {
     }
 }
 
+/// Where a question is asked from: the repository the asker is working in and, when known,
+/// the branch. Recall prefers memories from the same place and never hides the rest; the
+/// filter is [`Query::repo`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecallScope {
+    /// Repository slug, compared ASCII case-insensitively.
+    pub repo: String,
+    /// Branch the asker has checked out, compared exactly.
+    pub branch: Option<String>,
+}
+
+impl RecallScope {
+    /// How far a memory's recorded place agrees with this scope, in `[0, 1]`.
+    ///
+    /// `1.0` in the scope's repository and, when the scope names a branch, on that branch;
+    /// `0.5` in the repository but on another branch or with no branch recorded; `0.0`
+    /// in another repository or with no repository recorded. The half step is what
+    /// separates two memories of one repository that differ only in their branch.
+    pub fn agreement(&self, context: Option<&RichContext>) -> f32 {
+        let Some(context) = context else {
+            return 0.0;
+        };
+        if !context
+            .repo_slug()
+            .is_some_and(|slug| slug.eq_ignore_ascii_case(&self.repo))
+        {
+            return 0.0;
+        }
+        match &self.branch {
+            None => 1.0,
+            Some(branch) if context.repo_branch() == Some(branch.as_str()) => 1.0,
+            Some(_) => 0.5,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Query {
     // === User Context ===
@@ -3642,6 +3692,10 @@ pub struct Query {
     /// Filter by repository slug, ASCII case-insensitive. A memory with no repository does
     /// not match.
     pub repo: Option<String>,
+    /// Where the question is asked from. A preference, not a filter: memories from this
+    /// repository and branch are lifted by the `scope_boost` dial (Layer 5.375), and with the
+    /// dial at `0` the field changes nothing.
+    pub scope: Option<RecallScope>,
     /// Filter by pattern_id (for finding similar situations)
     pub pattern_id: Option<String>,
     /// Filter by terrain type
@@ -3769,6 +3823,7 @@ impl Default for Query {
             severity: None,
             tags: None,
             repo: None,
+            scope: None,
             pattern_id: None,
             terrain_type: None,
             confidence_range: None,
@@ -6614,6 +6669,46 @@ mod query_filter_tests {
             None,
             None,
         )
+    }
+
+    #[test]
+    fn scope_agreement_is_whole_on_the_branch_half_off_it_and_none_elsewhere() {
+        let context_on = |repo: &str, branch: Option<&str>| {
+            let mut memory = memory_in(None);
+            let ctx = memory.experience.context.as_mut().expect("context");
+            ctx.set_repo_on_branch(repo.to_string(), branch.map(str::to_string));
+            memory.experience.context
+        };
+        let on_release = RecallScope {
+            repo: "Acme/One".into(),
+            branch: Some("release".into()),
+        };
+        let release = context_on("acme/one", Some("release"));
+        let main = context_on("acme/one", Some("main"));
+        let no_branch = context_on("acme/one", None);
+        let elsewhere = context_on("acme/two", Some("release"));
+        assert_eq!(on_release.agreement(release.as_ref()), 1.0);
+        assert_eq!(on_release.agreement(main.as_ref()), 0.5);
+        assert_eq!(on_release.agreement(no_branch.as_ref()), 0.5);
+        assert_eq!(on_release.agreement(elsewhere.as_ref()), 0.0);
+        assert_eq!(
+            on_release.agreement(memory_in(None).experience.context.as_ref()),
+            0.0,
+            "a memory in no repository agrees with no scope"
+        );
+        assert_eq!(on_release.agreement(None), 0.0);
+
+        let any_branch = RecallScope {
+            repo: "acme/one".into(),
+            branch: None,
+        };
+        assert_eq!(any_branch.agreement(main.as_ref()), 1.0);
+        assert_eq!(any_branch.agreement(no_branch.as_ref()), 1.0);
+        assert_eq!(any_branch.agreement(elsewhere.as_ref()), 0.0);
+        assert_eq!(
+            release.as_ref().and_then(RichContext::repo_branch),
+            Some("release")
+        );
     }
 
     #[test]

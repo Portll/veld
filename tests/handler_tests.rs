@@ -1246,6 +1246,95 @@ async fn upsert_stores_repo_and_an_update_without_one_keeps_it() {
 }
 
 #[tokio::test]
+async fn recall_scope_prefers_the_askers_repository_and_hides_nothing() {
+    let h = Harness::new();
+    let user = "scope-recall";
+    // The same sentence but for its value, in two repositories: nothing in a question
+    // that names neither says which one is meant.
+    let mut ids = Vec::new();
+    for (repo, limit) in [("acme/one", "three"), ("acme/two", "seven")] {
+        let (status, body) = json_of(
+            h.app(),
+            authed_post(
+                "/api/remember",
+                json!({"user_id": user, "repo": repo,
+                       "content": format!("Quokka lantern protocol: the retry limit is {limit}.")}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        ids.push(body["id"].as_str().expect("id").to_string());
+    }
+    wait_for_background_work(&h).await;
+    let [one, two]: [String; 2] = ids.try_into().unwrap();
+
+    let ask = |scope: Option<&'static str>| {
+        let mut req = json!({"user_id": user, "query": "quokka lantern protocol retry limit",
+                             "limit": 10, "competition_mode": "coexist"});
+        if let Some(repo) = scope {
+            req["scope"] = json!({"repo": repo, "branch": "main"});
+        }
+        authed_post("/api/recall", req)
+    };
+
+    // With the dial at its default of 0, a scope changes nothing.
+    let (status, unscoped) = json_of(h.app(), ask(None)).await;
+    assert_eq!(status, StatusCode::OK, "{unscoped}");
+    let (status, scoped_off) = json_of(h.app(), ask(Some("acme/two"))).await;
+    assert_eq!(status, StatusCode::OK, "{scoped_off}");
+    assert_eq!(ids_in(&scoped_off), ids_in(&unscoped), "{scoped_off:#}");
+
+    let (status, mut dials) =
+        json_of(h.app(), authed_get(&format!("/api/dials?user_id={user}"))).await;
+    assert_eq!(status, StatusCode::OK, "{dials}");
+    dials["scope_boost"] = json!(0.3);
+    let (status, body) = json_of(
+        h.app(),
+        authed_put("/api/dials", json!({"user_id": user, "dials": dials})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    for (repo, first) in [("acme/one", &one), ("Acme/Two", &two)] {
+        let (status, body) = json_of(h.app(), ask(Some(repo))).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let ranked = ids_in(&body);
+        assert_eq!(ranked.first(), Some(first), "asked from {repo}: {body:#}");
+        for id in [&one, &two] {
+            assert!(
+                ranked.contains(id),
+                "{id} hidden when asked from {repo}: {body:#}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_invalid_scope_is_rejected() {
+    let h = Harness::new();
+    let user = "scope-invalid";
+    for scope in [
+        json!({"repo": ""}),
+        json!({"repo": "acme/one", "branch": "  "}),
+        json!({"repo": "acme/\u{7}one"}),
+    ] {
+        for (uri, req) in [
+            (
+                "/api/recall",
+                json!({"user_id": user, "query": "scoped", "scope": scope}),
+            ),
+            (
+                "/api/proactive_context",
+                json!({"user_id": user, "context": "What was scoped badly here?", "scope": scope}),
+            ),
+        ] {
+            let (status, body) = json_of(h.app(), authed_post(uri, req)).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{uri} {scope}: {body}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn an_invalid_repo_is_rejected() {
     let h = Harness::new();
     let user = "repo-invalid";

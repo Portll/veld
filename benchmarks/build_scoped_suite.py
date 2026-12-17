@@ -20,8 +20,10 @@ Kinds, each its own category (`scope_project`, `scope_branch`, `scope_cross`):
           hide it: a hard scope filter scores 0 here, a scope-blind retriever is
           unaffected. This is the cost side of any scope boost.
 
-`scope` on a case is the project and branch the question is asked from. A harness
-that does not read `scope` runs the suite scope-blind, which is the floor.
+`scope` on a case is the repository and branch the question is asked from; the harness
+passes it to recall as `Query::scope` and records each memory's `project:`/`branch:` tags
+as its repository and branch. With the `scope_boost` dial at 0 the suite runs scope-blind,
+which is the floor.
 
 Cases are split by template into `sc-dev-*` (tune on these) and `sc-ho-*` (report
 these), so no sentence frame appears on both sides.
@@ -267,7 +269,7 @@ def build() -> tuple[list[dict], list[dict]]:
             "query": query,
             "fixture_corpus_id": CORPUS_ID,
             "relevant": [{"corpus_item_id": gold, "grade": 3}],
-            "scope": {"project": project, "branch": branch},
+            "scope": {"repo": project, "branch": branch},
         })
 
     for t, (statement, question, values, memory_type) in enumerate(PROJECT_FACTS):
@@ -329,7 +331,7 @@ def check(corpus: list[dict], cases: list[dict]) -> None:
         (rel,) = c["relevant"]
         gold = by_id[rel["corpus_item_id"]]
         kind = c["id"].split("-")[2]
-        scope_tags = {f"project:{c['scope']['project']}", f"branch:{c['scope']['branch']}"}
+        scope_tags = {f"project:{c['scope']['repo']}", f"branch:{c['scope']['branch']}"}
         if kind == "cross":
             assert not scope_tags <= set(gold["tags"]), f"{c['id']}: gold is inside the scope"
             continue
