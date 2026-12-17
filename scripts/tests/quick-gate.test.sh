@@ -25,9 +25,11 @@ check_has() { # name needle haystack
   if [[ "$3" == *"$2"* ]]; then echo "ok - $1"; else check "$1" "...$2..." "$3"; fi
 }
 
-# The plan for the given paths on one line, notes reduced to their path.
+scans='^(scan|lib-test)'$'\t'
+
+# The plan for the given paths on one line, notes reduced to their path, source scans left out.
 plan() {
-  printf '%s\n' "$@" | "$repo_root/scripts/quick-select.sh" \
+  printf '%s\n' "$@" | "$repo_root/scripts/quick-select.sh" | { grep -vE "$scans" || true; } \
     | awk -F'\t' '{ printf "%s%s%s", sep, $1, ($2 == "" ? "" : " " $2); sep = ", " }'
 }
 
@@ -67,6 +69,20 @@ check "repeats collapse" \
   "lint, lib vector_db::pq, lib vector_db::hnsw" \
   "$(plan src/vector_db/pq.rs src/vector_db/hnsw.rs src/vector_db/pq.rs)"
 
+for path in src/memory/write_gate.rs src/bin/recall_eval.rs src/cli.rs src/zenoh_transport/mod.rs; do
+  check "$path selects every source scan" 5 \
+    "$(echo "$path" | "$repo_root/scripts/quick-select.sh" | grep -cE "$scans")"
+done
+check "a docs change selects no source scan" 0 \
+  "$(echo README.md | "$repo_root/scripts/quick-select.sh" | grep -cE "$scans" || true)"
+while IFS=$'\t' read -r kind name; do
+  case "$kind" in
+    scan) found="$(ls "$repo_root/tests/$name.rs" 2>/dev/null || true)" ;;
+    *) found="$(grep -rlE "fn ${name##*::}\(\)" "$repo_root/src" || true)" ;;
+  esac
+  check "$name exists" yes "$([[ -n "$found" ]] && echo yes || echo no)"
+done < <(echo src/lib.rs | "$repo_root/scripts/quick-select.sh" | grep -E "$scans")
+
 silent=0
 while IFS= read -r path; do
   selection="$(plan "$path")"
@@ -87,7 +103,14 @@ cat >"$tmp/bin/cargo" <<EOF
 echo "\$*" >>"$tmp/cargo.log"
 [ "\$1" != "\${STUB_FAIL:-}" ]
 EOF
-chmod +x "$tmp/bin/cargo"
+cat >"$tmp/bin/rustc" <<'EOF'
+#!/bin/sh
+while [ "$1" != "-o" ]; do shift; done
+printf '#!/bin/sh\n[ "%s" != "${STUB_FAIL:-}" ]\n' "$(basename "$2")" >"$2"
+chmod +x "$2"
+EOF
+printf '#!/bin/sh\n' >"$tmp/bin/sccache"
+chmod +x "$tmp/bin/"*
 printf '#[test]\nfn t() {}\n' >"$gate/src/alpha.rs"
 git_gate() { git -C "$gate" -c core.hooksPath=/dev/null "$@"; }
 git_gate init --quiet
@@ -117,11 +140,13 @@ run_gate
 check "a source change is green" 0 "$status"
 check "it runs fmt, one clippy and one nextest" "fmt clippy nextest " "$calls"
 check_has "nextest gets the module filter" \
-  "--lib -E (binary_id(veld) & (test(/^alpha::/)))" "$(cat "$tmp/cargo.log")"
+  "--lib -E (binary_id(veld) & (test(/^alpha::/) | test(=redaction::tests::every_capping" "$(cat "$tmp/cargo.log")"
 check_has "the gate says what GitHub still runs" "left to GitHub CI" "$output"
 
 run_gate STUB_FAIL=nextest
 check "a failing test is red" 1 "$status"
+run_gate STUB_FAIL=orphan_modules
+check "a failing source scan is red" 1 "$status"
 run_gate STUB_FAIL=clippy
 check "a failing clippy is red" 1 "$status"
 

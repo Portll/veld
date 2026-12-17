@@ -78,6 +78,11 @@ isolate_environment() {
   # its config that server caches inside the sandbox, which is deleted when the run ends.
   local sccache_conf="$real_home/Library/Application Support/Mozilla.sccache/config"
   if [[ -z "${SCCACHE_CONF:-}" && -f "$sccache_conf" ]]; then export SCCACHE_CONF="$sccache_conf"; fi
+  # The server keeps the HOME, TMPDIR and directory it was started with. When a caller's temp
+  # directory was deleted on 2026-12-17, every build on the machine failed until it was recreated.
+  if command -v sccache >/dev/null; then
+    (cd / && env -u TMPDIR sccache --start-server) >/dev/null 2>&1 || true
+  fi
   if [[ -z "${CARGO_TARGET_DIR:-}" ]]; then
     local target_root="${VELD_TEST_TARGET_ROOT:-$real_home/.cargo-target-internal}"
     if [[ -d "$target_root" ]]; then
@@ -228,6 +233,20 @@ changed_paths() {
   printf '%s\n' "$changed"
 }
 
+# Builds each tests/<name>.rs with rustc and runs it; appends to the caller's `failed`. Through
+# cargo the same test would build the library a second time and link every binary.
+run_source_scans() {
+  local name out="${CARGO_TARGET_DIR:-$repo_root/target}-scans"
+  mkdir -p "$out"
+  for name in "$@"; do
+    step "source scan $name"
+    if ! { CARGO_MANIFEST_DIR="$repo_root" rustc --edition 2021 --test \
+      -o "$out/$name" "$repo_root/tests/$name.rs" && "$out/$name" --quiet; }; then
+      failed+=("source scan $name")
+    fi
+  done
+}
+
 run_quick_gate() {
   lock_dir="${TMPDIR:-/tmp}/veld-test-local-quick.lock"
   take_run_lock
@@ -241,12 +260,14 @@ run_quick_gate() {
 
   step "selected"
   local kind name why lint=0 lib_all=0 lib_expr="" expr="" routed=""
-  local -a targets=() failed=()
+  local -a targets=() scans=() failed=()
   while IFS=$'\t' read -r kind name why; do
     case "$kind" in
       lint) lint=1 ;;
       lib-all) lib_all=1 ;;
       lib) lib_expr="${lib_expr:+$lib_expr | }test(/^$name::/)" ;;
+      lib-test) lib_expr="${lib_expr:+$lib_expr | }test(=$name)" ;;
+      scan) scans+=("$name") ;;
       bin)
         targets+=(--bin "$name")
         expr="${expr:+$expr | }binary_id(veld::bin/$name)"
@@ -275,6 +296,7 @@ run_quick_gate() {
     return
   fi
   echo "  fmt, clippy (default features)"
+  echo "  source scans: ${scans[*]:-none}"
   echo "  tests: ${expr:-none}"
   echo "  left to GitHub CI: every other test, the doctests, the bench build, the redb-only and"
   echo "  rocksdb-only builds, and clippy on redb-only, zenoh and embedded-docs"
@@ -282,6 +304,7 @@ run_quick_gate() {
   local log_dir="${CARGO_TARGET_DIR:-$repo_root/target}-logs"
   mkdir -p "$log_dir"
   cd "$repo_root"
+  if ((${#scans[@]})); then run_source_scans "${scans[@]}"; fi
   check_format_and_lints ""
   if ((${#targets[@]})); then
     local known_red log="$log_dir/quick-tests.log"

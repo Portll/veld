@@ -6,6 +6,8 @@
 #   lib-all                every library test
 #   test    <name>         the integration test tests/<name>.rs
 #   bin     <name>         the unit tests of that binary
+#   lib-test <path>        the one library test of that full name
+#   scan    <name>         tests/<name>.rs, which reads src/ as text and builds with rustc alone
 #   note    <path> <why>   a path no test was selected for, or whose tests are left to GitHub
 set -euo pipefail
 
@@ -100,6 +102,15 @@ select_test() {
   fi
 }
 
+# Tests that read every file under src/, so a change to any module can fail them.
+select_source_scans() {
+  emit scan engine_refusal_ratchet
+  emit scan orphan_modules
+  emit scan rocksdb_ratchet
+  emit lib-test redaction::tests::every_capping_path_redacts_before_it_caps
+  emit lib-test recall_harness::runner::tests::every_ablation_arm_flag_is_read_in_src_or_declared_unavailable
+}
+
 select_path() {
   local path="$1" name
   case "$path" in
@@ -138,6 +149,9 @@ select_path() {
       emit lib-all
       ;;
     *) emit note "$path" "outside the veld crate: no cargo" ;;
+  esac
+  case "$path" in
+    src/*.rs) select_source_scans ;;
   esac
 }
 
