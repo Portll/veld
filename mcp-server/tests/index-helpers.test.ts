@@ -192,8 +192,8 @@ describe("resolveRepoAndBranch", () => {
     expect(resolveRepoAndBranch("acme/two", undefined, "main")).toEqual({ repo: "acme/two" });
   });
 
-  it("drops an invalid default repository or branch", () => {
-    expect(resolveRepoAndBranch(undefined, "x".repeat(201), "main")).toEqual({});
+  it("sends an invalid default repository as given, without a branch, and drops an invalid branch", () => {
+    expect(resolveRepoAndBranch(undefined, "x".repeat(201), "main")).toEqual({ repo: "x".repeat(201) });
     expect(resolveRepoAndBranch(undefined, "acme/one", "bad\tbranch")).toEqual({ repo: "acme/one" });
   });
 

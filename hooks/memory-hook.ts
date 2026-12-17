@@ -272,15 +272,20 @@ export function cleanScopeValue(value: string | null | undefined): string | null
   return trimmed;
 }
 
-/** `repo` and `branch` for a write. A branch is sent only with a repo: the server refuses it alone. */
+/**
+ * `repo` and `branch` for a write. The repository is sent trimmed, as the hook has always sent
+ * it, so the server still judges it: a bad one fails the request rather than writing an unscoped
+ * memory or widening a read to every repository. A branch is sent only when it is valid and only
+ * with a valid repo, since the server refuses a branch alone.
+ */
 export function writeScopeFields(
   repo: string | null | undefined,
   branch: string | null | undefined
 ): { repo?: string; branch?: string } {
-  const cleanRepo = cleanScopeValue(repo);
-  if (!cleanRepo) return {};
-  const cleanBranch = cleanScopeValue(branch);
-  return cleanBranch ? { repo: cleanRepo, branch: cleanBranch } : { repo: cleanRepo };
+  const sentRepo = repo?.trim();
+  if (!sentRepo) return {};
+  const cleanBranch = cleanScopeValue(repo) ? cleanScopeValue(branch) : null;
+  return cleanBranch ? { repo: sentRepo, branch: cleanBranch } : { repo: sentRepo };
 }
 
 /**

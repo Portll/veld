@@ -151,11 +151,11 @@ function asciiLower(value: string): string {
 /**
  * The repository a tool call is about, and the branch to pair with it.
  *
- * An explicit `repo` argument is sent trimmed, as given, so the server still judges it and a bad
- * filter fails loudly rather than widening to every repository. Otherwise the default repository
- * (VELD_REPO) is used when it is valid. The detected branch is the working directory's, which is
- * the default repository's checkout, so it is paired only with that repository (compared ASCII
- * case-insensitively, as the server compares slugs).
+ * The repository is sent trimmed, as given, whether it is the explicit `repo` argument or the
+ * default (VELD_REPO), so the server still judges it: a bad filter fails loudly with a 400 rather
+ * than widening to every repository. The detected branch is the working directory's, which is
+ * the default repository's checkout, so it is paired only with a valid default repository
+ * (compared ASCII case-insensitively, as the server compares slugs).
  */
 export function resolveRepoAndBranch(
   explicitRepo: string | undefined,
@@ -164,7 +164,7 @@ export function resolveRepoAndBranch(
 ): { repo?: string; branch?: string } {
   const explicit = explicitRepo?.trim();
   const cleanDefault = cleanScopeValue(defaultRepo);
-  const repo = explicit || cleanDefault;
+  const repo = explicit || defaultRepo?.trim() || undefined;
   if (!repo) return {};
   const branch =
     cleanDefault && asciiLower(repo) === asciiLower(cleanDefault)

@@ -275,7 +275,7 @@ describe("writeScopeFields", () => {
 
   it("never sends a branch without a repo", () => {
     expect(writeScopeFields(null, "main")).toEqual({});
-    expect(writeScopeFields("bad\trepo", "main")).toEqual({});
+    expect(writeScopeFields("bad\trepo", "main")).toEqual({ repo: "bad\trepo" });
   });
 
   it("drops an invalid branch and keeps the repo", () => {
@@ -735,12 +735,13 @@ describe("hook process against a mock veld server", () => {
     expect(stored.body.scope).toBeUndefined();
   });
 
-  it("drops a repo the server would reject, and the branch with it", async () => {
+  it("sends a repo the server would reject as given, without the branch", async () => {
     commitOnBranch(workDir, "main");
-    await runHook({ hook_event_name: "UserPromptSubmit", session_id: "s-badrepo", prompt: "How do the cargo builds work here?" }, { VELD_REPO: "x".repeat(201) });
+    const badRepo = "x".repeat(201);
+    await runHook({ hook_event_name: "UserPromptSubmit", session_id: "s-badrepo", prompt: "How do the cargo builds work here?" }, { VELD_REPO: badRepo });
     const [surfacing] = to("/api/proactive_context");
-    expect(surfacing.body.repo).toBeUndefined();
-    expect(surfacing.body.scope).toBeUndefined();
+    expect(surfacing.body.repo).toBe(badRepo);
+    expect(surfacing.body.scope).toEqual({ repo: badRepo });
   });
 
   it("sends no repo outside a repository", async () => {
