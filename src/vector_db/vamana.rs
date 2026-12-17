@@ -215,6 +215,10 @@ impl VamanaIndex {
         self.num_vectors.load(std::sync::atomic::Ordering::Acquire)
     }
 
+    pub fn dimension(&self) -> usize {
+        self.config.dimension
+    }
+
     /// Check if index is empty
     pub fn is_empty(&self) -> bool {
         self.num_vectors.load(std::sync::atomic::Ordering::Acquire) == 0
@@ -590,6 +594,13 @@ impl VamanaIndex {
 
     /// Search for k nearest neighbors (excludes soft-deleted vectors)
     pub fn search(&self, query: &[f32], k: usize) -> Result<Vec<(u32, f32)>> {
+        if query.len() != self.config.dimension {
+            return Err(anyhow!(
+                "search: query dimension {} does not match index dimension {}",
+                query.len(),
+                self.config.dimension
+            ));
+        }
         let n = self.num_vectors.load(std::sync::atomic::Ordering::Acquire);
         if n == 0 || k == 0 {
             return Ok(Vec::new());
@@ -1411,6 +1422,22 @@ mod tests {
                 v.into_iter().map(|x| x / norm).collect()
             })
             .collect()
+    }
+
+    #[test]
+    fn a_search_at_another_width_is_refused() {
+        use rand::SeedableRng;
+        let mut rng = rand::rngs::StdRng::seed_from_u64(3);
+        let mut index = VamanaIndex::new(VamanaConfig {
+            dimension: 8,
+            use_mmap: false,
+            ..Default::default()
+        })
+        .unwrap();
+        index.build(unit_vectors(&mut rng, 20, 8)).unwrap();
+        assert_eq!(index.dimension(), 8);
+        assert!(index.search(&unit_vectors(&mut rng, 1, 8)[0], 3).is_ok());
+        assert!(index.search(&unit_vectors(&mut rng, 1, 12)[0], 3).is_err());
     }
 
     #[test]

@@ -38,6 +38,9 @@ pub struct HealthResponse {
     /// running server was on hash-bigram vectors and nothing on this endpoint said so.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub embedder: Option<crate::embeddings::PrimaryEmbedderInfo>,
+    /// The primary-embedder swap, once one has started in this process.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub embedder_swap: Option<super::embedder_swap::SwapStatus>,
     /// Whether any tenant holds data, at boot.
     ///
     /// A BOOLEAN, not the census. `users_count` over an empty store is the
@@ -178,6 +181,8 @@ pub async fn health(State(state): State<AppState>) -> (StatusCode, Json<HealthRe
             user_evictions,
             max_cache_size: config.max_users_in_memory,
             embedder: crate::embeddings::primary_embedder_info(),
+            embedder_swap: Some(state.embedder_swap.status())
+                .filter(|s| s.state != super::embedder_swap::SwapState::Idle),
             has_tenant_data: !state.backend_census.is_empty(),
             embedding_spaces,
             orphaned_corpora,
@@ -935,6 +940,7 @@ mod write_latch_reporting {
             user_evictions: 0,
             max_cache_size: 0,
             embedder: None,
+            embedder_swap: None,
             has_tenant_data: false,
             embedding_spaces: Vec::new(),
             orphaned_corpora: 0,
