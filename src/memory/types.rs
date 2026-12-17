@@ -6639,7 +6639,7 @@ mod space_vector_tests {
 
 #[cfg(test)]
 mod query_filter_tests {
-    use super::{Experience, LayerMode, Memory, MemoryId, Place, Query};
+    use super::{Experience, LayerMode, Memory, MemoryId, Place, Query, RecallScope, RichContext};
 
     #[test]
     fn a_fast_query_runs_only_the_vector_and_bm25_legs() {
