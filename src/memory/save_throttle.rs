@@ -2,8 +2,8 @@
 //!
 //! A drain that indexed a handful of vectors used to rewrite the whole index: 3.2 GB every ten
 //! minutes for one to six vectors (2026-12-03). Drained vectors are counted here and saved
-//! together once the interval has passed. A crash in between loses no memory: the startup
-//! repair indexes whatever is stored and missing from the saved index.
+//! together once the interval has passed. A crash in between loses no memory: the backlog
+//! reconcile requeues whatever is stored and missing from the index.
 
 use parking_lot::Mutex;
 use std::time::{Duration, Instant};
