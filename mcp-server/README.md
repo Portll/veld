@@ -95,6 +95,23 @@ node dist/index.js
 | `VELD_NO_AUTO_SPAWN` | Set to `true` to disable auto-starting the backend | `false` |
 | `VELD_STREAM` | Enable/disable streaming ingestion | `true` |
 | `VELD_PROACTIVE` | Enable/disable proactive memory surfacing | `true` |
+| `VELD_REPO` | Default repository slug (e.g. `Portll/veld`) for `remember`, `recall` and `proactive_context`; see below | - |
+
+### Repository and branch
+
+`remember`, `recall` and `proactive_context` take an optional `repo`, which defaults to
+`VELD_REPO`. `remember` stores the memory under that repository. On `recall` and
+`proactive_context`, `repo` is a hard filter: only that repository's memories come back.
+Those two also send the same repository as `scope`, which the server's `scope_boost` dial
+uses to rank memories from the current repository and branch higher without hiding any.
+
+The branch is the one checked out in the server's working directory (`git rev-parse
+--abbrev-ref HEAD`, re-read at most every 30 seconds). It is sent only with `VELD_REPO`
+(as `branch` on `remember` and in `scope` on reads), never with another repository and
+never without a repository, and not at all on a detached HEAD or outside a git checkout.
+A `VELD_REPO` or branch the server would reject (empty, over 200 characters, or holding
+control characters) is left out rather than sent; an explicit `repo` argument is sent as
+given, so a bad filter fails instead of widening to every repository.
 
 ## MCP Tools (47 total)
 

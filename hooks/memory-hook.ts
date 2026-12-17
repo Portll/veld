@@ -194,7 +194,11 @@ export interface SessionState {
   debounce: Record<string, { at: number; result: string | null }>;
   /** Agent-session marker written at SessionStart; SessionEnd runs in another process */
   markerPath: string | null;
-  /** Repository slug sent as `repo` on every call; null when the working directory is not a repo */
+  /**
+   * Repository slug sent as `repo` on every call (with `scope` on reads); null when the working
+   * directory is not a repo. The branch is not kept here: it can change mid-session, so each
+   * hook process asks git for it.
+   */
   repo?: string | null;
 }
 
@@ -240,6 +244,67 @@ export function detectRepo(dir: string): string | null {
   if (!commonDir) return null;
   const absolute = isAbsolute(commonDir) ? commonDir : join(dir, commonDir);
   return basename(dirname(absolute)) || null;
+}
+
+/** The branch named by `git rev-parse --abbrev-ref HEAD` output; null for a detached HEAD ("HEAD") or no output. */
+export function branchFromAbbrevRef(output: string | null): string | null {
+  const name = output?.trim();
+  return name && name !== "HEAD" ? name : null;
+}
+
+/** The branch checked out in `dir`; null outside a repository, on a detached HEAD, or when git fails. */
+export function detectBranch(dir: string): string | null {
+  return branchFromAbbrevRef(git(dir, ["rev-parse", "--abbrev-ref", "HEAD"]));
+}
+
+const MAX_SCOPE_VALUE_CHARS = 200;
+const SCOPE_CONTROL_CHARS = /[\u0000-\u001f\u007f-\u009f]/;
+
+/**
+ * A repository slug or branch name as the server accepts it: trimmed, non-empty, at most 200
+ * characters, no control characters. Anything else is null, so it is left out of the request
+ * instead of failing it with a 400.
+ */
+export function cleanScopeValue(value: string | null | undefined): string | null {
+  const trimmed = value?.trim();
+  if (!trimmed) return null;
+  if ([...trimmed].length > MAX_SCOPE_VALUE_CHARS || SCOPE_CONTROL_CHARS.test(trimmed)) return null;
+  return trimmed;
+}
+
+/** `repo` and `branch` for a write. A branch is sent only with a repo: the server refuses it alone. */
+export function writeScopeFields(
+  repo: string | null | undefined,
+  branch: string | null | undefined
+): { repo?: string; branch?: string } {
+  const cleanRepo = cleanScopeValue(repo);
+  if (!cleanRepo) return {};
+  const cleanBranch = cleanScopeValue(branch);
+  return cleanBranch ? { repo: cleanRepo, branch: cleanBranch } : { repo: cleanRepo };
+}
+
+/**
+ * `repo` and `scope` for a read: `repo` is the server's hard filter, kept as the hook has always
+ * sent it, and `scope` says where the question is asked from, so the scope_boost dial can prefer
+ * memories from this repository and branch.
+ */
+export function readScopeFields(
+  repo: string | null | undefined,
+  branch: string | null | undefined
+): { repo?: string; scope?: { repo: string; branch?: string } } {
+  const write = writeScopeFields(repo, branch);
+  if (!write.repo) return {};
+  return { repo: write.repo, scope: write.branch ? { repo: write.repo, branch: write.branch } : { repo: write.repo } };
+}
+
+/** The directory this hook process works in; set once in main. */
+let workingDir = process.cwd();
+let branchMemo: string | null | undefined;
+
+/** The working directory's branch, asked of git at most once per hook process and only when needed. */
+function currentBranch(): string | null {
+  if (branchMemo === undefined) branchMemo = detectBranch(workingDir);
+  return branchMemo;
 }
 
 const STATE_MAX_AGE_MS = 24 * 60 * 60 * 1000;
@@ -631,7 +696,7 @@ async function surfaceProactiveContext(
       sequence_number: state.sequence,
       emotional_valence: 0.0,
       emotional_arousal: 0.15,
-      ...(state.repo ? { repo: state.repo } : {}),
+      ...readScopeFields(state.repo, state.repo ? currentBranch() : null),
       ...(toolActions.length > 0 ? { tool_actions: toolActions } : {}),
       ...feedbackPayload,
     },
@@ -711,7 +776,7 @@ async function rememberInEpisode(
     episode_id: state.episodeId,
     sequence_number: state.sequence,
     ...(state.lastStoredMemoryId ? { preceding_memory_id: state.lastStoredMemoryId } : {}),
-    ...(state.repo ? { repo: state.repo } : {}),
+    ...writeScopeFields(state.repo, state.repo ? currentBranch() : null),
     ...emotion,
   })) as { id?: string } | null;
   if (resp?.id) state.lastStoredMemoryId = resp.id;
@@ -1125,8 +1190,9 @@ async function main(): Promise<void> {
   }
 
   const state = loadSessionState(input.session_id);
+  workingDir = input.cwd || process.env.CLAUDE_PROJECT_DIR || process.cwd();
   if (state.repo === undefined) {
-    state.repo = detectRepo(input.cwd || process.env.CLAUDE_PROJECT_DIR || process.cwd());
+    state.repo = detectRepo(workingDir);
   }
 
   switch (eventName) {

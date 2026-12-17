@@ -33,6 +33,23 @@ nothing. Only a refused connection or an HTTP error produces a `<veld-warning>`.
 Hook `timeout` values in `claude-settings.json` are seconds, as Claude Code
 reads them. If a hook outlives its `timeout`, Claude Code discards its output.
 
+## Repository and branch
+
+The hook names the repository once per session, in `detectRepo`: `VELD_REPO` if set, else
+the `origin` remote's `Owner/Repo`, else the main checkout's directory name. It names the
+branch at most once per hook process, and only when a request needs it, with `git rev-parse
+--abbrev-ref HEAD` in the session's working directory; a detached HEAD, a directory outside
+git, or a git that fails or takes longer than 1.5 s means no branch.
+
+| Request | Sends |
+| --- | --- |
+| `POST /api/remember` (failed commands, subagent results) | `repo`, and `branch` when known |
+| `POST /api/proactive_context` (surfacing, prompt ingest) | `repo` as a hard filter, and `scope: {repo, branch}` so the server's `scope_boost` dial prefers the current branch; auto-ingested prompts record that branch |
+
+A branch is never sent without a repository. A repository or branch the server would reject
+(empty, over 200 characters, or holding control characters) is left out instead of failing
+the request.
+
 ## Session state file
 
 Claude Code starts a new process for every event, so the hook keeps what must
