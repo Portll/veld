@@ -6,7 +6,7 @@
 
 # Configuration Reference
 
-Veld is configured via environment variables. The generator scanned `src/**/*.rs` and found **187** distinct `VELD_*` and `SHODH_*` variables, read directly or through a named constant.
+Veld is configured via environment variables. The generator scanned `src/**/*.rs` and found **188** distinct `VELD_*` and `SHODH_*` variables, read directly or through a named constant.
 
 | Variable | Default | First seen in |
 |---|---|---|
@@ -139,6 +139,7 @@ Veld is configured via environment variables. The generator scanned `src/**/*.rs
 | `VELD_NOW` | — | `src/keyring.rs` |
 | `VELD_OFFLINE` | — | `src/embeddings/cross_encoder.rs` |
 | `VELD_ONNX_THREADS` | — | `src/embeddings/minilm.rs` |
+| `VELD_ORPHAN_REPAIR` | `On by default.` | `src/memory/orphan_repair.rs` |
 | `VELD_PACKAGE_DIR` | — | `src/embeddings/minilm.rs` |
 | `VELD_PORT` | — | `src/config.rs` |
 | `VELD_POSTGRES_URL` | — | `src/config.rs` |

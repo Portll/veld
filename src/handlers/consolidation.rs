@@ -4,9 +4,11 @@
 //! and backup/restore operations.
 
 use axum::{
-    extract::{Extension, State},
+    extract::{ConnectInfo, Extension, State},
+    http::StatusCode,
     response::Json,
 };
+use std::net::{IpAddr, SocketAddr};
 
 use super::state::MultiUserMemoryManager;
 use super::types::{
@@ -14,8 +16,8 @@ use super::types::{
     ConsolidateResponse, CreateBackupRequest, ListBackupsRequest, ListBackupsResponse, MemoryEvent,
     MigrateLegacyRequest, MigrateLegacyResponse, PurgeBackupsRequest, PurgeBackupsResponse,
     RebuildIndexRequest, RebuildIndexResponse, RepairIndexRequest, RepairIndexResponse,
-    RestoreBackupRequest, RestoreBackupResponse, VerifyBackupRequest, VerifyBackupResponse,
-    VerifyIndexRequest,
+    RepairModeRequest, RepairModeResponse, RestoreBackupRequest, RestoreBackupResponse,
+    VerifyBackupRequest, VerifyBackupResponse, VerifyIndexRequest,
 };
 use super::utils::resolve_request_user_id;
 use crate::auth::AuthenticatedUser;
@@ -922,10 +924,18 @@ pub async fn repair_vector_index(
         .await
         .map_err(AppError::Internal)?;
 
-    let memory_guard = memory_sys.read();
-    let (total_storage, total_indexed, repaired, failed) = memory_guard
-        .repair_vector_index()
-        .map_err(AppError::Internal)?;
+    if !memory::orphan_repair::control().may_start(memory::orphan_repair::RepairTrigger::Requested)
+    {
+        return Err(AppError::ServiceUnavailable(
+            "orphan repair is paused; POST /api/index/repair/mode with on or off first".to_string(),
+        ));
+    }
+    // A pause holds a running repair between memories, so it must not hold a runtime worker.
+    let (total_storage, total_indexed, repaired, failed) =
+        tokio::task::spawn_blocking(move || memory_sys.read().repair_vector_index())
+            .await
+            .map_err(|e| AppError::Internal(anyhow::anyhow!("repair task failed: {e}")))?
+            .map_err(AppError::Internal)?;
 
     Ok(Json(RepairIndexResponse {
         success: failed == 0,
@@ -935,6 +945,60 @@ pub async fn repair_vector_index(
         failed,
         is_healthy: total_storage == total_indexed,
     }))
+}
+
+/// The connecting peer, as the listener's socket gives it; absent off a socket.
+type Peer = Option<Extension<ConnectInfo<SocketAddr>>>;
+
+/// A refusal built in the handler, small enough to return by value.
+type Refusal = (StatusCode, Json<serde_json::Value>);
+
+/// The orphan repair mode is process-wide, so only an operator on this machine may read or
+/// change it: a peer that is not loopback, or no peer at all, is refused.
+fn require_loopback(peer: &Peer) -> Result<(), Refusal> {
+    let loopback = peer
+        .as_ref()
+        .is_some_and(|Extension(ConnectInfo(addr))| match addr.ip() {
+            IpAddr::V4(v4) => v4.is_loopback(),
+            IpAddr::V6(v6) => v6
+                .to_ipv4_mapped()
+                .map_or(v6.is_loopback(), |v4| v4.is_loopback()),
+        });
+    if loopback {
+        return Ok(());
+    }
+    Err((
+        StatusCode::FORBIDDEN,
+        Json(serde_json::json!({
+            "error": "loopback_only",
+            "message": "the orphan repair mode is changed from this machine only",
+        })),
+    ))
+}
+
+/// `GET /api/index/repair/mode`: the orphan repair mode in force (`on`, `off` or `pause`).
+pub async fn get_repair_mode(peer: Peer) -> Result<Json<RepairModeResponse>, Refusal> {
+    require_loopback(&peer)?;
+    Ok(Json(RepairModeResponse {
+        mode: memory::orphan_repair::control().mode(),
+    }))
+}
+
+/// `POST /api/index/repair/mode`: set the orphan repair mode for this process until it
+/// restarts. `on` resumes a paused repair; `off` stops a repair maintenance or tenant load
+/// started, before its next memory; `pause` holds every running repair before its next memory.
+pub async fn set_repair_mode(
+    peer: Peer,
+    Json(req): Json<RepairModeRequest>,
+) -> Result<Json<RepairModeResponse>, Refusal> {
+    require_loopback(&peer)?;
+    let control = memory::orphan_repair::control();
+    let was = control.mode();
+    control.set_mode(req.mode);
+    if was != req.mode {
+        tracing::warn!(from = %was, to = %req.mode, "orphan repair mode changed");
+    }
+    Ok(Json(RepairModeResponse { mode: req.mode }))
 }
 
 /// Cleanup corrupted memories that fail to deserialize
@@ -1510,5 +1574,97 @@ mod embedding_backlog_route_tests {
             serde_json::from_str(r#"{"user_id":"u"}"#).unwrap();
         assert!(req.limit.is_none());
         assert!(!req.reconcile);
+    }
+}
+
+#[cfg(test)]
+mod repair_mode_route_tests {
+    use std::net::SocketAddr;
+
+    use axum::body::Body;
+    use axum::extract::ConnectInfo;
+    use axum::http::{Request, StatusCode};
+    use serde_json::json;
+
+    use crate::handlers::test_helpers::{get, post_json, send, TestHarness};
+
+    const ROUTE: &str = "/api/index/repair/mode";
+
+    fn from(mut request: Request<Body>, ip: &str) -> Request<Body> {
+        let peer = SocketAddr::new(ip.parse().unwrap(), 40_112);
+        request.extensions_mut().insert(ConnectInfo(peer));
+        request
+    }
+
+    #[tokio::test]
+    async fn a_peer_off_this_machine_is_refused() {
+        let harness = TestHarness::new();
+        for ip in ["10.4.0.9", "::ffff:192.168.1.2", "2001:db8::7"] {
+            let (status, body) = send(harness.router(), from(get(ROUTE), ip)).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "GET from {ip}: {body}");
+            assert_eq!(body["error"], "loopback_only");
+            let pause = post_json(ROUTE, &json!({"mode": "pause"}));
+            let (status, _) = send(harness.router(), from(pause, ip)).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "POST from {ip}");
+        }
+        let (status, _) = send(harness.router(), get(ROUTE)).await;
+        assert_eq!(
+            status,
+            StatusCode::FORBIDDEN,
+            "a request with no peer is not known to be local"
+        );
+        assert_eq!(
+            crate::memory::orphan_repair::control().mode(),
+            crate::memory::orphan_repair::OrphanRepairMode::On,
+            "a refused request changes nothing"
+        );
+    }
+
+    #[tokio::test]
+    async fn loopback_reads_and_sets_the_mode() {
+        let harness = TestHarness::new();
+        for ip in ["127.0.0.1", "::1", "::ffff:127.0.0.1"] {
+            let (status, body) = send(harness.router(), from(get(ROUTE), ip)).await;
+            assert_eq!(status, StatusCode::OK, "GET from {ip}: {body}");
+            assert_eq!(body, json!({"mode": "on"}));
+        }
+        let on = post_json(ROUTE, &json!({"mode": "on"}));
+        let (status, body) = send(harness.router(), from(on, "127.0.0.1")).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body, json!({"mode": "on"}));
+
+        let unknown = post_json(ROUTE, &json!({"mode": "sideways"}));
+        let (status, _) = send(harness.router(), from(unknown, "127.0.0.1")).await;
+        assert!(
+            status.is_client_error(),
+            "an unknown mode is refused: {status}"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_route_needs_an_api_key_even_from_loopback() {
+        let harness = TestHarness::new();
+        let request = Request::builder().uri(ROUTE).body(Body::empty()).unwrap();
+        let (status, _) = send(harness.router(), from(request, "127.0.0.1")).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[test]
+    fn the_route_is_mounted_behind_auth_and_on_no_public_router() {
+        let src = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/handlers/router.rs"),
+        )
+        .expect("router.rs must be readable");
+        let protected_at = src
+            .find("pub fn build_protected_routes")
+            .expect("build_protected_routes must exist");
+        let at = src.find(ROUTE).expect("route must be mounted");
+        assert!(
+            at > protected_at,
+            "{ROUTE} sits on a public or probe router"
+        );
+        assert_eq!(src.matches(ROUTE).count(), 1, "{ROUTE} is mounted once");
+        assert!(src[at..at + 200]
+            .contains("get(consolidation::get_repair_mode).post(consolidation::set_repair_mode)"));
     }
 }

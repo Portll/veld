@@ -856,6 +856,19 @@
       "response": "RepairIndexResponse"
     },
     {
+      "method": "GET",
+      "path": "/api/index/repair/mode",
+      "handler": "consolidation::get_repair_mode",
+      "response": "RepairModeResponse"
+    },
+    {
+      "method": "POST",
+      "path": "/api/index/repair/mode",
+      "handler": "consolidation::set_repair_mode",
+      "body": "RepairModeRequest",
+      "response": "RepairModeResponse"
+    },
+    {
       "method": "POST",
       "path": "/api/index/verify",
       "handler": "consolidation::verify_index_integrity",
@@ -18887,6 +18900,27 @@
         }
       ]
     },
+    "OrphanRepairMode": {
+      "name": "OrphanRepairMode",
+      "file": "src/memory/orphan_repair.rs",
+      "doc": "What the orphan repair may do, one value for the whole process.",
+      "kind": "enum",
+      "representation": "externally tagged: a bare string for a unit variant, `{\"<variant>\": <payload>}` otherwise",
+      "variants": [
+        {
+          "name": "on",
+          "doc": "Repairs run at tenant load, in heavy maintenance and on request."
+        },
+        {
+          "name": "off",
+          "doc": "No repair starts on its own, and one that started on its own stops before its next memory. A requested repair runs."
+        },
+        {
+          "name": "pause",
+          "doc": "No repair starts, and a running one waits before its next memory until the mode changes: `on` resumes it, `off` stops it unless it was requested."
+        }
+      ]
+    },
     "OwnSessionBody": {
       "name": "OwnSessionBody",
       "file": "src/handlers/user_admin.rs",
@@ -24142,6 +24176,38 @@
           "name": "is_healthy",
           "type": "bool",
           "required": true
+        }
+      ]
+    },
+    "RepairModeRequest": {
+      "name": "RepairModeRequest",
+      "file": "src/handlers/types.rs",
+      "doc": "Body of `POST /api/index/repair/mode`.",
+      "kind": "struct",
+      "fields": [
+        {
+          "name": "mode",
+          "type": "OrphanRepairMode",
+          "required": true,
+          "refs": [
+            "OrphanRepairMode"
+          ]
+        }
+      ]
+    },
+    "RepairModeResponse": {
+      "name": "RepairModeResponse",
+      "file": "src/handlers/types.rs",
+      "doc": "Reply of `GET` and `POST /api/index/repair/mode`: the mode now in force.",
+      "kind": "struct",
+      "fields": [
+        {
+          "name": "mode",
+          "type": "OrphanRepairMode",
+          "required": true,
+          "refs": [
+            "OrphanRepairMode"
+          ]
         }
       ]
     },

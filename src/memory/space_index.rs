@@ -21,7 +21,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use anyhow::{Context, Result};
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use super::save_gate::SaveGate;
 use super::types::MemoryId;
@@ -274,6 +274,9 @@ pub(crate) struct SpaceIndex {
     index: RwLock<Store>,
     mapping: RwLock<IdMapping>,
     dirty: AtomicBool,
+    /// The files on disk hold exactly this index and mapping: set by a load or save that
+    /// succeeded, cleared by the next change.
+    saved: AtomicBool,
     /// Set while a quantizer is trained outside the locks, so only one add trains it.
     training: AtomicBool,
 }
@@ -323,6 +326,7 @@ impl SpaceIndex {
             mapping: RwLock::new(IdMapping::new()),
             // Clean until the first change, which clears whatever marker a past save left.
             dirty: AtomicBool::new(false),
+            saved: AtomicBool::new(false),
             training: AtomicBool::new(false),
         })
     }
@@ -348,6 +352,7 @@ impl SpaceIndex {
     /// shared locks to the end), and before the change, so a crash before the next save
     /// rebuilds instead of loading a mapping that no longer holds.
     fn touch(&self) {
+        self.saved.store(false, Ordering::Release);
         if !self.dirty.swap(true, Ordering::AcqRel) {
             if let Err(e) = std::fs::remove_file(self.dir.join(CLEAN_MARKER)) {
                 if e.kind() != std::io::ErrorKind::NotFound {
@@ -473,6 +478,7 @@ impl SpaceIndex {
             *self.mapping.write() = mapping;
         }
         self.dirty.store(false, Ordering::Release);
+        self.saved.store(true, Ordering::Release);
         info!(
             space = %self.space,
             codec = self.codec.as_str(),
@@ -688,13 +694,22 @@ impl SpaceIndex {
     }
 
     /// Save the index, then the mapping, then the marker that says they agree. An empty index
-    /// saves nothing, and its stale files are removed, as is a file the other codec left.
+    /// saves nothing, and its stale files are removed, as is a file the other codec left. An
+    /// index unchanged since its last load or save is not written again.
     pub(crate) fn save(&self) -> Result<()> {
         let _gate = self.gate.hold();
         let index = self.index.read();
         let mapping = self.mapping.read();
         let index_path = self.dir.join(self.codec.file());
         let mapping_path = self.dir.join(MAPPING_FILE);
+        if self.saved.load(Ordering::Acquire)
+            && self.dir.join(CLEAN_MARKER).exists()
+            && index_path.exists()
+            && mapping_path.exists()
+        {
+            debug!(space = %self.space, "Space index unchanged since it was saved or loaded");
+            return Ok(());
+        }
         let _ = std::fs::remove_file(self.dir.join(CLEAN_MARKER));
         let _ = std::fs::remove_file(self.dir.join(self.codec.other().file()));
         if mapping.len() == 0 {
@@ -728,6 +743,7 @@ impl SpaceIndex {
         std::fs::write(self.dir.join(SPACE_FILE), self.space.as_str())?;
         std::fs::write(self.dir.join(CLEAN_MARKER), b"")?;
         self.dirty.store(false, Ordering::Release);
+        self.saved.store(true, Ordering::Release);
         info!(space = %self.space, memories = mapping.len(), "Saved space index");
         Ok(())
     }
@@ -832,6 +848,37 @@ mod tests {
                 !reopened.load().unwrap(),
                 "unsaved changes make the files stale"
             );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_index_unchanged_since_its_save_or_load_is_not_written_again() {
+        use std::os::unix::fs::MetadataExt;
+        for codec in CODECS {
+            let dir = tempfile::tempdir().unwrap();
+            let space = SpaceId::new("minilm-l6-v2", 16);
+            let file = dir_for(dir.path(), &space).join(codec.file());
+            let inode = || std::fs::metadata(&file).unwrap().ino();
+            let si = SpaceIndex::open(dir.path(), space.clone(), codec).unwrap();
+            si.add(&id(1), unit(16, 1)).unwrap();
+            si.save().unwrap();
+            let saved = inode();
+            si.save().unwrap();
+            assert_eq!(inode(), saved, "{codec:?}: a second save rewrote nothing");
+
+            let reopened = SpaceIndex::open(dir.path(), space, codec).unwrap();
+            assert!(reopened.load().unwrap());
+            reopened.save().unwrap();
+            assert_eq!(
+                inode(),
+                saved,
+                "{codec:?}: a loaded index is not saved back"
+            );
+
+            reopened.add(&id(2), unit(16, 2)).unwrap();
+            reopened.save().unwrap();
+            assert_ne!(inode(), saved, "{codec:?}: a change is saved");
         }
     }
 

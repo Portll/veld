@@ -223,6 +223,24 @@ The boundary is: structural choices (storage backend, embedder URL, bind
 address) stay in config; behavioural-tuning choices (rerank budget, decay
 factor, refiner mode) live in dials.
 
+## Orphan repair mode
+
+One runtime switch is process-wide rather than per user, so it is not a dial: the orphan
+repair, which embeds and indexes memories stored without a vector at tenant load, in heavy
+maintenance and on `` `POST /api/index/repair` ``. `VELD_ORPHAN_REPAIR` sets it at start:
+
+| Mode | Effect |
+|---|---|
+| `on` (default) | Repairs run as they always have. |
+| `off` | No repair starts on its own; one already running on its own stops before its next memory. `POST /api/index/repair` still runs. |
+| `pause` | No repair starts; a running one saves its progress and waits before its next memory. `on` resumes it; `off` stops it unless it was requested. |
+
+`` `GET /api/index/repair/mode` `` reads the mode and `` `POST /api/index/repair/mode` `` with
+`{"mode": "on" | "off" | "pause"}` changes it until the process restarts. Both need an API key
+and a loopback peer; any other peer gets 403. While a repair waits, the thread that runs it
+waits too: a repair begun at tenant load holds that tenant's load, and one begun in
+maintenance holds the maintenance pass, every later tenant's included, until the mode changes.
+
 ## See also
 
 - [Retrieval pipeline](retrieval.md) — the 20-signal pipeline whose

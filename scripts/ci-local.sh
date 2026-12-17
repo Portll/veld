@@ -38,7 +38,7 @@ fi
 # incremental; test-local.sh's per-checkout default would otherwise be shared with a working tree
 # of the same name. Its --full lock serialises the runs that write it.
 if [ -n "${CI_VERDICT_SHA:-}" ]; then
-  export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$HOME/.cargo-target-drive/veld-verdict}"
+  export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$HOME/.cargo-target-internal/veld-verdict}"
 fi
 status=0
 scripts/test-local.sh "$mode" || status=$?
