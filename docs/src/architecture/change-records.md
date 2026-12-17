@@ -54,8 +54,12 @@ Files changed:
 - The first line omits `on <branch>` when the branch is unknown.
 - A Nota ring uses the same layout with `Ring` as the first word, the tree as `<branch>`,
   the repository slug as `<repo>` and the gardener's id as `<author>`.
-- `<short id>` is an abbreviation of the commit sha or ring id. The full id is in
-  `external_id`; a sender abbreviates the same way on every send.
+- `<short id>` is the first 12 characters of the commit sha or ring id, a fixed length so
+  the content of a record already stored never changes as the repository grows. The full
+  id is in `external_id`.
+- A sender that re-sends a record first reads it with `` `GET /api/memory/by-external-id` ``
+  and skips the send when the stored `content_sha256` equals the new content's, because an
+  upsert of identical content still adds a revision.
 - Paragraphs are separated by one blank line. A paragraph that is absent is left out
   together with its blank line.
 - `Intent:` carries the same value as `change_reason`.
