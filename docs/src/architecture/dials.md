@@ -70,9 +70,14 @@ and `` `POST /api/proactive_context` ``) has every candidate from that repositor
 `1 + scope_boost * agreement` at recall Layer 5.375: agreement is 1 on the asker's branch, or
 in the repository when the scope names no branch, and 0.5 in the repository off that branch.
 It is a preference and hides nothing; `repo` on the same routes is the filter. A memory's
-repository is the `repo` it was written with. No write path records a branch yet, so on
-stored memories every candidate from the asker's repository scores the half step when the
-scope names a branch, and the branch does not separate them.
+repository and branch are the `repo` and `branch` it was written with. `` `POST /api/remember` ``,
+`` `POST /api/remember/batch` `` (per item) and `` `POST /api/upsert` `` take `branch` beside
+`repo`; a branch without a repo is refused (a 400, or a failed item in a batch). An upsert
+update that sends `repo` replaces the repository and branch together, so one sent without
+`branch` clears the stored branch, and an update that sends neither keeps both. Memories that
+`` `POST /api/proactive_context` `` auto-ingests into its `repo` record the branch of its
+`scope` when the scope names the same repository. A memory written with no branch scores the
+half step whenever the scope names one.
 
 The `scoped` recall suite measures it (`tests/recall/README.md`). With the dial at 0 the
 suite reads p@1 0.167 on `scope_project`, 0.500 on `scope_branch` and 1.000 on `scope_cross`

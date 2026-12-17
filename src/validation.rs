@@ -328,29 +328,44 @@ pub fn validate_repo(repo: &str) -> Result<String> {
     Ok(repo.to_string())
 }
 
+/// Validate a branch name and return it trimmed: non-empty, at most [`MAX_REPO_LENGTH`]
+/// chars, no control characters.
+pub fn validate_branch(branch: &str) -> Result<String> {
+    let branch = branch.trim();
+    if branch.is_empty() {
+        return Err(anyhow!("branch cannot be empty"));
+    }
+    let chars = branch.chars().count();
+    if chars > MAX_REPO_LENGTH {
+        return Err(anyhow!(
+            "branch too long: {chars} chars (max: {MAX_REPO_LENGTH})"
+        ));
+    }
+    if branch.chars().any(|c| c.is_control()) {
+        return Err(anyhow!("branch contains control characters"));
+    }
+    Ok(branch.to_string())
+}
+
+/// Validate the branch a write records with its repository. A branch belongs to a
+/// repository, so a branch without `repo` is refused rather than dropped; otherwise it is
+/// checked by [`validate_branch`] and comes back trimmed.
+pub fn validate_write_branch(repo: Option<&str>, branch: Option<&str>) -> Result<Option<String>> {
+    match (repo, branch) {
+        (_, None) => Ok(None),
+        (None, Some(_)) => Err(anyhow!("branch requires repo")),
+        (Some(_), Some(branch)) => validate_branch(branch).map(Some),
+    }
+}
+
 /// Validate where a question is asked from: a repository slug under [`validate_repo`]'s
-/// rules and, when given, a branch name under the same ones. Both come back trimmed.
+/// rules and, when given, a branch name under [`validate_branch`]'s. Both come back trimmed.
 pub fn validate_scope(repo: &str, branch: Option<&str>) -> Result<(String, Option<String>)> {
     let repo = validate_repo(repo)?;
-    let branch = match branch {
-        None => None,
-        Some(branch) => {
-            let branch = branch.trim();
-            if branch.is_empty() {
-                return Err(anyhow!("scope branch cannot be empty"));
-            }
-            let chars = branch.chars().count();
-            if chars > MAX_REPO_LENGTH {
-                return Err(anyhow!(
-                    "scope branch too long: {chars} chars (max: {MAX_REPO_LENGTH})"
-                ));
-            }
-            if branch.chars().any(|c| c.is_control()) {
-                return Err(anyhow!("scope branch contains control characters"));
-            }
-            Some(branch.to_string())
-        }
-    };
+    let branch = branch
+        .map(validate_branch)
+        .transpose()
+        .map_err(|e| anyhow!("scope {e}"))?;
     Ok((repo, branch))
 }
 
@@ -514,6 +529,32 @@ mod tests {
         assert!(validate_repo(" \t ").is_err());
         assert!(validate_repo(&"a".repeat(MAX_REPO_LENGTH + 1)).is_err());
         assert!(validate_repo("acme/\u{0}one").is_err());
+    }
+
+    #[test]
+    fn a_branch_is_trimmed_non_empty_bounded_and_free_of_control_characters() {
+        assert_eq!(validate_branch(" release/2.x\n").unwrap(), "release/2.x");
+        assert_eq!(
+            validate_branch(&"é".repeat(MAX_REPO_LENGTH)).unwrap(),
+            "é".repeat(MAX_REPO_LENGTH)
+        );
+        assert!(validate_branch("").is_err());
+        assert!(validate_branch(" \t ").is_err());
+        assert!(validate_branch(&"b".repeat(MAX_REPO_LENGTH + 1)).is_err());
+        assert!(validate_branch("ma\u{7}in").is_err());
+    }
+
+    #[test]
+    fn a_write_branch_needs_a_repo() {
+        assert_eq!(validate_write_branch(None, None).unwrap(), None);
+        assert_eq!(validate_write_branch(Some("acme/one"), None).unwrap(), None);
+        assert_eq!(
+            validate_write_branch(Some("acme/one"), Some(" main ")).unwrap(),
+            Some("main".to_string())
+        );
+        let err = validate_write_branch(None, Some("main")).unwrap_err();
+        assert!(err.to_string().contains("repo"), "{err}");
+        assert!(validate_write_branch(Some("acme/one"), Some("  ")).is_err());
     }
 
     #[test]

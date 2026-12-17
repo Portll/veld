@@ -868,17 +868,24 @@ pub struct UpsertProvenance {
     pub writer: Option<crate::memory::facets::DeclaredWriter>,
     /// Repository slug, already validated. Replaces the stored repository when provided.
     pub repo: Option<String>,
+    /// Branch of `repo`, already validated. A branch belongs to its repository, so it is
+    /// written only with `repo` and replaced with it: a provided repo with no branch clears
+    /// the stored branch, and a branch with no repo is ignored.
+    pub branch: Option<String>,
 }
 
 /// Write a declared episode id, writer and repository onto a record's context, creating the
 /// context from `fallback` (or the detected session) when the record has none. Fields left
-/// `None` are not touched, so an update that omits them keeps what is stored.
+/// `None` are not touched, so an update that omits them keeps what is stored. The repository
+/// and its branch are one place and are written together: a provided `repo` replaces the
+/// stored repository and branch, and `branch` is ignored without `repo`.
 fn overlay_declared_context(
     slot: &mut Option<types::RichContext>,
     fallback: Option<types::RichContext>,
     episode_id: Option<String>,
     writer: Option<crate::memory::facets::DeclaredWriter>,
     repo: Option<String>,
+    branch: Option<String>,
 ) {
     if episode_id.is_none() && writer.is_none() && repo.is_none() {
         return;
@@ -893,7 +900,7 @@ fn overlay_declared_context(
         ctx.session.declared = writer;
     }
     if let Some(repo) = repo {
-        ctx.set_repo(repo);
+        ctx.set_repo_on_branch(repo, branch);
     }
 }
 
@@ -8001,6 +8008,7 @@ impl MemorySystem {
                 provenance.episode_id,
                 provenance.writer,
                 provenance.repo,
+                provenance.branch,
             );
 
             // Update entities if provided
@@ -8103,6 +8111,7 @@ impl MemorySystem {
                 provenance.episode_id,
                 provenance.writer,
                 provenance.repo,
+                provenance.branch,
             );
 
             // Create memory with external_id

@@ -1628,6 +1628,258 @@ async fn an_invalid_repo_is_rejected() {
     assert_eq!(body["errors"][0]["index"], json!(0), "{body}");
 }
 
+fn branch_of(memory: &veld::memory::Memory) -> Option<String> {
+    memory
+        .experience
+        .context
+        .as_ref()
+        .and_then(|c| c.repo_branch())
+        .map(str::to_string)
+}
+
+fn stored_by_id(h: &Harness, user: &str, id: &str) -> veld::memory::Memory {
+    let memory = h.mgr.get_user_memory(user).expect("memory");
+    let guard = memory.read();
+    guard
+        .get_memory(&veld::memory::MemoryId(
+            veld::uuid::Uuid::parse_str(id).unwrap(),
+        ))
+        .expect("stored")
+}
+
+#[tokio::test]
+async fn remember_with_repo_and_branch_stores_both() {
+    let h = Harness::new();
+    let user = "branch-remember";
+    let (status, body) = json_of(
+        h.app(),
+        authed_post(
+            "/api/remember",
+            json!({"user_id": user, "repo": "acme/one", "branch": " release/2.x ",
+                   "content": "Quokka lantern protocol: the release train leaves on Thursdays."}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let stored = stored_by_id(&h, user, body["id"].as_str().expect("id"));
+    assert_eq!(repo_of(&stored).as_deref(), Some("acme/one"));
+    assert_eq!(branch_of(&stored).as_deref(), Some("release/2.x"));
+
+    let (status, body) = json_of(
+        h.app(),
+        authed_post(
+            "/api/remember/batch",
+            json!({"user_id": user, "memories": [
+                {"content": "Batch item on a branch.", "repo": "acme/one", "branch": "main"},
+                {"content": "Batch item in a repository with no branch.", "repo": "acme/one"}
+            ]}),
+        ),
+    )
+    .await;
+    assert!(status.is_success(), "{body}");
+    assert_eq!(body["created"], json!(2), "{body}");
+    let ids: Vec<&str> = body["memory_ids"]
+        .as_array()
+        .expect("memory_ids")
+        .iter()
+        .map(|id| id.as_str().expect("id"))
+        .collect();
+    let branches: Vec<(Option<String>, Option<String>)> = ids
+        .iter()
+        .map(|id| {
+            let stored = stored_by_id(&h, user, id);
+            (repo_of(&stored), branch_of(&stored))
+        })
+        .collect();
+    assert!(
+        branches.contains(&(Some("acme/one".into()), Some("main".into()))),
+        "{branches:?}"
+    );
+    assert!(
+        branches.contains(&(Some("acme/one".into()), None)),
+        "{branches:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_branch_without_a_repo_or_an_invalid_branch_is_rejected() {
+    let h = Harness::new();
+    let user = "branch-invalid";
+    let too_long = "b".repeat(201);
+    let cases: [(Option<&str>, &str); 5] = [
+        (None, "main"),
+        (Some("acme/one"), ""),
+        (Some("acme/one"), "   "),
+        (Some("acme/one"), too_long.as_str()),
+        (Some("acme/one"), "ma\u{7}in"),
+    ];
+    for (repo, branch) in cases {
+        for (uri, mut req) in [
+            (
+                "/api/remember",
+                json!({"user_id": user, "content": "Branched badly.", "branch": branch}),
+            ),
+            (
+                "/api/upsert",
+                json!({"user_id": user, "external_id": "ext-bad", "content": "Branched badly.",
+                       "branch": branch}),
+            ),
+        ] {
+            if let Some(repo) = repo {
+                req["repo"] = json!(repo);
+            }
+            let (status, body) = json_of(h.app(), authed_post(uri, req)).await;
+            assert_eq!(
+                status,
+                StatusCode::BAD_REQUEST,
+                "{uri} {repo:?} {branch:?}: {body}"
+            );
+            assert!(
+                body.to_string().contains("'branch'"),
+                "{uri} {repo:?} {branch:?}: the error names the field: {body}"
+            );
+        }
+    }
+    assert!(upserted(&h, user, "ext-bad").is_empty());
+
+    let (status, body) = json_of(
+        h.app(),
+        authed_post(
+            "/api/remember/batch",
+            json!({"user_id": user, "memories": [
+                {"content": "Batch item on a branch of no repository.", "branch": "main"},
+                {"content": "Batch item on an empty branch.", "repo": "acme/one", "branch": " "},
+                {"content": "Batch item branched well.", "repo": "acme/one", "branch": "main"}
+            ]}),
+        ),
+    )
+    .await;
+    assert!(status.is_success(), "{body}");
+    assert_eq!(body["created"], json!(1), "{body}");
+    assert_eq!(body["failed"], json!(2), "{body}");
+    assert_eq!(body["errors"][0]["index"], json!(0), "{body}");
+    assert!(
+        body["errors"][0]["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("branch requires repo")),
+        "{body}"
+    );
+    assert_eq!(body["errors"][1]["index"], json!(1), "{body}");
+}
+
+#[tokio::test]
+async fn upsert_replaces_the_branch_with_its_repo_and_keeps_both_when_sent_neither() {
+    let h = Harness::new();
+    let user = "branch-upsert";
+    let upsert = |content: &str, repo: Option<&str>, branch: Option<&str>| {
+        let mut req = json!({"user_id": user, "external_id": "ext-branch", "content": content});
+        if let Some(repo) = repo {
+            req["repo"] = json!(repo);
+        }
+        if let Some(branch) = branch {
+            req["branch"] = json!(branch);
+        }
+        authed_post("/api/upsert", req)
+    };
+    let place = |h: &Harness| {
+        let stored = the_one(h, user, "ext-branch");
+        (repo_of(&stored), branch_of(&stored))
+    };
+    let on =
+        |repo: &str, branch: Option<&str>| (Some(repo.to_string()), branch.map(str::to_string));
+
+    let (status, body) = json_of(
+        h.app(),
+        upsert("First pass.", Some("acme/one"), Some("main")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(place(&h), on("acme/one", Some("main")));
+
+    // Neither sent: both kept.
+    let (status, body) = json_of(h.app(), upsert("Second pass.", None, None)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["was_update"], json!(true), "{body}");
+    assert_eq!(place(&h), on("acme/one", Some("main")));
+
+    // A branch alone cannot move the memory off its repository's branch.
+    let (status, body) = json_of(h.app(), upsert("Third pass.", None, Some("release"))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(place(&h), on("acme/one", Some("main")));
+
+    // Repo and branch: both replaced.
+    let (status, body) = json_of(
+        h.app(),
+        upsert("Fourth pass.", Some("acme/one"), Some("release")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(place(&h), on("acme/one", Some("release")));
+
+    // A repo with no branch replaces the repository and clears the branch, even when the
+    // repository is the same one: the branch belonged to the place the repo replaced.
+    let (status, body) = json_of(h.app(), upsert("Fifth pass.", Some("acme/one"), None)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(place(&h), on("acme/one", None));
+}
+
+#[tokio::test]
+async fn recall_scope_prefers_the_askers_branch_and_hides_nothing() {
+    let h = Harness::new();
+    let user = "scope-branch-recall";
+    // The same sentence but for its value, on two branches of one repository: only the
+    // asker's branch says which one is meant.
+    let mut ids = Vec::new();
+    for (branch, limit) in [("main", "three"), ("release", "seven")] {
+        let (status, body) = json_of(
+            h.app(),
+            authed_post(
+                "/api/remember",
+                json!({"user_id": user, "repo": "acme/one", "branch": branch,
+                       "content": format!("Quokka lantern protocol: the retry limit is {limit}.")}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        ids.push(body["id"].as_str().expect("id").to_string());
+    }
+    wait_for_background_work(&h).await;
+    let [main, release]: [String; 2] = ids.try_into().unwrap();
+
+    let (status, mut dials) =
+        json_of(h.app(), authed_get(&format!("/api/dials?user_id={user}"))).await;
+    assert_eq!(status, StatusCode::OK, "{dials}");
+    dials["scope_boost"] = json!(0.3);
+    let (status, body) = json_of(
+        h.app(),
+        authed_put("/api/dials", json!({"user_id": user, "dials": dials})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    for (branch, first) in [("release", &release), ("main", &main)] {
+        let (status, body) = json_of(
+            h.app(),
+            authed_post(
+                "/api/recall",
+                json!({"user_id": user, "query": "quokka lantern protocol retry limit",
+                       "limit": 10, "competition_mode": "coexist",
+                       "scope": {"repo": "Acme/One", "branch": branch}}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let ranked = ids_in(&body);
+        assert_eq!(ranked.first(), Some(first), "asked from {branch}: {body:#}");
+        for id in [&main, &release] {
+            assert!(
+                ranked.contains(id),
+                "{id} hidden when asked from {branch}: {body:#}"
+            );
+        }
+    }
+}
+
 // ═══════════════════════════════════════════════════════════════════════
 // recall.rs
 // ═══════════════════════════════════════════════════════════════════════

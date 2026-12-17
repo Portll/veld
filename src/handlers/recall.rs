@@ -440,6 +440,22 @@ fn default_proactive_max_results() -> usize {
     5
 }
 
+/// The branch to record on memories auto-ingested into `repo`: the scope's branch when the
+/// scope names the same repository (ASCII case-insensitively), otherwise none. A scope in
+/// another repository says nothing about which branch of `repo` the caller is on.
+fn auto_ingest_branch(
+    repo: Option<&str>,
+    scope: Option<&crate::memory::types::RecallScope>,
+) -> Option<String> {
+    let repo = repo?;
+    let scope = scope?;
+    if scope.repo.eq_ignore_ascii_case(repo) {
+        scope.branch.clone()
+    } else {
+        None
+    }
+}
+
 fn default_semantic_threshold() -> f32 {
     0.05 // Minimum absolute score for quality gate on composite pipeline scores
 }
@@ -1412,6 +1428,9 @@ pub async fn proactive_context(
         .map(super::types::ScopeRequest::validated)
         .transpose()
         .map_validation_err("scope")?;
+    // The branch auto-ingested memories record with `repo`: the scope's branch when the scope
+    // names the same repository, since only then is it a branch of that repository.
+    let ingest_branch = auto_ingest_branch(req.repo.as_deref(), scope_for_query.as_ref());
     let evidence_source = state
         .session_store
         .get_or_create_session(&req.user_id)
@@ -2220,6 +2239,7 @@ pub async fn proactive_context(
                 let response_text_owned = response_text.to_string();
                 let memory = memory_system.clone();
                 let response_repo = req.repo.clone();
+                let response_branch = ingest_branch.clone();
                 tokio::task::spawn(async move {
                     if let Err(e) = tokio::task::spawn_blocking(move || {
                         let memory_guard = memory.read();
@@ -2242,7 +2262,7 @@ pub async fn proactive_context(
                                 context: response_repo.clone().map(|slug| {
                                     let mut ctx =
                                         crate::memory::session_detect::rich_context_with_session();
-                                    ctx.set_repo(slug);
+                                    ctx.set_repo_on_branch(slug, response_branch.clone());
                                     ctx
                                 }),
                                 ..Default::default()
@@ -2303,6 +2323,7 @@ pub async fn proactive_context(
         let ingest_valence = req.emotional_valence;
         let ingest_arousal = req.emotional_arousal;
         let ingest_repo = req.repo.clone();
+        let ingest_branch = ingest_branch.clone();
         let (tx, rx) = tokio::sync::oneshot::channel();
         tokio::task::spawn(async move {
             let result = tokio::task::spawn_blocking(move || {
@@ -2330,6 +2351,7 @@ pub async fn proactive_context(
                         // was asked for and did not answer.
                         None,
                         ingest_repo.clone(),
+                        ingest_branch.clone(),
                     );
                     let experience = Experience {
                         content: segment.content,
@@ -3328,5 +3350,37 @@ mod layer_mode_parsing_tests {
         assert_eq!(parse_layer_mode("Full"), None);
         assert_eq!(parse_layer_mode("+SPREADING"), None);
         assert_eq!(parse_layer_mode(""), None);
+    }
+}
+
+#[cfg(test)]
+mod auto_ingest_branch_tests {
+    use super::auto_ingest_branch;
+    use crate::memory::types::RecallScope;
+
+    #[test]
+    fn the_scope_branch_is_recorded_only_in_the_scopes_repository() {
+        let on_release = RecallScope {
+            repo: "Acme/One".into(),
+            branch: Some("release".into()),
+        };
+        assert_eq!(
+            auto_ingest_branch(Some("acme/one"), Some(&on_release)).as_deref(),
+            Some("release")
+        );
+        assert_eq!(
+            auto_ingest_branch(Some("acme/two"), Some(&on_release)),
+            None
+        );
+        assert_eq!(auto_ingest_branch(None, Some(&on_release)), None);
+        assert_eq!(auto_ingest_branch(Some("acme/one"), None), None);
+        let any_branch = RecallScope {
+            repo: "acme/one".into(),
+            branch: None,
+        };
+        assert_eq!(
+            auto_ingest_branch(Some("acme/one"), Some(&any_branch)),
+            None
+        );
     }
 }

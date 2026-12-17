@@ -454,6 +454,7 @@ pub async fn handle_remember(sample: Sample, manager: Arc<MultiUserMemoryManager
         req.preceding_memory_id.clone(),
         req.writer.clone(),
         None,
+        None,
     );
 
     let experience = Experience {
