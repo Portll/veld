@@ -98,6 +98,13 @@ on:
           suite, and the report does not record it: read it from this run's inputs.
         required: false
         default: ''
+      objective_kappa:
+        description: >-
+          Graph-walk objective lensing weight (objective_kappa dial, 0..2); empty keeps the
+          shipped 0, which is off. It acts only on cases that carry an objective, which no suite
+          sets yet, and the report does not record it: read it from this run's inputs.
+        required: false
+        default: ''
       fusion:
         description: >-
           Layer 4 fusion for the fusion dial: rrf (reciprocal rank) or flat (calibrated max);
@@ -329,6 +336,7 @@ jobs:
           VELD_DIALS_RERANK_POOL: ${{ github.event.inputs.rerank_pool || '' }}
           VELD_TUNE_CE_BLEND: ${{ github.event.inputs.ce_blend || '' }}
           VELD_TUNE_SCOPE_BOOST: ${{ github.event.inputs.scope_boost || '' }}
+          VELD_TUNE_OBJECTIVE_KAPPA: ${{ github.event.inputs.objective_kappa || '' }}
           VELD_DIALS_FUSION: ${{ github.event.inputs.fusion || '' }}
           VELD_DIALS_GRAPH_CANDIDATES_ONLY: ${{ github.event.inputs.graph_candidates_only || '' }}
           VELD_DIALS_DISABLE_SIGNALS: ${{ github.event.inputs.disable_signals || '' }}

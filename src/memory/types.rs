@@ -3701,6 +3701,11 @@ pub struct Query {
     /// repository and branch are lifted by the `scope_boost` dial (Layer 5.375), and with the
     /// dial at `0` the field changes nothing.
     pub scope: Option<RecallScope>,
+    /// What the caller is working on, as free text (a plan and task title, say). A field,
+    /// not a filter: the graph walk conducts more strongly along edges between entities the
+    /// objective names, weighed by the `objective_kappa` dial, and with the dial at `0` the
+    /// field changes nothing.
+    pub objective: Option<String>,
     /// Filter by pattern_id (for finding similar situations)
     pub pattern_id: Option<String>,
     /// Filter by terrain type
@@ -3830,6 +3835,7 @@ impl Default for Query {
             tags: None,
             repo: None,
             scope: None,
+            objective: None,
             pattern_id: None,
             terrain_type: None,
             confidence_range: None,

@@ -83,6 +83,31 @@ The `scoped` recall suite measures it (`tests/recall/README.md`). With the dial 
 suite reads p@1 0.167 on `scope_project`, 0.500 on `scope_branch` and 1.000 on `scope_cross`
 (run 49986137665, 2026-12-17, both engines): the floor a retriever that ignores scope scores.
 
+### Objective lensing
+
+`objective_kappa` (`VELD_TUNE_OBJECTIVE_KAPPA`, default `0`, off, range 0 to 2) weighs what the
+caller is working on in the graph leg. A caller that sends `objective` (free text such as the
+active plan and task title, at most 2000 characters, on `` `POST /api/recall` `` and
+`` `POST /api/proactive_context` ``) has each edge of the personalized PageRank walk multiplied
+by `1 + objective_kappa * a`, where `a` is the mean alignment of the edge's two endpoint
+entities with the objective. An entity's alignment is the share of its name's content stems
+(stopwords dropped, English stemmer) that the objective's content stems contain: `lantern`
+against "fix the lantern relays" is 1, `lantern harbour` is 0.5, an entity the objective does
+not name is 0.
+
+It is a field and not a filter. The walk reaches the same entities and edges it does without
+an objective, and an edge between two entities the objective does not name keeps its whole
+weight; what moves is the share of each entity's out-flow its edges carry. With an objective
+set, the walk reads each entity its edges touch once more to read its name, at most
+`RECALL_PPR_MAX_NODES` (2000) entity reads per recall. With no objective, or the dial at 0,
+no entity is read for it and the walk is unchanged.
+
+Alignment is lexical. Entities carry a stored `name_embedding`, but only those written while
+the embedder was reachable and not deferred, in whichever space was current then, so an
+embedding alignment would read some entities as unaligned for reasons unrelated to the
+objective; stems hold for every entity. Synonyms the objective does not spell out are not
+matched. No value has been measured; the `disabled_signals` id is `objective`.
+
 ### Candidate-generation switches
 
 | Dial | Env | Default | What it switches |

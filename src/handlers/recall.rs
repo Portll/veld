@@ -434,6 +434,11 @@ pub struct ProactiveContextRequest {
     /// preferred by the `scope_boost` dial; none is hidden. `repo` above is the filter.
     #[serde(default)]
     pub scope: Option<super::types::ScopeRequest>,
+    /// What the caller is working on, as free text (a plan and task title, say). The graph
+    /// walk conducts more strongly between entities it names, weighed by the
+    /// `objective_kappa` dial; nothing is hidden.
+    #[serde(default)]
+    pub objective: Option<String>,
 }
 
 fn default_proactive_max_results() -> usize {
@@ -695,6 +700,12 @@ pub async fn recall(
         .map(super::types::ScopeRequest::validated)
         .transpose()
         .map_validation_err("scope")?;
+    let objective_for_recall = req
+        .objective
+        .as_deref()
+        .map(validation::validate_objective)
+        .transpose()
+        .map_validation_err("objective")?;
 
     let memory = state
         .get_user_memory_async(&req.user_id)
@@ -821,6 +832,7 @@ pub async fn recall(
                 tags: tags_for_recall,
                 repo: repo_for_recall,
                 scope: scope_for_recall,
+                objective: objective_for_recall,
                 layers: layers_for_recall,
                 evidence_source: Some(evidence_source),
                 query_embedding: recall_embedding_opt,
@@ -1431,6 +1443,12 @@ pub async fn proactive_context(
     // The branch auto-ingested memories record with `repo`: the scope's branch when the scope
     // names the same repository, since only then is it a branch of that repository.
     let ingest_branch = auto_ingest_branch(req.repo.as_deref(), scope_for_query.as_ref());
+    let objective_for_query = req
+        .objective
+        .as_deref()
+        .map(validation::validate_objective)
+        .transpose()
+        .map_validation_err("objective")?;
     let evidence_source = state
         .session_store
         .get_or_create_session(&req.user_id)
@@ -1939,6 +1957,7 @@ pub async fn proactive_context(
                 evidence_source: Some(evidence_source_for_recall),
                 repo: repo_for_query,
                 scope: scope_for_query,
+                objective: objective_for_query,
                 ..Default::default()
             };
             // See the note at the first recall site: a failure must not present as

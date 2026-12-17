@@ -321,6 +321,11 @@ pub struct CognitiveDials {
     /// question is asked from; `0` disables. Default `constants::SCOPE_BOOST`.
     #[serde(default)]
     pub scope_boost: Option<f32>,
+    /// Objective lensing weight for the graph walk: an edge between entities the query's
+    /// objective names conducts up to `1 + objective_kappa` times its weight; `0` disables.
+    /// Default `constants::OBJECTIVE_KAPPA`.
+    #[serde(default)]
+    pub objective_kappa: Option<f32>,
     /// Pseudo-relevance feedback leg. Default `constants::PRF_ENABLED_DEFAULT`.
     #[serde(default)]
     pub use_prf: Option<bool>,
@@ -639,6 +644,17 @@ pub const RECALL_SLIDER_SPECS: &[RecallSliderSpec] = &[
         step: 0.05,
     },
     RecallSliderSpec {
+        id: "objective_kappa",
+        group: "Weights",
+        label: "Objective lensing",
+        default: 0.0,
+        rec_lo: 0.25,
+        rec_hi: 1.0,
+        abs_lo: 0.0,
+        abs_hi: 2.0,
+        step: 0.05,
+    },
+    RecallSliderSpec {
         id: "prf_docs",
         group: "Expansion",
         label: "PRF documents",
@@ -795,6 +811,7 @@ impl Default for CognitiveDials {
             query_coverage_weight: None,
             people_boost_max: None,
             scope_boost: None,
+            objective_kappa: None,
             use_prf: None,
             prf_docs: None,
             prf_terms: None,
@@ -888,6 +905,7 @@ impl CognitiveDials {
         cl(&mut self.query_coverage_weight, 0.0, 0.9);
         cl(&mut self.people_boost_max, 0.0, 1.0);
         cl(&mut self.scope_boost, 0.0, 1.0);
+        cl(&mut self.objective_kappa, 0.0, 2.0);
         cl(&mut self.prf_weight, 0.0, 2.0);
         self.prf_docs = self.prf_docs.map(|v| v.clamp(1, 20));
         self.prf_terms = self.prf_terms.map(|v| v.clamp(1, 30));
@@ -1121,6 +1139,7 @@ impl CognitiveDials {
             env_parse::<f32>("VELD_TUNE_QUERY_COVERAGE_WEIGHT").or(d.query_coverage_weight);
         d.people_boost_max = env_parse::<f32>("VELD_TUNE_PEOPLE_BOOST_MAX").or(d.people_boost_max);
         d.scope_boost = env_parse::<f32>("VELD_TUNE_SCOPE_BOOST").or(d.scope_boost);
+        d.objective_kappa = env_parse::<f32>("VELD_TUNE_OBJECTIVE_KAPPA").or(d.objective_kappa);
         if let Some(v) = env_bool("VELD_DIALS_USE_PRF") {
             d.use_prf = Some(v);
         }
@@ -1287,6 +1306,7 @@ mod tests {
             "query_coverage",
             "people_density",
             "scope",
+            "objective",
             "prf",
             "duplicate_derank",
             "entity_overlap",

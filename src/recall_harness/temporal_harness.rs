@@ -103,6 +103,7 @@ pub fn generate_temporal_fixtures(subjects: usize) -> (Vec<CorpusItem>, Vec<Smok
                 grade: 3,
             }],
             scope: None,
+            objective: None,
         });
         // Lexical control: names an exact state year (2017) → BM25-solvable.
         cases.push(SmokeCase {
@@ -115,6 +116,7 @@ pub fn generate_temporal_fixtures(subjects: usize) -> (Vec<CorpusItem>, Vec<Smok
                 grade: 3,
             }],
             scope: None,
+            objective: None,
         });
     }
 

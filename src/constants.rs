@@ -2993,6 +2993,18 @@ pub const PEOPLE_BOOST_MAX: f32 = 0.0;
 /// the layer is skipped.
 pub const SCOPE_BOOST: f32 = 0.0;
 
+/// Objective lensing in the graph leg's personalized PageRank: when a query carries an
+/// objective (`Query::objective`, what the caller is working on), each edge the walk may take
+/// has its weight multiplied by `1 + OBJECTIVE_KAPPA * a`, where `a` in `[0, 1]` is the mean
+/// alignment of its two endpoint entities with the objective. An entity's alignment is the
+/// share of its name's content stems that the objective's content stems contain. A field and
+/// not a filter: an edge between two entities the objective does not name keeps its whole
+/// weight, so the walk still crosses it, and only the share of each node's out-flow moves.
+///
+/// Off by default: no value has been measured. At 0 the walk reads no entity names and its
+/// arithmetic is the unlensed walk's.
+pub const OBJECTIVE_KAPPA: f32 = 0.0;
+
 /// Pseudo-relevance feedback: a second lexical pass whose query is the original plus terms
 /// shared by the first pass's top documents, fused as its own leg at [`PRF_WEIGHT`] of the
 /// hybrid weight. Pulls in siblings of strong hits that share their vocabulary but not the

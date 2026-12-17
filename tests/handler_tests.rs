@@ -1582,6 +1582,106 @@ async fn an_invalid_scope_is_rejected() {
 }
 
 #[tokio::test]
+async fn an_objective_with_the_dial_at_its_default_changes_nothing_and_never_hides() {
+    let h = Harness::new();
+    let user = "objective-recall";
+    let mut ids = Vec::new();
+    for content in [
+        "Quokka lantern protocol: the relay retry limit is three.",
+        "Quokka harbour protocol: the ledger retry limit is seven.",
+    ] {
+        let (status, body) = json_of(
+            h.app(),
+            authed_post(
+                "/api/remember",
+                json!({"user_id": user, "content": content}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        ids.push(body["id"].as_str().expect("id").to_string());
+    }
+    wait_for_background_work(&h).await;
+
+    let ask = |objective: Option<&'static str>| {
+        let mut req = json!({"user_id": user, "query": "quokka protocol retry limit",
+                             "limit": 10, "competition_mode": "coexist"});
+        if let Some(objective) = objective {
+            req["objective"] = json!(objective);
+        }
+        authed_post("/api/recall", req)
+    };
+    let objective = "Plan: relay hardening\nTask: raise the lantern relay retry limit";
+
+    // With the dial at its default of 0, an objective changes nothing.
+    let (status, plain) = json_of(h.app(), ask(None)).await;
+    assert_eq!(status, StatusCode::OK, "{plain}");
+    let (status, with_objective) = json_of(h.app(), ask(Some(objective))).await;
+    assert_eq!(status, StatusCode::OK, "{with_objective}");
+    assert_eq!(
+        ids_in(&with_objective),
+        ids_in(&plain),
+        "{with_objective:#}"
+    );
+
+    let (status, body) = json_of(
+        h.app(),
+        authed_post(
+            "/api/proactive_context",
+            json!({"user_id": user, "context": "What is the quokka protocol retry limit?",
+                   "objective": objective}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    // At the strongest weight it still hides nothing: lensing weighs edges, never drops one.
+    let (status, mut dials) =
+        json_of(h.app(), authed_get(&format!("/api/dials?user_id={user}"))).await;
+    assert_eq!(status, StatusCode::OK, "{dials}");
+    dials["objective_kappa"] = json!(2.0);
+    let (status, body) = json_of(
+        h.app(),
+        authed_put("/api/dials", json!({"user_id": user, "dials": dials})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, lensed) = json_of(h.app(), ask(Some(objective))).await;
+    assert_eq!(status, StatusCode::OK, "{lensed}");
+    let ranked = ids_in(&lensed);
+    for id in &ids {
+        assert!(ranked.contains(id), "{id} hidden by the lens: {lensed:#}");
+    }
+}
+
+#[tokio::test]
+async fn an_invalid_objective_is_rejected() {
+    let h = Harness::new();
+    let user = "objective-invalid";
+    for objective in [
+        json!(""),
+        json!(" \n\t "),
+        json!("task\u{7}title"),
+        json!("o".repeat(2001)),
+    ] {
+        for (uri, req) in [
+            (
+                "/api/recall",
+                json!({"user_id": user, "query": "objective", "objective": objective}),
+            ),
+            (
+                "/api/proactive_context",
+                json!({"user_id": user, "context": "What was the objective here?",
+                       "objective": objective}),
+            ),
+        ] {
+            let (status, body) = json_of(h.app(), authed_post(uri, req)).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{uri} {objective}: {body}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn an_invalid_repo_is_rejected() {
     let h = Harness::new();
     let user = "repo-invalid";

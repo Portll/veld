@@ -56,7 +56,9 @@ use crate::constants::{
 };
 use crate::embeddings::Embedder;
 use crate::graph_memory::{EdgeTier, EntityLabel, EpisodicNode, GraphMemory, RelationType};
-use crate::memory::query_parser::{classify_query, infer_ontological_intent, OntologicalIntent};
+use crate::memory::query_parser::{
+    classify_query, content_stems, infer_ontological_intent, OntologicalIntent,
+};
 use crate::memory::types::MemoryTier;
 // Note: compute_relevance removed - using unified density-weighted scoring directly
 use crate::memory::query_parser::{analyze_query, QueryAnalysis, QueryType};
@@ -726,6 +728,108 @@ fn ppr_edge_weight(
     weight.max(0.0)
 }
 
+/// What the caller is working on, as the graph walk weighs it: the objective's content stems
+/// and the lensing weight (`objective_kappa`, default `OBJECTIVE_KAPPA`).
+///
+/// An entity's alignment with the objective is lexical: the share of its name's content
+/// stems ([`content_stems`]) that the objective's stems contain. It needs no model call, so
+/// it holds for every entity whatever embedder wrote it, and it is read from the entity's
+/// name alone, so no stored record changes.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ObjectiveLens {
+    kappa: f32,
+    stems: HashSet<String>,
+}
+
+impl ObjectiveLens {
+    /// The lens for `objective` at weight `kappa`, or `None` when it could change nothing:
+    /// `kappa` not above 0 or not finite, or an objective with no content stems.
+    pub(crate) fn new(objective: &str, kappa: f32) -> Option<Self> {
+        if !kappa.is_finite() || kappa <= 0.0 {
+            return None;
+        }
+        let stems = content_stems(objective);
+        if stems.is_empty() {
+            return None;
+        }
+        Some(Self { kappa, stems })
+    }
+
+    /// How far an entity named `name` is about the objective, in `[0, 1]`: the share of the
+    /// name's content stems the objective contains. A name with no content stems is 0.
+    pub(crate) fn alignment(&self, name: &str) -> f32 {
+        let name_stems = content_stems(name);
+        if name_stems.is_empty() {
+            return 0.0;
+        }
+        let shared = name_stems
+            .iter()
+            .filter(|stem| self.stems.contains(*stem))
+            .count();
+        shared as f32 / name_stems.len() as f32
+    }
+}
+
+/// The factor objective lensing multiplies a walk edge's weight by: `1 + kappa * a`, `a` the
+/// mean alignment of the edge's two endpoints. At least 1, so lensing never removes an edge
+/// the walk would take, and exactly 1 for an edge between two unaligned entities.
+fn objective_lens_factor(kappa: f32, from_alignment: f32, to_alignment: f32) -> f32 {
+    1.0 + kappa * (0.5 * (from_alignment + to_alignment))
+}
+
+/// Lens the walk's edge weights: each node an edge touches has its entity read once and its
+/// name aligned with the objective, then every edge weight is multiplied by
+/// [`objective_lens_factor`]. Returns how many nodes are aligned at all.
+///
+/// The subgraph is expanded before this runs and lensing only scales weights by a factor of
+/// at least 1, so the walk reaches the same nodes and edges it does unlensed; only the share
+/// of each node's out-flow each edge carries moves. An entity that cannot be read counts as
+/// unaligned: lensing never fails a walk.
+fn apply_objective_lens(
+    graph: &GraphMemory,
+    lens: &ObjectiveLens,
+    nodes: &[Uuid],
+    adjacency: &mut [Vec<(usize, f32, Uuid)>],
+) -> usize {
+    let mut touched = vec![false; nodes.len()];
+    for (from, row) in adjacency.iter().enumerate() {
+        if row.is_empty() {
+            continue;
+        }
+        touched[from] = true;
+        for &(to, _, _) in row {
+            touched[to] = true;
+        }
+    }
+    let alignment: Vec<f32> = nodes
+        .iter()
+        .zip(&touched)
+        .map(|(entity, &is_touched)| {
+            if !is_touched {
+                return 0.0;
+            }
+            match graph.get_entity(entity) {
+                Ok(Some(node)) => lens.alignment(&node.name),
+                Ok(None) => 0.0,
+                Err(e) => {
+                    tracing::debug!(%entity, error = %e, "objective lens: unread, unaligned");
+                    0.0
+                }
+            }
+        })
+        .collect();
+    let aligned = alignment.iter().filter(|a| **a > 0.0).count();
+    if aligned == 0 {
+        return 0;
+    }
+    for (from, row) in adjacency.iter_mut().enumerate() {
+        for (to, weight, _) in row.iter_mut() {
+            *weight *= objective_lens_factor(lens.kappa, alignment[from], alignment[*to]);
+        }
+    }
+    aligned
+}
+
 /// The stationary distribution of recall's personalized PageRank.
 #[derive(Debug, Default)]
 pub(crate) struct PprActivation {
@@ -739,6 +843,9 @@ pub(crate) struct PprActivation {
     pub(crate) expanded: usize,
     /// Edge records the walk decoded.
     pub(crate) edge_reads: usize,
+    /// Subgraph nodes whose entity name shares a stem with the objective; 0 for an unlensed
+    /// walk.
+    pub(crate) aligned: usize,
 }
 
 /// The work one PPR walk may do.
@@ -747,8 +854,9 @@ pub(crate) struct PprActivation {
 /// `max_edge_reads` edge records decoded, an entity with more stored edges than remain being
 /// skipped undecoded; at most as many entity reads to name equal-strength peers, each peer
 /// once per walk, and two per decayed edge for the prune check; with an ontological intent
-/// naming entity labels, one entity read per subgraph node, at most `max_nodes`; and power
-/// iteration over at most `max_expansions × 100` adjacency entries.
+/// naming entity labels, one entity read per subgraph node, at most `max_nodes`; with an
+/// objective lens, one more entity read per subgraph node an edge touches, at most
+/// `max_nodes`; and power iteration over at most `max_expansions × 100` adjacency entries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct PprLimits {
     pub(crate) max_expansions: usize,
@@ -788,9 +896,10 @@ pub(crate) fn personalized_pagerank(
     graph: &GraphMemory,
     seeds: &[(Uuid, f32)],
     intent: Option<&OntologicalIntent>,
+    lens: Option<&ObjectiveLens>,
     now: DateTime<Utc>,
 ) -> Result<PprActivation> {
-    personalized_pagerank_within(graph, seeds, intent, now, PprLimits::RECALL)
+    personalized_pagerank_within(graph, seeds, intent, lens, now, PprLimits::RECALL)
 }
 
 /// Personalized PageRank from `seeds`, each `(entity, restart weight)`.
@@ -803,10 +912,15 @@ pub(crate) fn personalized_pagerank(
 ///
 /// Expansion follows the seed order and each entity's edges strongest first, ties by peer
 /// name, so two stores ingested from the same content walk the same subgraph.
+///
+/// With `lens`, each edge's weight is then lensed by what the caller is working on
+/// ([`apply_objective_lens`]); with `lens` `None` no entity is read for it and no weight
+/// changes.
 pub(crate) fn personalized_pagerank_within(
     graph: &GraphMemory,
     seeds: &[(Uuid, f32)],
     intent: Option<&OntologicalIntent>,
+    lens: Option<&ObjectiveLens>,
     now: DateTime<Utc>,
     limits: PprLimits,
 ) -> Result<PprActivation> {
@@ -878,6 +992,10 @@ pub(crate) fn personalized_pagerank_within(
     for &(seed, weight) in seeds {
         restart[index[&seed]] += weight.max(0.0) / restart_total;
     }
+    let aligned = match lens {
+        Some(lens) => apply_objective_lens(graph, lens, &nodes, &mut adjacency),
+        None => 0,
+    };
     let out_weight: Vec<f32> = adjacency
         .iter()
         .map(|row| row.iter().map(|(_, w, _)| *w).sum())
@@ -932,6 +1050,7 @@ pub(crate) fn personalized_pagerank_within(
         carrying_edges,
         expanded,
         edge_reads,
+        aligned,
     })
 }
 
@@ -2425,7 +2544,7 @@ mod ppr_tests {
         seeds: &[(Uuid, f32)],
         intent: Option<&OntologicalIntent>,
     ) -> PprActivation {
-        personalized_pagerank(graph, seeds, intent, Utc::now()).unwrap()
+        personalized_pagerank(graph, seeds, intent, None, Utc::now()).unwrap()
     }
 
     fn mass(ppr: &PprActivation, entity: &Uuid) -> f32 {
@@ -2611,8 +2730,9 @@ mod ppr_tests {
             max_edge_reads,
             max_nodes,
         };
-        let run =
-            |l| personalized_pagerank_within(&graph, &[(seed, 1.0)], None, Utc::now(), l).unwrap();
+        let run = |l| {
+            personalized_pagerank_within(&graph, &[(seed, 1.0)], None, None, Utc::now(), l).unwrap()
+        };
 
         let open = run(limits(10_000, 10_000));
         assert!(
@@ -2636,6 +2756,124 @@ mod ppr_tests {
 
         let capped = run(limits(10_000, 10));
         assert!(capped.mass.len() <= 10, "{} nodes", capped.mass.len());
+    }
+
+    /// A seed with two neighbours over edges of equal strength, one named by the objective
+    /// "fix the lantern relay" and one not.
+    fn lens_fork(graph: &GraphMemory) -> (Uuid, Uuid, Uuid) {
+        let seed = entity(graph, "harbour", 1);
+        let aligned = entity(graph, "lantern", 1);
+        let unaligned = entity(graph, "quokka", 1);
+        link(graph, seed, aligned, RelationType::CoOccurs);
+        link(graph, seed, unaligned, RelationType::CoOccurs);
+        (seed, aligned, unaligned)
+    }
+
+    fn lensed_walk(
+        graph: &GraphMemory,
+        seed: Uuid,
+        lens: Option<&ObjectiveLens>,
+        now: DateTime<Utc>,
+    ) -> PprActivation {
+        personalized_pagerank(graph, &[(seed, 1.0)], None, lens, now).unwrap()
+    }
+
+    #[test]
+    fn alignment_is_the_share_of_the_name_stems_the_objective_contains() {
+        let lens = ObjectiveLens::new("Plan: recall lensing\nTask: fix the lantern relays", 1.0)
+            .expect("an objective with content words");
+        assert_eq!(lens.alignment("Lantern"), 1.0);
+        assert_eq!(lens.alignment("relay"), 1.0, "compared on stems");
+        assert_eq!(lens.alignment("lantern harbour"), 0.5);
+        assert_eq!(lens.alignment("quokka"), 0.0);
+        assert_eq!(
+            lens.alignment("the"),
+            0.0,
+            "a name of stopwords aligns with nothing"
+        );
+
+        assert!(ObjectiveLens::new("fix the lantern", 0.0).is_none());
+        assert!(ObjectiveLens::new("fix the lantern", f32::NAN).is_none());
+        assert!(ObjectiveLens::new("the of and", 1.0).is_none());
+
+        assert_eq!(objective_lens_factor(2.0, 0.0, 0.0), 1.0);
+        assert_eq!(objective_lens_factor(2.0, 1.0, 0.0), 2.0);
+        assert_eq!(objective_lens_factor(2.0, 1.0, 1.0), 3.0);
+    }
+
+    #[test]
+    fn a_lens_that_aligns_nothing_leaves_the_walk_exactly_as_it_was() {
+        let dir = tempfile::tempdir().unwrap();
+        let graph = GraphMemory::new(dir.path(), None).unwrap();
+        let (seed, _, _) = lens_fork(&graph);
+        let now = Utc::now();
+        let plain = lensed_walk(&graph, seed, None, now);
+
+        // A kappa of 0 makes no lens at all.
+        assert!(ObjectiveLens::new("fix the lantern relay", 0.0).is_none());
+
+        let elsewhere = ObjectiveLens::new("migrate the billing ledger", 2.0).unwrap();
+        let lensed = lensed_walk(&graph, seed, Some(&elsewhere), now);
+        assert_eq!(lensed.aligned, 0);
+        assert_eq!(
+            lensed.mass, plain.mass,
+            "no alignment, no change in any mass"
+        );
+        assert_eq!(lensed.carrying_edges, plain.carrying_edges);
+        assert_eq!(lensed.edge_reads, plain.edge_reads);
+        assert_eq!(lensed.expanded, plain.expanded);
+    }
+
+    #[test]
+    fn the_aligned_neighbour_gains_mass_and_gains_more_at_a_higher_kappa() {
+        let dir = tempfile::tempdir().unwrap();
+        let graph = GraphMemory::new(dir.path(), None).unwrap();
+        let (seed, aligned, unaligned) = lens_fork(&graph);
+        let now = Utc::now();
+        let plain = lensed_walk(&graph, seed, None, now);
+        assert!(
+            (mass(&plain, &aligned) - mass(&plain, &unaligned)).abs() < 1e-6,
+            "unlensed, equal edges carry equal mass"
+        );
+
+        let objective = "fix the lantern relay";
+        let gentle = ObjectiveLens::new(objective, 0.5).unwrap();
+        let strong = ObjectiveLens::new(objective, 2.0).unwrap();
+        let at_gentle = lensed_walk(&graph, seed, Some(&gentle), now);
+        let at_strong = lensed_walk(&graph, seed, Some(&strong), now);
+        assert_eq!(at_gentle.aligned, 1);
+
+        let lead = |ppr: &PprActivation| mass(ppr, &aligned) - mass(ppr, &unaligned);
+        assert!(lead(&at_gentle) > 1e-3, "{:?}", at_gentle.mass);
+        assert!(
+            lead(&at_strong) > lead(&at_gentle),
+            "{} vs {}",
+            lead(&at_strong),
+            lead(&at_gentle)
+        );
+        assert!(mass(&at_strong, &aligned) > mass(&plain, &aligned));
+    }
+
+    #[test]
+    fn lensing_is_not_a_filter_an_unaligned_edge_still_conducts() {
+        let dir = tempfile::tempdir().unwrap();
+        let graph = GraphMemory::new(dir.path(), None).unwrap();
+        let (seed, aligned, unaligned) = lens_fork(&graph);
+        let beyond = entity(&graph, "wombat", 1);
+        link(&graph, unaligned, beyond, RelationType::CoOccurs);
+        let now = Utc::now();
+
+        let strongest = ObjectiveLens::new("fix the lantern relay", 2.0).unwrap();
+        let ppr = lensed_walk(&graph, seed, Some(&strongest), now);
+        assert!(mass(&ppr, &aligned) > mass(&ppr, &unaligned));
+        assert!(
+            mass(&ppr, &unaligned) > 0.0,
+            "an unaligned neighbour keeps mass"
+        );
+        assert!(
+            mass(&ppr, &beyond) > 0.0,
+            "the walk still crosses an edge between two unaligned entities"
+        );
     }
 
     #[test]

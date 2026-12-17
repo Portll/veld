@@ -1236,6 +1236,26 @@ impl super::MemorySystem {
                     .map(|r| r.all.as_slice())
                     .unwrap_or_default();
 
+                // Objective lensing: an objective (what the caller is working on) makes
+                // the walk conduct more strongly along edges between entities it names, each
+                // edge's weight multiplied by `1 + objective_kappa * a`, `a` the mean
+                // alignment of its endpoints. A field, never a filter: every edge the walk
+                // takes unlensed it still takes. Built once per recall from the objective's
+                // stems; with no objective or the weight at 0 there is no lens and the walk
+                // is the unlensed one.
+                // [signal: objective] Gated by the disabled_signals dial; the weight is 0 by
+                // default.
+                let objective_lens = query.objective.as_deref().and_then(|objective| {
+                    let dials = self.cognitive_dials.read();
+                    if !dials.signal_enabled("objective") {
+                        return None;
+                    }
+                    let kappa = dials
+                        .objective_kappa
+                        .unwrap_or(crate::constants::OBJECTIVE_KAPPA);
+                    crate::memory::graph_retrieval::ObjectiveLens::new(objective, kappa)
+                });
+
                 // The graph guard covers the walk and the episode reads only; the candidate
                 // records are read after it is released.
                 let (d, leg_weights, pool, seed_count) = {
@@ -1278,7 +1298,11 @@ impl super::MemorySystem {
                         let restart = crate::memory::graph_retrieval::seed_restart_weights(&seeds);
                         let seed_set: HashSet<uuid::Uuid> = seeds.iter().map(|s| s.uuid).collect();
                         let walked = crate::memory::graph_retrieval::personalized_pagerank(
-                            &g, &restart, intent, now,
+                            &g,
+                            &restart,
+                            intent,
+                            objective_lens.as_ref(),
+                            now,
                         )
                         .and_then(|ppr| {
                             let pool = crate::memory::graph_retrieval::ppr_episode_pool(
@@ -1313,6 +1337,8 @@ impl super::MemorySystem {
                                     expanded = ppr.expanded,
                                     edge_reads = ppr.edge_reads,
                                     activated = ppr.mass.len(),
+                                    aligned = ppr.aligned,
+                                    lensed = objective_lens.is_some(),
                                     pool = pool.len(),
                                     "Layer 2: personalized PageRank"
                                 );
@@ -1451,6 +1477,7 @@ impl super::MemorySystem {
             tags: query.tags.clone(),
             repo: query.repo.clone(),
             scope: query.scope.clone(),
+            objective: query.objective.clone(),
             pattern_id: query.pattern_id.clone(),
             terrain_type: query.terrain_type.clone(),
             confidence_range: query.confidence_range,
@@ -1567,6 +1594,7 @@ impl super::MemorySystem {
                     tags: query.tags.clone(),
                     repo: query.repo.clone(),
                     scope: query.scope.clone(),
+                    objective: query.objective.clone(),
                     pattern_id: query.pattern_id.clone(),
                     terrain_type: query.terrain_type.clone(),
                     confidence_range: query.confidence_range,

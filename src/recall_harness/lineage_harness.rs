@@ -88,6 +88,7 @@ pub fn generate_lineage_fixtures(chains: usize) -> (Vec<CorpusItem>, Vec<SmokeCa
                 grade: 3,
             }],
             scope: None,
+            objective: None,
         });
         // Control: direct cause of c (gold = mid memory, mentions c → BM25-solvable).
         cases.push(SmokeCase {
@@ -100,6 +101,7 @@ pub fn generate_lineage_fixtures(chains: usize) -> (Vec<CorpusItem>, Vec<SmokeCa
                 grade: 3,
             }],
             scope: None,
+            objective: None,
         });
     }
     (corpus, cases)
@@ -219,6 +221,7 @@ pub fn generate_lineage_fixtures_hard(chains: usize) -> (Vec<CorpusItem>, Vec<Sm
                 grade: 3,
             }],
             scope: None,
+            objective: None,
         });
         // Control: direct cause of d (gold = m3, which mentions d → BM25-solvable).
         cases.push(SmokeCase {
@@ -231,6 +234,7 @@ pub fn generate_lineage_fixtures_hard(chains: usize) -> (Vec<CorpusItem>, Vec<Sm
                 grade: 3,
             }],
             scope: None,
+            objective: None,
         });
     }
     (corpus, cases)

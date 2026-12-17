@@ -420,6 +420,8 @@ const DIAL_RECALL = [
     desc: "Lifts results that name people on who-questions and people-noun queries.", info: "Off by default: the rule-based extractor rarely labels a bare name as a person, so it measured no effect. Multiplicative when on." },
   { key: "scope_boost", group: "Weights", label: "Scope preference", def: 0, recLo: 0.05, recHi: 0.3, min: 0, max: 1, step: 0.05,
     desc: "Lifts results from the repository and branch a question is asked from.", info: "Off by default: no value has been measured. Acts only when the caller sends a scope. Multiplicative, and never hides a result." },
+  { key: "objective_kappa", group: "Weights", label: "Objective lensing", def: 0, recLo: 0.25, recHi: 1, min: 0, max: 2, step: 0.05,
+    desc: "Lets the graph walk conduct more strongly between entities the caller's objective names.", info: "Off by default: no value has been measured. Acts only when the caller sends an objective. Weighs edges, never removes one." },
   { key: "prf_docs", group: "Expansion", label: "PRF documents", def: 3, recLo: 2, recHi: 5, min: 1, max: 20, step: 1,
     desc: "Top first-pass results the feedback terms are drawn from.", info: "Terms must appear in at least two of them." },
   { key: "prf_terms", group: "Expansion", label: "PRF terms", def: 5, recLo: 3, recHi: 10, min: 1, max: 30, step: 1,

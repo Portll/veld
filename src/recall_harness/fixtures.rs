@@ -91,6 +91,10 @@ pub struct SmokeCase {
     /// `scoped` suite sets it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope: Option<CaseScope>,
+    /// What the asker is working on, passed to recall as `Query::objective`. No suite sets
+    /// it yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub objective: Option<String>,
 }
 
 /// The repository and branch a case's question is asked from.
@@ -724,6 +728,7 @@ mod tests {
                 })
                 .collect(),
             scope: None,
+            objective: None,
         }
     }
 

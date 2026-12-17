@@ -854,6 +854,7 @@ fn run_one_pass(
                         repo: scope.repo.clone(),
                         branch: scope.branch.clone(),
                     }),
+                objective: case.objective.clone(),
                 ..Default::default()
             };
             // SHODH_QUERY_NER A/B lever: neural-NER graph seeding (no-op when unset).
@@ -4747,6 +4748,7 @@ mod tests {
                     },
                 ],
                 scope: None,
+                objective: None,
             },
             SmokeCase {
                 id: "smoke-002".into(),
@@ -4758,6 +4760,7 @@ mod tests {
                     grade: 3,
                 }],
                 scope: None,
+                objective: None,
             },
         ];
         let metrics = vec![

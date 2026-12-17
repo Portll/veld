@@ -194,6 +194,11 @@ pub struct RecallRequest {
     /// preferred by the `scope_boost` dial; none is hidden. `repo` above is the filter.
     #[serde(default)]
     pub scope: Option<ScopeRequest>,
+    /// What the caller is working on, as free text (a plan and task title, say). The graph
+    /// walk conducts more strongly between entities it names, weighed by the
+    /// `objective_kappa` dial; nothing is hidden.
+    #[serde(default)]
+    pub objective: Option<String>,
     /// The asking session's transcript id, recorded on the recall event log.
     #[serde(default)]
     pub episode_id: Option<String>,
