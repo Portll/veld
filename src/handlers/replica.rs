@@ -169,6 +169,10 @@ pub const ROUTES: &[(&str, &str, Access)] = &[
     ("POST", "/api/admin/storage/export", Read),
     ("POST", "/api/admin/storage/import", Write),
     ("POST", "/api/admin/storage/migrate", Write),
+    ("GET", "/api/admin/embedder/swap", Read),
+    // A swap rewrites records: each gains a vector in the target's space, then is promoted to it.
+    ("POST", "/api/admin/embedder/swap", Write),
+    ("POST", "/api/admin/embedder/swap/cancel", Write),
     ("GET", "/api/admin/replication/status", Read),
     ("GET", "/api/admin/replication/records", Read),
     // Unfollowing is how an operator promotes a follower.
