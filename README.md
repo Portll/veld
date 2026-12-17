@@ -163,6 +163,7 @@ memories so "two sessions ago" resolves.
 | MCP, stdio, in the binary | `veld serve`: 60 tools covering memories, recall, feedback, pinning and tiers, lineage, gap analysis, todos, reminders, projects, backups, index repair, dials and datasets |
 | MCP, TypeScript | [mcp-server/](mcp-server/): the same 60 tools over the HTTP API for clients that run Node; a parity test on each side fails when the sets drift |
 | Claude Code hooks | `veld hook session-start`, `veld hook prompt`, `veld hook commit`; `veld claude` launches Claude Code with everything wired |
+| Git history | `veld hook commit` (the [.githooks/post-commit](.githooks/post-commit) hook) stores each commit as one memory; `veld commits backfill` stores a branch's existing history the same way |
 | Terminal dashboard | `veld tui` |
 | Desktop monitor | [monitor/](monitor/): instances, dials, backups, export and import, engine swap, replication |
 | Wiki | `POST /api/wiki/render` writes a wiki from the log; edits in Obsidian flow back |
