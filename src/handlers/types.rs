@@ -5,6 +5,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::memory::orphan_repair::OrphanRepairMode;
+
 // =============================================================================
 // HEALTH & INFRASTRUCTURE
 // =============================================================================
@@ -645,6 +647,18 @@ pub struct RepairIndexResponse {
     pub repaired: usize,
     pub failed: usize,
     pub is_healthy: bool,
+}
+
+/// Body of `POST /api/index/repair/mode`.
+#[derive(Deserialize)]
+pub struct RepairModeRequest {
+    pub mode: OrphanRepairMode,
+}
+
+/// Reply of `GET` and `POST /api/index/repair/mode`: the mode now in force.
+#[derive(Serialize)]
+pub struct RepairModeResponse {
+    pub mode: OrphanRepairMode,
 }
 
 #[derive(Deserialize)]

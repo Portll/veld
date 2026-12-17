@@ -23,15 +23,18 @@
 use super::distance_inline::{
     cosine_similarity_inline, euclidean_squared_inline, normalized_distance_inline,
 };
+pub(crate) use super::vamana_storage::VectorStorage;
+use super::vamana_storage::{write_f32s, CAN_MAP_ROWS};
 use anyhow::{anyhow, Result};
-use memmap2::MmapMut;
+use memmap2::Mmap;
 use parking_lot::RwLock;
 use std::cmp::{Ordering, Reverse};
 use std::collections::{BinaryHeap, HashSet};
-use std::fs::OpenOptions;
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
-use tracing::{info, warn};
+use tracing::info;
 
 /// Distance metric for vector similarity
 ///
@@ -151,26 +154,16 @@ pub struct VamanaIndex {
 
     /// Live-vector count up to which `search` scans every vector instead of walking the graph.
     pub(crate) exact_search_max: usize,
+
+    /// Bumped after every change to what `save_to_file` writes.
+    pub(crate) generation: AtomicU64,
+
+    /// The `generation` the last save or load matched; `UNSAVED` before either.
+    pub(crate) saved_generation: AtomicU64,
 }
 
-/// Vector storage abstraction
-pub(crate) enum VectorStorage {
-    /// In-memory storage
-    Memory(Vec<Vec<f32>>),
-
-    /// Memory-mapped storage
-    Mmap {
-        mmap: MmapMut,
-        dimension: usize,
-        num_vectors: usize,
-    },
-}
-
-impl Default for VectorStorage {
-    fn default() -> Self {
-        VectorStorage::Memory(Vec::new())
-    }
-}
+/// `saved_generation` of an index no save or load has matched.
+pub(crate) const UNSAVED: u64 = u64::MAX;
 
 impl VamanaIndex {
     /// Create new Vamana index
@@ -180,10 +173,11 @@ impl VamanaIndex {
 
     /// Create new Vamana index with explicit storage path for mmap
     pub fn with_storage_path(config: VamanaConfig, storage_path: Option<PathBuf>) -> Result<Self> {
+        let dimension = config.dimension;
         Ok(Self {
             config,
             graph: Arc::new(RwLock::new(Vec::new())),
-            vectors: Arc::new(RwLock::new(VectorStorage::Memory(Vec::new()))),
+            vectors: Arc::new(RwLock::new(VectorStorage::new(dimension))),
             medoid: Arc::new(RwLock::new(0)),
             num_vectors: std::sync::atomic::AtomicUsize::new(0),
             storage_path,
@@ -191,7 +185,24 @@ impl VamanaIndex {
             rebuilding: std::sync::atomic::AtomicBool::new(false),
             deleted_ids: Arc::new(RwLock::new(HashSet::new())),
             exact_search_max: EXACT_SEARCH_MAX_VECTORS,
+            generation: AtomicU64::new(0),
+            saved_generation: AtomicU64::new(UNSAVED),
         })
+    }
+
+    /// Record a change to the saved state. Called after the change is visible, so a save
+    /// that reads the new generation has also read the change.
+    pub(crate) fn touch(&self) {
+        self.generation
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    }
+
+    /// Whether the index differs from what its last save wrote or its load read; true for an
+    /// index neither has touched.
+    pub fn has_unsaved_changes(&self) -> bool {
+        self.saved_generation
+            .load(std::sync::atomic::Ordering::Acquire)
+            != self.generation.load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Search exhaustively up to `n` live vectors; 0 makes every search walk the graph.
@@ -211,6 +222,12 @@ impl VamanaIndex {
 
     /// Build index from vectors using Vamana algorithm
     pub fn build(&mut self, vectors: Vec<Vec<f32>>) -> Result<()> {
+        let built = self.construct(vectors);
+        self.touch();
+        built
+    }
+
+    fn construct(&mut self, vectors: Vec<Vec<f32>>) -> Result<()> {
         if vectors.is_empty() {
             return Ok(());
         }
@@ -345,94 +362,21 @@ impl VamanaIndex {
         Ok(())
     }
 
-    /// Store vectors in storage
+    /// Store vectors in storage. With `use_mmap` they are written to `vamana_vectors.bin` under
+    /// the storage path and read from a mapping of it, so they cost page cache, not heap.
     fn store_vectors(&mut self, vectors: Vec<Vec<f32>>) -> Result<()> {
-        let mut storage = self.vectors.write();
-
-        if self.config.use_mmap {
-            // Require explicit storage path for mmap mode
-            let mmap_path = self.storage_path
-                .as_ref()
-                .map(|p| p.join("vamana_vectors.bin"))
-                .ok_or_else(|| anyhow!("Storage path required for mmap mode. Use with_storage_path() or disable use_mmap."))?;
-
-            // Ensure parent directory exists
-            if let Some(parent) = mmap_path.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-
-            // Create memory-mapped file
-            let file_size = vectors.len() * self.config.dimension * std::mem::size_of::<f32>();
-            let file = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .open(&mmap_path)?;
-
-            file.set_len(file_size as u64)?;
-
-            // SAFETY CHECK: Verify file size is correctly set and aligned
-            let actual_file_size = file.metadata()?.len();
-            if actual_file_size != file_size as u64 {
-                anyhow::bail!(
-                    "File size mismatch: expected {file_size} bytes, got {actual_file_size} bytes"
-                );
-            }
-
-            // SAFETY CHECK: Verify size is properly aligned for f32 (4-byte alignment)
-            if !file_size.is_multiple_of(std::mem::align_of::<f32>()) {
-                anyhow::bail!(
-                    "File size {} is not aligned to f32 alignment ({})",
-                    file_size,
-                    std::mem::align_of::<f32>()
-                );
-            }
-
-            // SAFETY: MmapMut::map_mut is safe because:
-            // 1. File handle is valid and exclusively owned
-            // 2. File size is non-zero and verified above
-            // 3. File permissions allow read+write
-            // 4. No other process has this file mapped
-            let mut mmap = unsafe { MmapMut::map_mut(&file)? };
-
-            // SAFETY CHECK: Verify pointer alignment before casting to f32*
-            let ptr = mmap.as_mut_ptr();
-            if ptr.align_offset(std::mem::align_of::<f32>()) != 0 {
-                anyhow::bail!(
-                    "Mmap pointer {:?} is not aligned to f32 alignment ({})",
-                    ptr,
-                    std::mem::align_of::<f32>()
-                );
-            }
-
-            // SAFETY: from_raw_parts_mut is safe because:
-            // 1. Pointer is properly aligned (verified above)
-            // 2. Memory region is valid for the entire length
-            // 3. Length calculation is correct: vectors.len() * dimension
-            // 4. Mmap is exclusively owned and won't be accessed elsewhere
-            // 5. f32 is Copy, so no double-free issues
-            let float_slice = unsafe {
-                std::slice::from_raw_parts_mut(
-                    ptr as *mut f32,
-                    vectors.len() * self.config.dimension,
-                )
-            };
-
-            for (i, vec) in vectors.iter().enumerate() {
-                let start = i * self.config.dimension;
-                float_slice[start..start + self.config.dimension].copy_from_slice(vec);
-            }
-
-            *storage = VectorStorage::Mmap {
-                mmap,
-                dimension: self.config.dimension,
-                num_vectors: vectors.len(),
-            };
+        let dimension = self.config.dimension;
+        let storage = if self.config.use_mmap && CAN_MAP_ROWS {
+            let dir = self.storage_path.as_ref().ok_or_else(|| {
+                anyhow!("Storage path required for mmap mode. Use with_storage_path() or disable use_mmap.")
+            })?;
+            let rows = vectors.len();
+            let map = write_vector_file(&dir.join("vamana_vectors.bin"), dimension, vectors)?;
+            VectorStorage::mapped(dimension, Arc::new(map), 0, rows)?
         } else {
-            *storage = VectorStorage::Memory(vectors);
-        }
-
+            VectorStorage::from_rows(dimension, vectors)?
+        };
+        *self.vectors.write() = storage;
         Ok(())
     }
 
@@ -480,60 +424,7 @@ impl VamanaIndex {
 
     /// Get vector by ID
     fn get_vector(&self, id: u32) -> Result<Vec<f32>> {
-        let storage = self.vectors.read();
-
-        match &*storage {
-            VectorStorage::Memory(vecs) => Ok(vecs
-                .get(id as usize)
-                .ok_or_else(|| anyhow!("Vector {id} not found"))?
-                .clone()),
-            VectorStorage::Mmap {
-                mmap,
-                dimension,
-                num_vectors,
-            } => {
-                // Bounds check
-                if id as usize >= *num_vectors {
-                    return Err(anyhow!(
-                        "Vector {id} out of bounds (num_vectors={})",
-                        num_vectors
-                    ));
-                }
-
-                let start = id as usize * dimension;
-                let end = start + dimension;
-
-                // SAFETY CHECK: Debug assertion for pointer alignment before reading f32 values
-                // This catches alignment issues in debug builds without runtime cost in release
-                let ptr = mmap.as_ptr();
-                debug_assert!(
-                    ptr.align_offset(std::mem::align_of::<f32>()) == 0,
-                    "Mmap pointer {:?} is not aligned to f32 alignment ({}). This is undefined behavior.",
-                    ptr,
-                    std::mem::align_of::<f32>()
-                );
-
-                // SAFETY CHECK: Verify the slice bounds are within the mmap region
-                let total_floats = mmap.len() / std::mem::size_of::<f32>();
-                debug_assert!(
-                    end <= total_floats,
-                    "Vector slice bounds [{}..{}] exceed mmap capacity ({})",
-                    start,
-                    end,
-                    total_floats
-                );
-
-                // SAFETY: from_raw_parts is safe because:
-                // 1. Pointer alignment verified via debug_assert above
-                // 2. Bounds verified: end <= total_floats
-                // 3. Mmap is valid for the lifetime of the returned slice
-                // 4. f32 is Copy, no ownership issues
-                let float_slice =
-                    unsafe { std::slice::from_raw_parts(ptr as *const f32, total_floats) };
-
-                Ok(float_slice[start..end].to_vec())
-            }
-        }
+        Self::get_slice_from_storage(&self.vectors.read(), id).map(<[f32]>::to_vec)
     }
 
     /// Get vector slice by ID from storage reference (zero-copy, no allocation)
@@ -542,36 +433,9 @@ impl VamanaIndex {
     /// Returns a borrowed slice instead of cloning the vector data.
     #[inline]
     fn get_slice_from_storage(storage: &VectorStorage, id: u32) -> Result<&[f32]> {
-        match storage {
-            VectorStorage::Memory(vecs) => vecs
-                .get(id as usize)
-                .map(|v| v.as_slice())
-                .ok_or_else(|| anyhow!("Vector {id} not found")),
-            VectorStorage::Mmap {
-                mmap,
-                dimension,
-                num_vectors,
-            } => {
-                if id as usize >= *num_vectors {
-                    return Err(anyhow!(
-                        "Vector {id} out of bounds (num_vectors={})",
-                        num_vectors
-                    ));
-                }
-                let start = id as usize * dimension;
-                let end = start + dimension;
-                let ptr = mmap.as_ptr();
-                let total_floats = mmap.len() / std::mem::size_of::<f32>();
-                if end > total_floats {
-                    return Err(anyhow!("Vector slice bounds exceed mmap capacity"));
-                }
-                // SAFETY: Pointer alignment verified during store_vectors().
-                // Bounds checked above. Mmap lifetime outlives returned slice.
-                let float_slice =
-                    unsafe { std::slice::from_raw_parts(ptr as *const f32, total_floats) };
-                Ok(&float_slice[start..end])
-            }
-        }
+        storage
+            .row(id as usize)
+            .ok_or_else(|| anyhow!("Vector {id} out of bounds (num_vectors={})", storage.len()))
     }
 
     /// Greedy search for nearest neighbors
@@ -801,7 +665,9 @@ impl VamanaIndex {
     /// It will be physically removed on the next rebuild.
     pub fn mark_deleted(&self, vector_id: u32) -> bool {
         if (vector_id as usize) < self.num_vectors.load(std::sync::atomic::Ordering::Acquire) {
-            self.deleted_ids.write().insert(vector_id);
+            if self.deleted_ids.write().insert(vector_id) {
+                self.touch();
+            }
             true
         } else {
             false
@@ -836,6 +702,7 @@ impl VamanaIndex {
     /// Clear all deleted markers (use after rebuild)
     pub fn clear_deleted(&self) {
         self.deleted_ids.write().clear();
+        self.touch();
     }
 
     /// Add a single vector (incremental indexing) - OPTIMIZED
@@ -854,36 +721,7 @@ impl VamanaIndex {
         let current_count = self.num_vectors.load(std::sync::atomic::Ordering::Acquire);
         let id = current_count as u32;
 
-        // Add to storage - convert mmap to memory if needed for incremental updates
-        let mut storage = self.vectors.write();
-        match &mut *storage {
-            VectorStorage::Memory(vecs) => {
-                vecs.push(vector.clone());
-            }
-            VectorStorage::Mmap {
-                mmap,
-                num_vectors,
-                dimension,
-            } => {
-                // Convert mmap to memory storage for incremental updates
-                tracing::info!(
-                    "Converting mmap storage ({} vectors) to memory for incremental indexing",
-                    num_vectors
-                );
-                let dim = *dimension;
-                let count = *num_vectors;
-                let ptr = mmap.as_ptr() as *const f32;
-                let mut vecs = Vec::with_capacity(count + 1);
-                for i in 0..count {
-                    let start = i * dim;
-                    let slice = unsafe { std::slice::from_raw_parts(ptr.add(start), dim) };
-                    vecs.push(slice.to_vec());
-                }
-                vecs.push(vector.clone());
-                *storage = VectorStorage::Memory(vecs);
-            }
-        }
-        drop(storage);
+        self.vectors.write().push(&vector)?;
 
         // For the first vector, just create a node with no neighbors
         if current_count == 0 {
@@ -895,6 +733,7 @@ impl VamanaIndex {
             *self.medoid.write() = 0;
             self.num_vectors
                 .fetch_add(1, std::sync::atomic::Ordering::Release);
+            self.touch();
             return Ok(id);
         }
 
@@ -934,6 +773,7 @@ impl VamanaIndex {
             .fetch_add(1, std::sync::atomic::Ordering::Release);
         self.incremental_inserts
             .fetch_add(1, std::sync::atomic::Ordering::Release);
+        self.touch();
         Ok(id)
     }
 
@@ -966,6 +806,7 @@ impl VamanaIndex {
     pub fn reset_incremental_counter(&self) {
         self.incremental_inserts
             .store(0, std::sync::atomic::Ordering::Release);
+        self.touch();
     }
 
     /// Check if incremental repair is recommended
@@ -1073,6 +914,7 @@ impl VamanaIndex {
         let new_count = inserts_since.saturating_sub(REPAIR_THRESHOLD);
         self.incremental_inserts
             .store(new_count, std::sync::atomic::Ordering::Relaxed);
+        self.touch();
 
         info!("Incremental repair complete: {} nodes updated", repaired);
         Ok(repaired)
@@ -1202,29 +1044,7 @@ impl VamanaIndex {
     /// Returns a clone of all vectors currently in the index.
     /// Use this before calling `rebuild_from_vectors()`.
     pub fn extract_all_vectors(&self) -> Vec<Vec<f32>> {
-        match &*self.vectors.read() {
-            VectorStorage::Memory(vecs) => vecs.clone(),
-            VectorStorage::Mmap {
-                mmap,
-                dimension,
-                num_vectors,
-            } => {
-                let mut vecs = Vec::with_capacity(*num_vectors);
-                let total_floats = mmap.len() / std::mem::size_of::<f32>();
-                let float_slice = unsafe {
-                    std::slice::from_raw_parts(mmap.as_ptr() as *const f32, total_floats)
-                };
-
-                for i in 0..*num_vectors {
-                    let start = i * dimension;
-                    let end = start + dimension;
-                    if end <= total_floats {
-                        vecs.push(float_slice[start..end].to_vec());
-                    }
-                }
-                vecs
-            }
-        }
+        self.vectors.read().to_rows()
     }
 
     /// Extract only live (non-deleted) vectors for compaction rebuild
@@ -1233,37 +1053,13 @@ impl VamanaIndex {
     /// Use this for compaction to physically remove deleted vectors.
     pub fn extract_live_vectors(&self) -> Vec<Vec<f32>> {
         let deleted = self.deleted_ids.read();
-        match &*self.vectors.read() {
-            VectorStorage::Memory(vecs) => vecs
-                .iter()
-                .enumerate()
-                .filter(|(i, _)| !deleted.contains(&(*i as u32)))
-                .map(|(_, v)| v.clone())
-                .collect(),
-            VectorStorage::Mmap {
-                mmap,
-                dimension,
-                num_vectors,
-            } => {
-                let total_floats = mmap.len() / std::mem::size_of::<f32>();
-                let float_slice = unsafe {
-                    std::slice::from_raw_parts(mmap.as_ptr() as *const f32, total_floats)
-                };
-
-                let mut vecs = Vec::with_capacity(num_vectors - deleted.len());
-                for i in 0..*num_vectors {
-                    if deleted.contains(&(i as u32)) {
-                        continue;
-                    }
-                    let start = i * dimension;
-                    let end = start + dimension;
-                    if end <= total_floats {
-                        vecs.push(float_slice[start..end].to_vec());
-                    }
-                }
-                vecs
-            }
-        }
+        self.vectors
+            .read()
+            .rows()
+            .enumerate()
+            .filter(|(i, _)| !deleted.contains(&(*i as u32)))
+            .map(|(_, v)| v.to_vec())
+            .collect()
     }
 
     /// Rebuild the index from vectors with full Vamana construction
@@ -1289,7 +1085,7 @@ impl VamanaIndex {
 
         // Clear current state
         self.graph.write().clear();
-        *self.vectors.write() = VectorStorage::Memory(Vec::new());
+        *self.vectors.write() = VectorStorage::new(self.config.dimension);
         self.num_vectors
             .store(0, std::sync::atomic::Ordering::Release);
 
@@ -1451,45 +1247,7 @@ impl VamanaIndex {
             deleted_ids: HashSet<u32>,
         }
 
-        // Collect vectors from storage
-        let vectors = match &*self.vectors.read() {
-            VectorStorage::Memory(vecs) => vecs.clone(),
-            VectorStorage::Mmap {
-                mmap,
-                dimension,
-                num_vectors,
-            } => {
-                // SAFETY CHECK: Debug assertion for pointer alignment
-                let ptr = mmap.as_ptr();
-                debug_assert!(
-                    ptr.align_offset(std::mem::align_of::<f32>()) == 0,
-                    "Mmap pointer {:?} is not aligned to f32 alignment ({})",
-                    ptr,
-                    std::mem::align_of::<f32>()
-                );
-
-                // Read vectors from mmap with alignment-safe approach
-                let mut vecs = Vec::with_capacity(*num_vectors);
-                let total_floats = mmap.len() / std::mem::size_of::<f32>();
-                let float_slice =
-                    unsafe { std::slice::from_raw_parts(ptr as *const f32, total_floats) };
-
-                for i in 0..*num_vectors {
-                    let start = i * dimension;
-                    let end = start + dimension;
-                    debug_assert!(
-                        end <= total_floats,
-                        "Vector {} bounds [{}..{}] exceed mmap capacity ({})",
-                        i,
-                        start,
-                        end,
-                        total_floats
-                    );
-                    vecs.push(float_slice[start..end].to_vec());
-                }
-                vecs
-            }
-        };
+        let vectors = self.vectors.read().to_rows();
 
         let num_vecs = self.num_vectors.load(std::sync::atomic::Ordering::Acquire);
         let data = VamanaData {
@@ -1548,24 +1306,8 @@ impl VamanaIndex {
         self.num_vectors
             .store(data.num_vectors, std::sync::atomic::Ordering::Release);
 
-        // Update vector storage
-        let is_mmap = matches!(*self.vectors.read(), VectorStorage::Mmap { .. });
-        if is_mmap {
-            // Cannot restore mmap from serialized data - converting to in-memory storage
-            warn!(
-                "Loading index into mmap-configured instance: converting {} vectors to in-memory storage. \
-                 This may increase memory usage. To use mmap, rebuild the index with build().",
-                data.num_vectors
-            );
-            *self.vectors.write() = VectorStorage::Memory(data.vectors);
-        } else {
-            match &mut *self.vectors.write() {
-                VectorStorage::Memory(vecs) => {
-                    *vecs = data.vectors;
-                }
-                VectorStorage::Mmap { .. } => unreachable!(),
-            }
-        }
+        let dimension = data.vectors.first().map_or(self.config.dimension, Vec::len);
+        *self.vectors.write() = VectorStorage::from_rows(dimension, data.vectors)?;
 
         // Restore soft-deleted IDs
         if !data.deleted_ids.is_empty() {
@@ -1576,9 +1318,53 @@ impl VamanaIndex {
             *self.deleted_ids.write() = data.deleted_ids;
         }
 
+        self.touch();
         info!("Loaded Vamana index with {} vectors", data.num_vectors);
         Ok(())
     }
+}
+
+/// Write `vectors` as raw little-endian rows to a sibling temp file, rename it over `path` and
+/// map it. A mapping of the file it replaces stays valid: the rename unlinks that inode, it
+/// does not truncate it.
+fn write_vector_file(path: &Path, dimension: usize, vectors: Vec<Vec<f32>>) -> Result<Mmap> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let lock = super::vamana_persist::save_lock(path);
+    let _writing = lock.lock();
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".saving");
+    let tmp = PathBuf::from(tmp);
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&tmp)?;
+    let written = (|| -> Result<()> {
+        let mut out = std::io::BufWriter::with_capacity(1 << 20, &file);
+        for row in vectors {
+            if row.len() != dimension {
+                return Err(anyhow!(
+                    "vector dimension {} does not match index dimension {dimension}",
+                    row.len()
+                ));
+            }
+            write_f32s(&mut out, &row)?;
+        }
+        out.flush()?;
+        drop(out);
+        file.sync_all()?;
+        std::fs::rename(&tmp, path)?;
+        Ok(())
+    })();
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    // SAFETY: the file was written in full above and is only ever replaced by rename.
+    Ok(unsafe { Mmap::map(&file)? })
 }
 
 /// Search candidate

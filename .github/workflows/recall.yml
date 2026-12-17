@@ -36,12 +36,13 @@ on:
           does not cost non-conversational recall. agent-episodes is agent sessions shaped the
           way the Claude Code hook writes them (tasks, errors and fixes threaded by episode)
           among unthreaded project notes. directional asks who did what to whom over
-          role-swapped twin memories made of the same words (chance is 50% p@1). All three
-          are diagnostic and ungated.
+          role-swapped twin memories made of the same words (chance is 50% p@1). scoped asks
+          questions whose gold has twins in other projects or on another branch that differ only
+          in their value (scope-blind p@1 is 1/6 and 1/2). All four are diagnostic and ungated.
         required: false
         default: 'locomo-gate'
         type: choice
-        options: ['locomo-gate', 'locomo', 'locomo-holdout', 'smoke', 'agent-episodes', 'directional']
+        options: ['locomo-gate', 'locomo', 'locomo-holdout', 'smoke', 'agent-episodes', 'directional', 'scoped']
       record:
         description: 'Record a new baseline: run ungated and upload the reports'
         required: false

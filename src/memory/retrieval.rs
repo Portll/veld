@@ -14,7 +14,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use super::embedding_backlog::{BacklogKey, EmbeddingBacklogStore};
 use super::introspection::ConsolidationEventBuffer;
@@ -1149,7 +1149,12 @@ impl RetrievalEngine {
         // is only counted: holding it through the save would stall every insert.
         let vector_index = self.vector_index.read();
         let vector_count = self.id_mapping.read().len();
-        if vector_count > 0 {
+        let unchanged = !vector_index.has_unsaved_changes()
+            && vamana_path.exists()
+            && index_path.join(MAPPINGS_MARKER_FILE).exists();
+        if vector_count > 0 && unchanged {
+            debug!("Vamana index unchanged since it was saved or loaded; not saving it again");
+        } else if vector_count > 0 {
             // save_to_file replaces the file atomically: on a crash the old one survives.
             match vector_index.save_to_file(&vamana_path) {
                 Ok(()) => {

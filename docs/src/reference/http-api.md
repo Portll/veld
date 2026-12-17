@@ -6,7 +6,7 @@
 
 # HTTP API
 
-Veld exposes **277** HTTP routes. Every route (except `/health/*` probes) requires API-key authentication via the `X-API-Key` header.
+Veld exposes **279** HTTP routes. Every route (except `/health/*` probes) requires API-key authentication via the `X-API-Key` header.
 
 > Warning: 1 route(s) used a non-literal path string and were skipped by the generator. Inspect [src/handlers/router.rs](https://github.com/Portll/veld/blob/main/src/handlers/router.rs) directly for those.
 
@@ -267,6 +267,8 @@ Base URL: `http://127.0.0.1:3030` (default; configurable via `VELD_BIND_ADDR`).
 | `POST` | `/api/index/rebuild` | `consolidation::rebuild_index` |
 | `POST` | `/api/index/reembed` | `consolidation::reembed_all` |
 | `POST` | `/api/index/repair` | `consolidation::repair_vector_index` |
+| `GET` | `/api/index/repair/mode` | `consolidation::get_repair_mode` |
+| `POST` | `/api/index/repair/mode` | `consolidation::set_repair_mode` |
 | `POST` | `/api/index/verify` | `consolidation::verify_index_integrity` |
 
 ## /ingest

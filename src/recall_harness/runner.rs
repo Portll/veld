@@ -3736,6 +3736,9 @@ fn category_name(c: SmokeCategory) -> &'static str {
         SmokeCategory::DirObject => "dir_object",
         SmokeCategory::DirSubject => "dir_subject",
         SmokeCategory::DirPassive => "dir_passive",
+        SmokeCategory::ScopeProject => "scope_project",
+        SmokeCategory::ScopeBranch => "scope_branch",
+        SmokeCategory::ScopeCross => "scope_cross",
     }
 }
 

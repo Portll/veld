@@ -6,7 +6,7 @@
 
 # HTTP API schemas
 
-The request and response shape of every HTTP route, read from the handler signatures and the types they name: **277** routes over **588** types. `schemas.json` beside this page holds the same facts for tools and tests.
+The request and response shape of every HTTP route, read from the handler signatures and the types they name: **279** routes over **591** types. `schemas.json` beside this page holds the same facts for tools and tests.
 
 **How to read a type.** *Required* means the field has no `Option` and no serde default, so a request without it is rejected and a response always carries it. A field marked *omitted when empty* is left out of a response when it has no value. Enum variants are listed in wire form. `DateTime<Utc>` is an RFC 3339 string, `Uuid` and `MemoryId` are UUID strings, and `Value` is any JSON. A response shown as *opaque* is built by hand in the handler; read the handler for it.
 
@@ -269,6 +269,8 @@ The request and response shape of every HTTP route, read from the handler signat
 | `POST` | `/api/index/rebuild` | body [`RebuildIndexRequest`](#rebuildindexrequest) | [`RebuildIndexResponse`](#rebuildindexresponse) |
 | `POST` | `/api/index/reembed` | body [`RebuildIndexRequest`](#rebuildindexrequest) | [`ReembedResponse`](#reembedresponse) |
 | `POST` | `/api/index/repair` | body [`RepairIndexRequest`](#repairindexrequest) | [`RepairIndexResponse`](#repairindexresponse) |
+| `GET` | `/api/index/repair/mode` | none | [`RepairModeResponse`](#repairmoderesponse) |
+| `POST` | `/api/index/repair/mode` | body [`RepairModeRequest`](#repairmoderequest) | [`RepairModeResponse`](#repairmoderesponse) |
 | `POST` | `/api/index/verify` | body [`VerifyIndexRequest`](#verifyindexrequest) | memory::[`IndexIntegrityReport`](#indexintegrityreport) |
 
 ### /ingest
@@ -4900,6 +4902,18 @@ Defined in `src/handlers/ui.rs`.
 | `derived` | `usize` | yes |  |
 | `undetermined` | `usize` | yes |  |
 
+### OrphanRepairMode
+
+Defined in `src/memory/orphan_repair.rs`. What the orphan repair may do, one value for the whole process.
+
+Enum, externally tagged: a bare string for a unit variant, `{"<variant>": <payload>}` otherwise.
+
+| Variant | Payload | Notes |
+|---|---|---|
+| `on` | none | Repairs run at tenant load, in heavy maintenance and on request. |
+| `off` | none | No repair starts on its own, and one that started on its own stops before its next memory. A requested repair runs. |
+| `pause` | none | No repair starts, and a running one waits before its next memory until the mode changes: `on` resumes it, `off` stops it unless it was requested. |
+
 ### OwnSessionBody
 
 Defined in `src/handlers/user_admin.rs`.
@@ -6147,6 +6161,22 @@ Defined in `src/handlers/types.rs`.
 | `repaired` | `usize` | yes |  |
 | `failed` | `usize` | yes |  |
 | `is_healthy` | `bool` | yes |  |
+
+### RepairModeRequest
+
+Defined in `src/handlers/types.rs`. Body of `POST /api/index/repair/mode`.
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `mode` | [`OrphanRepairMode`](#orphanrepairmode) | yes |  |
+
+### RepairModeResponse
+
+Defined in `src/handlers/types.rs`. Reply of `GET` and `POST /api/index/repair/mode`: the mode now in force.
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `mode` | [`OrphanRepairMode`](#orphanrepairmode) | yes |  |
 
 ### ReplayEvent
 
