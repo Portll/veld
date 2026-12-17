@@ -54,12 +54,15 @@ impl super::MemorySystem {
 
     /// Embed `text` as a query in the primary space and cache it under `query_hash`.
     fn embed_query(&self, text: &str, query_hash: [u8; 32]) -> Result<Vec<f32>> {
-        let embedding = self
-            .embedder
-            .as_ref()
+        let embedder = self.embedder();
+        let embedding = embedder
             .encode_for_query(text)
             .context("Failed to generate query embedding")?;
-        self.query_cache.insert(query_hash, embedding.clone());
+        self.query_cache.insert(
+            &embedder.primary_space_for(&embedding),
+            query_hash,
+            embedding.clone(),
+        );
         EMBEDDING_CACHE_QUERY_SIZE.set(self.query_cache.entry_count() as i64);
         Ok(embedding)
     }
@@ -488,7 +491,7 @@ impl super::MemorySystem {
         }
         crate::metrics::RECALL_DATE_WINDOW_QUERIES_TOTAL.inc();
 
-        let index_space = self.retriever.index_space().clone();
+        let index_space = self.retriever.index_space();
         let similarity = |mem: &Memory| -> f32 {
             let mut best = 0.0f32;
             if !query_embedding.is_empty() {
@@ -1118,7 +1121,7 @@ impl super::MemorySystem {
         let (query_embedding, query_embedding_secondary) = self.query_vectors(query_text, query)?;
         // The space each query vector is in. A stored vector is compared with a query only in
         // the space both are in, and every space a query vector exists for is searched.
-        let index_space = self.retriever.index_space().clone();
+        let index_space = self.retriever.index_space();
         let space_queries: Vec<(SpaceId, Vec<f32>)> = self
             .retriever
             .secondary_index_space()
@@ -1503,23 +1506,11 @@ impl super::MemorySystem {
                 let sub_embedding = if is_original {
                     query_embedding.clone()
                 } else {
-                    let sub_hash = Self::sha256_hash(sub_q);
-                    if let Some(cached) = self.query_cache.get(&sub_hash) {
-                        cached.clone()
-                    } else {
-                        match self.embedder.as_ref().encode_for_query(sub_q) {
-                            Ok(emb) => {
-                                self.query_cache.insert(sub_hash, emb.clone());
-                                emb
-                            }
-                            Err(e) => {
-                                tracing::warn!(
-                                    "Layer 3: Failed to embed sub-query '{}': {}",
-                                    sub_q,
-                                    e
-                                );
-                                continue;
-                            }
+                    match self.recall_query_embedding(sub_q) {
+                        Ok(emb) => emb,
+                        Err(e) => {
+                            tracing::warn!("Layer 3: Failed to embed sub-query '{}': {}", sub_q, e);
+                            continue;
                         }
                     }
                 };
@@ -1644,23 +1635,11 @@ impl super::MemorySystem {
             // including it would re-introduce the dilution we're trying to fix)
             let mut sub_embeddings: Vec<Vec<f32>> = Vec::with_capacity(sub_queries.len() - 1);
             for sub_q in sub_queries.iter().skip(1) {
-                let sub_hash = Self::sha256_hash(sub_q);
-                let emb = if let Some(cached) = self.query_cache.get(&sub_hash) {
-                    cached.clone()
-                } else {
-                    match self.embedder.as_ref().encode_for_query(sub_q) {
-                        Ok(e) => {
-                            self.query_cache.insert(sub_hash, e.clone());
-                            e
-                        }
-                        Err(e) => {
-                            tracing::warn!(
-                                "Layer 3.1: Failed to embed sub-query '{}': {}",
-                                sub_q,
-                                e
-                            );
-                            continue;
-                        }
+                let emb = match self.recall_query_embedding(sub_q) {
+                    Ok(e) => e,
+                    Err(e) => {
+                        tracing::warn!("Layer 3.1: Failed to embed sub-query '{}': {}", sub_q, e);
+                        continue;
                     }
                 };
                 sub_embeddings.push(emb);
@@ -5151,7 +5130,7 @@ impl super::MemorySystem {
                 None
             };
 
-        let secondary_space = self.embedder.secondary_space();
+        let secondary_space = self.embedder().secondary_space();
         let mut known_secondary = None;
         let mut secondary_to_embed = None;
         if let Some(space) = &secondary_space {
@@ -5163,7 +5142,7 @@ impl super::MemorySystem {
 
         let embed_primary = || self.embed_query(query_text, query_hash);
         let embed_secondary = |space: &SpaceId| -> Option<Vec<f32>> {
-            match self.embedder.encode_secondary_query(query_text) {
+            match self.embedder().encode_secondary_query(query_text) {
                 Ok(Some(vector)) => {
                     self.query_cache
                         .insert_in(space, query_hash, vector.clone());
@@ -5337,7 +5316,7 @@ impl super::MemorySystem {
                 query_text,
                 query,
                 &graph_guard,
-                self.embedder.as_ref(),
+                self.embedder().as_ref(),
                 graph_density,
                 Some(&query_type),
                 Some(&ontological_intent),
@@ -8161,7 +8140,7 @@ mod vector_rung_tests {
         assert!(sys.retriever.has_mapping(&indexed));
         assert!(sys.retriever.remove_memory(&unindexed));
 
-        let index_space = sys.retriever.index_space().clone();
+        let index_space = sys.retriever.index_space();
         let hits = sys.unindexed_tier_hits(&query, &index_space, &[], &HashSet::new());
         let ids: Vec<&MemoryId> = hits.iter().map(|(id, _)| id).collect();
         assert_eq!(ids, vec![&unindexed]);

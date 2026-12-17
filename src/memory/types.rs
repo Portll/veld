@@ -1440,6 +1440,12 @@ impl Experience {
         self.embedding_space = None;
     }
 
+    /// Replace the content. Kept vectors describe the content they were made from, so they go.
+    pub fn replace_content(&mut self, content: String) {
+        self.content = content;
+        self.other_vectors.clear();
+    }
+
     /// Drop the secondary vector and its space.
     pub fn clear_secondary_vector(&mut self) {
         self.embeddings_secondary = None;
@@ -2506,7 +2512,7 @@ impl Memory {
         });
 
         // Update content
-        self.experience.content = new_content;
+        self.experience.replace_content(new_content);
         self.version += 1;
 
         self.version
