@@ -13,6 +13,10 @@ nvembed-server.sh:
   NVEMBED_WEIGHTS     fp16 (default) or fp8: the decoder's linear weights held as float8_e4m3fn
                       with a per-output-channel scale, halving resident memory. An FP8
                       checkpoint directory is always fp8.
+  NVEMBED_IDLE_UNLOAD_SECS
+                      free the weights after this long without an embedding request; the next one
+                      waits for a reload. 0 (default) never unloads. /health, /v1/models and
+                      /tokenize neither count as use nor cause a reload; /health says "loaded".
 
   nvembed-server.py --convert-fp8 DIR
       writes NVEMBED_MODEL as a self-contained FP8 checkpoint (~8 GB, against ~15 GB fp16) into
@@ -23,6 +27,7 @@ An input that starts with "Instruct: ...\\nQuery: " has that prefix passed to en
 instruction, which NV-Embed masks out of pooling; sending it inline would pool over it.
 """
 
+import gc
 import glob
 import json
 import os
@@ -61,6 +66,27 @@ FP8_MAX = torch.finfo(torch.float8_e4m3fn).max
 QUERY_MARK = "\nQuery: "
 # How long the worker waits for more requests to fill a batch once one has arrived.
 GATHER_SECONDS = 0.01
+
+
+def idle_unload_seconds(raw):
+    try:
+        seconds = float(raw or 0)
+    except ValueError:
+        seconds = -1.0
+    if not 0 <= seconds < float("inf"):
+        sys.exit(f"nvembed: NVEMBED_IDLE_UNLOAD_SECS must be a number of seconds, 0 for never, not {raw!r}")
+    return seconds
+
+
+IDLE_UNLOAD = idle_unload_seconds(os.environ.get("NVEMBED_IDLE_UNLOAD_SECS"))
+
+
+def log(text):
+    # The log is on a disk that has filled up; a failed write must not end the worker thread.
+    try:
+        print(f"nvembed: {text}", flush=True)
+    except OSError:
+        pass
 
 
 def bidirectional_forward(self, input_ids=None, attention_mask=None, **_):
@@ -166,9 +192,13 @@ class Job:
 
 
 class Encoder:
-    def __init__(self):
+    # After __init__ only the worker thread touches the model, so a load, a batch and an unload never
+    # overlap: a request that arrives during an unload waits in the queue and is served by the reload.
+    def __init__(self, idle_unload=0.0):
         self.model, self.device = load_model()
+        # Kept through an unload: handler threads count tokens with it.
         self.tokenizer = self.model.tokenizer
+        self.idle_unload = idle_unload
         self.jobs = queue.Queue()
         threading.Thread(target=self.run, daemon=True).start()
 
@@ -183,9 +213,34 @@ class Encoder:
             raise job.error
         return job
 
+    @property
+    def loaded(self):
+        return self.model is not None
+
+    def unload(self):
+        self.model = None
+        gc.collect()
+        if self.device == "mps":
+            torch.mps.empty_cache()
+        log(f"idle for {self.idle_unload:g}s, weights unloaded")
+
+    def reload(self):
+        started = time.monotonic()
+        self.model, self.device = load_model()
+        log(f"weights reloaded in {time.monotonic() - started:.1f}s")
+
+    def next_job(self):
+        if not (self.idle_unload and self.loaded):
+            return self.jobs.get()
+        try:
+            return self.jobs.get(timeout=self.idle_unload)
+        except queue.Empty:
+            self.unload()
+            return self.jobs.get()
+
     def run(self):
         while True:
-            pending = [self.jobs.get()]
+            pending = [self.next_job()]
             deadline = time.monotonic() + GATHER_SECONDS
             while (left := deadline - time.monotonic()) > 0:
                 try:
@@ -193,8 +248,10 @@ class Encoder:
                 except queue.Empty:
                     break
             try:
+                if not self.loaded:
+                    self.reload()
                 self.encode_jobs(pending)
-            except Exception as e:  # one bad batch must not kill the worker
+            except Exception as e:  # one bad batch or failed reload must not kill the worker
                 for job in pending:
                     job.error = e
             for job in pending:
@@ -265,7 +322,7 @@ class Handler(BaseHTTPRequestHandler):
                 {"id": ALIAS, "object": "model", "owned_by": "local",
                  "max_input_tokens": MAX_TOKENS}]})
         elif self.path.rstrip("/") in ("", "/health"):
-            self.reply(200, {"status": "ok", "model": ALIAS})
+            self.reply(200, {"status": "ok", "model": ALIAS, "loaded": ENCODER.loaded})
         else:
             self.reply(404, {"error": {"message": f"no route {self.path}"}})
 
@@ -363,7 +420,7 @@ def main():
     if len(sys.argv) > 1:
         sys.exit("usage: nvembed-server.py [--convert-fp8 DIR]")
     started = time.monotonic()
-    ENCODER = Encoder()
+    ENCODER = Encoder(IDLE_UNLOAD)
     print(f"nvembed: {MODEL} as {ALIAS!r} on {ENCODER.device} ({WEIGHTS}), loaded in "
           f"{time.monotonic() - started:.0f}s; listening on 127.0.0.1:{PORT}", flush=True)
     ThreadingHTTPServer(("127.0.0.1", PORT), Handler).serve_forever()
