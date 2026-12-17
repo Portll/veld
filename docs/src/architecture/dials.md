@@ -62,6 +62,22 @@ rungs below it are unchanged. Turns placed are counted in
 `veld_recall_neighbour_candidates_total{direction="successor"|"predecessor"}`,
 and the gold funnel records the leg's own list as the `neighbour` stage.
 
+### Scope preference
+
+`scope_boost` (`VELD_TUNE_SCOPE_BOOST`, default `0`, off) weighs where a question is asked
+from. A caller that sends `scope` (`{"repo": ..., "branch": ...}` on `` `POST /api/recall` ``
+and `` `POST /api/proactive_context` ``) has every candidate from that repository multiplied by
+`1 + scope_boost * agreement` at recall Layer 5.375: agreement is 1 on the asker's branch, or
+in the repository when the scope names no branch, and 0.5 in the repository off that branch.
+It is a preference and hides nothing; `repo` on the same routes is the filter. A memory's
+repository is the `repo` it was written with. No write path records a branch yet, so on
+stored memories every candidate from the asker's repository scores the half step when the
+scope names a branch, and the branch does not separate them.
+
+The `scoped` recall suite measures it (`tests/recall/README.md`). With the dial at 0 the
+suite reads p@1 0.167 on `scope_project`, 0.500 on `scope_branch` and 1.000 on `scope_cross`
+(run 49986137665, 2026-12-17, both engines): the floor a retriever that ignores scope scores.
+
 ### Candidate-generation switches
 
 | Dial | Env | Default | What it switches |

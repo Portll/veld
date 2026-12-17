@@ -1450,6 +1450,7 @@ impl super::MemorySystem {
             severity: query.severity.clone(),
             tags: query.tags.clone(),
             repo: query.repo.clone(),
+            scope: query.scope.clone(),
             pattern_id: query.pattern_id.clone(),
             terrain_type: query.terrain_type.clone(),
             confidence_range: query.confidence_range,
@@ -1565,6 +1566,7 @@ impl super::MemorySystem {
                     severity: query.severity.clone(),
                     tags: query.tags.clone(),
                     repo: query.repo.clone(),
+                    scope: query.scope.clone(),
                     pattern_id: query.pattern_id.clone(),
                     terrain_type: query.terrain_type.clone(),
                     confidence_range: query.confidence_range,
@@ -3925,6 +3927,42 @@ impl super::MemorySystem {
             );
         }
         crate::memory::gold_funnel::record("coverage_people", memories.iter().map(|m| &m.id));
+
+        // =====================================================================
+        // LAYER 5.375: SCOPE PREFERENCE
+        // =====================================================================
+        // A question asked from inside a repository rarely names it, and the same fact is
+        // often recorded in several. A candidate from the asker's repository is multiplied by
+        // `1 + scope_boost * agreement`, with agreement 1 on the asker's branch and 0.5 in the
+        // repository off it (`RecallScope::agreement`). Multiplicative and on the full list
+        // before truncation, like the two layers above: it orders candidates the query cannot
+        // tell apart and cannot lift an unrelated memory over a strong match. Never a filter;
+        // `Query::repo` is the filter.
+        // [signal: scope] Gated by the disabled_signals dial; the weight is 0 by default.
+        let scope_boost = dials_snapshot
+            .scope_boost
+            .unwrap_or(crate::constants::SCOPE_BOOST);
+        if let Some(scope) = query
+            .scope
+            .as_ref()
+            .filter(|_| scope_boost > 0.0 && dials_snapshot.signal_enabled("scope"))
+        {
+            let mut lifted = 0usize;
+            for mem in memories.iter_mut() {
+                let agreement = scope.agreement(mem.experience.context.as_ref());
+                if agreement > 0.0 {
+                    let base = mem.score.unwrap_or(0.0);
+                    let mut cloned: Memory = mem.as_ref().clone();
+                    cloned.set_score(base * (1.0 + scope_boost * agreement));
+                    *mem = Arc::new(cloned);
+                    lifted += 1;
+                }
+            }
+            if lifted > 0 {
+                memories.sort_by(|a, b| b.score.unwrap_or(0.0).total_cmp(&a.score.unwrap_or(0.0)));
+                tracing::debug!(lifted, scope_boost, "Layer 5.375: scope preference");
+            }
+        }
 
         // =====================================================================
         // LAYER 5.38: NEAR-EXACT DUPLICATE DE-RANK

@@ -430,6 +430,10 @@ pub struct ProactiveContextRequest {
     /// memories to it. Todos, reminders and facts are not scoped.
     #[serde(default)]
     pub repo: Option<String>,
+    /// Where the context is asked from. Memories from this repository and branch are
+    /// preferred by the `scope_boost` dial; none is hidden. `repo` above is the filter.
+    #[serde(default)]
+    pub scope: Option<super::types::ScopeRequest>,
 }
 
 fn default_proactive_max_results() -> usize {
@@ -669,6 +673,12 @@ pub async fn recall(
             });
         }
     }
+    let scope_for_recall = req
+        .scope
+        .as_ref()
+        .map(super::types::ScopeRequest::validated)
+        .transpose()
+        .map_validation_err("scope")?;
 
     let memory = state
         .get_user_memory_async(&req.user_id)
@@ -794,6 +804,7 @@ pub async fn recall(
                 as_of: req.as_of,
                 tags: tags_for_recall,
                 repo: repo_for_recall,
+                scope: scope_for_recall,
                 layers: layers_for_recall,
                 evidence_source: Some(evidence_source),
                 query_embedding: recall_embedding_opt,
@@ -1395,6 +1406,12 @@ pub async fn proactive_context(
         .map(validation::validate_repo)
         .transpose()
         .map_validation_err("repo")?;
+    let scope_for_query = req
+        .scope
+        .as_ref()
+        .map(super::types::ScopeRequest::validated)
+        .transpose()
+        .map_validation_err("scope")?;
     let evidence_source = state
         .session_store
         .get_or_create_session(&req.user_id)
@@ -1902,6 +1919,7 @@ pub async fn proactive_context(
                 competition_mode: req.competition_mode,
                 evidence_source: Some(evidence_source_for_recall),
                 repo: repo_for_query,
+                scope: scope_for_query,
                 ..Default::default()
             };
             // See the note at the first recall site: a failure must not present as

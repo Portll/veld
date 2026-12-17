@@ -119,6 +119,7 @@ pub fn generate_multihop_fixtures(chains: usize) -> (Vec<CorpusItem>, Vec<SmokeC
                 corpus_item_id: link_id.clone(),
                 grade: 3,
             }],
+            scope: None,
         });
 
         // 1-hop control: mentions `b` directly; gold = link_i. BM25-solvable.
@@ -131,6 +132,7 @@ pub fn generate_multihop_fixtures(chains: usize) -> (Vec<CorpusItem>, Vec<SmokeC
                 corpus_item_id: link_id,
                 grade: 3,
             }],
+            scope: None,
         });
     }
 

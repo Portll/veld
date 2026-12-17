@@ -847,6 +847,13 @@ fn run_one_pass(
                 query_text: Some(case.query.clone()),
                 max_results: SMOKE_K,
                 layers: Some(*mode),
+                scope: case
+                    .scope
+                    .as_ref()
+                    .map(|scope| crate::memory::types::RecallScope {
+                        repo: scope.repo.clone(),
+                        branch: scope.branch.clone(),
+                    }),
                 ..Default::default()
             };
             // SHODH_QUERY_NER A/B lever: neural-NER graph seeding (no-op when unset).
@@ -1441,6 +1448,18 @@ pub fn ingest_corpus_with(
                 .map(|uuid| uuid.to_string());
             ctx
         });
+        // A memory whose tags place it in a repository carries that place, as one written
+        // with `repo` does; the `scoped` suite's questions are asked from such places.
+        let context = match super::fixtures::scope_of_tags(&item.tags) {
+            Some(scope) => {
+                let mut ctx = context.unwrap_or_else(|| {
+                    crate::memory::index_text::threaded_context(item.created_at)
+                });
+                ctx.set_repo_on_branch(scope.repo, scope.branch);
+                Some(ctx)
+            }
+            None => context,
+        };
         let experience = Experience {
             experience_type: experience_type_for(&item.memory_type),
             content: item.content.clone(),
@@ -4727,6 +4746,7 @@ mod tests {
                         grade: 1,
                     },
                 ],
+                scope: None,
             },
             SmokeCase {
                 id: "smoke-002".into(),
@@ -4737,6 +4757,7 @@ mod tests {
                     corpus_item_id: "ssm-010".into(),
                     grade: 3,
                 }],
+                scope: None,
             },
         ];
         let metrics = vec![

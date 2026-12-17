@@ -139,6 +139,24 @@ pub struct RememberResponse {
 // RECALL API
 // =============================================================================
 
+/// Where a recall is asked from: the asker's repository and, when known, its branch.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ScopeRequest {
+    /// Repository slug, compared ASCII case-insensitively.
+    pub repo: String,
+    /// Branch the asker has checked out, compared exactly.
+    #[serde(default)]
+    pub branch: Option<String>,
+}
+
+impl ScopeRequest {
+    /// The validated scope, trimmed.
+    pub fn validated(&self) -> anyhow::Result<crate::memory::types::RecallScope> {
+        let (repo, branch) = crate::validation::validate_scope(&self.repo, self.branch.as_deref())?;
+        Ok(crate::memory::types::RecallScope { repo, branch })
+    }
+}
+
 /// Simplified recall request - just query text
 #[derive(Debug, Deserialize)]
 pub struct RecallRequest {
@@ -172,6 +190,10 @@ pub struct RecallRequest {
     /// reminders and facts are not scoped.
     #[serde(default)]
     pub repo: Option<String>,
+    /// Where the question is asked from. Memories from this repository and branch are
+    /// preferred by the `scope_boost` dial; none is hidden. `repo` above is the filter.
+    #[serde(default)]
+    pub scope: Option<ScopeRequest>,
     /// The asking session's transcript id, recorded on the recall event log.
     #[serde(default)]
     pub episode_id: Option<String>,

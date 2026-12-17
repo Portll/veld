@@ -328,6 +328,32 @@ pub fn validate_repo(repo: &str) -> Result<String> {
     Ok(repo.to_string())
 }
 
+/// Validate where a question is asked from: a repository slug under [`validate_repo`]'s
+/// rules and, when given, a branch name under the same ones. Both come back trimmed.
+pub fn validate_scope(repo: &str, branch: Option<&str>) -> Result<(String, Option<String>)> {
+    let repo = validate_repo(repo)?;
+    let branch = match branch {
+        None => None,
+        Some(branch) => {
+            let branch = branch.trim();
+            if branch.is_empty() {
+                return Err(anyhow!("scope branch cannot be empty"));
+            }
+            let chars = branch.chars().count();
+            if chars > MAX_REPO_LENGTH {
+                return Err(anyhow!(
+                    "scope branch too long: {chars} chars (max: {MAX_REPO_LENGTH})"
+                ));
+            }
+            if branch.chars().any(|c| c.is_control()) {
+                return Err(anyhow!("scope branch contains control characters"));
+            }
+            Some(branch.to_string())
+        }
+    };
+    Ok((repo, branch))
+}
+
 /// Validate entities list
 #[allow(unused)] // Public API - available for validation
 pub fn validate_entities(entities: &[String]) -> Result<()> {
@@ -488,6 +514,22 @@ mod tests {
         assert!(validate_repo(" \t ").is_err());
         assert!(validate_repo(&"a".repeat(MAX_REPO_LENGTH + 1)).is_err());
         assert!(validate_repo("acme/\u{0}one").is_err());
+    }
+
+    #[test]
+    fn a_scope_is_a_valid_repo_and_an_optional_valid_branch() {
+        assert_eq!(
+            validate_scope(" acme/one ", Some(" release/2.x\n")).unwrap(),
+            ("acme/one".to_string(), Some("release/2.x".to_string()))
+        );
+        assert_eq!(
+            validate_scope("acme/one", None).unwrap(),
+            ("acme/one".to_string(), None)
+        );
+        assert!(validate_scope("", Some("main")).is_err());
+        assert!(validate_scope("acme/one", Some("  ")).is_err());
+        assert!(validate_scope("acme/one", Some("ma\u{7}in")).is_err());
+        assert!(validate_scope("acme/one", Some(&"b".repeat(MAX_REPO_LENGTH + 1))).is_err());
     }
 
     #[test]
