@@ -48,7 +48,9 @@ jobs:
       - name: Install mdBook and preprocessors
         run: |
           cargo install --locked mdbook --version "^0.4"
-          cargo install --locked mdbook-mermaid mdbook-toc
+          # The next minor of each speaks mdBook 0.5's preprocessor format, which 0.4 cannot read.
+          cargo install --locked mdbook-mermaid --version "^0.16"
+          cargo install --locked mdbook-toc --version "^0.14"
 
       # bindgen (via librocksdb-sys) needs libclang, which the runner image does not carry.
       - name: Install LLVM
