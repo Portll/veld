@@ -29,6 +29,29 @@ measured the embedder at cosine 0.979 between twins and 51% correct. Diagnostic,
 `directional_fixtures_give_every_gold_a_same_words_twin` pins the twin property; the generator is
 `benchmarks/build_directional_suite.py`.
 
+## Which project or branch is asking (`scoped`)
+
+`scoped` holds 204 questions over 222 memories, built by `benchmarks/build_scoped_suite.py`.
+The fixtures are checked in; `recall-eval` does not read them yet, and recall takes no scope.
+
+A gold memory has twins: the same sentence in other projects, or on the other branch of one
+project, differing only in its value. Project and branch are in the memory's tags
+(`project:<name>`, `branch:<name>`) and in each case's `scope`, never in the memory's text or in
+the question, so only scope separates a gold from its twins. The case id's third part names
+the kind:
+
+| Kind | Cases | What it asks | p@1 with scope ignored |
+| --- | --- | --- | --- |
+| `proj` | 156 | one fact stated in each of 6 projects, asked once from each | 1/6 in expectation |
+| `branch` | 24 | one fact stated on two branches of one project, asked once from each | 1/2 |
+| `cross` | 24 | a fact only another project holds | unaffected; a hard scope filter scores 0 |
+
+`cross` is the cost side: a scope boost that lifts `proj` and `branch` must not lower it.
+Cases are split by sentence frame into `sc-dev-*` (140, to tune on) and `sc-ho-*` (64, to
+report). The generator's `check` pins the twin properties, including that every twin shares the
+same number of words with its question. Every twin is asked once, so the gold is the newest of
+its six in one `proj` case in six: recency cannot lift the score either.
+
 ## The gate baseline (`locomo-gate`)
 
 `.github/workflows/recall.yml` runs the 100-case `locomo-gate` suite and compares each engine's
