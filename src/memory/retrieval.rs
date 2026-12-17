@@ -1007,6 +1007,8 @@ impl RetrievalEngine {
     }
 
     /// The saved index stops being authoritative the moment stored mappings start to change.
+    /// Called with the primary's write lock held: a save still running writes the marker back
+    /// when it ends.
     fn invalidate_saved_index(&self) {
         let marker = self
             .storage_path
@@ -1036,7 +1038,10 @@ impl RetrievalEngine {
         use crate::embeddings::chunking::{chunk_text, ChunkConfig};
 
         let start = std::time::Instant::now();
-        self.invalidate_saved_index();
+        {
+            let _primary = self.write_primary();
+            self.invalidate_saved_index();
+        }
         let dimension = self.embedder.primary_dimension();
         let chunk_config = ChunkConfig::for_space(&self.index_space);
         let mapped: HashSet<MemoryId> = self
@@ -1078,6 +1083,8 @@ impl RetrievalEngine {
 
         let mut index = self.fresh_index()?;
         index.build(vectors)?;
+        let mut primary = self.write_primary();
+        self.invalidate_saved_index();
         let mut id_mapping = IdMapping::new();
         for (vid, memory_id) in members.into_iter().enumerate() {
             self.storage
@@ -1086,8 +1093,9 @@ impl RetrievalEngine {
         }
 
         let built = id_mapping.len();
-        *self.write_primary() = index;
+        *primary = index;
         *self.id_mapping.write() = id_mapping;
+        drop(primary);
         info!(
             built,
             left_to_repair,
@@ -1101,11 +1109,11 @@ impl RetrievalEngine {
     /// survive, so nothing is re-embedded; every memory's mapping is rewritten to the new ids.
     pub fn compact(&self) -> Result<()> {
         let start = std::time::Instant::now();
-        self.invalidate_saved_index();
         let mut fresh = self.fresh_index()?;
 
         // LOCK ORDERING: vector_index (1) before id_mapping (2)
         let mut index = self.write_primary();
+        self.invalidate_saved_index();
         let mut id_mapping = self.id_mapping.write();
         let mut members: Vec<(MemoryId, Vec<u32>)> = id_mapping
             .memory_to_vectors
@@ -4630,5 +4638,39 @@ mod space_tests {
         writer.join().unwrap().unwrap();
         searcher.join().unwrap();
         assert!(engine.is_indexed(&late.id));
+    }
+
+    /// The gate and the marker stand in for a save that ends after the rewrite was asked for.
+    #[test]
+    fn a_rewrite_clears_the_marker_a_running_save_wrote() {
+        type Rewrite = fn(&RetrievalEngine) -> Result<()>;
+        let rewrites: [(&str, Rewrite); 2] = [
+            ("compact", RetrievalEngine::compact),
+            ("rebuild", RetrievalEngine::rebuild_primary_index),
+        ];
+        for (name, rewrite) in rewrites {
+            let tmp = tempfile::tempdir().unwrap();
+            let store = store(tmp.path());
+            let a = Stub::new("model-a", DIM);
+            let engine = Arc::new(engine(&store, tmp.path(), a.clone(), None));
+            let indexed = memory("indexed", Some(a.encode("x").unwrap()));
+            store.store(&indexed).unwrap();
+            engine.index_memory(&indexed).unwrap();
+            engine.save().unwrap();
+            let marker = tmp.path().join("vector_index").join(MAPPINGS_MARKER_FILE);
+            assert!(marker.exists(), "{name}: the save vouches for its file");
+
+            let saving = engine.primary_write_gate.hold();
+            let rewriter = {
+                let engine = Arc::clone(&engine);
+                std::thread::spawn(move || rewrite(&engine))
+            };
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            fs::write(&marker, b"").unwrap();
+            drop(saving);
+            rewriter.join().unwrap().unwrap();
+
+            assert!(!marker.exists(), "{name}: the marker outlived the rewrite");
+        }
     }
 }
