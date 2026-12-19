@@ -139,6 +139,24 @@ pub struct RememberResponse {
 // RECALL API
 // =============================================================================
 
+/// Where a recall is asked from: the asker's repository and, when known, its branch.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ScopeRequest {
+    /// Repository slug, compared ASCII case-insensitively.
+    pub repo: String,
+    /// Branch the asker has checked out, compared exactly.
+    #[serde(default)]
+    pub branch: Option<String>,
+}
+
+impl ScopeRequest {
+    /// The validated scope, trimmed.
+    pub fn validated(&self) -> anyhow::Result<crate::memory::types::RecallScope> {
+        let (repo, branch) = crate::validation::validate_scope(&self.repo, self.branch.as_deref())?;
+        Ok(crate::memory::types::RecallScope { repo, branch })
+    }
+}
+
 /// Simplified recall request - just query text
 #[derive(Debug, Deserialize)]
 pub struct RecallRequest {
@@ -172,6 +190,15 @@ pub struct RecallRequest {
     /// reminders and facts are not scoped.
     #[serde(default)]
     pub repo: Option<String>,
+    /// Where the question is asked from. Memories from this repository and branch are
+    /// preferred by the `scope_boost` dial; none is hidden. `repo` above is the filter.
+    #[serde(default)]
+    pub scope: Option<ScopeRequest>,
+    /// What the caller is working on, as free text (a plan and task title, say). The graph
+    /// walk conducts more strongly between entities it names, weighed by the
+    /// `objective_kappa` dial; nothing is hidden.
+    #[serde(default)]
+    pub objective: Option<String>,
     /// The asking session's transcript id, recorded on the recall event log.
     #[serde(default)]
     pub episode_id: Option<String>,
@@ -179,6 +206,15 @@ pub struct RecallRequest {
     /// "+rerank", "+facts" or "full". Omitted means full, the production pipeline.
     #[serde(default)]
     pub layers: Option<String>,
+    /// Latency-bounded recall for prompt hooks: the vector and BM25 legs only, and no
+    /// reminders, todos, facts or lineage in the response.
+    #[serde(default)]
+    pub fast: bool,
+    /// Drop memories whose `score` is below this floor, in 0..=1. `score` is relative to the
+    /// top result of this recall, so the floor trims a long tail; it is not a calibrated
+    /// relevance threshold.
+    #[serde(default)]
+    pub min_score: Option<f32>,
 }
 
 pub fn default_recall_limit() -> usize {
@@ -317,7 +353,18 @@ pub struct RecallMemory {
     pub id: String,
     pub experience: RecallExperience,
     pub importance: f32,
+    /// When the memory was written: the date its content was mentioned.
     pub created_at: String,
+    /// Dates the content says something happened, resolved against `created_at` ("last
+    /// Saturday" in a memory written on 2023-05-08 reads `2023-05-06`). A day is `YYYY-MM-DD`, a
+    /// month `YYYY-MM`, a year `YYYY`; an open or fuzzy one is prefixed `after `, `before ` or
+    /// `around `. Resolved when the memory is returned and never stored or indexed, so it does
+    /// not move ranking. Absent when the content names no date that resolves.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub occurred: Option<Vec<String>>,
+    /// Dates the content says something is planned for, in the same form as `occurred`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub planned: Option<Vec<String>>,
     /// The pipeline's unified score divided by the top result's, so it sits in `[0, 1]`,
     /// falls with rank, and the gap between two results means something. Rank-based when
     /// the pipeline attached no score.

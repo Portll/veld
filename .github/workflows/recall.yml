@@ -38,7 +38,7 @@ on:
           among unthreaded project notes. directional asks who did what to whom over
           role-swapped twin memories made of the same words (chance is 50% p@1). scoped asks
           questions whose gold has twins in other projects or on another branch that differ only
-          in their value (scope-blind p@1 is 1/6 and 1/2). All four are diagnostic and ungated.
+          in their value (scope-blind p@1 is 1/6 and 1/2; the scope_boost input is its dial). All four are diagnostic and ungated.
         required: false
         default: 'locomo-gate'
         type: choice
@@ -89,6 +89,20 @@ on:
         description: >-
           Cross-encoder share of the final blend for every query shape (ce_blend dial, 0..1);
           empty keeps each shape's own share. Not gated: pair it with record=true.
+        required: false
+        default: ''
+      scope_boost:
+        description: >-
+          Layer 5.375 scope preference weight (scope_boost dial, 0..1); empty keeps the shipped
+          0, which is off. It acts only on cases that carry a scope, which today is the scoped
+          suite, and the report does not record it: read it from this run's inputs.
+        required: false
+        default: ''
+      objective_kappa:
+        description: >-
+          Graph-walk objective lensing weight (objective_kappa dial, 0..2); empty keeps the
+          shipped 0, which is off. It acts only on cases that carry an objective, which no suite
+          sets yet, and the report does not record it: read it from this run's inputs.
         required: false
         default: ''
       fusion:
@@ -159,6 +173,14 @@ on:
         default: 'on'
         type: choice
         options: ['on', 'off']
+      dials:
+        description: >-
+          Space-separated VELD_DIALS_<NAME>=<value> overrides for an ablation arm, e.g.
+          VELD_DIALS_USE_RERANKING=true VELD_DIALS_NEIGHBOUR_EXPANSION_PREDECESSOR_DECAY=0.3.
+          Each is read by CognitiveDials::from_env; a name must match ^VELD_DIALS_[A-Z_]+$ and a
+          value ^[A-Za-z0-9_.,-]*$. Not gated: pair it with record=true.
+        required: false
+        default: ''
 
 permissions:
   contents: read
@@ -300,6 +322,22 @@ jobs:
       - name: Build recall-eval
         run: cargo build --release --bin recall-eval ${{ matrix.features }}
 
+      - name: Apply dial overrides
+        if: github.event.inputs.dials != ''
+        env:
+          DIALS: ${{ github.event.inputs.dials }}
+        run: |
+          set -euo pipefail
+          set -f
+          for pair in $DIALS; do
+            if ! [[ "$pair" =~ ^VELD_DIALS_[A-Z_]+=[A-Za-z0-9_.,-]*$ ]]; then
+              echo "::error::dials: '$pair' is not VELD_DIALS_<NAME>=<value>"
+              exit 1
+            fi
+            echo "$pair" >> "$GITHUB_ENV"
+            echo "dial override: $pair"
+          done
+
       - name: Run the LoCoMo gate
         id: run
         env:
@@ -321,6 +359,8 @@ jobs:
           VELD_DIALS_RERANK_COUNT: ${{ github.event.inputs.rerank_count || '' }}
           VELD_DIALS_RERANK_POOL: ${{ github.event.inputs.rerank_pool || '' }}
           VELD_TUNE_CE_BLEND: ${{ github.event.inputs.ce_blend || '' }}
+          VELD_TUNE_SCOPE_BOOST: ${{ github.event.inputs.scope_boost || '' }}
+          VELD_TUNE_OBJECTIVE_KAPPA: ${{ github.event.inputs.objective_kappa || '' }}
           VELD_DIALS_FUSION: ${{ github.event.inputs.fusion || '' }}
           VELD_DIALS_GRAPH_CANDIDATES_ONLY: ${{ github.event.inputs.graph_candidates_only || '' }}
           VELD_DIALS_DISABLE_SIGNALS: ${{ github.event.inputs.disable_signals || '' }}

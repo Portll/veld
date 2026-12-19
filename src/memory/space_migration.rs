@@ -164,3 +164,47 @@ pub struct MigrationStep {
     #[serde(skip)]
     pub rewritten: Vec<MemoryId>,
 }
+
+impl MigrationStep {
+    /// Fold a later batch's step into this tick's total.
+    pub fn absorb(&mut self, step: MigrationStep) {
+        self.walked += step.walked;
+        self.changed += step.changed;
+        self.failed += step.failed;
+        self.finished = step.finished;
+        self.stopped = step.stopped;
+        self.rewritten.extend(step.rewritten);
+    }
+
+    /// Whether the tick should stop after this batch.
+    pub fn ends_tick(&self) -> bool {
+        self.finished || self.stopped.is_some()
+    }
+}
+
+/// Batch size and time budget of one drain tick of a space migration.
+pub fn tick_settings() -> (usize, std::time::Duration) {
+    let batch = std::env::var("VELD_SPACE_MIGRATION_BATCH")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|n| *n > 0)
+        .unwrap_or(128);
+    let budget = std::time::Duration::from_secs(
+        std::env::var("VELD_SPACE_MIGRATION_TICK_SECS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(20),
+    );
+    (batch, budget)
+}
+
+pub fn log_tick(step: &MigrationStep) {
+    tracing::info!(
+        walked = step.walked,
+        changed = step.changed,
+        failed = step.failed,
+        finished = step.finished,
+        stopped = step.stopped.as_deref().unwrap_or(""),
+        "Embedding space migration tick"
+    );
+}

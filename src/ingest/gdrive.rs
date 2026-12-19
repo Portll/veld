@@ -46,7 +46,7 @@ impl DriveClient {
     /// Construct with an OAuth2 access token (must already be exchanged —
     /// no refresh logic here).
     pub fn new(token: impl Into<String>) -> Result<Self> {
-        let client = reqwest::blocking::Client::builder()
+        let client = crate::tls::blocking_http_client_builder()
             .user_agent("veld-ingest/1.0")
             .timeout(Duration::from_secs(30))
             .build()?;

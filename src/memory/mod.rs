@@ -250,6 +250,19 @@ pub use crate::memory::retrieval::{
     AnticipatoryPrefetch, IndexHealth, MemoryGraphStats, PrefetchContext, PrefetchReason,
     PrefetchResult, ReinforcementStats, RetrievalFeedback, RetrievalOutcome, TrackedRetrieval,
 };
+pub use crate::memory::retrieval::{CutoverReport, StagedPrimary, StagedStep, SWAP_CANCELLED};
+
+const PREPARE_BATCH: usize = 32;
+
+/// What [`MemorySystem::prepare_primary_swap`] did with a tenant's memories.
+#[derive(Debug, Clone, Default, Serialize, PartialEq, Eq)]
+pub struct PrepareReport {
+    pub total: usize,
+    pub walked: usize,
+    pub kept: usize,
+    pub skipped: usize,
+    pub failed: usize,
+}
 pub use crate::memory::segmentation::{
     AtomicMemory, ConversationMemory, ConversationTurn, DeduplicationEngine, DeduplicationResult,
     InputSource, SegmentationEngine, SpeakerEntity,
@@ -352,9 +365,6 @@ pub struct MemorySystem {
 
     /// Retrieval engine
     retriever: RetrievalEngine,
-
-    /// Embedder for semantic search
-    embedder: Arc<crate::embeddings::competitive::CompetitiveEmbedder>,
 
     /// Query embedding cache - (space, SHA256(query_text)) → embedding
     /// Uses SHA256 for stable hashing across restarts (unlike DefaultHasher)
@@ -868,17 +878,24 @@ pub struct UpsertProvenance {
     pub writer: Option<crate::memory::facets::DeclaredWriter>,
     /// Repository slug, already validated. Replaces the stored repository when provided.
     pub repo: Option<String>,
+    /// Branch of `repo`, already validated. A branch belongs to its repository, so it is
+    /// written only with `repo` and replaced with it: a provided repo with no branch clears
+    /// the stored branch, and a branch with no repo is ignored.
+    pub branch: Option<String>,
 }
 
 /// Write a declared episode id, writer and repository onto a record's context, creating the
 /// context from `fallback` (or the detected session) when the record has none. Fields left
-/// `None` are not touched, so an update that omits them keeps what is stored.
+/// `None` are not touched, so an update that omits them keeps what is stored. The repository
+/// and its branch are one place and are written together: a provided `repo` replaces the
+/// stored repository and branch, and `branch` is ignored without `repo`.
 fn overlay_declared_context(
     slot: &mut Option<types::RichContext>,
     fallback: Option<types::RichContext>,
     episode_id: Option<String>,
     writer: Option<crate::memory::facets::DeclaredWriter>,
     repo: Option<String>,
+    branch: Option<String>,
 ) {
     if episode_id.is_none() && writer.is_none() && repo.is_none() {
         return;
@@ -893,7 +910,7 @@ fn overlay_declared_context(
         ctx.session.declared = writer;
     }
     if let Some(repo) = repo {
-        ctx.set_repo(repo);
+        ctx.set_repo_on_branch(repo, branch);
     }
 }
 
@@ -1260,7 +1277,16 @@ impl MemorySystem {
                 .map(|v| v.trim().to_string())
                 .filter(|v| !v.is_empty());
 
-            match explicit.as_deref() {
+            match crate::embeddings::runtime_choice(&config.storage_path) {
+                Some((id, reason)) => {
+                    let spec = crate::embeddings::spec_for_id(&id)?;
+                    let e = shared::embedder_for(&spec)
+                        .with_context(|| format!("the runtime primary {id} failed to load"))?;
+                    tracing::info!("Primary embedder: {id} ({}d) — {reason}", e.dimension());
+                    record(e.as_ref(), crate::embeddings::spec_kind(&spec), reason.to_string());
+                    e
+                }
+                None => match explicit.as_deref() {
                 Some("nomic") => nomic_onnx("VELD_EMBEDDER=nomic")?,
                 Some("minilm") => minilm_onnx("VELD_EMBEDDER=minilm")?,
                 Some(arctic::ARCTIC_XS_ID) => arctic_onnx("VELD_EMBEDDER=arctic-embed-xs")?,
@@ -1331,6 +1357,7 @@ impl MemorySystem {
                         },
                     }
                 }
+            },
             }
         };
 
@@ -1785,7 +1812,6 @@ impl MemorySystem {
             redb_backup_db: None,
             compressor: CompressionPipeline::new(),
             retriever,
-            embedder,
             // LRU embedding caches: max 2,000 entries each (~3MB for 384-dim embeddings)
             query_cache: embedding_cache::EmbeddingCache::new(cache_space.clone(), 2_000),
             content_cache: embedding_cache::EmbeddingCache::new(cache_space, 2_000),
@@ -2137,9 +2163,9 @@ impl MemorySystem {
         }
 
         // Generate secondary embedding if dual-embedder is active
-        if experience.embeddings_secondary.is_none() && self.embedder.has_secondary() {
-            if let Ok(Some(secondary)) = self.embedder.encode_secondary(&experience.content) {
-                if let Some(space) = self.embedder.secondary_space_for(&secondary) {
+        if experience.embeddings_secondary.is_none() && self.embedder().has_secondary() {
+            if let Ok(Some(secondary)) = self.embedder().encode_secondary(&experience.content) {
+                if let Some(space) = self.embedder().secondary_space_for(&secondary) {
                     experience.set_secondary_vector(secondary, space);
                 }
             }
@@ -2303,8 +2329,11 @@ impl MemorySystem {
 
         // Conversation turns are indexed with their date and the turn they follow
         // (index_text). The prior turn is resolved once here, before the experience
-        // moves into the record, and threads the episode when the writer did not.
-        let turn = self.turn_index_text(&mut experience, created_at);
+        // moves into the record, and the episode links the writer left out are
+        // derived into it while the user's write lock still orders the chain.
+        let turn_at = created_at.unwrap_or_else(chrono::Utc::now);
+        let prior = self.derive_turn_links(&mut experience, turn_at);
+        let turn = self.turn_index_text(&experience, turn_at, prior.as_ref());
         let embed_input: std::borrow::Cow<'_, str> = match &turn {
             Some(turn) if self.cognitive_dials.read().turn_context_embedding_enabled() => {
                 std::borrow::Cow::Owned(turn.embedding.clone())
@@ -2904,52 +2933,97 @@ impl MemorySystem {
         }
     }
 
-    /// Derive the index text for a conversation turn about to be stored, resolving the
-    /// turn it follows. Returns `None` when the dial is off or the experience is not a
-    /// conversation turn: the indexes then see the bare content, as before.
-    ///
-    /// When the writer sent no `preceding_memory_id` and the prior turn was resolved
-    /// from the conversation key, the episode context is threaded with the resolved id
-    /// so the deferred embed path, the BM25 projection, a follower and a later re-index
-    /// derive the same text, and the successor index can be built from the record.
-    fn turn_index_text(
+    /// Resolve the turn a linked memory about to be stored follows and, under
+    /// `turn_derivation`, write into it the episode links its writer left out (see
+    /// [`index_text::thread_links`]), so the deferred embed path, the BM25 projection, a
+    /// follower, a later re-index and the successor index all read them from the record.
+    /// Returns the prior turn for [`Self::turn_index_text`]; `None` when the memory is not
+    /// linked or both `turn_derivation` and `turn_context` are off.
+    fn derive_turn_links(
         &self,
         experience: &mut Experience,
-        created_at: Option<chrono::DateTime<chrono::Utc>>,
+        created_at: chrono::DateTime<chrono::Utc>,
+    ) -> Option<index_text::PriorTurn> {
+        if !index_text::applies(experience) {
+            return None;
+        }
+        let (derive, contextualise) = {
+            let dials = self.cognitive_dials.read();
+            (
+                dials.turn_derivation_enabled(),
+                dials.turn_context_enabled(),
+            )
+        };
+        if !derive && !contextualise {
+            return None;
+        }
+        let key = index_text::conversation_key(experience);
+        let tail = key.as_deref().and_then(|key| self.chain_tail(key));
+        let prior = self.resolve_prior_turn(experience, created_at, tail.as_ref());
+        if derive {
+            let derived = index_text::thread_links(
+                experience,
+                created_at,
+                key.as_deref(),
+                tail.as_ref(),
+                prior.as_ref(),
+            );
+            for (field, stamped) in [
+                ("episode_id", derived.episode_id),
+                ("sequence_number", derived.sequence_number),
+                ("preceding_memory_id", derived.preceding_memory_id),
+            ] {
+                if stamped {
+                    crate::metrics::TURN_DERIVED_TOTAL
+                        .with_label_values(&[field])
+                        .inc();
+                }
+            }
+        }
+        prior
+    }
+
+    /// The index text for a linked memory about to be stored, carrying `prior`, the turn
+    /// it follows. Returns `None` when `turn_context` is off or the memory is not linked:
+    /// the indexes then see the bare content.
+    fn turn_index_text(
+        &self,
+        experience: &Experience,
+        created_at: chrono::DateTime<chrono::Utc>,
+        prior: Option<&index_text::PriorTurn>,
     ) -> Option<index_text::TurnIndexText> {
         if !index_text::applies(experience) || !self.cognitive_dials.read().turn_context_enabled() {
             return None;
         }
-        let created_at = created_at.unwrap_or_else(chrono::Utc::now);
-        let prior = self.resolve_prior_turn(experience, created_at);
-        let source = prior.as_ref().map_or("none", |prior| prior.source.label());
+        let source = prior.map_or("none", |prior| prior.source.label());
         crate::metrics::TURN_CONTEXT_TOTAL
             .with_label_values(&[source])
             .inc();
-        if let Some(prior) = prior
-            .as_ref()
-            .filter(|prior| prior.source == index_text::PriorSource::ConversationKey)
-        {
-            let ctx = experience
-                .context
-                .get_or_insert_with(|| index_text::threaded_context(created_at));
-            ctx.episode.preceding_memory_id = Some(prior.id.0.to_string());
-        }
         Some(index_text::build(
             &experience.content,
             created_at,
             &experience.entities,
-            prior.as_ref(),
+            prior,
         ))
     }
 
+    /// The latest turn seen for a conversation key: the chain tail, or a working-memory
+    /// scan after a restart.
+    fn chain_tail(&self, key: &str) -> Option<index_text::ChainTail> {
+        match self.turn_chain.get(key) {
+            Some(tail) => Some(tail.clone()),
+            None => self.scan_working_memory_for_tail(key),
+        }
+    }
+
     /// The turn `experience` follows: the writer's `preceding_memory_id` when it names a
-    /// stored memory, else the latest turn sharing the conversation key within the
-    /// session gap (the chain tail, or a working-memory scan after a restart).
+    /// stored memory, else `tail`, its conversation's latest turn, when that falls within
+    /// the session gap.
     fn resolve_prior_turn(
         &self,
         experience: &Experience,
         created_at: chrono::DateTime<chrono::Utc>,
+        tail: Option<&index_text::ChainTail>,
     ) -> Option<index_text::PriorTurn> {
         if let Some(id) = index_text::preceding_memory_id(experience) {
             match self.long_term_memory.get(&id) {
@@ -2967,13 +3041,12 @@ impl MemorySystem {
                 }
             }
         }
-        let key = index_text::conversation_key(experience)?;
-        let sequence_number = index_text::sequence_number_of(experience);
-        let tail = match self.turn_chain.get(&key) {
-            Some(tail) => Some(tail.clone()),
-            None => self.scan_working_memory_for_tail(&key),
-        }?;
-        if !index_text::chain_tail_precedes(&tail, created_at, sequence_number) {
+        let tail = tail?;
+        if !index_text::chain_tail_precedes(
+            tail,
+            created_at,
+            index_text::sequence_number_of(experience),
+        ) {
             return None;
         }
         let prior = self.long_term_memory.get(&tail.id).ok()?;
@@ -3135,7 +3208,7 @@ impl MemorySystem {
         // Generate an embedding unless the stored one is already in the primary index's space.
         // A vector in another space, from an older corpus or another instance, is replaced: the
         // index refuses it, and the backlog row that brought this memory here waits for this.
-        let index_space = self.retriever.index_space().clone();
+        let index_space = self.retriever.index_space();
         let stored_space = memory.experience.primary_space(Some(&index_space));
         // Indexed with its own vector already: a second pass would add a duplicate vector.
         if stored_space.as_ref() == Some(&index_space) && self.retriever.is_indexed(memory_id) {
@@ -3261,14 +3334,14 @@ impl MemorySystem {
         // (has_secondary() == false, the common case) this is a byte-identical
         // no-op. Uses the same enriched searchable text as the primary so the
         // two indexes stay consistent.
-        if memory.experience.embeddings_secondary.is_none() && self.embedder.has_secondary() {
+        if memory.experience.embeddings_secondary.is_none() && self.embedder().has_secondary() {
             let secondary_text = self.stored_embedding_text(&memory);
             if let Some((secondary, space)) = self
-                .embedder
+                .embedder()
                 .encode_secondary(&secondary_text)
                 .ok()
                 .flatten()
-                .and_then(|v| self.embedder.secondary_space_for(&v).map(|s| (v, s)))
+                .and_then(|v| self.embedder().secondary_space_for(&v).map(|s| (v, s)))
             {
                 memory.experience.set_secondary_vector(secondary, space);
                 // Persist so restarts retain the secondary embedding (parity with
@@ -3901,7 +3974,7 @@ impl MemorySystem {
         } else if !embed_names {
             vec![None; entity_names.len()]
         } else {
-            match self.embedder.encode_batch(&entity_names) {
+            match self.embedder().encode_batch(&entity_names) {
                 Ok(embs) => embs.into_iter().map(Some).collect(),
                 Err(e) => {
                     tracing::debug!(
@@ -4663,9 +4736,13 @@ impl MemorySystem {
         Ok(logger.get_stats())
     }
 
-    /// Get reference to embedder for graph-aware retrieval
-    pub fn get_embedder(&self) -> &dyn Embedder {
-        self.embedder.as_ref()
+    /// The embedder in force; a cut-over replaces it, so hold the snapshot for one operation.
+    pub fn get_embedder(&self) -> Arc<crate::embeddings::competitive::CompetitiveEmbedder> {
+        self.retriever.embedder()
+    }
+
+    fn embedder(&self) -> Arc<crate::embeddings::competitive::CompetitiveEmbedder> {
+        self.retriever.embedder()
     }
 
     /// Compute embedding for arbitrary text (for external use like prospective memory).
@@ -4673,28 +4750,153 @@ impl MemorySystem {
     /// This is the *document* side. For search input use `compute_query_embedding`
     /// so asymmetric models (Nomic) apply the query-specific transform.
     pub fn compute_embedding(&self, text: &str) -> Result<Vec<f32>> {
-        self.embedder.encode(text)
+        self.embedder().encode(text)
     }
 
     /// The space the primary index holds, the one every new primary vector here is written in.
     pub fn index_space(&self) -> SpaceId {
-        self.retriever.index_space().clone()
+        self.retriever.index_space()
+    }
+
+    /// Give every memory a vector in `embedder`'s space, kept beside its primary, while the
+    /// primary keeps serving. A memory rewritten meanwhile is left to the re-embed migration
+    /// that follows the cut-over. A batch that still fails after retries ends the walk with its
+    /// error, keeping the vectors made so far, so the next walk starts where this one stopped.
+    pub fn prepare_primary_swap(
+        &self,
+        embedder: &dyn Embedder,
+        cancel: &std::sync::atomic::AtomicBool,
+        on_progress: &mut dyn FnMut(usize, usize),
+    ) -> Result<PrepareReport> {
+        let target = crate::embeddings::space::SpaceId::of(embedder);
+        let dimension = embedder.dimension();
+        let index_space = self.retriever.index_space();
+        let secondary = self.retriever.secondary_index_space().cloned();
+        let mut ids = self.long_term_memory.get_all_ids()?;
+        ids.sort();
+        let mut report = PrepareReport {
+            total: ids.len(),
+            ..PrepareReport::default()
+        };
+        for batch in ids.chunks(PREPARE_BATCH) {
+            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                anyhow::bail!(SWAP_CANCELLED);
+            }
+            on_progress(report.walked, report.total);
+            report.walked += batch.len();
+            let mut pending: Vec<(MemoryId, String)> = Vec::with_capacity(batch.len());
+            for id in batch {
+                let Ok(memory) = self.long_term_memory.get(id) else {
+                    continue;
+                };
+                let held = memory
+                    .experience
+                    .vector_in(&target, Some(&index_space), secondary.as_ref())
+                    .is_some_and(|v| v.len() == dimension);
+                if memory.is_forgotten() || held {
+                    report.skipped += 1;
+                    continue;
+                }
+                pending.push((
+                    id.clone(),
+                    RetrievalEngine::extract_searchable_text(&memory),
+                ));
+            }
+            if pending.is_empty() {
+                continue;
+            }
+            let texts: Vec<&str> = pending.iter().map(|(_, text)| text.as_str()).collect();
+            let vectors = retrieval::encode_with_retry(embedder, &texts).with_context(|| {
+                format!(
+                    "{target} could not encode {} memories after {} of {}",
+                    pending.len(),
+                    report.walked - batch.len(),
+                    report.total
+                )
+            })?;
+            if vectors.len() != texts.len() {
+                tracing::warn!(
+                    "{target} answered {} vectors for {} texts",
+                    vectors.len(),
+                    texts.len()
+                );
+                report.failed += pending.len();
+                continue;
+            }
+            let _write_guard = self.write_lock.enter()?;
+            for ((id, text), vector) in pending.into_iter().zip(vectors) {
+                if vector.len() != dimension {
+                    report.failed += 1;
+                    continue;
+                }
+                let Ok(mut fresh) = self.long_term_memory.get(&id) else {
+                    report.skipped += 1;
+                    continue;
+                };
+                let unchanged = RetrievalEngine::extract_searchable_text(&fresh) == text;
+                let held = fresh
+                    .experience
+                    .vector_in(&target, Some(&index_space), secondary.as_ref())
+                    .is_some();
+                if !unchanged || held {
+                    report.skipped += 1;
+                    continue;
+                }
+                fresh.experience.keep_vector(target.clone(), vector);
+                match self.long_term_memory.update(&fresh) {
+                    Ok(()) => report.kept += 1,
+                    Err(e) => {
+                        tracing::warn!("keeping a {target} vector on {}: {e:#}", id.0);
+                        report.failed += 1;
+                    }
+                }
+            }
+        }
+        on_progress(report.total, report.total);
+        Ok(report)
+    }
+
+    /// The primary index `embedder` would serve, built from the vectors memories keep in its
+    /// space; see [`RetrievalEngine::build_staged_primary`].
+    pub fn build_staged_primary(
+        &self,
+        embedder: &dyn Embedder,
+        cancel: &std::sync::atomic::AtomicBool,
+        on_progress: &mut dyn FnMut(StagedStep, usize, usize),
+    ) -> Result<StagedPrimary> {
+        self.retriever
+            .build_staged_primary(embedder, cancel, on_progress)
+    }
+
+    /// Serve `staged` with `embedder` as primary. Cached embeddings name the old space, so
+    /// both caches move to the new one and drop what they held.
+    pub fn cut_over_primary(
+        &self,
+        staged: StagedPrimary,
+        embedder: Arc<dyn Embedder>,
+    ) -> Result<CutoverReport> {
+        let report = self.retriever.cut_over_primary(staged, embedder)?;
+        self.query_cache.retarget(report.to.clone());
+        self.content_cache.retarget(report.to.clone());
+        Ok(report)
     }
 
     /// The primary-space vector for `text`: from the content cache, else from the embedder.
     fn embed_primary_cached(&self, text: &str) -> Result<(Vec<f32>, SpaceId)> {
         // SHA256 hash for stable cache keys (survives restarts, unlike DefaultHasher)
         let content_hash = Self::sha256_hash(text);
+        let embedder = self.embedder();
         if let Some(cached) = self.content_cache.get(&content_hash) {
             EMBEDDING_CACHE_CONTENT.with_label_values(&["hit"]).inc();
-            let space = self.embedder.primary_space_for(&cached);
+            let space = embedder.primary_space_for(&cached);
             return Ok((cached, space));
         }
         EMBEDDING_CACHE_CONTENT.with_label_values(&["miss"]).inc();
-        let embedding = self.embedder.encode(text)?;
-        self.content_cache.insert(content_hash, embedding.clone());
+        let embedding = embedder.encode(text)?;
+        let space = embedder.primary_space_for(&embedding);
+        self.content_cache
+            .insert(&space, content_hash, embedding.clone());
         EMBEDDING_CACHE_CONTENT_SIZE.set(self.content_cache.entry_count() as i64);
-        let space = self.embedder.primary_space_for(&embedding);
         Ok((embedding, space))
     }
 
@@ -4703,12 +4905,12 @@ impl MemorySystem {
     /// and keep a vector in another space out of the slot it would be compared from. A vector
     /// moved out leaves its slot empty, so the write embeds the memory in this corpus's space.
     fn stamp_supplied_vectors(&self, experience: &mut Experience) {
-        let primary = self.retriever.index_space().clone();
+        let primary = self.retriever.index_space();
         let secondary = self
             .retriever
             .secondary_index_space()
             .cloned()
-            .or_else(|| self.embedder.secondary_space());
+            .or_else(|| self.embedder().secondary_space());
         experience.stamp_vector_spaces(Some(&primary), secondary.as_ref());
         experience.move_foreign_to_kept(&primary, secondary.as_ref());
     }
@@ -4749,7 +4951,7 @@ impl MemorySystem {
             map.entry(id.clone())
                 .or_insert_with(|| SpaceSummary::empty(id.clone()))
         }
-        let index_space = self.retriever.index_space().clone();
+        let index_space = self.retriever.index_space();
         let mut by_space = std::collections::BTreeMap::new();
         for (space, indexed) in self.retriever.indexed_by_space() {
             at(&mut by_space, &space).memories += indexed;
@@ -4800,7 +5002,7 @@ impl MemorySystem {
     /// Honors the embedder's document/query asymmetry — Nomic prepends
     /// `search_query: `; symmetric models behave identically to `compute_embedding`.
     pub fn compute_query_embedding(&self, text: &str) -> Result<Vec<f32>> {
-        self.embedder.encode_for_query(text)
+        self.embedder().encode_for_query(text)
     }
 
     /// Get all memories across all tiers for graph-aware retrieval
@@ -6429,7 +6631,7 @@ impl MemorySystem {
     /// caller that journals the snapshots journals the refitted ones, so its log holds
     /// what its store holds.
     pub fn upsert_snapshots(&self, memories: &[Memory]) -> Result<Vec<Option<Memory>>> {
-        let index_space = self.retriever.index_space().clone();
+        let index_space = self.retriever.index_space();
         let holds_own_vector = |memory: &Memory| {
             memory.experience.primary_space(Some(&index_space)).as_ref() == Some(&index_space)
         };
@@ -6518,7 +6720,7 @@ impl MemorySystem {
     /// and the embed queue gives it a vector here.
     fn fit_snapshot_vector(&self, memory: &Memory, stored: Option<&Memory>) -> Memory {
         let mut memory = memory.clone();
-        let index_space = self.retriever.index_space();
+        let index_space = &self.retriever.index_space();
         let given_space = memory.experience.primary_space(Some(index_space));
         if given_space.as_ref() == Some(index_space) {
             return memory;
@@ -7036,7 +7238,7 @@ impl MemorySystem {
         let registry = SpaceRegistry {
             version: REGISTRY_VERSION,
             updated_at: chrono::Utc::now(),
-            index_space: self.retriever.index_space().clone(),
+            index_space: self.retriever.index_space(),
             secondary_index_space: self.retriever.secondary_index_space().cloned(),
             spaces: self.embedding_spaces()?,
             alignments: self.alignments(),
@@ -7126,7 +7328,7 @@ impl MemorySystem {
             .flatten()
             .and_then(|row| row.last_error)
             .unwrap_or_else(|| "not indexed after embed_and_index".to_string());
-        match self.embedder.encode("veld embedder probe") {
+        match self.embedder().encode("veld embedder probe") {
             Ok(_) => EmbedOutcome::Failed(last_error),
             Err(probe) => {
                 EmbedOutcome::EmbedderUnavailable(format!("{last_error}; probe: {probe}"))
@@ -7142,17 +7344,17 @@ impl MemorySystem {
     ) -> embedding_backlog::EmbedOutcome {
         use embedding_backlog::EmbedOutcome;
         let text = self.stored_embedding_text(&memory);
-        let vector = match self.embedder.encode_secondary(&text) {
+        let vector = match self.embedder().encode_secondary(&text) {
             Ok(Some(vector)) => vector,
             Ok(None) => return EmbedOutcome::Failed("no secondary embedder".to_string()),
             Err(e) => {
-                return match self.embedder.encode_secondary("veld embedder probe") {
+                return match self.embedder().encode_secondary("veld embedder probe") {
                     Ok(_) => EmbedOutcome::Failed(e.to_string()),
                     Err(probe) => EmbedOutcome::EmbedderUnavailable(format!("{e}; probe: {probe}")),
                 }
             }
         };
-        let Some(space) = self.embedder.secondary_space_for(&vector) else {
+        let Some(space) = self.embedder().secondary_space_for(&vector) else {
             return EmbedOutcome::Failed("no secondary embedder".to_string());
         };
         memory.experience.set_secondary_vector(vector, space);
@@ -7179,7 +7381,7 @@ impl MemorySystem {
     /// How this corpus reads a vector slot that records no space.
     pub fn slot_spaces(&self) -> crate::embeddings::space::SlotSpaces {
         crate::embeddings::space::SlotSpaces {
-            primary: self.retriever.index_space().clone(),
+            primary: self.retriever.index_space(),
             secondary: self.retriever.secondary_index_space().cloned(),
         }
     }
@@ -7201,12 +7403,12 @@ impl MemorySystem {
         memory: &mut Memory,
         leader: Option<&crate::embeddings::space::SlotSpaces>,
     ) -> bool {
-        let own_primary = self.retriever.index_space().clone();
+        let own_primary = self.retriever.index_space();
         let own_secondary = self
             .retriever
             .secondary_index_space()
             .cloned()
-            .or_else(|| self.embedder.secondary_space());
+            .or_else(|| self.embedder().secondary_space());
         let (assumed_primary, assumed_secondary) = match leader {
             Some(spaces) => (spaces.primary.clone(), spaces.secondary.clone()),
             None => (own_primary.clone(), own_secondary.clone()),
@@ -7226,7 +7428,7 @@ impl MemorySystem {
     /// that finds too few pairs, because the queue has not caught up, is tried again after
     /// twice as many arrivals.
     pub fn note_replicated_spaces(&self, arrived: &std::collections::BTreeMap<SpaceId, usize>) {
-        let index_space = self.retriever.index_space().clone();
+        let index_space = self.retriever.index_space();
         let indexed = self.retriever.spaces();
         let mut due = Vec::new();
         {
@@ -7312,7 +7514,8 @@ impl MemorySystem {
         ids: &[(MemoryId, EmbedPurpose)],
         bm25: Bm25Sync,
     ) -> Vec<(MemoryId, Result<EmbedIndexOutcome>)> {
-        let index_space = self.retriever.index_space().clone();
+        let embedder = self.embedder();
+        let index_space = self.retriever.index_space();
         let mut precomputed: std::collections::HashMap<MemoryId, (Vec<f32>, SpaceId)> =
             Default::default();
         let mut misses: Vec<(MemoryId, String, [u8; 32])> = Vec::new();
@@ -7331,7 +7534,7 @@ impl MemorySystem {
             match self.content_cache.get(&hash) {
                 Some(cached) => {
                     EMBEDDING_CACHE_CONTENT.with_label_values(&["hit"]).inc();
-                    let space = self.embedder.primary_space_for(&cached);
+                    let space = embedder.primary_space_for(&cached);
                     precomputed.insert(id.clone(), (cached, space));
                 }
                 None => misses.push((id.clone(), text, hash)),
@@ -7343,11 +7546,11 @@ impl MemorySystem {
                 .with_label_values(&["miss"])
                 .inc_by(misses.len() as u64);
             let texts: Vec<&str> = misses.iter().map(|(_, text, _)| text.as_str()).collect();
-            match self.embedder.encode_batch(&texts) {
+            match embedder.encode_batch(&texts) {
                 Ok(vectors) => {
                     for ((id, _, hash), vector) in misses.into_iter().zip(vectors) {
-                        self.content_cache.insert(hash, vector.clone());
-                        let space = self.embedder.primary_space_for(&vector);
+                        let space = embedder.primary_space_for(&vector);
+                        self.content_cache.insert(&space, hash, vector.clone());
                         precomputed.insert(id, (vector, space));
                     }
                     EMBEDDING_CACHE_CONTENT_SIZE.set(self.content_cache.entry_count() as i64);
@@ -7391,24 +7594,60 @@ impl MemorySystem {
     ) -> Result<Option<space_migration::MigrationStep>> {
         let started = std::time::Instant::now();
         let mut total: Option<space_migration::MigrationStep> = None;
-        while let Some(step) = self.retriever.run_space_migration(batch)? {
+        while let Some(step) = self.space_migration_batch(batch)? {
             let t = total.get_or_insert_with(Default::default);
-            t.walked += step.walked;
-            t.changed += step.changed;
-            t.failed += step.failed;
-            t.finished = step.finished;
-            t.stopped = step.stopped.clone();
-            t.rewritten.extend(step.rewritten.iter().cloned());
-            if step.finished || step.stopped.is_some() || started.elapsed() >= budget {
+            t.absorb(step);
+            if t.ends_tick() {
+                break;
+            }
+            self.bridge_space_migration()?;
+            if started.elapsed() >= budget {
                 break;
             }
         }
-        if total.as_ref().is_some_and(|t| t.changed > 0) {
-            if let Err(e) = self.retriever.save() {
-                tracing::warn!("space migration: index save failed: {e}");
-            }
+        if let Some(t) = &total {
+            self.save_migrated_index(t);
         }
         Ok(total)
+    }
+
+    /// One batch of the corpus's space migration, leaving the vector index unsaved and the
+    /// bridge unfitted; see [`retrieval::RetrievalEngine::run_space_migration`]. A caller looping
+    /// over batches calls [`Self::bridge_space_migration`] after each that did not end the tick,
+    /// and saves once at the end with [`Self::save_migrated_index`].
+    pub fn space_migration_batch(
+        &self,
+        batch: usize,
+    ) -> Result<Option<space_migration::MigrationStep>> {
+        self.retriever.migrate_space_batch(batch)
+    }
+
+    /// See [`retrieval::RetrievalEngine::prepare_space_batch`].
+    pub fn prepare_space_batch(&self, batch: usize) -> Result<retrieval::PreparedBatch> {
+        self.retriever.prepare_space_batch(batch)
+    }
+
+    /// [`Self::space_migration_batch`] with vectors [`Self::prepare_space_batch`] embedded.
+    pub fn space_migration_batch_prepared(
+        &self,
+        batch: usize,
+        prepared: retrieval::PreparedBatch,
+    ) -> Result<Option<space_migration::MigrationStep>> {
+        self.retriever.migrate_space_batch_prepared(batch, prepared)
+    }
+
+    /// See [`retrieval::RetrievalEngine::bridge_space_migration`].
+    pub fn bridge_space_migration(&self) -> Result<()> {
+        self.retriever.bridge_space_migration()
+    }
+
+    pub fn save_migrated_index(&self, total: &space_migration::MigrationStep) {
+        if total.changed == 0 {
+            return;
+        }
+        if let Err(e) = self.retriever.save() {
+            tracing::warn!("space migration: index save failed: {e}");
+        }
     }
 
     /// Retire an embedding space; see [`retrieval::RetrievalEngine::retire_space`].
@@ -7442,27 +7681,10 @@ impl MemorySystem {
                 }
             }
         };
-        let batch = std::env::var("VELD_SPACE_MIGRATION_BATCH")
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok())
-            .filter(|n| *n > 0)
-            .unwrap_or(128);
-        let budget = std::time::Duration::from_secs(
-            std::env::var("VELD_SPACE_MIGRATION_TICK_SECS")
-                .ok()
-                .and_then(|v| v.parse::<u64>().ok())
-                .unwrap_or(20),
-        );
+        let (batch, budget) = space_migration::tick_settings();
         match self.run_space_migration(batch, budget) {
             Ok(Some(step)) => {
-                tracing::info!(
-                    walked = step.walked,
-                    changed = step.changed,
-                    failed = step.failed,
-                    finished = step.finished,
-                    stopped = step.stopped.as_deref().unwrap_or(""),
-                    "Embedding space migration tick"
-                );
+                space_migration::log_tick(&step);
                 note(step.rewritten, &mut rewritten);
             }
             Ok(None) => {}
@@ -7716,7 +7938,7 @@ impl MemorySystem {
                 std::collections::HashMap::new()
             } else {
                 let name_refs: Vec<&str> = all_entity_names.iter().map(|s| s.as_str()).collect();
-                match self.embedder.encode_batch(&name_refs) {
+                match self.embedder().encode_batch(&name_refs) {
                     Ok(embs) => all_entity_names.into_iter().zip(embs).collect(),
                     Err(e) => {
                         tracing::debug!(
@@ -8001,6 +8223,7 @@ impl MemorySystem {
                 provenance.episode_id,
                 provenance.writer,
                 provenance.repo,
+                provenance.branch,
             );
 
             // Update entities if provided
@@ -8103,6 +8326,7 @@ impl MemorySystem {
                 provenance.episode_id,
                 provenance.writer,
                 provenance.repo,
+                provenance.branch,
             );
 
             // Create memory with external_id
@@ -8388,7 +8612,7 @@ impl MemorySystem {
         }
 
         // Layer 3: blend the embedding toward the retrieval-context embedding (L2-norm).
-        let index_space = self.retriever.index_space().clone();
+        let index_space = self.retriever.index_space();
         let own_vector =
             m.experience.primary_space(Some(&index_space)).as_ref() == Some(&index_space);
         if dials.re_encode_embedding_nudge && own_vector {
@@ -8656,7 +8880,7 @@ impl MemorySystem {
                         .map(|f| f.fact.as_str())
                         .collect();
                     let fact_embeddings: Vec<Option<Vec<f32>>> = match self
-                        .embedder
+                        .embedder()
                         .encode_batch(&fact_texts)
                     {
                         Ok(embs) => embs.into_iter().map(Some).collect(),
@@ -8692,7 +8916,7 @@ impl MemorySystem {
                             if source_texts.is_empty() {
                                 return true;
                             }
-                            match self.embedder.encode_batch(&source_texts) {
+                            match self.embedder().encode_batch(&source_texts) {
                                 Ok(src_embs) if !src_embs.is_empty() => {
                                     let dim = src_embs[0].len();
                                     let mut centroid = vec![0.0f32; dim];
@@ -9044,10 +9268,17 @@ impl MemorySystem {
         self.retriever.vector_ids_of(id)
     }
 
+    /// Test-only: record a re-embed migration from `from` into this corpus's own space, as a
+    /// tenant open does after the embedder changed.
+    #[cfg(test)]
+    pub(crate) fn test_begin_reembed(&self, from: SpaceId) {
+        self.retriever.test_begin_reembed(from);
+    }
+
     /// Test-only: the dimension the primary index holds.
     #[cfg(test)]
     pub(crate) fn test_primary_dimension(&self) -> usize {
-        self.embedder.primary_dimension()
+        self.embedder().primary_dimension()
     }
 
     /// Test-only: force `access_history` + `last_accessed` on a stored memory so
@@ -9490,7 +9721,7 @@ impl MemorySystem {
             // Encode all fact texts
             let fact_texts: Vec<&str> = result.new_facts.iter().map(|f| f.fact.as_str()).collect();
             let fact_embeddings: Vec<Option<Vec<f32>>> =
-                match self.embedder.encode_batch(&fact_texts) {
+                match self.embedder().encode_batch(&fact_texts) {
                     Ok(embs) => embs.into_iter().map(Some).collect(),
                     Err(e) => {
                         tracing::warn!("Failed to encode facts for quality gate: {e}");
@@ -9514,7 +9745,7 @@ impl MemorySystem {
                         if source_texts.is_empty() {
                             return true;
                         }
-                        match self.embedder.encode_batch(&source_texts) {
+                        match self.embedder().encode_batch(&source_texts) {
                             Ok(src_embs) if !src_embs.is_empty() => {
                                 let dim = src_embs[0].len();
                                 let mut centroid = vec![0.0f32; dim];
@@ -10975,8 +11206,8 @@ mod embedder_selection_tests {
             let (second, _d2) = open_with_marker(&a.id());
             assert!(
                 Arc::ptr_eq(
-                    first.embedder.primary_embedder(),
-                    second.embedder.primary_embedder()
+                    first.embedder().primary_embedder(),
+                    second.embedder().primary_embedder()
                 ),
                 "one spec, one instance"
             );
@@ -10984,11 +11215,11 @@ mod embedder_selection_tests {
 
             let (other, _d3) = open_with_marker(&b.id());
             assert!(!Arc::ptr_eq(
-                first.embedder.primary_embedder(),
-                other.embedder.primary_embedder()
+                first.embedder().primary_embedder(),
+                other.embedder().primary_embedder()
             ));
-            assert_eq!(first.embedder.primary_id(), a.id());
-            assert_eq!(other.embedder.primary_id(), b.id());
+            assert_eq!(first.embedder().primary_id(), a.id());
+            assert_eq!(other.embedder().primary_id(), b.id());
         });
     }
 
@@ -11354,7 +11585,7 @@ mod foreign_vector_tests {
     /// A dimension the primary index does not hold: the other of the two the store has
     /// used (MiniLM 384, Nomic 768).
     fn foreign_dimension(system: &MemorySystem) -> usize {
-        if system.embedder.primary_dimension() == 768 {
+        if system.embedder().primary_dimension() == 768 {
             384
         } else {
             768
@@ -11399,7 +11630,7 @@ mod foreign_vector_tests {
     #[test]
     fn the_backlog_drain_refits_a_stored_vector_of_another_dimension() {
         for (backend, system, _tmp) in super::lifecycle_tests::systems() {
-            let dim = system.embedder.primary_dimension();
+            let dim = system.embedder().primary_dimension();
             let memory =
                 stored_with_foreign_vector(&system, "the night ferry leaves pier four at eleven");
             system
@@ -11469,7 +11700,7 @@ mod foreign_vector_tests {
                 .unwrap_or_else(|| panic!("{backend}: no backlog row"));
             assert_eq!(
                 row.target_space.as_ref(),
-                Some(system.retriever.index_space()),
+                Some(&system.retriever.index_space()),
                 "{backend}"
             );
 
@@ -11492,7 +11723,7 @@ mod foreign_vector_tests {
     #[test]
     fn a_refit_snapshot_reuses_the_stored_vector_of_the_same_content() {
         for (backend, system, _tmp) in super::lifecycle_tests::systems() {
-            let dim = system.embedder.primary_dimension();
+            let dim = system.embedder().primary_dimension();
             let mut stored =
                 stored_with_foreign_vector(&system, "the harbour master signs off at six");
             stored.experience.embeddings = Some(vec![0.25; dim]);
@@ -11546,7 +11777,7 @@ mod foreign_vector_tests {
             );
 
             let stored = system.long_term_memory.get(&memory.id).expect("stored");
-            let index_space = system.retriever.index_space().clone();
+            let index_space = system.retriever.index_space();
             assert_eq!(
                 stored.experience.embedding_space.as_ref(),
                 Some(&index_space),

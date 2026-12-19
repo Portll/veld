@@ -366,7 +366,17 @@ fn http_client(timeout: Duration) -> Result<Client> {
     http_client_with(std::env::var(ENV_CA_CERT).ok().as_deref(), timeout)
 }
 
+/// reqwest is built without a provider: install aws-lc-rs, for hybrid X25519MLKEM768,
+/// unless the process already chose one.
+pub(crate) fn install_crypto_provider() {
+    static INSTALL: std::sync::Once = std::sync::Once::new();
+    INSTALL.call_once(|| {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    });
+}
+
 fn http_client_with(ca_bundle: Option<&str>, timeout: Duration) -> Result<Client> {
+    install_crypto_provider();
     let builder = Client::builder()
         .timeout(timeout)
         .user_agent(concat!("veld-status-core/", env!("CARGO_PKG_VERSION")));

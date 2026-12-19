@@ -87,6 +87,36 @@ pub struct SmokeCase {
     /// MUST equal [`SMOKE_CORPUS_ID`] for L1 cases.
     pub fixture_corpus_id: String,
     pub relevant: Vec<RelevanceJudgement>,
+    /// Where the question is asked from, passed to recall as `Query::scope`. Only the
+    /// `scoped` suite sets it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<CaseScope>,
+    /// What the asker is working on, passed to recall as `Query::objective`. No suite sets
+    /// it yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub objective: Option<String>,
+}
+
+/// The repository and branch a case's question is asked from.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CaseScope {
+    pub repo: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+}
+
+/// The repository and branch a corpus memory's tags place it in: `project:<repo>` and
+/// `branch:<name>`, the way the `scoped` suite writes them. The harness records them on
+/// the memory at ingest, as a writer that sends `repo` does.
+pub fn scope_of_tags(tags: &[String]) -> Option<CaseScope> {
+    let repo = tags.iter().find_map(|t| t.strip_prefix("project:"))?;
+    Some(CaseScope {
+        repo: repo.to_string(),
+        branch: tags
+            .iter()
+            .find_map(|t| t.strip_prefix("branch:"))
+            .map(str::to_string),
+    })
 }
 
 /// Query categories. The first six are the L1 smoke suite's; `SingleHop` and
@@ -697,6 +727,8 @@ mod tests {
                     grade: *grade,
                 })
                 .collect(),
+            scope: None,
+            objective: None,
         }
     }
 
