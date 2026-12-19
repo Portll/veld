@@ -245,10 +245,10 @@ async fn alpn_negotiates_http1_even_when_the_client_offers_h2_first() {
         ))
         .unwrap();
     let mut config = rustls::ClientConfig::builder_with_provider(veld::tls::provider())
-    .with_safe_default_protocol_versions()
-    .unwrap()
-    .with_root_certificates(roots)
-    .with_no_client_auth();
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
     config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     let tcp = tokio::net::TcpStream::connect(served.addr).await.unwrap();
     let mut tls = tokio_rustls::TlsConnector::from(Arc::new(config))
@@ -340,7 +340,9 @@ async fn the_http_client_reaches_a_server_that_allows_only_x25519mlkem768() {
         .unwrap()
         .with_no_client_auth()
         .with_single_cert(
-            vec![rustls::pki_types::CertificateDer::from(leaf.cert_der.clone())],
+            vec![rustls::pki_types::CertificateDer::from(
+                leaf.cert_der.clone(),
+            )],
             key,
         )
         .unwrap();
@@ -350,7 +352,11 @@ async fn the_http_client_reaches_a_server_that_allows_only_x25519mlkem768() {
     let server = tokio::spawn(async move {
         let (socket, _) = tcp.accept().await?;
         let mut tls = acceptor.accept(socket).await?;
-        let group = tls.get_ref().1.negotiated_key_exchange_group().map(|g| g.name());
+        let group = tls
+            .get_ref()
+            .1
+            .negotiated_key_exchange_group()
+            .map(|g| g.name());
         let mut request = Vec::new();
         let mut chunk = [0u8; 1024];
         while !request.windows(4).any(|w| w == b"\r\n\r\n") {
