@@ -43,7 +43,7 @@ fn main() -> Result<()> {
 
     let mut metrics: Vec<Metric> = Vec::new();
 
-    for entry in WalkDir::new(&src_root)
+    for entry in WalkDir::new(&src_root).sort_by_file_name()
         .into_iter()
         .filter_map(|e| e.ok())
         .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("rs"))

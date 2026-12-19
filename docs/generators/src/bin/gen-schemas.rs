@@ -726,7 +726,7 @@ fn build_index(src: &Path, root: &Path) -> Result<Index> {
         defs: BTreeMap::new(),
         files: BTreeMap::new(),
     };
-    for entry in walkdir::WalkDir::new(src)
+    for entry in walkdir::WalkDir::new(src).sort_by_file_name()
         .into_iter()
         .filter_map(|e| e.ok())
         .filter(|e| e.path().extension().is_some_and(|x| x == "rs"))

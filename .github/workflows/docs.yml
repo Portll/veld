@@ -99,10 +99,11 @@ jobs:
         # Only enforced on PRs (where contributors are expected to have
         # run regenerate.sh locally). On main and tags the build is
         # authoritative — the regenerate step rewrites files so a tag
-        # push wouldn't trip on a stale snapshot.
+        # push wouldn't trip on a stale snapshot. The changelog is left out because it
+        # lists the PR's own temporary merge commit, and cli.md because it names the runner's paths.
         if: github.event_name == 'pull_request'
         run: |
-          if ! git diff --exit-code docs/src/; then
+          if ! git diff --exit-code -- docs/src ':!docs/src/changelog.md' ':!docs/src/reference/cli.md'; then
             echo
             echo "ERROR: Generated docs are out of sync with source."
             echo "Run 'bash docs/regenerate.sh' locally and commit the result."
@@ -131,10 +132,11 @@ jobs:
         # RenderContext). Runs against the *built* HTML so it sees what a
         # reader sees. --offline skips external HTTPS so CI never fails on
         # transient network errors; external links are checked weekly in a
-        # separate scheduled workflow.
+        # separate scheduled workflow. The excluded address is the site root that mdBook's
+        # 404 page names in its <base>, not a file in the book.
         uses: lycheeverse/lychee-action@v2
         with:
-          args: --offline --root-dir ${{ github.workspace }}/docs/book './docs/book/**/*.html'
+          args: --offline --root-dir ${{ github.workspace }}/docs/book --exclude 'docs/book/veld/?$' './docs/book/**/*.html'
           fail: true
 
       - name: Build rustdoc
