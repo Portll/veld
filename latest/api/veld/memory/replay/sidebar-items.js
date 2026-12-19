@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"struct":["CompetitionResult","InterferenceCheckResult","InterferenceDetector","InterferenceRecord","ReplayCandidate","ReplayCycleResult","ReplayManager"]};

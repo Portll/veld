@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["DEFAULT_DECLARED_WEIGHT","MAX_DECLARED_ENTITIES","MAX_DECLARED_NAME_CHARS"],"fn":["retain_unredacted","validate"],"struct":["DeclaredEntity","DeclaredEntityInput"]};

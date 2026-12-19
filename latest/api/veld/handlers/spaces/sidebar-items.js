@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["align_spaces","list_spaces","retire_space"],"struct":["AlignRequest","RetireRequest","SpacesQuery","SpacesResponse"],"type":["AppState"]};

@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["handle_claude_launch","handle_prompt_submit","handle_session_start","run_mcp_server"],"mod":["client","tools","types"],"struct":["VeldMcpServer"]};

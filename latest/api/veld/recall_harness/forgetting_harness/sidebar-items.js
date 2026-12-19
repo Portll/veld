@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["DEFAULT_AGES","DEFAULT_GROUPS","DEFAULT_PLANTED_GROUPS","DEFAULT_PLANTED_REPEATS","DEFAULT_PLANTED_SOURCES","DEFAULT_REINFORCE_CYCLES"],"fn":["analyze_forgetting","analyze_planted_repetition","analyze_selective_forgetting","generate_planted_fixtures","generate_selective_fixtures"],"struct":["PlantedFixtures","SelectiveFixtures"]};

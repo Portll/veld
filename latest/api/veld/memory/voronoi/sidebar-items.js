@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"struct":["VoronoiAnalysis","VoronoiAnalyzer","VoronoiCell","VoronoiConfig","VoronoiStats","VoronoiVoid"]};

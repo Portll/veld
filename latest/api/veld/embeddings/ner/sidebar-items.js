@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["NerEntityType","NerTag"],"fn":["argmax_softmax","cold_start_extract_entities"],"struct":["NerConfig","NerEntity","NeuralNer"]};

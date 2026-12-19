@@ -1,0 +1,402 @@
+<!DOCTYPE HTML>
+<html lang="en" class="rust sidebar-visible" dir="ltr">
+    <head>
+        <!-- Book generated using mdBook -->
+        <meta charset="UTF-8">
+        <title>CLI - Veld — Agentic Memory</title>
+
+
+        <!-- Custom HTML head -->
+
+        <meta name="description" content="">
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <meta name="theme-color" content="#ffffff">
+
+        <link rel="icon" href="../favicon.svg">
+        <link rel="shortcut icon" href="../favicon.png">
+        <link rel="stylesheet" href="../css/variables.css">
+        <link rel="stylesheet" href="../css/general.css">
+        <link rel="stylesheet" href="../css/chrome.css">
+        <link rel="stylesheet" href="../css/print.css" media="print">
+
+        <!-- Fonts -->
+        <link rel="stylesheet" href="../FontAwesome/css/font-awesome.css">
+        <link rel="stylesheet" href="../fonts/fonts.css">
+
+        <!-- Highlight.js Stylesheets -->
+        <link rel="stylesheet" id="highlight-css" href="../highlight.css">
+        <link rel="stylesheet" id="tomorrow-night-css" href="../tomorrow-night.css">
+        <link rel="stylesheet" id="ayu-highlight-css" href="../ayu-highlight.css">
+
+        <!-- Custom theme stylesheets -->
+
+
+        <!-- Provide site root and default themes to javascript -->
+        <script>
+            const path_to_root = "../";
+            const default_light_theme = "rust";
+            const default_dark_theme = "navy";
+            window.path_to_searchindex_js = "../searchindex.js";
+        </script>
+        <!-- Start loading toc.js asap -->
+        <script src="../toc.js"></script>
+    </head>
+    <body>
+    <div id="mdbook-help-container">
+        <div id="mdbook-help-popup">
+            <h2 class="mdbook-help-title">Keyboard shortcuts</h2>
+            <div>
+                <p>Press <kbd>←</kbd> or <kbd>→</kbd> to navigate between chapters</p>
+                <p>Press <kbd>S</kbd> or <kbd>/</kbd> to search in the book</p>
+                <p>Press <kbd>?</kbd> to show this help</p>
+                <p>Press <kbd>Esc</kbd> to hide this help</p>
+            </div>
+        </div>
+    </div>
+    <div id="body-container">
+        <!-- Work around some values being stored in localStorage wrapped in quotes -->
+        <script>
+            try {
+                let theme = localStorage.getItem('mdbook-theme');
+                let sidebar = localStorage.getItem('mdbook-sidebar');
+
+                if (theme.startsWith('"') && theme.endsWith('"')) {
+                    localStorage.setItem('mdbook-theme', theme.slice(1, theme.length - 1));
+                }
+
+                if (sidebar.startsWith('"') && sidebar.endsWith('"')) {
+                    localStorage.setItem('mdbook-sidebar', sidebar.slice(1, sidebar.length - 1));
+                }
+            } catch (e) { }
+        </script>
+
+        <!-- Set the theme before any content is loaded, prevents flash -->
+        <script>
+            const default_theme = window.matchMedia("(prefers-color-scheme: dark)").matches ? default_dark_theme : default_light_theme;
+            let theme;
+            try { theme = localStorage.getItem('mdbook-theme'); } catch(e) { }
+            if (theme === null || theme === undefined) { theme = default_theme; }
+            const html = document.documentElement;
+            html.classList.remove('rust')
+            html.classList.add(theme);
+            html.classList.add("js");
+        </script>
+
+        <input type="checkbox" id="sidebar-toggle-anchor" class="hidden">
+
+        <!-- Hide / unhide sidebar before it is displayed -->
+        <script>
+            let sidebar = null;
+            const sidebar_toggle = document.getElementById("sidebar-toggle-anchor");
+            if (document.body.clientWidth >= 1080) {
+                try { sidebar = localStorage.getItem('mdbook-sidebar'); } catch(e) { }
+                sidebar = sidebar || 'visible';
+            } else {
+                sidebar = 'hidden';
+                sidebar_toggle.checked = false;
+            }
+            if (sidebar === 'visible') {
+                sidebar_toggle.checked = true;
+            } else {
+                html.classList.remove('sidebar-visible');
+            }
+        </script>
+
+        <nav id="sidebar" class="sidebar" aria-label="Table of contents">
+            <!-- populated by js -->
+            <mdbook-sidebar-scrollbox class="sidebar-scrollbox"></mdbook-sidebar-scrollbox>
+            <noscript>
+                <iframe class="sidebar-iframe-outer" src="../toc.html"></iframe>
+            </noscript>
+            <div id="sidebar-resize-handle" class="sidebar-resize-handle">
+                <div class="sidebar-resize-indicator"></div>
+            </div>
+        </nav>
+
+        <div id="page-wrapper" class="page-wrapper">
+
+            <div class="page">
+                <div id="menu-bar-hover-placeholder"></div>
+                <div id="menu-bar" class="menu-bar sticky">
+                    <div class="left-buttons">
+                        <label id="sidebar-toggle" class="icon-button" for="sidebar-toggle-anchor" title="Toggle Table of Contents" aria-label="Toggle Table of Contents" aria-controls="sidebar">
+                            <i class="fa fa-bars"></i>
+                        </label>
+                        <button id="theme-toggle" class="icon-button" type="button" title="Change theme" aria-label="Change theme" aria-haspopup="true" aria-expanded="false" aria-controls="theme-list">
+                            <i class="fa fa-paint-brush"></i>
+                        </button>
+                        <ul id="theme-list" class="theme-popup" aria-label="Themes" role="menu">
+                            <li role="none"><button role="menuitem" class="theme" id="default_theme">Auto</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="light">Light</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="rust">Rust</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="coal">Coal</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="navy">Navy</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="ayu">Ayu</button></li>
+                        </ul>
+                        <button id="search-toggle" class="icon-button" type="button" title="Search (`/`)" aria-label="Toggle Searchbar" aria-expanded="false" aria-keyshortcuts="/ s" aria-controls="searchbar">
+                            <i class="fa fa-search"></i>
+                        </button>
+                    </div>
+
+                    <h1 class="menu-title">Veld — Agentic Memory</h1>
+
+                    <div class="right-buttons">
+                        <a href="../print.html" title="Print this book" aria-label="Print this book">
+                            <i id="print-button" class="fa fa-print"></i>
+                        </a>
+                        <a href="https://github.com/Portll/veld" title="Git repository" aria-label="Git repository">
+                            <i id="git-repository-button" class="fa fa-github"></i>
+                        </a>
+                        <a href="https://github.com/Portll/veld/edit/main/docs/src/reference/cli.md" title="Suggest an edit" aria-label="Suggest an edit" rel="edit">
+                            <i id="git-edit-button" class="fa fa-edit"></i>
+                        </a>
+
+                    </div>
+                </div>
+
+                <div id="search-wrapper" class="hidden">
+                    <form id="searchbar-outer" class="searchbar-outer">
+                        <div class="search-wrapper">
+                            <input type="search" id="searchbar" name="searchbar" placeholder="Search this book ..." aria-controls="searchresults-outer" aria-describedby="searchresults-header">
+                            <div class="spinner-wrapper">
+                                <i class="fa fa-spinner fa-spin"></i>
+                            </div>
+                        </div>
+                    </form>
+                    <div id="searchresults-outer" class="searchresults-outer hidden">
+                        <div id="searchresults-header" class="searchresults-header"></div>
+                        <ul id="searchresults">
+                        </ul>
+                    </div>
+                </div>
+
+                <!-- Apply ARIA attributes after the sidebar and the sidebar toggle button are added to the DOM -->
+                <script>
+                    document.getElementById('sidebar-toggle').setAttribute('aria-expanded', sidebar === 'visible');
+                    document.getElementById('sidebar').setAttribute('aria-hidden', sidebar !== 'visible');
+                    Array.from(document.querySelectorAll('#sidebar a')).forEach(function(link) {
+                        link.setAttribute('tabIndex', sidebar === 'visible' ? 0 : -1);
+                    });
+                </script>
+
+                <div id="content" class="content">
+                    <main>
+                        <!-- GENERATED FILE — do not edit by hand.
+     Source: `veld --help` (runtime)
+     Generator: docs/generators/src/bin/gen-cli-ref.rs
+     Regenerate: bash docs/regenerate.sh
+     (or, inside docs/generators/, run `cargo run --bin gen-cli-ref`) -->
+<h1 id="cli-reference"><a class="header" href="#cli-reference">CLI reference</a></h1>
+<p>Generated from the live output of <code>veld --help</code> and <code>veld &lt;subcommand&gt; --help</code>. Binary used: <code>/home/runner/work/veld/veld/target/release/veld</code>.</p>
+<h2 id="veld---help"><a class="header" href="#veld---help"><code>veld --help</code></a></h2>
+<pre><code class="language-text">Veld - Agentic Memory.
+
+One binary for everything: run the server, launch the TUI, serve MCP tools,
+manage configuration, and diagnose issues.
+
+Getting started:
+  veld init        Set up storage directory, API key, and ONNX runtime
+  veld server      Start the HTTP API server on localhost:3030
+  veld tui         Launch the terminal dashboard
+  veld status      Check if the server is running
+
+Usage: veld &lt;COMMAND&gt;
+
+Commands:
+  server          Start the HTTP API server
+  tui             Launch the TUI dashboard
+  serve           Run as MCP server (stdio transport)
+  init            First-time setup — create config, generate API key, download models
+  status          Check server health and status
+  doctor          Diagnose common issues (storage, ONNX, port, server health)
+  spaces          Embedding spaces of one user's corpus, through the running server
+  commits         Version-control history as memories, through the running server
+  stop            Stop a running veld server by its port
+  restart         Restart a veld server the way the monitor does: stop it gracefully, then let its launchd job or supervisor bring it back, else relaunch it from its recipe
+  hook            Output Claude Code hook JSON
+  claude          Launch Claude Code with the Veld proxy
+  version         Print version and build information
+  export          Export one user's stores, or every store, to a directory of verified dumps
+  import          Import a dump file or export directory into empty targets, verifying each against its trailer
+  reseal-journal  One-off: seal intent-log frames and slow-store payloads written before they were encrypted. Stop the server first
+  keys            Manage the keyring: recovery codes, device factors, passphrase and key rotation
+  migrate         Copy stores from one backend to the other in the same data directory, verified; the source is never modified
+  help            Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help
+          Print help (see a summary with '-h')
+
+  -V, --version
+          Print version
+</code></pre>
+<h2 id="veld-server"><a class="header" href="#veld-server"><code>veld server</code></a></h2>
+<pre><code class="language-text">Start the HTTP API server
+
+Usage: veld server [OPTIONS]
+
+Options:
+  -H, --host &lt;HOST&gt;
+          Bind address (use 0.0.0.0 for network access) [env: VELD_HOST=] [default: 127.0.0.1]
+  -p, --port &lt;PORT&gt;
+          Port number to listen on [env: VELD_PORT=] [default: 3030]
+  -s, --storage &lt;STORAGE_PATH&gt;
+          Storage directory for the selected backend data [env: VELD_MEMORY_PATH=] [default: /home/runner/.local/share/veld]
+      --storage-backend &lt;STORAGE_BACKEND&gt;
+          Storage engine: `rocksdb` (the default when built in) or `redb` [env: VELD_STORAGE_BACKEND=] [default: rocksdb]
+      --production
+          Production mode: deny-all CORS fallback, backup auto-enable, and startup safety warnings [env: VELD_ENV=]
+      --rate-limit &lt;RATE_LIMIT&gt;
+          Rate limit: max requests per second per client (0 = disabled) [env: VELD_RATE_LIMIT=] [default: 4000]
+      --max-concurrent &lt;MAX_CONCURRENT&gt;
+          Maximum concurrent requests before load shedding [env: VELD_MAX_CONCURRENT=] [default: 200]
+      --tls-cert &lt;TLS_CERT&gt;
+          PEM certificate chain for the HTTPS listener (with --tls-key and --tls-port) [env: VELD_TLS_CERT=]
+      --tls-key &lt;TLS_KEY&gt;
+          PEM private key for the HTTPS listener: PKCS#8, RSA or SEC1 [env: VELD_TLS_KEY=]
+      --tls-port &lt;TLS_PORT&gt;
+          Port of an HTTPS listener serving the same API beside the plain one [env: VELD_TLS_PORT=]
+      --tls-host &lt;TLS_HOST&gt;
+          Bind address of the HTTPS listener [default: 0.0.0.0] [env: VELD_TLS_HOST=]
+      --tls-client-ca &lt;TLS_CLIENT_CA&gt;
+          CA a client certificate must chain to on the HTTPS listener (mTLS) [env: VELD_TLS_CLIENT_CA=]
+  -h, --help
+          Print help
+</code></pre>
+<h2 id="veld-tui"><a class="header" href="#veld-tui"><code>veld tui</code></a></h2>
+<pre><code class="language-text">Launch the TUI dashboard
+
+Usage: veld tui [OPTIONS]
+
+Options:
+      --api-url &lt;API_URL&gt;  API URL for the Veld server [env: VELD_SERVER_URL=] [default: http://127.0.0.1:3030]
+      --api-key &lt;API_KEY&gt;  API key for authentication [env: VELD_API_KEY] [default: sk-veld-dev-local-testing-key]
+  -h, --help               Print help
+</code></pre>
+<h2 id="veld-serve"><a class="header" href="#veld-serve"><code>veld serve</code></a></h2>
+<pre><code class="language-text">Run as MCP server (stdio transport)
+
+Usage: veld serve [OPTIONS]
+
+Options:
+      --api-url &lt;API_URL&gt;          API URL for the Veld server [env: VELD_API_URL=] [default: http://127.0.0.1:3030]
+      --api-key &lt;API_KEY&gt;          API key for authentication [env: VELD_API_KEY] [default: sk-veld-dev-local-testing-key]
+      --user-id &lt;USER_ID&gt;          User ID for Veld operations [env: VELD_USER_ID=] [default: claude-code]
+      --mcp-enabled &lt;MCP_ENABLED&gt;  Whether the MCP component is enabled. Set to false to disable `veld serve` centrally (config.toml `mcp = false`, or VELD_MCP_ENABLED=false) [env: VELD_MCP_ENABLED=] [default: true] [possible values: true, false]
+  -h, --help                       Print help
+</code></pre>
+<h2 id="veld-init"><a class="header" href="#veld-init"><code>veld init</code></a></h2>
+<pre><code class="language-text">First-time setup — create config, generate API key, download models
+
+Usage: veld init
+
+Options:
+  -h, --help  Print help
+</code></pre>
+<h2 id="veld-status"><a class="header" href="#veld-status"><code>veld status</code></a></h2>
+<pre><code class="language-text">Check server health and status
+
+Usage: veld status [OPTIONS]
+
+Options:
+      --api-url &lt;API_URL&gt;  API URL for the Veld server [env: VELD_API_URL=] [default: http://127.0.0.1:3030]
+      --api-key &lt;API_KEY&gt;  API key for authentication [env: VELD_API_KEY] [default: sk-veld-dev-local-testing-key]
+  -h, --help               Print help
+</code></pre>
+<h2 id="veld-doctor"><a class="header" href="#veld-doctor"><code>veld doctor</code></a></h2>
+<pre><code class="language-text">Diagnose common issues (storage, ONNX, port, server health)
+
+Usage: veld doctor
+
+Options:
+  -h, --help  Print help
+</code></pre>
+<h2 id="veld-hook"><a class="header" href="#veld-hook"><code>veld hook</code></a></h2>
+<pre><code class="language-text">Output Claude Code hook JSON
+
+Usage: veld hook &lt;COMMAND&gt;
+
+Commands:
+  session-start  Session start hook - restore context
+  prompt         User prompt submit hook - inject relevant context
+  commit         Git post-commit hook — store HEAD as a change record (one memory per commit)
+  help           Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help  Print help
+</code></pre>
+<h2 id="veld-claude"><a class="header" href="#veld-claude"><code>veld claude</code></a></h2>
+<pre><code class="language-text">Launch Claude Code with the Veld proxy
+
+Usage: veld claude [OPTIONS] [ARGS]...
+
+Arguments:
+  [ARGS]...  Additional arguments to pass to claude
+
+Options:
+      --port &lt;PORT&gt;  Port for the Veld server [default: 3030]
+  -h, --help         Print help
+</code></pre>
+<h2 id="veld-version"><a class="header" href="#veld-version"><code>veld version</code></a></h2>
+<pre><code class="language-text">Print version and build information
+
+Usage: veld version
+
+Options:
+  -h, --help  Print help
+</code></pre>
+
+                    </main>
+
+                    <nav class="nav-wrapper" aria-label="Page navigation">
+                        <!-- Mobile navigation buttons -->
+                            <a rel="prev" href="../reference/config.html" class="mobile-nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                                <i class="fa fa-angle-left"></i>
+                            </a>
+
+                            <a rel="next prefetch" href="../reference/errors.html" class="mobile-nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                                <i class="fa fa-angle-right"></i>
+                            </a>
+
+                        <div style="clear: both"></div>
+                    </nav>
+                </div>
+            </div>
+
+            <nav class="nav-wide-wrapper" aria-label="Page navigation">
+                    <a rel="prev" href="../reference/config.html" class="nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                        <i class="fa fa-angle-left"></i>
+                    </a>
+
+                    <a rel="next prefetch" href="../reference/errors.html" class="nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                        <i class="fa fa-angle-right"></i>
+                    </a>
+            </nav>
+
+        </div>
+
+
+
+
+        <script>
+            window.playground_copyable = true;
+        </script>
+
+
+        <script src="../elasticlunr.min.js"></script>
+        <script src="../mark.min.js"></script>
+        <script src="../searcher.js"></script>
+
+        <script src="../clipboard.min.js"></script>
+        <script src="../highlight.js"></script>
+        <script src="../book.js"></script>
+
+        <!-- Custom JS scripts -->
+        <script src="../mermaid.min.js"></script>
+        <script src="../mermaid-init.js"></script>
+
+
+
+    </div>
+    </body>
+</html>

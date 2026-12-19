@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["compress_memory","decompress_memory","get_storage_stats"],"struct":["CompressMemoryRequest","CompressMemoryResponse","DecompressMemoryRequest","DecompressMemoryResponse","DecompressedMemory","StorageStatsRequest"]};

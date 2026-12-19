@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["CompressionStrategy","FactType","PurgeReason"],"fn":["is_active"],"struct":["CausalFactLink","CompressedMemory","CompressionPipeline","CompressionStats","ConsolidationResult","FactCluster","SemanticConsolidator","SemanticFact"]};

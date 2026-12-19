@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["DEFERRED_DRAIN_TIMEOUT","DEFERRED_ENQUEUE_WAIT","DEFERRED_QUEUE_CAPACITY"],"enum":["JournalError"],"struct":["ApplyError","DeferredDrainHandle","DeferredLaneConfig","JournaledWriter","WriteOutcome"],"trait":["TypedProjection"]};

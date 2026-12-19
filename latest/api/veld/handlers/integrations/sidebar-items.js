@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["WebhookResponse"],"fn":["github_sync","github_webhook","linear_sync","linear_webhook"],"struct":["WebhookStored"]};

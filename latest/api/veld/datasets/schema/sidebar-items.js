@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["ColumnType"],"struct":["ColumnDef","DatasetSchema"]};

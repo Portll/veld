@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["ColumnError","ColumnValue","OwnedColumn","Param","RelationalBackend"],"struct":["ColumnMeta","Row"],"trait":["FromColumn"]};

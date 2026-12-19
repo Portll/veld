@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["MAX_SCOPE_NODES","MIN_SCOPE_NODES"],"enum":["GapRole","GapType"],"mod":["run","worker"],"struct":["GapDetectionConfig","GapDetectionResult","GapDetector","GapEntity","GapScope","GapTopology","MissingLink","ScopeReport","ShapeSignature"],"trait":["GapStore"]};

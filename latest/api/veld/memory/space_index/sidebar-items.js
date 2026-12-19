@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["SPACE_INDEX_ROOT"],"enum":["SpaceCodec"],"struct":["SpaceIndexHealth"]};

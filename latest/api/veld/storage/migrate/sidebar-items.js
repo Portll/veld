@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["FORMAT"],"enum":["Scope","Unit"],"fn":["export","export_live","extract","extract_live","import","migrate","resolve_units","verify"],"mod":["backup"],"struct":["DumpReport","Extraction","ImportReport","LiveRedb","MigrateReport","QuarantineReport","QuarantineWriter","UnitPlan"]};

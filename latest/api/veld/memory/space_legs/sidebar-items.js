@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["DEFAULT_CANDIDATE_FACTOR","MAX_CANDIDATE_FACTOR","MIN_CANDIDATE_FACTOR"],"enum":["LegKind"],"fn":["budget","returned_depth"],"struct":["Leg","LegDepth","LegHits","PendingLegs"]};

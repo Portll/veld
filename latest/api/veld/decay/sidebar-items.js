@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["apply_decay_with_anchor","hybrid_decay_factor","hybrid_decay_factor_custom","init_runtime_scales","retention_curve_debug","tier_decay_factor","tier_decay_factor_adaptive"]};

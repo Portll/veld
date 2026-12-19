@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["Modality","SearchCriteria"],"fn":["block_based_options","column_family_options","decode_memory_snapshot","shared_write_buffer_manager"],"struct":["MemoryStorage","ModalityVectors","StorageStats","VectorMappingEntry"]};

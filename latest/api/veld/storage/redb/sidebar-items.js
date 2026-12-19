@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["KEYSTORE_FILE"],"fn":["open_graph_database","open_shared_database","user_memory_count"],"struct":["RedbAuditStore","RedbBackupStore","RedbBatchWriter","RedbColumnStore","RedbGraphStore","RedbKeyValueStore","RedbMigrationStore","RedbPrimaryMemoryStore","RedbStorageFactory","RedbTableKeyValueStore"]};

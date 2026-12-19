@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["COMMIT_EVERY","PROJECTION_NAME"],"enum":["WikiProjectionError"],"fn":["body_sha256_hex","parse_rendered_page","wiki_render_enabled","wiki_target_dir"],"mod":["watcher"],"struct":["ParsedPage","WikiProjection"]};

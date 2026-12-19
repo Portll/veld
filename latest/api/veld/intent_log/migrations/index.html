@@ -1,0 +1,36 @@
+<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"><meta name="generator" content="rustdoc"><meta name="description" content="Per-payload migration registry."><title>veld::intent_log::migrations - Rust</title><script>if(window.location.protocol!=="file:")document.head.insertAdjacentHTML("beforeend","SourceSerif4-Regular-6b053e98.ttf.woff2,FiraSans-Italic-81dc35de.woff2,FiraSans-Regular-0fe48ade.woff2,FiraSans-MediumItalic-ccf7e434.woff2,FiraSans-Medium-e1aa3f0a.woff2,SourceCodePro-Regular-8badfe75.ttf.woff2,SourceCodePro-Semibold-aa29a496.ttf.woff2".split(",").map(f=>`<link rel="preload" as="font" type="font/woff2"href="../../../static.files/${f}">`).join(""))</script><link rel="stylesheet" href="../../../static.files/normalize-9960930a.css"><link rel="stylesheet" href="../../../static.files/rustdoc-203241e4.css"><meta name="rustdoc-vars" data-root-path="../../../" data-static-root-path="../../../static.files/" data-current-crate="veld" data-themes="" data-resource-suffix="" data-rustdoc-version="1.100.1 (20ddd0171 2026-11-25)" data-channel="1.100.1" data-search-js="search-b167f383.js" data-stringdex-js="stringdex-b5109af9.js" data-settings-js="settings-170eb4bf.js" ><script src="../../../static.files/storage-41dd4d93.js"></script><script defer src="../sidebar-items.js"></script><script defer src="../../../static.files/main-1814ead3.js"></script><noscript><link rel="stylesheet" href="../../../static.files/noscript-9f56287d.css"></noscript><link rel="alternate icon" type="image/png" href="../../../static.files/favicon-32x32-eab170b8.png"><link rel="icon" type="image/svg+xml" href="../../../static.files/favicon-044be391.svg"></head><body class="rustdoc mod"><a class="skip-main-content" href="#main-content">Skip to main content</a><!--[if lte IE 11]><div class="warning">This old browser is unsupported and will most likely display funky things.</div><![endif]--><rustdoc-topbar><h2><a href="#">Module migrations</a></h2></rustdoc-topbar><nav class="sidebar"><div class="sidebar-crate"><h2><a href="../../../veld/index.html">veld</a><span class="version">0.8.2</span></h2></div><div class="sidebar-elems"><section id="rustdoc-toc"><h2 class="location"><a href="#">Module migrations</a></h2><h3><a href="#">Sections</a></h3><ul class="block top-toc"><li><a href="#why-a-registry-not-decode--re-encode" title="Why a registry, not “decode + re-encode”">Why a registry, not “decode + re-encode”</a></li></ul><h3><a href="#enums">Module Items</a></h3><ul class="block"><li><a href="#enums" title="Enums">Enums</a></li><li><a href="#functions" title="Functions">Functions</a></li></ul></section><div id="rustdoc-modnav"><h2><a href="../index.html">In veld::<wbr>intent_<wbr>log</a></h2></div></div></nav><div class="sidebar-resizer" title="Drag to resize sidebar"></div><main><div class="width-limiter"><section id="main-content" class="content" tabindex="-1"><div class="main-heading"><div class="rustdoc-breadcrumbs"><a href="../../index.html">veld</a>::<wbr><a href="../index.html">intent_log</a></div><h1>Module <span>migrations</span>&nbsp;<button id="copy-path" title="Copy item path to clipboard">Copy item path</button></h1><rustdoc-toolbar></rustdoc-toolbar><span class="sub-heading"><a class="src" href="../../../src/veld/intent_log/migrations.rs.html#1-133">Source</a> </span></div><details class="toggle top-doc" open><summary class="hideme"><span>Expand description</span></summary><div class="docblock"><p>Per-payload migration registry.</p>
+<p>The intent log stamps every typed payload with a <code>schema_version</code>
+(see <a href="../payload/enum.IntentPayload.html" title="enum veld::intent_log::payload::IntentPayload"><code>super::payload::IntentPayload</code></a>). When a future change to the
+payload shape lands — a new required field, a renamed enum variant,
+a type widening — the change ships with:</p>
+<ol>
+<li>A bump to <a href="../payload/constant.CURRENT_PAYLOAD_SCHEMA_VERSION.html" title="constant veld::intent_log::payload::CURRENT_PAYLOAD_SCHEMA_VERSION"><code>super::payload::CURRENT_PAYLOAD_SCHEMA_VERSION</code></a>.</li>
+<li>A new arm in <a href="fn.migrate_payload.html" title="fn veld::intent_log::migrations::migrate_payload"><code>migrate_payload</code></a> that turns the older byte
+shape into the current one (or signals “cannot upgrade — operator
+action required”).</li>
+</ol>
+<p>Today there is nothing to migrate: <code>from == to</code> is the identity, and
+every other combination is an error. Centralising this in one module
+lets the project enumerate every shape transition in one place when
+the time comes, rather than scattering ad-hoc <code>if version == ...</code>
+branches across the codebase.</p>
+<h3 id="why-a-registry-not-decode--re-encode"><a class="doc-anchor" href="#why-a-registry-not-decode--re-encode">§</a>Why a registry, not “decode + re-encode”</h3>
+<p>A naive scheme is to “always decode with the current code, fill in
+defaults”. Bincode cannot do that: it is positional, so a field added to
+a variant makes every older frame of that variant fail to decode, and
+<code>#[serde(default)]</code> is never consulted. The additive change bincode does
+support is a new variant appended to the enum (see the payload module’s
+“Schema evolution”). The migration registry exists for the rest:</p>
+<ul>
+<li>A field was added to, or removed from, an existing variant.</li>
+<li>A field’s <em>meaning</em> changed (e.g. a flag whose semantics inverted).</li>
+<li>A variant was renamed or replaced.</li>
+<li>A type was widened (<code>u16</code> → <code>u32</code>) and the bincode wire shape moved
+accordingly.</li>
+<li>A bincode config change (endianness, fixint vs varint) shifted the
+byte layout. See the open question in the module-level docs.</li>
+</ul>
+<p>In each of these cases the older bytes are no longer a valid input
+to the current <code>bincode::serde::decode</code>, and a deliberate byte-level
+rewrite is required before decoding.</p>
+</div></details><h2 id="enums" class="section-header">Enums<a href="#enums" class="anchor">§</a></h2><dl class="item-table"><dt><a class="enum" href="enum.MigrationError.html" title="enum veld::intent_log::migrations::MigrationError">Migration<wbr>Error</a></dt><dd>Errors raised by the migration registry.</dd></dl><h2 id="functions" class="section-header">Functions<a href="#functions" class="anchor">§</a></h2><dl class="item-table"><dt><a class="fn" href="fn.migrate_payload.html" title="fn veld::intent_log::migrations::migrate_payload">migrate_<wbr>payload</a></dt><dd>Rewrite a payload’s bytes from one schema version to another.</dd></dl></section></div></main></body></html>

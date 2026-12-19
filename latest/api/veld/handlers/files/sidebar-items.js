@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["get_file_stats","index_project_codebase","list_project_files","scan_project_codebase","search_project_files"],"struct":["FileListResponse","FileMemorySummary","FileStatsResponse","IndexCodebaseRequest","IndexResponse","ListFilesRequest","ScanResponse","SearchFilesRequest"]};

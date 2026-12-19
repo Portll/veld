@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["merge_memories","split_memory"],"struct":["MergeMemoriesResponse","MergeRequest","SplitMemoryResponse","SplitRequest"]};

@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["is_private_home_path","sanitize_component"]};

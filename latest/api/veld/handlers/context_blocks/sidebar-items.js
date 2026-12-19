@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["delete_context_block","get_context_block","list_context_blocks","set_context_block"],"struct":["BlockDeleteResponse","BlockListResponse","BlockQuery","BlockResponse","SetBlockRequest"]};

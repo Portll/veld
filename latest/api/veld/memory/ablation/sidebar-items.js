@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["DEFAULT_DISABLED","DISABLE_BOOSTS_VAR","FAMILIES","UPSTREAM_ONLY_FAMILIES","VELD_ONLY_FAMILIES"],"fn":["disabled_families","fact_layers_disabled","flat_fusion_requested","fusion_mode","graph_fusion_weight_override","is_disabled","is_enabled","unavailable_reason"]};

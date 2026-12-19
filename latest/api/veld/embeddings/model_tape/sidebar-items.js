@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["RECORD_ENV","REPLAY_ENV"],"enum":["Model"],"fn":["active","conflicts","cross_encode","cross_encoder_docs","cross_encoder_queries","embed","entry_count","has_cross_encoding","ner","recording","register_model","replay_digest","replaying","require_verified_models","take_problems","write_recording"]};

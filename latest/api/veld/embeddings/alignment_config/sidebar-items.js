@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["AlignmentMethod","AlignmentObjective","CapabilityState","EvalMetric","WhitenMode"],"struct":["AlignmentConfig"]};

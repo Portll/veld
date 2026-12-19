@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["cosine_distance_inline","cosine_similarity_inline","dot_product_inline","euclidean_squared_inline","is_normalized","l2_norm_inline","l2_norm_squared_inline","normalize_inplace","normalized_distance_inline"]};

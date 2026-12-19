@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["answer","build_query","reconstruct"],"struct":["QueryShare"]};

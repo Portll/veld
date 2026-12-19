@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["CF_USER_AUTH"],"enum":["BackupType"],"fn":["copy_dir_recursive_pub","swap_files_into_place"],"struct":["BackupMetadata","IntentLogBackupSpec","IntentLogFileMeta","RestoreOptions","SecondaryStoreRef","StagedIntentLog","VeldBackupEngine"]};

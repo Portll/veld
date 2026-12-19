@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["DEFAULT_SUBVEC_DIM","NUM_CENTROIDS"],"struct":["CompressedVectorStore","PQConfig","ProductQuantizer"]};

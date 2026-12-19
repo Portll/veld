@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["admin_demote","admin_promote","confirm_2fa","disabled_fallback","enroll_2fa","login","logout","recover","register","require_user_session","revoke_all_sessions","revoke_my_other_sessions"],"struct":["Confirm2faRequest","Enroll2faResponse","LoginRequest","LoginResponse","RecoverRequest","RegisterRequest","RegisterResponse","UsernameRequest"]};

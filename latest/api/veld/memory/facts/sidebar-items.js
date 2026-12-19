@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["FactIngestOutcome"],"struct":["FactQueryResponse","FactStats","SemanticFactStore"]};

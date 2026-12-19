@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["ORPHAN_REPAIR_ENV"],"enum":["Boundary","OrphanRepairMode","RepairTrigger"],"fn":["control"],"struct":["RepairControl"]};

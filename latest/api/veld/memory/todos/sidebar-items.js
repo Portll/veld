@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["MIN_SEMANTIC_SIMILARITY"],"struct":["ProjectStats","TodoStore","UserTodoStats"]};

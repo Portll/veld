@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["LinkKind"],"struct":["RowLink","RowPk"]};

@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["COMMIT_EVERY","COMMIT_INTERVAL","PROJECTION_NAME"],"enum":["Bm25ProjectionError"],"struct":["Bm25DocumentSlot","Bm25Projection"],"trait":["Bm25DocumentSource"]};

@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["compute_persistence"],"struct":["BettiSnapshot","PersistenceConfig","PersistenceDiagram","PersistencePair","PersistenceStats"]};

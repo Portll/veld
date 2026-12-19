@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["CURRENT_PAYLOAD_SCHEMA_VERSION","KNOWN_PAYLOAD_SCHEMA_VERSIONS"],"enum":["IntentPayload","PayloadError"],"fn":["append","decode","decode_record","encode","latest_lsn_per_memory","live_memory_ids"]};

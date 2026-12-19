@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["PERCENTILES"],"enum":["ScaleModel"],"fn":["active","name_to_reference","set_active_embedder","to_reference"]};

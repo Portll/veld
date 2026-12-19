@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["MapperFilter"],"fn":["compute_mapper"],"struct":["MapperConfig","MapperEdge","MapperGraph","MapperNode","MapperStats"]};

@@ -1,0 +1,467 @@
+<!DOCTYPE HTML>
+<html lang="en" class="rust sidebar-visible" dir="ltr">
+    <head>
+        <!-- Book generated using mdBook -->
+        <meta charset="UTF-8">
+        <title>Embedding spaces - Veld — Agentic Memory</title>
+
+
+        <!-- Custom HTML head -->
+
+        <meta name="description" content="">
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <meta name="theme-color" content="#ffffff">
+
+        <link rel="icon" href="../favicon.svg">
+        <link rel="shortcut icon" href="../favicon.png">
+        <link rel="stylesheet" href="../css/variables.css">
+        <link rel="stylesheet" href="../css/general.css">
+        <link rel="stylesheet" href="../css/chrome.css">
+        <link rel="stylesheet" href="../css/print.css" media="print">
+
+        <!-- Fonts -->
+        <link rel="stylesheet" href="../FontAwesome/css/font-awesome.css">
+        <link rel="stylesheet" href="../fonts/fonts.css">
+
+        <!-- Highlight.js Stylesheets -->
+        <link rel="stylesheet" id="highlight-css" href="../highlight.css">
+        <link rel="stylesheet" id="tomorrow-night-css" href="../tomorrow-night.css">
+        <link rel="stylesheet" id="ayu-highlight-css" href="../ayu-highlight.css">
+
+        <!-- Custom theme stylesheets -->
+
+
+        <!-- Provide site root and default themes to javascript -->
+        <script>
+            const path_to_root = "../";
+            const default_light_theme = "rust";
+            const default_dark_theme = "navy";
+            window.path_to_searchindex_js = "../searchindex.js";
+        </script>
+        <!-- Start loading toc.js asap -->
+        <script src="../toc.js"></script>
+    </head>
+    <body>
+    <div id="mdbook-help-container">
+        <div id="mdbook-help-popup">
+            <h2 class="mdbook-help-title">Keyboard shortcuts</h2>
+            <div>
+                <p>Press <kbd>←</kbd> or <kbd>→</kbd> to navigate between chapters</p>
+                <p>Press <kbd>S</kbd> or <kbd>/</kbd> to search in the book</p>
+                <p>Press <kbd>?</kbd> to show this help</p>
+                <p>Press <kbd>Esc</kbd> to hide this help</p>
+            </div>
+        </div>
+    </div>
+    <div id="body-container">
+        <!-- Work around some values being stored in localStorage wrapped in quotes -->
+        <script>
+            try {
+                let theme = localStorage.getItem('mdbook-theme');
+                let sidebar = localStorage.getItem('mdbook-sidebar');
+
+                if (theme.startsWith('"') && theme.endsWith('"')) {
+                    localStorage.setItem('mdbook-theme', theme.slice(1, theme.length - 1));
+                }
+
+                if (sidebar.startsWith('"') && sidebar.endsWith('"')) {
+                    localStorage.setItem('mdbook-sidebar', sidebar.slice(1, sidebar.length - 1));
+                }
+            } catch (e) { }
+        </script>
+
+        <!-- Set the theme before any content is loaded, prevents flash -->
+        <script>
+            const default_theme = window.matchMedia("(prefers-color-scheme: dark)").matches ? default_dark_theme : default_light_theme;
+            let theme;
+            try { theme = localStorage.getItem('mdbook-theme'); } catch(e) { }
+            if (theme === null || theme === undefined) { theme = default_theme; }
+            const html = document.documentElement;
+            html.classList.remove('rust')
+            html.classList.add(theme);
+            html.classList.add("js");
+        </script>
+
+        <input type="checkbox" id="sidebar-toggle-anchor" class="hidden">
+
+        <!-- Hide / unhide sidebar before it is displayed -->
+        <script>
+            let sidebar = null;
+            const sidebar_toggle = document.getElementById("sidebar-toggle-anchor");
+            if (document.body.clientWidth >= 1080) {
+                try { sidebar = localStorage.getItem('mdbook-sidebar'); } catch(e) { }
+                sidebar = sidebar || 'visible';
+            } else {
+                sidebar = 'hidden';
+                sidebar_toggle.checked = false;
+            }
+            if (sidebar === 'visible') {
+                sidebar_toggle.checked = true;
+            } else {
+                html.classList.remove('sidebar-visible');
+            }
+        </script>
+
+        <nav id="sidebar" class="sidebar" aria-label="Table of contents">
+            <!-- populated by js -->
+            <mdbook-sidebar-scrollbox class="sidebar-scrollbox"></mdbook-sidebar-scrollbox>
+            <noscript>
+                <iframe class="sidebar-iframe-outer" src="../toc.html"></iframe>
+            </noscript>
+            <div id="sidebar-resize-handle" class="sidebar-resize-handle">
+                <div class="sidebar-resize-indicator"></div>
+            </div>
+        </nav>
+
+        <div id="page-wrapper" class="page-wrapper">
+
+            <div class="page">
+                <div id="menu-bar-hover-placeholder"></div>
+                <div id="menu-bar" class="menu-bar sticky">
+                    <div class="left-buttons">
+                        <label id="sidebar-toggle" class="icon-button" for="sidebar-toggle-anchor" title="Toggle Table of Contents" aria-label="Toggle Table of Contents" aria-controls="sidebar">
+                            <i class="fa fa-bars"></i>
+                        </label>
+                        <button id="theme-toggle" class="icon-button" type="button" title="Change theme" aria-label="Change theme" aria-haspopup="true" aria-expanded="false" aria-controls="theme-list">
+                            <i class="fa fa-paint-brush"></i>
+                        </button>
+                        <ul id="theme-list" class="theme-popup" aria-label="Themes" role="menu">
+                            <li role="none"><button role="menuitem" class="theme" id="default_theme">Auto</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="light">Light</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="rust">Rust</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="coal">Coal</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="navy">Navy</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="ayu">Ayu</button></li>
+                        </ul>
+                        <button id="search-toggle" class="icon-button" type="button" title="Search (`/`)" aria-label="Toggle Searchbar" aria-expanded="false" aria-keyshortcuts="/ s" aria-controls="searchbar">
+                            <i class="fa fa-search"></i>
+                        </button>
+                    </div>
+
+                    <h1 class="menu-title">Veld — Agentic Memory</h1>
+
+                    <div class="right-buttons">
+                        <a href="../print.html" title="Print this book" aria-label="Print this book">
+                            <i id="print-button" class="fa fa-print"></i>
+                        </a>
+                        <a href="https://github.com/Portll/veld" title="Git repository" aria-label="Git repository">
+                            <i id="git-repository-button" class="fa fa-github"></i>
+                        </a>
+                        <a href="https://github.com/Portll/veld/edit/main/docs/src/architecture/embedding-spaces.md" title="Suggest an edit" aria-label="Suggest an edit" rel="edit">
+                            <i id="git-edit-button" class="fa fa-edit"></i>
+                        </a>
+
+                    </div>
+                </div>
+
+                <div id="search-wrapper" class="hidden">
+                    <form id="searchbar-outer" class="searchbar-outer">
+                        <div class="search-wrapper">
+                            <input type="search" id="searchbar" name="searchbar" placeholder="Search this book ..." aria-controls="searchresults-outer" aria-describedby="searchresults-header">
+                            <div class="spinner-wrapper">
+                                <i class="fa fa-spinner fa-spin"></i>
+                            </div>
+                        </div>
+                    </form>
+                    <div id="searchresults-outer" class="searchresults-outer hidden">
+                        <div id="searchresults-header" class="searchresults-header"></div>
+                        <ul id="searchresults">
+                        </ul>
+                    </div>
+                </div>
+
+                <!-- Apply ARIA attributes after the sidebar and the sidebar toggle button are added to the DOM -->
+                <script>
+                    document.getElementById('sidebar-toggle').setAttribute('aria-expanded', sidebar === 'visible');
+                    document.getElementById('sidebar').setAttribute('aria-hidden', sidebar !== 'visible');
+                    Array.from(document.querySelectorAll('#sidebar a')).forEach(function(link) {
+                        link.setAttribute('tabIndex', sidebar === 'visible' ? 0 : -1);
+                    });
+                </script>
+
+                <div id="content" class="content">
+                    <main>
+                        <h1 id="embedding-spaces"><a class="header" href="#embedding-spaces">Embedding spaces</a></h1>
+<p>A vector is comparable to another by cosine only when the same model produced both at the same
+width. Veld calls that pair a <strong>space</strong> and writes it beside every stored vector, so a corpus
+can say which embedder made each vector instead of assuming the one it booted with.</p>
+<h2 id="the-space-id"><a class="header" href="#the-space-id">The space id</a></h2>
+<p>A space id is <code>&lt;model&gt;@&lt;dimension&gt;</code>, for example <code>nomic-embed-text-v1.5@768</code> or
+<code>minilm-l6-v2@384</code>. It is derived, never typed:</p>
+<ul>
+<li>from a live embedder: its model name and the width of the vector it returned
+(<code>SpaceId::for_vector</code> in <code>src/embeddings/space.rs</code>);</li>
+<li>from the corpus markers <code>.veld_embedder</code> and <code>.veld_embedding_dim</code>, for vectors written before
+spaces were recorded (<code>corpus_space</code>).</li>
+</ul>
+<p>The model name is lowercased and loses LM Studio's <code>text-embedding-</code> catalogue prefix, so the
+same weights served by LM Studio, llama-server or the ONNX loader are one space. A Matryoshka
+width is its own space: <code>nomic-embed-text-v1.5@256</code> and <code>@768</code> do not mix.</p>
+<p>A vector whose width the markers do not explain gets <code>unrecorded@&lt;dimension&gt;</code>: the width is
+known, the model is not, and Veld does not guess.</p>
+<h2 id="where-the-space-is-stored"><a class="header" href="#where-the-space-is-stored">Where the space is stored</a></h2>
+<p><code>Experience</code> carries <code>embedding_space</code> and <code>embedding_space_secondary</code>. On disk they are the last
+two fields of the memory record, not part of <code>Experience</code>'s own encoding, so the positional
+layout older records use is unchanged. The record encoding is positional bincode, so a field
+appended to <code>MemoryFlat</code> must encode its default as one zero byte. A record written before a
+field existed is then read by padding it with those zero bytes until it decodes exactly
+(<code>decode_with_trailing_defaults</code> in <code>src/memory/storage.rs</code>). Both storage engines read records
+through that path. Older binaries ignore the trailing bytes, so a mixed-version leader and
+follower stay compatible.</p>
+<p>The intent-log snapshot is the memory record, so the space travels in every journaled write and
+in every replication frame without further work.</p>
+<h2 id="migrations-run-in-the-background"><a class="header" href="#migrations-run-in-the-background">Migrations run in the background</a></h2>
+<p>At engine start, <code>RetrievalEngine::reconcile_corpus_spaces</code> reads the corpus markers and decides;
+it rewrites nothing except in one case. The work is a <code>SpaceMigration</code> record in the tenant's
+own store, which the embedding backlog's tick drains (<code>src/memory/space_migration.rs</code>):</p>
+<ul>
+<li><strong>Stamp.</strong> On a corpus never stamped, every vector with no space gets the space the markers
+name when the widths agree, else <code>unrecorded@&lt;width&gt;</code>. Until the drain reaches a vector, it
+reads as the index's at the index's width, as every vector did before spaces were recorded.
+The finished stamp writes <code>.veld_spaces_stamped</code>.</li>
+<li><strong>Re-embed.</strong> When the active embedder writes another space than the markers name, every
+primary vector not in the new space is re-embedded, batched, or promoted from a secondary
+already in it. The vector it replaces is kept. The markers advance at start: the record, not
+the markers, says what is pending, so a restart resumes the migration rather than starting
+another. A change of model at the same width over a corpus never stamped is stamped at start
+first, since at one width a vector with no space would otherwise read as the new model's.</li>
+</ul>
+<p>Each tick runs batches of <code>VELD_SPACE_MIGRATION_BATCH</code> memories (default 128) for up to
+<code>VELD_SPACE_MIGRATION_TICK_SECS</code> (default 20). The cursor, the last memory id finished, is saved
+after every batch, so a kill or a full disk costs at most one batch, which is idempotent to redo.
+An embedder that does not answer stops the batch without moving the cursor. While a re-embed is
+under way, the start-up repair and the backlog reconcile leave its memories alone.</p>
+<p>Once 256 memories hold vectors in both spaces, the drain fits the map from the new space back
+into the old one. The old space then gets an index from the kept vectors, and the memories not
+yet migrated stay searchable through the map. Until a memory is migrated, a cosine taken
+directly against its primary slot compares the old model's vector with the new one's. The
+window lasts as long as the migration.</p>
+<p><code>/health</code> and <code>GET /api/spaces</code> report the migration's progress. A space no embedder here writes
+is retired with <code>veld spaces retire &lt;space&gt;</code>, or <code>POST /api/spaces/retire</code>, which drops its kept
+vectors, index and maps. The command is refused for a space this server writes, for the space a
+running migration is leaving, and while any memory's only vector is in it.</p>
+<h2 id="one-index-per-space"><a class="header" href="#one-index-per-space">One index per space</a></h2>
+<p>The primary index (<code>vector_index/</code>) holds the primary embedder's space. Its mappings live in the
+store and its chunk vectors are not stored on the record, so its layout is unchanged. Every other
+space a query can reach has its own index under <code>space_indexes/&lt;slug&gt;-&lt;hash&gt;/</code>:</p>
+<div class="table-wrapper"><table><thead><tr><th>File</th><th>Holds</th></tr></thead><tbody>
+<tr><td><code>pq.idx</code></td><td>The product-quantized codes and codebooks (codec <code>pq</code>, the default)</td></tr>
+<tr><td><code>vamana.idx</code></td><td>The Vamana graph and full vectors (codec <code>f32</code>)</td></tr>
+<tr><td><code>mapping.bin</code></td><td>Which memory each vector belongs to, saved with the index</td></tr>
+<tr><td><code>space</code></td><td>The space id the directory was built for</td></tr>
+<tr><td><code>saved.clean</code></td><td>Present only while the index file and the mapping agree; removed by the first change after a save</td></tr>
+</tbody></table>
+</div>
+<p>An index loads only when the marker is present, the space matches and every mapped vector is
+live. Otherwise it is rebuilt from every memory holding a vector in its space, in one pass over
+the store. Saving the mapping replaced the old secondary index's insertion-order mapping, which
+drifted whenever a vector was added after a save or soft-deleted.</p>
+<h3 id="codecs"><a class="header" href="#codecs">Codecs</a></h3>
+<p>A space other than the primary would otherwise hold its vectors twice: in full in every record,
+and in full again in its index. Its index's codec, <code>VELD_SPACE_CODEC</code>, says how it holds them:</p>
+<ul>
+<li><strong><code>pq</code></strong> (default): one byte per 8 dimensions, 48 bytes for a 384-dimensional vector instead
+of 1536 (<code>src/vector_db/quantized.rs</code>). A search scores every live code against the query and
+reranks the best two per result asked for by the cosine to the exact vector, read from the
+memory's record. Every score a search returns is exact. Until a space holds 4096 vectors they
+are kept exact and searched exactly, with no reads. At 4096 the quantizer is trained on them,
+its subspaces in parallel, and from then the index holds codes. The heavy maintenance pass
+retrains it from the records once the index has grown eightfold since training. A dimension
+that 8, 4 or 2 does not divide stays exact.</li>
+<li><strong><code>f32</code></strong>: full vectors in a Vamana graph, as before step 11.</li>
+</ul>
+<p>The codec of every index is in the registry and <code>GET /api/spaces</code> (<code>codec</code>), and on
+<code>GET /api/health/index</code> under <code>spaces</code> with the bytes each index holds its vectors in. An index
+saved under the other codec is rebuilt from the records at the next start. Retiring or migrating
+a space touches only its own directory. The primary index keeps full vectors in its graph: it is
+the leg the rest of recall is ranked against.</p>
+<p>Today the indexed spaces are the primary embedder's and the secondary embedder's.
+<code>RetrievalEngine::search_space</code> searches any of them. Recall searches every space a query vector
+reaches (see below), fuses each space's results by RRF, and compares a stored vector with a
+query only in the space both are in. That holds for the brute-force pass over recent memories and for the
+cross-embedder agreement signal too.</p>
+<p>A memory may hold vectors in more spaces than its two slots. <code>other_vectors</code>, the last field of
+the record, keeps one vector per further space. When a re-embed replaces a primary vector, the
+old one moves there, or into the free secondary slot when that is its space. It stays until its
+space is retired. A kept vector in an indexed space is indexed there.</p>
+<p>The intent-log Vamana projection (<code>/api/query</code>) binds its text-primary index to the tenant's
+active space when it opens. It skips any vector of another width or recorded space, so a log
+replayed from the start across an embedder change no longer builds the index in the old space.</p>
+<h2 id="writes-do-not-wait-on-the-embedder"><a class="header" href="#writes-do-not-wait-on-the-embedder">Writes do not wait on the embedder</a></h2>
+<p><code>POST /api/remember</code>, <code>/api/remember/batch</code> and <code>/api/upsert</code> store the memory, index it for
+keyword search and return. The memory joins its tenant's embed queue
+(<code>src/memory/embed_queue.rs</code>). The request then starts a background drain, and the server's own
+drainer ticks every 250 ms (<code>VELD_EMBED_QUEUE_INTERVAL_MS</code>). A drain takes up to 64 memories
+(<code>VELD_EMBED_BATCH</code>, at most 256), finds their vectors in the content cache or in one
+<code>encode_batch</code> call, and finishes each memory as before: vector index, interference detection,
+write gate. A chunked memory's chunk vectors come from one call too. Concurrent writes coalesce:
+a drain that finds the queue already taken returns at once.</p>
+<p><code>encode_batch</code> gives each text exactly the vector <code>encode</code> gives it alone. The local models
+and the HTTP embedder therefore run one text at a time. In a batched run, the quantized ONNX
+models scale their activations over the whole batch, and an OpenAI-compatible server moved a
+vector by up to 5.9e-5, so a stored vector depended on the texts beside it.</p>
+<p>An upsert that changes content drops the old vectors and leaves the vector indexes until its new
+vectors arrive. Until then a queued memory is found by keyword and graph search, as during an
+embedder outage. When the batch call fails, every memory it was for becomes a backlog row,
+rather than being retried one at a time against a host that is down. The queue is in memory: a
+memory still queued at a crash is stored but unindexed, and the backlog reconcile finds it.</p>
+<p><code>MemorySystem::remember</code> stays synchronous for library callers and the recall harness, which
+recall what they just wrote. Bulk imports (seed, ingest, MIF) still embed as they write.</p>
+<h2 id="the-query-once-every-space-at-once"><a class="header" href="#the-query-once-every-space-at-once">The query once, every space at once</a></h2>
+<p>Recall embeds the query once in each space an embedder here writes. When neither vector is in
+the query cache, the primary and secondary embeddings run at the same time. The secondary
+embeds the text as a query, the side an asymmetric model such as nomic searches with. Both are
+cached per space, so a repeated query embeds nothing.</p>
+<p>Every index those vectors reach beyond the primary one is a leg (<code>src/memory/space_legs.rs</code>):</p>
+<ul>
+<li>another space's index, searched with the query vector in that space;</li>
+<li>the primary index through the installed secondary-to-primary map, in place of the direct
+secondary search, which runs only if the mapped one fails;</li>
+<li>an indexed space no embedder here writes, through a fitted map from a space with a query
+vector.</li>
+</ul>
+<p>A space no query vector reaches is not searched. The read path never embeds into it. The legs
+need only the query vectors, so they start on their own thread as soon as the vectors exist and
+are collected at fusion. Graph traversal, the primary search and BM25 run meanwhile. The
+cross-encoder stays one top-K pass after fusion.</p>
+<p>Each leg asks its index for a candidate budget, in multiples of the results asked for. The
+<code>space_candidates</code> dial sets it per space, from 1 to 32. A space without an entry learns its
+budget from its own record: how deep into the leg's list the results recall returned lay. That
+is a moving mean and variance, kept in memory per tenant. After 30 recalls the budget is the
+mean plus three deviations, between 2 and the default of 8. A leg whose returned results all
+come from its top asks for less. A learned budget never asks for more than the default.</p>
+<h2 id="fusion-across-spaces"><a class="header" href="#fusion-across-spaces">Fusion across spaces</a></h2>
+<p>Fusion is by rank (RRF), so two spaces' different cosine scales do not bias it. Two things are
+per space:</p>
+<ul>
+<li><strong>Weights.</strong> The <code>space_weights</code> dial (<code>/api/dials</code>) multiplies a non-primary space's RRF
+contribution, keyed by space id; a space with no entry weighs 1. A leg reached through a map
+is also weighed by the map's confidence. The primary space's vector weight stays in
+<code>rrf_weights</code>.</li>
+<li><strong>Calibration.</strong> Where raw cosines from two spaces are compared, the max over recent memories'
+vectors in Layer 3.5, each space's similarity is first moved onto the primary space's scale by
+matching z-scores. A sharper model's near-misses would otherwise outrank the primary's hits on
+scale alone. Each space learns its scale from its own searches: a moving mean and variance of
+the best similarity each search returns, used after 30 searches and kept in the space registry
+across restarts.</li>
+</ul>
+<p>Every hit's signal attribution lists the spaces whose vector search returned it, the primary
+index's first, so which space won a hit is visible per result.</p>
+<h2 id="every-boundary-a-vector-crosses"><a class="header" href="#every-boundary-a-vector-crosses">Every boundary a vector crosses</a></h2>
+<p>A slot holds a vector in the space it is read in, or nothing. A write that brings a vector in
+another space keeps it among <code>other_vectors</code> and leaves the slot empty, so the memory is embedded
+in the corpus's space and every cosine against a slot compares one space. The start-up pass does
+the same for a vector it cannot re-embed.</p>
+<div class="table-wrapper"><table><thead><tr><th>Surface</th><th>What carries the space</th></tr></thead><tbody>
+<tr><td>Intent log and replication frames</td><td>The memory record itself, whose last fields are the spaces; each replication page also names how the leader reads an unrecorded slot (<a href="replication.html#across-embedding-spaces">replication</a>)</td></tr>
+<tr><td>Portable dump, redb backup, <code>veld migrate</code></td><td>The record bytes, carried as stored</td></tr>
+<tr><td>RocksDB backup</td><td>The store's files, copied as they are</td></tr>
+<tr><td>MIF export</td><td><code>embeddings.model</code> and <code>embeddings.dimensions</code> name the vector's space, not a fixed <code>minilm-l6-v2</code></td></tr>
+<tr><td>MIF import</td><td>Reads the space back; a vector in another space is kept, and the memory is embedded anew (or queued when the embedder is down)</td></tr>
+<tr><td>Zenoh, Python, MCP</td><td>Carry no vectors: memories cross as text and are embedded on arrival</td></tr>
+</tbody></table>
+</div>
+<p><code>/health</code> reports <code>orphaned_corpora</code> and turns <code>degraded</code> when a cached corpus stores memories,
+no index here holds any of them, and the backlog or a kept vector shows vectors waiting. That is
+a corpus whose every vector is in a space this server neither writes nor reaches through a map,
+or one whose embedder has been down since its first write. Serving it as healthy would hide that
+recall is keyword-only. Kept vectors are counted by a census over the store, at most hourly.</p>
+<h2 id="refusals-become-backlog-rows"><a class="header" href="#refusals-become-backlog-rows">Refusals become backlog rows</a></h2>
+<p>An index holds one space. A stored vector in another space is refused, never inserted, because
+cosine across spaces is noise the index would report as similarity. The refusal is a row in the
+embedding backlog that names both spaces:</p>
+<div class="table-wrapper"><table><thead><tr><th>Field</th><th>Meaning</th></tr></thead><tbody>
+<tr><td><code>target_space</code></td><td>The space the waiting vector must be in: the index's</td></tr>
+<tr><td><code>stored_space</code></td><td>The space of the vector the memory already stores</td></tr>
+</tbody></table>
+</div>
+<p>A row for the primary index lives at <code>embed_backlog:&lt;memory id&gt;</code>. A row for the secondary index
+lives at <code>embed_backlog_space:&lt;memory id&gt;/&lt;space&gt;</code>; the separate prefix keeps a binary that
+predates it from reading a key it cannot parse. The periodic drain embeds the memory into the
+target space, stores the new vector with its space and indexes it. A displaced primary vector in
+the secondary index's space moves to the secondary slot.</p>
+<p>A vector stored with no space at the index's width is indexed as before: that is what every
+vector was taken to be before spaces were recorded.</p>
+<h2 id="caches-chunking-and-the-registry"><a class="header" href="#caches-chunking-and-the-registry">Caches, chunking and the registry</a></h2>
+<ul>
+<li><strong>Caches.</strong> The content and query embedding caches are keyed by <code>(space, SHA-256 of the text)</code> (<code>src/memory/embedding_cache.rs</code>), so a vector cached for one model is never served for
+another.</li>
+<li><strong>Chunking.</strong> The chunk size, overlap and minimum come from the space's model
+(<code>ChunkConfig::for_space</code>). A model gets a row only from a <code>chunk-audit --sweep</code> over its own
+tokenizer, because chunking decides how many vectors a memory gets and so how it ranks. Only
+MiniLM has a measured row. Every other model gets MiniLM's chunks, which fit any supported
+window, at the cost of more vectors than a wider window needs.</li>
+<li><strong>Registry.</strong> <code>.veld_spaces.json</code> beside the corpus markers lists every space the corpus holds:
+model, width, codec, what each index holds, the backlog waiting for each, and what is stranded
+in a refused space, plus the alignment maps between pairs. The server rewrites it after a
+backlog drain when its content changed. <code>veld doctor</code> reads it without opening the store and
+names each tenant with vectors waiting or stranded.</li>
+</ul>
+<h2 id="health"><a class="header" href="#health"><code>/health</code></a></h2>
+<p><code>GET /health</code> reports <code>embedding_spaces</code>, summed over the users in cache:</p>
+<pre><code class="language-json">"embedding_spaces": [
+  {"id": "nomic-embed-text-v1.5@768", "model": "nomic-embed-text-v1.5", "dimension": 768,
+   "codec": "f32", "memories": 9874, "backlog": 12, "stranded": 0, "kept": 0},
+  {"id": "unrecorded@384", "model": "unrecorded", "dimension": 384,
+   "codec": "f32", "memories": 0, "backlog": 0, "stranded": 56, "kept": 120}
+]
+</code></pre>
+<p><code>memories</code> is what an index in the space holds, <code>backlog</code> the rows waiting for a vector in it,
+<code>stranded</code> the memories stored in it that an index in another space refused, and <code>kept</code> the
+memories keeping a vector in it that no index here holds. Space ids name
+models and widths, never a tenant, so the field is safe on the unauthenticated probe.</p>
+
+                    </main>
+
+                    <nav class="nav-wrapper" aria-label="Page navigation">
+                        <!-- Mobile navigation buttons -->
+                            <a rel="prev" href="../architecture/alignment.html" class="mobile-nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                                <i class="fa fa-angle-left"></i>
+                            </a>
+
+                            <a rel="next prefetch" href="../architecture/wiki-render.html" class="mobile-nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                                <i class="fa fa-angle-right"></i>
+                            </a>
+
+                        <div style="clear: both"></div>
+                    </nav>
+                </div>
+            </div>
+
+            <nav class="nav-wide-wrapper" aria-label="Page navigation">
+                    <a rel="prev" href="../architecture/alignment.html" class="nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                        <i class="fa fa-angle-left"></i>
+                    </a>
+
+                    <a rel="next prefetch" href="../architecture/wiki-render.html" class="nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                        <i class="fa fa-angle-right"></i>
+                    </a>
+            </nav>
+
+        </div>
+
+
+
+
+        <script>
+            window.playground_copyable = true;
+        </script>
+
+
+        <script src="../elasticlunr.min.js"></script>
+        <script src="../mark.min.js"></script>
+        <script src="../searcher.js"></script>
+
+        <script src="../clipboard.min.js"></script>
+        <script src="../highlight.js"></script>
+        <script src="../book.js"></script>
+
+        <!-- Custom JS scripts -->
+        <script src="../mermaid.min.js"></script>
+        <script src="../mermaid-init.js"></script>
+
+
+
+    </div>
+    </body>
+</html>

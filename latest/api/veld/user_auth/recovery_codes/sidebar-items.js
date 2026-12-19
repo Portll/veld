@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["CODES_PER_BATCH"],"enum":["RedeemOutcome"],"fn":["generate_batch","generate_batch_async","redeem","redeem_async"]};

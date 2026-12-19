@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"struct":["LinearActor","LinearClient","LinearCycle","LinearIssueData","LinearLabel","LinearProject","LinearState","LinearSyncRequest","LinearSyncResponse","LinearTeam","LinearUser","LinearWebhook","LinearWebhookPayload"]};

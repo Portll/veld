@@ -1,0 +1,84 @@
+<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"><meta name="generator" content="rustdoc"><meta name="description" content="Durable per-projection checkpoint storage."><title>veld::intent_log::checkpoint_store - Rust</title><script>if(window.location.protocol!=="file:")document.head.insertAdjacentHTML("beforeend","SourceSerif4-Regular-6b053e98.ttf.woff2,FiraSans-Italic-81dc35de.woff2,FiraSans-Regular-0fe48ade.woff2,FiraSans-MediumItalic-ccf7e434.woff2,FiraSans-Medium-e1aa3f0a.woff2,SourceCodePro-Regular-8badfe75.ttf.woff2,SourceCodePro-Semibold-aa29a496.ttf.woff2".split(",").map(f=>`<link rel="preload" as="font" type="font/woff2"href="../../../static.files/${f}">`).join(""))</script><link rel="stylesheet" href="../../../static.files/normalize-9960930a.css"><link rel="stylesheet" href="../../../static.files/rustdoc-203241e4.css"><meta name="rustdoc-vars" data-root-path="../../../" data-static-root-path="../../../static.files/" data-current-crate="veld" data-themes="" data-resource-suffix="" data-rustdoc-version="1.100.1 (20ddd0171 2026-11-25)" data-channel="1.100.1" data-search-js="search-b167f383.js" data-stringdex-js="stringdex-b5109af9.js" data-settings-js="settings-170eb4bf.js" ><script src="../../../static.files/storage-41dd4d93.js"></script><script defer src="../sidebar-items.js"></script><script defer src="../../../static.files/main-1814ead3.js"></script><noscript><link rel="stylesheet" href="../../../static.files/noscript-9f56287d.css"></noscript><link rel="alternate icon" type="image/png" href="../../../static.files/favicon-32x32-eab170b8.png"><link rel="icon" type="image/svg+xml" href="../../../static.files/favicon-044be391.svg"></head><body class="rustdoc mod"><a class="skip-main-content" href="#main-content">Skip to main content</a><!--[if lte IE 11]><div class="warning">This old browser is unsupported and will most likely display funky things.</div><![endif]--><rustdoc-topbar><h2><a href="#">Module checkpoint_store</a></h2></rustdoc-topbar><nav class="sidebar"><div class="sidebar-crate"><h2><a href="../../../veld/index.html">veld</a><span class="version">0.8.2</span></h2></div><div class="sidebar-elems"><section id="rustdoc-toc"><h2 class="location"><a href="#">Module checkpoint_<wbr>store</a></h2><h3><a href="#">Sections</a></h3><ul class="block top-toc"><li><a href="#why-a-separate-file-not-the-intent-log" title="Why a separate file (not the intent log)">Why a separate file (not the intent log)</a></li><li><a href="#file-format" title="File format">File format</a></li><li><a href="#side-data-extension" title="Side-data extension">Side-data extension</a><ul><li><a href="#side-data-frame-format" title="Side-data frame format">Side-data frame format</a></li><li><a href="#side-data-compaction" title="Side-data compaction">Side-data compaction</a></li><li><a href="#the-intent-logs-own-side-data" title="The intent log’s own side data">The intent log’s own side data</a></li></ul></li></ul><h3><a href="#structs">Module Items</a></h3><ul class="block"><li><a href="#structs" title="Structs">Structs</a></li><li><a href="#enums" title="Enums">Enums</a></li><li><a href="#constants" title="Constants">Constants</a></li></ul></section><div id="rustdoc-modnav"><h2><a href="../index.html">In veld::<wbr>intent_<wbr>log</a></h2></div></div></nav><div class="sidebar-resizer" title="Drag to resize sidebar"></div><main><div class="width-limiter"><section id="main-content" class="content" tabindex="-1"><div class="main-heading"><div class="rustdoc-breadcrumbs"><a href="../../index.html">veld</a>::<wbr><a href="../index.html">intent_log</a></div><h1>Module <span>checkpoint_<wbr>store</span>&nbsp;<button id="copy-path" title="Copy item path to clipboard">Copy item path</button></h1><rustdoc-toolbar></rustdoc-toolbar><span class="sub-heading"><a class="src" href="../../../src/veld/intent_log/checkpoint_store.rs.html#1-1670">Source</a> </span></div><details class="toggle top-doc" open><summary class="hideme"><span>Expand description</span></summary><div class="docblock"><p>Durable per-projection checkpoint storage.</p>
+<p>A <a href="struct.CheckpointStore.html" title="struct veld::intent_log::checkpoint_store::CheckpointStore"><code>CheckpointStore</code></a> maps a projection name to the highest LSN that
+projection has successfully applied. The persisted form is a tiny
+single-file format — one record per <code>set()</code> call, with the latest entry
+winning. On <code>load_all()</code> we replay the file front-to-back to build the
+current state. The file is checksummed per-record using the same
+<code>crc32fast</code> machinery the intent log uses, so a torn write to the
+checkpoint file is detected and ignored (the projection just appears to
+be one step behind, and the replay driver re-applies the missing record
+— idempotency makes that safe).</p>
+<h3 id="why-a-separate-file-not-the-intent-log"><a class="doc-anchor" href="#why-a-separate-file-not-the-intent-log">§</a>Why a separate file (not the intent log)</h3>
+<p>Checkpoints are <em>projection metadata</em>, not data. Storing them in the
+intent log would mean every checkpoint update writes a frame that every
+other projection has to skip on replay — quadratic noise. Keeping
+checkpoints in their own file lets projections persist them on whatever
+cadence makes sense without polluting the log.</p>
+<h3 id="file-format"><a class="doc-anchor" href="#file-format">§</a>File format</h3><div class="example-wrap"><pre class="language-text"><code>  Record: [name_len: u16][name bytes][lsn: u64][crc32: u32]
+    - LE encoding throughout
+    - crc covers `[name_len][name][lsn]`
+    - name_len capped at 256 (sanity cap)</code></pre></div>
+<p>On <code>load_all()</code>, parse records until EOF or first corrupt frame; the
+last valid record for each name wins. On corruption, the offset of the
+bad frame is returned so callers can truncate if desired (analogous to
+<code>IntentLog::truncate_corrupt_tail</code>).</p>
+<h3 id="side-data-extension"><a class="doc-anchor" href="#side-data-extension">§</a>Side-data extension</h3>
+<p>Projections sometimes own derived state that is expensive to recompute
+from the log on every restart — Vamana’s <code>memory_id → vector_id</code> map is
+the motivating example. Replay-from-scratch will eventually rebuild
+that map, but for large logs the constant factor is painful. The
+checkpoint store therefore offers a second persistence channel,
+<a href="struct.CheckpointStore.html#method.set_side_data" title="method veld::intent_log::checkpoint_store::CheckpointStore::set_side_data"><code>CheckpointStore::set_side_data</code></a> / <a href="struct.CheckpointStore.html#method.get_side_data" title="method veld::intent_log::checkpoint_store::CheckpointStore::get_side_data"><code>CheckpointStore::get_side_data</code></a>,
+keyed by <code>(projection_name, key)</code>.</p>
+<p>Side data lives in a sibling file next to the checkpoint file:
+<code>{checkpoint_path}.sidedata</code>. The checkpoint file’s frame layout is
+unchanged — existing on-disk stores keep working without migration. The
+side-data file is its own CRC-framed log, scanned the same way: latest
+record per <code>(projection, key)</code> wins, and a torn tail stops the scan
+without contaminating earlier good values.</p>
+<h4 id="side-data-frame-format"><a class="doc-anchor" href="#side-data-frame-format">§</a>Side-data frame format</h4><div class="example-wrap"><pre class="language-text"><code>  Record:
+    [proj_len: u16][proj bytes]
+    [key_len:  u16][key  bytes]
+    [ckpt_lsn: u64]            ← projection checkpoint LSN at write time
+    [bytes_len: u32][bytes ...]
+    [crc32: u32]
+
+  crc covers everything before it.
+  proj_len / key_len capped at MAX_NAME_BYTES.
+  bytes_len capped at MAX_SIDE_DATA_BYTES.</code></pre></div>
+<p>The <code>ckpt_lsn</code> stamped at write time lets the projection do its own
+staleness check on load: if the persisted checkpoint and the side
+data’s stamp disagree, the side data is treated as stale and the
+projection falls back to a full replay. This is the “defence in depth”
+the W5 plan calls for — the checkpoint LSN is the canonical truth, and
+side data is opportunistic acceleration.</p>
+<h4 id="side-data-compaction"><a class="doc-anchor" href="#side-data-compaction">§</a>Side-data compaction</h4>
+<p>Every <code>set_side_data</code> appends a whole new blob, so the file grows by the
+full payload on each write while only the latest record per
+<code>(projection, key)</code> is live. <a href="struct.CheckpointStore.html#method.compact_side_data" title="method veld::intent_log::checkpoint_store::CheckpointStore::compact_side_data"><code>CheckpointStore::compact_side_data</code></a>
+rewrites the file down to those live records (temp file, fsync, rename,
+directory fsync), so a crash before the rename leaves the old file
+intact. It runs on open when the file holds far more garbage than live
+bytes, and again after every <a href="constant.SIDE_DATA_COMPACT_EVERY_WRITES.html" title="constant veld::intent_log::checkpoint_store::SIDE_DATA_COMPACT_EVERY_WRITES"><code>SIDE_DATA_COMPACT_EVERY_WRITES</code></a> synced
+side-data writes when the same threshold holds.</p>
+<h4 id="the-intent-logs-own-side-data"><a class="doc-anchor" href="#the-intent-logs-own-side-data">§</a>The intent log’s own side data</h4>
+<p>The projection name <a href="constant.INTENT_LOG_SIDE_DATA.html" title="constant veld::intent_log::checkpoint_store::INTENT_LOG_SIDE_DATA"><code>INTENT_LOG_SIDE_DATA</code></a> is reserved for data the
+log keeps about itself; no projection may use it, and it never gets a
+checkpoint record. Two keys live under it:</p>
+<ul>
+<li><a href="constant.FRAME_INDEX_KEY.html" title="constant veld::intent_log::checkpoint_store::FRAME_INDEX_KEY"><code>FRAME_INDEX_KEY</code></a>: the log’s <a href="../struct.FrameIndex.html" title="struct veld::intent_log::FrameIndex"><code>FrameIndex</code></a> (offset hints), stamped
+with the LSN of its latest frame.</li>
+<li><a href="constant.LIVE_MEMORY_IDS_KEY.html" title="constant veld::intent_log::checkpoint_store::LIVE_MEMORY_IDS_KEY"><code>LIVE_MEMORY_IDS_KEY</code></a>: the reconcile scan’s live-id snapshot, stamped
+with the LSN of the last frame it covers (see
+<a href="../projection/fn.live_memory_ids_resumable.html" title="fn veld::intent_log::projection::live_memory_ids_resumable"><code>super::projection::live_memory_ids_resumable</code></a>).</li>
+</ul>
+<p>Both are pure accelerators, verified against the log before use. A store
+written before they existed simply lacks them, and an older binary reads
+them as side data of a projection it does not have.</p>
+</div></details><h2 id="structs" class="section-header">Structs<a href="#structs" class="anchor">§</a></h2><dl class="item-table"><dt><a class="struct" href="struct.CheckpointStore.html" title="struct veld::intent_log::checkpoint_store::CheckpointStore">Checkpoint<wbr>Store</a></dt><dd>Durable checkpoint store. One file per store; many projections share it
+(one is fine — there’s no benefit to per-projection files since reads
+scan the whole file anyway).</dd></dl><h2 id="enums" class="section-header">Enums<a href="#enums" class="anchor">§</a></h2><dl class="item-table"><dt><a class="enum" href="enum.CheckpointStoreError.html" title="enum veld::intent_log::checkpoint_store::CheckpointStoreError">Checkpoint<wbr>Store<wbr>Error</a></dt></dl><h2 id="constants" class="section-header">Constants<a href="#constants" class="anchor">§</a></h2><dl class="item-table"><dt><a class="constant" href="constant.FRAME_INDEX_KEY.html" title="constant veld::intent_log::checkpoint_store::FRAME_INDEX_KEY">FRAME_<wbr>INDEX_<wbr>KEY</a></dt><dd>Side-data key of the persisted <a href="../struct.FrameIndex.html" title="struct veld::intent_log::FrameIndex"><code>FrameIndex</code></a>.</dd><dt><a class="constant" href="constant.INTENT_LOG_SIDE_DATA.html" title="constant veld::intent_log::checkpoint_store::INTENT_LOG_SIDE_DATA">INTENT_<wbr>LOG_<wbr>SIDE_<wbr>DATA</a></dt><dd>Projection name reserved for the intent log’s own side data.</dd><dt><a class="constant" href="constant.LIVE_MEMORY_IDS_KEY.html" title="constant veld::intent_log::checkpoint_store::LIVE_MEMORY_IDS_KEY">LIVE_<wbr>MEMORY_<wbr>IDS_<wbr>KEY</a></dt><dd>Side-data key of the reconcile scan’s live-id snapshot.</dd><dt><a class="constant" href="constant.MAX_SIDE_DATA_BYTES.html" title="constant veld::intent_log::checkpoint_store::MAX_SIDE_DATA_BYTES">MAX_<wbr>SIDE_<wbr>DATA_<wbr>BYTES</a></dt><dd>Hard cap on a single side-data blob. 64 MiB is far larger than any
+realistic per-projection map (Vamana’s <code>memory_id → u32</code> map sits at
+~50 bytes/entry, so 64 MiB ≈ 1.3 million memories) and small enough
+that a bit-flipped length field can’t request a wild allocation.</dd><dt><a class="constant" href="constant.SIDE_DATA_COMPACT_EVERY_WRITES.html" title="constant veld::intent_log::checkpoint_store::SIDE_DATA_COMPACT_EVERY_WRITES">SIDE_<wbr>DATA_<wbr>COMPACT_<wbr>EVERY_<wbr>WRITES</a></dt><dd>Synced side-data writes between compaction checks. Each check is a
+<code>metadata</code> call; the rewrite itself only happens past the thresholds.</dd></dl></section></div></main></body></html>

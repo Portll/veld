@@ -1,0 +1,443 @@
+<!DOCTYPE HTML>
+<html lang="en" class="rust sidebar-visible" dir="ltr">
+    <head>
+        <!-- Book generated using mdBook -->
+        <meta charset="UTF-8">
+        <title>Configuration - Veld — Agentic Memory</title>
+
+
+        <!-- Custom HTML head -->
+
+        <meta name="description" content="">
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <meta name="theme-color" content="#ffffff">
+
+        <link rel="icon" href="../favicon.svg">
+        <link rel="shortcut icon" href="../favicon.png">
+        <link rel="stylesheet" href="../css/variables.css">
+        <link rel="stylesheet" href="../css/general.css">
+        <link rel="stylesheet" href="../css/chrome.css">
+        <link rel="stylesheet" href="../css/print.css" media="print">
+
+        <!-- Fonts -->
+        <link rel="stylesheet" href="../FontAwesome/css/font-awesome.css">
+        <link rel="stylesheet" href="../fonts/fonts.css">
+
+        <!-- Highlight.js Stylesheets -->
+        <link rel="stylesheet" id="highlight-css" href="../highlight.css">
+        <link rel="stylesheet" id="tomorrow-night-css" href="../tomorrow-night.css">
+        <link rel="stylesheet" id="ayu-highlight-css" href="../ayu-highlight.css">
+
+        <!-- Custom theme stylesheets -->
+
+
+        <!-- Provide site root and default themes to javascript -->
+        <script>
+            const path_to_root = "../";
+            const default_light_theme = "rust";
+            const default_dark_theme = "navy";
+            window.path_to_searchindex_js = "../searchindex.js";
+        </script>
+        <!-- Start loading toc.js asap -->
+        <script src="../toc.js"></script>
+    </head>
+    <body>
+    <div id="mdbook-help-container">
+        <div id="mdbook-help-popup">
+            <h2 class="mdbook-help-title">Keyboard shortcuts</h2>
+            <div>
+                <p>Press <kbd>←</kbd> or <kbd>→</kbd> to navigate between chapters</p>
+                <p>Press <kbd>S</kbd> or <kbd>/</kbd> to search in the book</p>
+                <p>Press <kbd>?</kbd> to show this help</p>
+                <p>Press <kbd>Esc</kbd> to hide this help</p>
+            </div>
+        </div>
+    </div>
+    <div id="body-container">
+        <!-- Work around some values being stored in localStorage wrapped in quotes -->
+        <script>
+            try {
+                let theme = localStorage.getItem('mdbook-theme');
+                let sidebar = localStorage.getItem('mdbook-sidebar');
+
+                if (theme.startsWith('"') && theme.endsWith('"')) {
+                    localStorage.setItem('mdbook-theme', theme.slice(1, theme.length - 1));
+                }
+
+                if (sidebar.startsWith('"') && sidebar.endsWith('"')) {
+                    localStorage.setItem('mdbook-sidebar', sidebar.slice(1, sidebar.length - 1));
+                }
+            } catch (e) { }
+        </script>
+
+        <!-- Set the theme before any content is loaded, prevents flash -->
+        <script>
+            const default_theme = window.matchMedia("(prefers-color-scheme: dark)").matches ? default_dark_theme : default_light_theme;
+            let theme;
+            try { theme = localStorage.getItem('mdbook-theme'); } catch(e) { }
+            if (theme === null || theme === undefined) { theme = default_theme; }
+            const html = document.documentElement;
+            html.classList.remove('rust')
+            html.classList.add(theme);
+            html.classList.add("js");
+        </script>
+
+        <input type="checkbox" id="sidebar-toggle-anchor" class="hidden">
+
+        <!-- Hide / unhide sidebar before it is displayed -->
+        <script>
+            let sidebar = null;
+            const sidebar_toggle = document.getElementById("sidebar-toggle-anchor");
+            if (document.body.clientWidth >= 1080) {
+                try { sidebar = localStorage.getItem('mdbook-sidebar'); } catch(e) { }
+                sidebar = sidebar || 'visible';
+            } else {
+                sidebar = 'hidden';
+                sidebar_toggle.checked = false;
+            }
+            if (sidebar === 'visible') {
+                sidebar_toggle.checked = true;
+            } else {
+                html.classList.remove('sidebar-visible');
+            }
+        </script>
+
+        <nav id="sidebar" class="sidebar" aria-label="Table of contents">
+            <!-- populated by js -->
+            <mdbook-sidebar-scrollbox class="sidebar-scrollbox"></mdbook-sidebar-scrollbox>
+            <noscript>
+                <iframe class="sidebar-iframe-outer" src="../toc.html"></iframe>
+            </noscript>
+            <div id="sidebar-resize-handle" class="sidebar-resize-handle">
+                <div class="sidebar-resize-indicator"></div>
+            </div>
+        </nav>
+
+        <div id="page-wrapper" class="page-wrapper">
+
+            <div class="page">
+                <div id="menu-bar-hover-placeholder"></div>
+                <div id="menu-bar" class="menu-bar sticky">
+                    <div class="left-buttons">
+                        <label id="sidebar-toggle" class="icon-button" for="sidebar-toggle-anchor" title="Toggle Table of Contents" aria-label="Toggle Table of Contents" aria-controls="sidebar">
+                            <i class="fa fa-bars"></i>
+                        </label>
+                        <button id="theme-toggle" class="icon-button" type="button" title="Change theme" aria-label="Change theme" aria-haspopup="true" aria-expanded="false" aria-controls="theme-list">
+                            <i class="fa fa-paint-brush"></i>
+                        </button>
+                        <ul id="theme-list" class="theme-popup" aria-label="Themes" role="menu">
+                            <li role="none"><button role="menuitem" class="theme" id="default_theme">Auto</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="light">Light</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="rust">Rust</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="coal">Coal</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="navy">Navy</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="ayu">Ayu</button></li>
+                        </ul>
+                        <button id="search-toggle" class="icon-button" type="button" title="Search (`/`)" aria-label="Toggle Searchbar" aria-expanded="false" aria-keyshortcuts="/ s" aria-controls="searchbar">
+                            <i class="fa fa-search"></i>
+                        </button>
+                    </div>
+
+                    <h1 class="menu-title">Veld — Agentic Memory</h1>
+
+                    <div class="right-buttons">
+                        <a href="../print.html" title="Print this book" aria-label="Print this book">
+                            <i id="print-button" class="fa fa-print"></i>
+                        </a>
+                        <a href="https://github.com/Portll/veld" title="Git repository" aria-label="Git repository">
+                            <i id="git-repository-button" class="fa fa-github"></i>
+                        </a>
+                        <a href="https://github.com/Portll/veld/edit/main/docs/src/reference/config.md" title="Suggest an edit" aria-label="Suggest an edit" rel="edit">
+                            <i id="git-edit-button" class="fa fa-edit"></i>
+                        </a>
+
+                    </div>
+                </div>
+
+                <div id="search-wrapper" class="hidden">
+                    <form id="searchbar-outer" class="searchbar-outer">
+                        <div class="search-wrapper">
+                            <input type="search" id="searchbar" name="searchbar" placeholder="Search this book ..." aria-controls="searchresults-outer" aria-describedby="searchresults-header">
+                            <div class="spinner-wrapper">
+                                <i class="fa fa-spinner fa-spin"></i>
+                            </div>
+                        </div>
+                    </form>
+                    <div id="searchresults-outer" class="searchresults-outer hidden">
+                        <div id="searchresults-header" class="searchresults-header"></div>
+                        <ul id="searchresults">
+                        </ul>
+                    </div>
+                </div>
+
+                <!-- Apply ARIA attributes after the sidebar and the sidebar toggle button are added to the DOM -->
+                <script>
+                    document.getElementById('sidebar-toggle').setAttribute('aria-expanded', sidebar === 'visible');
+                    document.getElementById('sidebar').setAttribute('aria-hidden', sidebar !== 'visible');
+                    Array.from(document.querySelectorAll('#sidebar a')).forEach(function(link) {
+                        link.setAttribute('tabIndex', sidebar === 'visible' ? 0 : -1);
+                    });
+                </script>
+
+                <div id="content" class="content">
+                    <main>
+                        <!-- GENERATED FILE — do not edit by hand.
+     Source: src/**/*.rs (env::var calls and env-name constants)
+     Generator: docs/generators/src/bin/gen-config-ref.rs
+     Regenerate: bash docs/regenerate.sh
+     (or, inside docs/generators/, run `cargo run --bin gen-config-ref`) -->
+<h1 id="configuration-reference"><a class="header" href="#configuration-reference">Configuration Reference</a></h1>
+<p>Veld is configured via environment variables. The generator scanned <code>src/**/*.rs</code> and found <strong>193</strong> distinct <code>VELD_*</code> and <code>SHODH_*</code> variables, read directly or through a named constant.</p>
+<div class="table-wrapper"><table><thead><tr><th>Variable</th><th>Default</th><th>First seen in</th></tr></thead><tbody>
+<tr><td><code>SHODH_ALLOW_FALLBACK_NER</code></td><td>—</td><td><code>src/recall_harness/runner.rs</code></td></tr>
+<tr><td><code>SHODH_BRIDGE_GATE</code></td><td>—</td><td><code>src/recall_harness/bridge_harness.rs</code></td></tr>
+<tr><td><code>SHODH_CENSUS_A</code></td><td>—</td><td><code>src/recall_harness/runner.rs</code></td></tr>
+<tr><td><code>SHODH_CENSUS_B</code></td><td>—</td><td><code>src/recall_harness/runner.rs</code></td></tr>
+<tr><td><code>SHODH_CONCEPT_ENTITIES</code></td><td>—</td><td><code>src/recall_harness/runner.rs</code></td></tr>
+<tr><td><code>SHODH_CONCEPT_SEED_DF_MAX</code></td><td>—</td><td><code>src/recall_harness/runner.rs</code></td></tr>
+<tr><td><code>SHODH_DISABLE_BOOSTS</code></td><td>—</td><td><code>src/memory/ablation.rs</code></td></tr>
+<tr><td><code>SHODH_DISABLE_FACT_LAYERS</code></td><td>—</td><td><code>src/memory/ablation.rs</code></td></tr>
+<tr><td><code>SHODH_DUMP_CONTEXT</code></td><td>—</td><td><code>src/recall_harness/runner.rs</code></td></tr>
+<tr><td><code>SHODH_EVAL_CONSOLIDATE</code></td><td>—</td><td><code>src/recall_harness/runner.rs</code></td></tr>
+<tr><td><code>SHODH_EVAL_INGEST</code></td><td>—</td><td><code>src/recall_harness/report.rs</code></td></tr>
+<tr><td><code>SHODH_EVAL_NAME_EMB</code></td><td>—</td><td><code>src/recall_harness/runner.rs</code></td></tr>
+<tr><td><code>SHODH_EVAL_NOW</code></td><td>—</td><td><code>src/memory/ablation.rs</code></td></tr>
+<tr><td><code>SHODH_FUSION_FEATURE_EXPORT</code></td><td>—</td><td><code>src/recall_harness/runner.rs</code></td></tr>
+<tr><td><code>SHODH_FUSION_FLAT</code></td><td>—</td><td><code>src/memory/ablation.rs</code></td></tr>
+<tr><td><code>SHODH_GRAPH_EXTRACTED_PREDICATES</code></td><td>—</td><td><code>src/handlers/state.rs</code></td></tr>
+<tr><td><code>SHODH_GRAPH_FUSION_WEIGHT</code></td><td>—</td><td><code>src/memory/ablation.rs</code></td></tr>
+<tr><td><code>SHODH_LINEAGE_HARD</code></td><td>—</td><td><code>src/recall_harness/lineage_harness.rs</code></td></tr>
+<tr><td><code>SHODH_MAX_CASES</code></td><td>—</td><td><code>src/recall_harness/runner.rs</code></td></tr>
+<tr><td><code>SHODH_MAX_CORPUS</code></td><td>—</td><td><code>src/recall_harness/runner.rs</code></td></tr>
+<tr><td><code>SHODH_ONNX_THREADS</code></td><td>—</td><td><code>src/embeddings/minilm.rs</code></td></tr>
+<tr><td><code>SHODH_POOL_EXPORT</code></td><td>—</td><td><code>src/recall_harness/runner.rs</code></td></tr>
+<tr><td><code>SHODH_VAMANA_QUALITY_REBUILD</code></td><td>—</td><td><code>src/recall_harness/runner.rs</code></td></tr>
+<tr><td><code>VELD_ACTIVATION_DECAY</code></td><td>—</td><td><code>src/config.rs</code></td></tr>
+<tr><td><code>VELD_ADMIN_API_KEY</code></td><td>—</td><td><code>src/handlers/admin.rs</code></td></tr>
+<tr><td><code>VELD_AGENT_ID</code></td><td>—</td><td><code>src/memory/session_detect.rs</code></td></tr>
+<tr><td><code>VELD_ALIGNMENT_AUTOFIT</code></td><td>—</td><td><code>src/memory/alignment_onboarding.rs</code></td></tr>
+<tr><td><code>VELD_ALIGNMENT_PAIRS</code></td><td>—</td><td><code>src/memory/alignment_onboarding.rs</code></td></tr>
+<tr><td><code>VELD_ALIGNMENT_PATH</code></td><td>—</td><td><code>src/embeddings/alignment.rs</code></td></tr>
+<tr><td><code>VELD_ALIGN_WHITEN</code></td><td>—</td><td><code>src/embeddings/alignment_config.rs</code></td></tr>
+<tr><td><code>VELD_ALLOW_INSECURE_REMOTE_EMBEDDER</code></td><td>—</td><td><code>src/embeddings/http_embedder.rs</code></td></tr>
+<tr><td><code>VELD_ALLOW_KEYSTORE_ROLLBACK</code></td><td>—</td><td><code>src/keystore.rs</code></td></tr>
+<tr><td><code>VELD_ALLOW_UNSIGNED_WEBHOOKS</code></td><td>—</td><td><code>src/handlers/integrations.rs</code></td></tr>
+<tr><td><code>VELD_ARCTIC_MODEL_PATH</code></td><td>—</td><td><code>src/embeddings/arctic.rs</code></td></tr>
+<tr><td><code>VELD_ARCTIC_USE_QUANTIZED</code></td><td>—</td><td><code>src/embeddings/arctic.rs</code></td></tr>
+<tr><td><code>VELD_AUDIT_MAX_ENTRIES</code></td><td>—</td><td><code>src/config.rs</code></td></tr>
+<tr><td><code>VELD_AUDIT_RETENTION_DAYS</code></td><td>—</td><td><code>src/config.rs</code></td></tr>
+<tr><td><code>VELD_AUTO_COMPRESS</code></td><td>—</td><td><code>src/config.rs</code></td></tr>
+<tr><td><code>VELD_BACKUP_ENABLED</code></td><td>—</td><td><code>src/config.rs</code></td></tr>
+<tr><td><code>VELD_BACKUP_INTERVAL</code></td><td>—</td><td><code>src/config.rs</code></td></tr>
+<tr><td><code>VELD_BACKUP_MAX_COUNT</code></td><td>—</td><td><code>src/config.rs</code></td></tr>
+<tr><td><code>VELD_CA_CERT</code></td><td>—</td><td><code>src/replication.rs</code></td></tr>
+<tr><td><code>VELD_COLLECTIVE_STORE_DIR</code></td><td>—</td><td><code>src/auth.rs</code></td></tr>
+<tr><td><code>VELD_CORS_CREDENTIALS</code></td><td>—</td><td><code>src/config.rs</code></td></tr>
+<tr><td><code>VELD_CORS_HEADERS</code></td><td>—</td><td><code>src/config.rs</code></td></tr>
+<tr><td><code>VELD_CORS_MAX_AGE</code></td><td>—</td><td><code>src/config.rs</code></td></tr>
+<tr><td><code>VELD_CORS_METHODS</code></td><td>—</td><td><code>src/config.rs</code></td></tr>
+<tr><td><code>VELD_CORS_ORIGINS</code></td><td>—</td><td><code>src/config.rs</code></td></tr>
+<tr><td><code>VELD_CORS_WARN</code></td><td>—</td><td><code>src/config.rs</code></td></tr>
+<tr><td><code>VELD_CROSS_ENCODER</code></td><td>—</td><td><code>src/embeddings/cross_encoder.rs</code></td></tr>
+<tr><td><code>VELD_CROSS_ENCODERS</code></td><td>—</td><td><code>src/embeddings/cross_encoder.rs</code></td></tr>
+<tr><td><code>VELD_CROSS_ENCODER_BATCH</code></td><td>—</td><td><code>src/embeddings/cross_encoder.rs</code></td></tr>
+<tr><td><code>VELD_DERIVED_TAG_BUDGET</code></td><td>—</td><td><code>src/config.rs</code></td></tr>
+<tr><td><code>VELD_DEV_API_KEY</code></td><td>—</td><td><code>src/auth.rs</code></td></tr>
+<tr><td><code>VELD_DIALS_DISABLE_SIGNALS</code></td><td>—</td><td><code>src/memory/dials.rs</code></td></tr>
+<tr><td><code>VELD_DIALS_ENABLE_SIGNALS</code></td><td>—</td><td><code>src/memory/dials.rs</code></td></tr>
+<tr><td><code>VELD_DIALS_FUSION</code></td><td>—</td><td><code>src/memory/dials.rs</code></td></tr>
+<tr><td><code>VELD_DIALS_GRAPH_CANDIDATES_ONLY</code></td><td>—</td><td><code>src/memory/dials.rs</code></td></tr>
+<tr><td><code>VELD_DIALS_RERANK_MODEL</code></td><td>—</td><td><code>src/memory/dials.rs</code></td></tr>
+<tr><td><code>VELD_DOCS_DIR</code></td><td>—</td><td><code>src/handlers/docs.rs</code></td></tr>
+<tr><td><code>VELD_EMBEDDER</code></td><td>—</td><td><code>src/memory/mod.rs</code></td></tr>
+<tr><td><code>VELD_EMBEDDER_SWAP_MIN_FREE_BYTES</code></td><td>—</td><td><code>src/handlers/embedder_swap.rs</code></td></tr>
+<tr><td><code>VELD_EMBEDDER_SWAP_TARGET_WAIT_SECS</code></td><td>—</td><td><code>src/handlers/embedder_swap.rs</code></td></tr>
+<tr><td><code>VELD_EMBEDDING_API_FALLBACK_URL</code></td><td>—</td><td><code>src/embeddings/http_embedder.rs</code></td></tr>
+<tr><td><code>VELD_EMBEDDING_API_KEY</code></td><td>—</td><td><code>src/embeddings/http_embedder.rs</code></td></tr>
+<tr><td><code>VELD_EMBEDDING_API_MAX_TOKENS</code></td><td>—</td><td><code>src/embeddings/http_embedder.rs</code></td></tr>
+<tr><td><code>VELD_EMBEDDING_API_MODEL</code></td><td>—</td><td><code>src/embeddings/http_embedder.rs</code></td></tr>
+<tr><td><code>VELD_EMBEDDING_API_TASK_PREFIXES</code></td><td>—</td><td><code>src/embeddings/http_embedder.rs</code></td></tr>
+<tr><td><code>VELD_EMBEDDING_API_TIMEOUT_MS</code></td><td>—</td><td><code>src/embeddings/http_embedder.rs</code></td></tr>
+<tr><td><code>VELD_EMBEDDING_API_URL</code></td><td>—</td><td><code>src/embeddings/http_embedder.rs</code></td></tr>
+<tr><td><code>VELD_EMBED_BACKLOG_BATCH</code></td><td>—</td><td><code>src/server.rs</code></td></tr>
+<tr><td><code>VELD_EMBED_BACKLOG_INTERVAL_SECS</code></td><td>—</td><td><code>src/server.rs</code></td></tr>
+<tr><td><code>VELD_EMBED_BATCH</code></td><td>—</td><td><code>src/server.rs</code></td></tr>
+<tr><td><code>VELD_EMBED_QUEUE_INTERVAL_MS</code></td><td>—</td><td><code>src/server.rs</code></td></tr>
+<tr><td><code>VELD_EMBED_TIMEOUT_MS</code></td><td>—</td><td><code>src/embeddings/minilm.rs</code></td></tr>
+<tr><td><code>VELD_ENCLAVE_HELPER</code></td><td>—</td><td><code>src/keyring/enclave.rs</code></td></tr>
+<tr><td><code>VELD_ENCRYPTION_KEY</code></td><td>—</td><td><code>src/legacy_field_encryption.rs</code></td></tr>
+<tr><td><code>VELD_ENFORCE_HTTPS</code></td><td>—</td><td><code>src/integrations/mod.rs</code></td></tr>
+<tr><td><code>VELD_ENV</code></td><td>—</td><td><code>src/auth.rs</code></td></tr>
+<tr><td><code>VELD_EVAL_NOW</code></td><td>—</td><td><code>src/memory/ablation.rs</code></td></tr>
+<tr><td><code>VELD_GAP_TIMEOUT</code></td><td>—</td><td><code>src/config.rs</code></td></tr>
+<tr><td><code>VELD_GAP_WORKER_CHUNK_ROWS</code></td><td>—</td><td><code>src/config.rs</code></td></tr>
+<tr><td><code>VELD_GAP_WORKER_CPU_PCT</code></td><td>—</td><td><code>src/config.rs</code></td></tr>
+<tr><td><code>VELD_GAP_WORKER_NICE</code></td><td>—</td><td><code>src/config.rs</code></td></tr>
+<tr><td><code>VELD_GRAPH_MIRROR_SYNC_SECS</code></td><td>—</td><td><code>src/config.rs</code></td></tr>
+<tr><td><code>VELD_HIDE_DEV_KEY</code></td><td>—</td><td><code>src/auth.rs</code></td></tr>
+<tr><td><code>VELD_HOST</code></td><td>—</td><td><code>src/config.rs</code></td></tr>
+<tr><td><code>VELD_INSTANCE_LABEL</code></td><td>—</td><td><code>src/instance_registry.rs</code></td></tr>
+<tr><td><code>VELD_INTENT_LOG_SEGMENT_MB</code></td><td>—</td><td><code>src/config.rs</code></td></tr>
+<tr><td><code>VELD_JOURNAL_FORGET_PURGE_DAYS</code></td><td>—</td><td><code>src/config.rs</code></td></tr>
+<tr><td><code>VELD_KEYRING_PATH</code></td><td>—</td><td><code>src/keyring.rs</code></td></tr>
+<tr><td><code>VELD_KEYSTORE_PATH</code></td><td>—</td><td><code>src/keystore.rs</code></td></tr>
+<tr><td><code>VELD_KEY_USER_BINDINGS_PATH</code></td><td>—</td><td><code>src/auth.rs</code></td></tr>
+<tr><td><code>VELD_KMS_WRAP_KEY</code></td><td>—</td><td><code>src/keystore.rs</code></td></tr>
+<tr><td><code>VELD_LAZY_CROSS_ENCODER</code></td><td>—</td><td><code>src/embeddings/cross_encoder.rs</code></td></tr>
+<tr><td><code>VELD_LAZY_LOAD</code></td><td>—</td><td><code>src/embeddings/nomic.rs</code></td></tr>
+<tr><td><code>VELD_LIVE_ARCTIC</code></td><td>—</td><td><code>src/embeddings/arctic.rs</code></td></tr>
+<tr><td><code>VELD_LIVE_EMBEDDER</code></td><td>—</td><td><code>src/memory/mod.rs</code></td></tr>
+<tr><td><code>VELD_LLM_API_KEY</code></td><td>—</td><td><code>src/memory/llm.rs</code></td></tr>
+<tr><td><code>VELD_LLM_ENDPOINT</code></td><td>—</td><td><code>src/memory/llm.rs</code></td></tr>
+<tr><td><code>VELD_LLM_HOST</code></td><td><code>_| decl.default.clone(</code></td><td><code>src/query_parsing/llm_parser.rs</code></td></tr>
+<tr><td><code>VELD_LLM_MODEL</code></td><td><code>_|</code></td><td><code>src/memory/llm.rs</code></td></tr>
+<tr><td><code>VELD_LLM_REFINER_API_KEY</code></td><td>—</td><td><code>src/memory/llm_refiner.rs</code></td></tr>
+<tr><td><code>VELD_LLM_REFINER_ENDPOINT</code></td><td>—</td><td><code>src/memory/llm_refiner.rs</code></td></tr>
+<tr><td><code>VELD_LLM_REFINER_MODEL</code></td><td>—</td><td><code>src/memory/llm_refiner.rs</code></td></tr>
+<tr><td><code>VELD_LLM_URL</code></td><td><code>_| {</code></td><td><code>src/query_parsing/llm_parser.rs</code></td></tr>
+<tr><td><code>VELD_LOG_PERIODIC_SCALES</code></td><td>—</td><td><code>src/config.rs</code></td></tr>
+<tr><td><code>VELD_MAINTENANCE_INTERVAL</code></td><td>—</td><td><code>src/config.rs</code></td></tr>
+<tr><td><code>VELD_MASTER_PASSPHRASE</code></td><td>—</td><td><code>src/cli.rs</code></td></tr>
+<tr><td><code>VELD_MAX_BLOCKING_THREADS</code></td><td>—</td><td><code>src/server.rs</code></td></tr>
+<tr><td><code>VELD_MAX_CONCURRENT</code></td><td>—</td><td><code>src/config.rs</code></td></tr>
+<tr><td><code>VELD_MAX_CONTENT_BYTES</code></td><td>—</td><td><code>src/validation.rs</code></td></tr>
+<tr><td><code>VELD_MAX_ENTITIES</code></td><td>—</td><td><code>src/config.rs</code></td></tr>
+<tr><td><code>VELD_MAX_USERS</code></td><td>—</td><td><code>src/config.rs</code></td></tr>
+<tr><td><code>VELD_MEMORY_PATH</code></td><td>—</td><td><code>src/config.rs</code></td></tr>
+<tr><td><code>VELD_METRICS_PUBLIC</code></td><td>—</td><td><code>src/config.rs</code></td></tr>
+<tr><td><code>VELD_MODEL_PATH</code></td><td>—</td><td><code>src/embeddings/minilm.rs</code></td></tr>
+<tr><td><code>VELD_MODEL_TAPE_RECORD</code></td><td>—</td><td><code>src/embeddings/model_tape.rs</code></td></tr>
+<tr><td><code>VELD_MODEL_TAPE_REPLAY</code></td><td>—</td><td><code>src/embeddings/model_tape.rs</code></td></tr>
+<tr><td><code>VELD_MSSQL_ADO_STRING</code></td><td>—</td><td><code>src/config.rs</code></td></tr>
+<tr><td><code>VELD_MULTI_TENANT</code></td><td>—</td><td><code>src/auth.rs</code></td></tr>
+<tr><td><code>VELD_NER_CONFIDENCE</code></td><td>—</td><td><code>src/embeddings/ner.rs</code></td></tr>
+<tr><td><code>VELD_NER_MODEL_PATH</code></td><td>—</td><td><code>src/embeddings/ner.rs</code></td></tr>
+<tr><td><code>VELD_NEW_MASTER_PASSPHRASE</code></td><td>—</td><td><code>src/cli.rs</code></td></tr>
+<tr><td><code>VELD_NOMIC_DIM</code></td><td>—</td><td><code>src/embeddings/nomic.rs</code></td></tr>
+<tr><td><code>VELD_NOMIC_EMBED_TIMEOUT_MS</code></td><td>—</td><td><code>src/embeddings/nomic.rs</code></td></tr>
+<tr><td><code>VELD_NOMIC_MODEL_PATH</code></td><td>—</td><td><code>src/embeddings/nomic.rs</code></td></tr>
+<tr><td><code>VELD_NOMIC_POOL_SIZE</code></td><td>—</td><td><code>src/embeddings/nomic.rs</code></td></tr>
+<tr><td><code>VELD_NOMIC_USE_QUANTIZED</code></td><td>—</td><td><code>src/embeddings/nomic.rs</code></td></tr>
+<tr><td><code>VELD_NOW</code></td><td>—</td><td><code>src/keyring.rs</code></td></tr>
+<tr><td><code>VELD_OFFLINE</code></td><td>—</td><td><code>src/embeddings/cross_encoder.rs</code></td></tr>
+<tr><td><code>VELD_ONNX_THREADS</code></td><td>—</td><td><code>src/embeddings/minilm.rs</code></td></tr>
+<tr><td><code>VELD_ORPHAN_REPAIR</code></td><td><code>On by default.</code></td><td><code>src/memory/orphan_repair.rs</code></td></tr>
+<tr><td><code>VELD_PACKAGE_DIR</code></td><td>—</td><td><code>src/embeddings/nomic.rs</code></td></tr>
+<tr><td><code>VELD_PORT</code></td><td>—</td><td><code>src/config.rs</code></td></tr>
+<tr><td><code>VELD_POSTGRES_URL</code></td><td>—</td><td><code>src/config.rs</code></td></tr>
+<tr><td><code>VELD_PROBE_IDS</code></td><td>—</td><td><code>src/memory/storage.rs</code></td></tr>
+<tr><td><code>VELD_PROBE_STORE</code></td><td>—</td><td><code>src/memory/storage.rs</code></td></tr>
+<tr><td><code>VELD_PUBLIC_RATE_LIMIT</code></td><td>—</td><td><code>src/config.rs</code></td></tr>
+<tr><td><code>VELD_QUERY_NER</code></td><td>—</td><td><code>src/handlers/state.rs</code></td></tr>
+<tr><td><code>VELD_RATE_BURST</code></td><td>—</td><td><code>src/config.rs</code></td></tr>
+<tr><td><code>VELD_RATE_LIMIT</code></td><td>—</td><td><code>src/config.rs</code></td></tr>
+<tr><td><code>VELD_RECALL_READONLY</code></td><td>—</td><td><code>src/graph_memory.rs</code></td></tr>
+<tr><td><code>VELD_REDACT_SECRETS</code></td><td>—</td><td><code>src/redaction.rs</code></td></tr>
+<tr><td><code>VELD_RELATIONAL_BACKEND</code></td><td>—</td><td><code>src/config.rs</code></td></tr>
+<tr><td><code>VELD_RELATIONAL_SQLITE_PATH</code></td><td>—</td><td><code>src/config.rs</code></td></tr>
+<tr><td><code>VELD_REPLICATE_ADMIN_KEY</code></td><td>—</td><td><code>src/replication.rs</code></td></tr>
+<tr><td><code>VELD_REPLICATE_API_KEY</code></td><td>—</td><td><code>src/replication.rs</code></td></tr>
+<tr><td><code>VELD_REPLICATE_CLIENT_CERT</code></td><td>—</td><td><code>src/replication.rs</code></td></tr>
+<tr><td><code>VELD_REPLICATE_CLIENT_KEY</code></td><td>—</td><td><code>src/replication.rs</code></td></tr>
+<tr><td><code>VELD_REPLICATE_FROM</code></td><td>—</td><td><code>src/replication.rs</code></td></tr>
+<tr><td><code>VELD_REPLICATE_INSECURE_HTTP</code></td><td>—</td><td><code>src/replication.rs</code></td></tr>
+<tr><td><code>VELD_REPLICATE_INTERVAL_SECS</code></td><td>—</td><td><code>src/replication.rs</code></td></tr>
+<tr><td><code>VELD_REPO</code></td><td>—</td><td><code>src/change_record.rs</code></td></tr>
+<tr><td><code>VELD_REQUEST_TIMEOUT</code></td><td>—</td><td><code>src/config.rs</code></td></tr>
+<tr><td><code>VELD_RERANK_DEPTH</code></td><td>—</td><td><code>src/embeddings/cross_encoder.rs</code></td></tr>
+<tr><td><code>VELD_SECONDARY_EMBEDDER</code></td><td>—</td><td><code>src/memory/mod.rs</code></td></tr>
+<tr><td><code>VELD_SELECTIVE_REINFORCE_CYCLES</code></td><td>—</td><td><code>src/bin/recall_eval.rs</code></td></tr>
+<tr><td><code>VELD_SIMILARITY_SCALE</code></td><td>—</td><td><code>src/similarity/scale.rs</code></td></tr>
+<tr><td><code>VELD_SLEEP_TIME_PROFILE</code></td><td>—</td><td><code>src/server.rs</code></td></tr>
+<tr><td><code>VELD_SPACE_CODEC</code></td><td>—</td><td><code>src/memory/space_index.rs</code></td></tr>
+<tr><td><code>VELD_SPACE_MIGRATION_BATCH</code></td><td>—</td><td><code>src/memory/space_migration.rs</code></td></tr>
+<tr><td><code>VELD_SPACE_MIGRATION_TICK_SECS</code></td><td>—</td><td><code>src/memory/space_migration.rs</code></td></tr>
+<tr><td><code>VELD_STORAGE_BACKEND</code></td><td>—</td><td><code>src/config.rs</code></td></tr>
+<tr><td><code>VELD_SUPABASE_DB_PASSWORD</code></td><td>—</td><td><code>src/config.rs</code></td></tr>
+<tr><td><code>VELD_SUPABASE_PROJECT_REF</code></td><td>—</td><td><code>src/config.rs</code></td></tr>
+<tr><td><code>VELD_TEST_INTEGRATION_URL</code></td><td>—</td><td><code>src/integrations/mod.rs</code></td></tr>
+<tr><td><code>VELD_TLS_ACK</code></td><td>—</td><td><code>src/server.rs</code></td></tr>
+<tr><td><code>VELD_TLS_PORT</code></td><td>—</td><td><code>src/config.rs</code></td></tr>
+<tr><td><code>VELD_UI_PLUMBING_EXTRA</code></td><td>—</td><td><code>src/handlers/ui.rs</code></td></tr>
+<tr><td><code>VELD_UI_USER_ID</code></td><td>—</td><td><code>src/handlers/ui.rs</code></td></tr>
+<tr><td><code>VELD_USER_AUTH_ENABLED</code></td><td>—</td><td><code>src/user_auth/mod.rs</code></td></tr>
+<tr><td><code>VELD_USE_QUANTIZED_MODEL</code></td><td>—</td><td><code>src/embeddings/minilm.rs</code></td></tr>
+<tr><td><code>VELD_WIKI_DIR</code></td><td>—</td><td><code>src/wiki/mod.rs</code></td></tr>
+<tr><td><code>VELD_WIKI_RENDER</code></td><td>—</td><td><code>src/wiki/mod.rs</code></td></tr>
+<tr><td><code>VELD_WIKI_WATCH</code></td><td>—</td><td><code>src/wiki/watcher.rs</code></td></tr>
+<tr><td><code>VELD_WRITE_BASELINE</code></td><td>—</td><td><code>src/recall_harness/runner.rs</code></td></tr>
+<tr><td><code>VELD_WRITE_LATCH_COOLDOWN_SECS</code></td><td>—</td><td><code>src/storage/write_latch.rs</code></td></tr>
+<tr><td><code>VELD_WRITE_LATCH_MAX_ATTEMPTS</code></td><td>—</td><td><code>src/storage/write_latch.rs</code></td></tr>
+<tr><td><code>VELD_WRITE_LATCH_MIN_FREE_BYTES</code></td><td>—</td><td><code>src/storage/write_latch.rs</code></td></tr>
+<tr><td><code>VELD_WRITE_LATCH_RESTART</code></td><td>—</td><td><code>src/storage/write_latch.rs</code></td></tr>
+<tr><td><code>VELD_ZENOH_API_KEY</code></td><td>—</td><td><code>src/zenoh_transport/config.rs</code></td></tr>
+<tr><td><code>VELD_ZENOH_AUTO_TOPICS</code></td><td>—</td><td><code>src/zenoh_transport/config.rs</code></td></tr>
+<tr><td><code>VELD_ZENOH_CONNECT</code></td><td>—</td><td><code>src/zenoh_transport/config.rs</code></td></tr>
+<tr><td><code>VELD_ZENOH_EMBED_DIMENSION</code></td><td>—</td><td><code>src/embeddings/zenoh_embedder.rs</code></td></tr>
+<tr><td><code>VELD_ZENOH_EMBED_ENABLED</code></td><td>—</td><td><code>src/memory/mod.rs</code></td></tr>
+<tr><td><code>VELD_ZENOH_EMBED_MODEL</code></td><td>—</td><td><code>src/embeddings/zenoh_embedder.rs</code></td></tr>
+<tr><td><code>VELD_ZENOH_EMBED_PREFIX</code></td><td><code>_|</code></td><td><code>src/embeddings/zenoh_embedder.rs</code></td></tr>
+<tr><td><code>VELD_ZENOH_EMBED_TIMEOUT_MS</code></td><td>—</td><td><code>src/embeddings/zenoh_embedder.rs</code></td></tr>
+<tr><td><code>VELD_ZENOH_ENABLED</code></td><td>—</td><td><code>src/zenoh_transport/config.rs</code></td></tr>
+<tr><td><code>VELD_ZENOH_LISTEN</code></td><td>—</td><td><code>src/zenoh_transport/config.rs</code></td></tr>
+<tr><td><code>VELD_ZENOH_MODE</code></td><td>—</td><td><code>src/zenoh_transport/config.rs</code></td></tr>
+<tr><td><code>VELD_ZENOH_PREFIX</code></td><td><code>_|</code></td><td><code>src/zenoh_transport/config.rs</code></td></tr>
+</tbody></table>
+</div>
+<hr />
+<p><em>Defaults shown above are best-effort extractions from <code>.unwrap_or(...)</code> chains and from the constant's doc comment. For full semantics, consult the source file listed.</em></p>
+
+                    </main>
+
+                    <nav class="nav-wrapper" aria-label="Page navigation">
+                        <!-- Mobile navigation buttons -->
+                            <a rel="prev" href="../reference/mcp-tools.html" class="mobile-nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                                <i class="fa fa-angle-left"></i>
+                            </a>
+
+                            <a rel="next prefetch" href="../reference/cli.html" class="mobile-nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                                <i class="fa fa-angle-right"></i>
+                            </a>
+
+                        <div style="clear: both"></div>
+                    </nav>
+                </div>
+            </div>
+
+            <nav class="nav-wide-wrapper" aria-label="Page navigation">
+                    <a rel="prev" href="../reference/mcp-tools.html" class="nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                        <i class="fa fa-angle-left"></i>
+                    </a>
+
+                    <a rel="next prefetch" href="../reference/cli.html" class="nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                        <i class="fa fa-angle-right"></i>
+                    </a>
+            </nav>
+
+        </div>
+
+
+
+
+        <script>
+            window.playground_copyable = true;
+        </script>
+
+
+        <script src="../elasticlunr.min.js"></script>
+        <script src="../mark.min.js"></script>
+        <script src="../searcher.js"></script>
+
+        <script src="../clipboard.min.js"></script>
+        <script src="../highlight.js"></script>
+        <script src="../book.js"></script>
+
+        <!-- Custom JS scripts -->
+        <script src="../mermaid.min.js"></script>
+        <script src="../mermaid-init.js"></script>
+
+
+
+    </div>
+    </body>
+</html>

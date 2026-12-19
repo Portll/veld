@@ -1,0 +1,59 @@
+<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"><meta name="generator" content="rustdoc"><meta name="description" content="Wiki render projection (LLM-Wiki) — the wiki view as an intent-log projection."><title>veld::wiki - Rust</title><script>if(window.location.protocol!=="file:")document.head.insertAdjacentHTML("beforeend","SourceSerif4-Regular-6b053e98.ttf.woff2,FiraSans-Italic-81dc35de.woff2,FiraSans-Regular-0fe48ade.woff2,FiraSans-MediumItalic-ccf7e434.woff2,FiraSans-Medium-e1aa3f0a.woff2,SourceCodePro-Regular-8badfe75.ttf.woff2,SourceCodePro-Semibold-aa29a496.ttf.woff2".split(",").map(f=>`<link rel="preload" as="font" type="font/woff2"href="../../static.files/${f}">`).join(""))</script><link rel="stylesheet" href="../../static.files/normalize-9960930a.css"><link rel="stylesheet" href="../../static.files/rustdoc-203241e4.css"><meta name="rustdoc-vars" data-root-path="../../" data-static-root-path="../../static.files/" data-current-crate="veld" data-themes="" data-resource-suffix="" data-rustdoc-version="1.100.1 (20ddd0171 2026-11-25)" data-channel="1.100.1" data-search-js="search-b167f383.js" data-stringdex-js="stringdex-b5109af9.js" data-settings-js="settings-170eb4bf.js" ><script src="../../static.files/storage-41dd4d93.js"></script><script defer src="../sidebar-items.js"></script><script defer src="../../static.files/main-1814ead3.js"></script><noscript><link rel="stylesheet" href="../../static.files/noscript-9f56287d.css"></noscript><link rel="alternate icon" type="image/png" href="../../static.files/favicon-32x32-eab170b8.png"><link rel="icon" type="image/svg+xml" href="../../static.files/favicon-044be391.svg"></head><body class="rustdoc mod"><a class="skip-main-content" href="#main-content">Skip to main content</a><!--[if lte IE 11]><div class="warning">This old browser is unsupported and will most likely display funky things.</div><![endif]--><rustdoc-topbar><h2><a href="#">Module wiki</a></h2></rustdoc-topbar><nav class="sidebar"><div class="sidebar-crate"><h2><a href="../../veld/index.html">veld</a><span class="version">0.8.2</span></h2></div><div class="sidebar-elems"><section id="rustdoc-toc"><h2 class="location"><a href="#">Module wiki</a></h2><h3><a href="#modules">Module Items</a></h3><ul class="block"><li><a href="#modules" title="Modules">Modules</a></li><li><a href="#structs" title="Structs">Structs</a></li><li><a href="#enums" title="Enums">Enums</a></li><li><a href="#constants" title="Constants">Constants</a></li><li><a href="#functions" title="Functions">Functions</a></li></ul></section><div id="rustdoc-modnav"><h2 class="in-crate"><a href="../index.html">In crate veld</a></h2></div></div></nav><div class="sidebar-resizer" title="Drag to resize sidebar"></div><main><div class="width-limiter"><section id="main-content" class="content" tabindex="-1"><div class="main-heading"><div class="rustdoc-breadcrumbs"><a href="../index.html">veld</a></div><h1>Module <span>wiki</span>&nbsp;<button id="copy-path" title="Copy item path to clipboard">Copy item path</button></h1><rustdoc-toolbar></rustdoc-toolbar><span class="sub-heading"><a class="src" href="../../src/veld/wiki/mod.rs.html#1-683">Source</a> </span></div><details class="toggle top-doc" open><summary class="hideme"><span>Expand description</span></summary><div class="docblock"><p>Wiki render projection (LLM-Wiki) — the wiki view as an intent-log
+projection.</p>
+<p>Veld is the canonical store; the wiki is a <em>rendered projection</em> of it
+(synthesis decision B/D). Rather than a bespoke render queue + file
+watcher (the original plan’s fragile design), the render is wired as a
+fourth <a href="../intent_log/projection/trait.Projection.html" title="trait veld::intent_log::projection::Projection"><code>crate::intent_log::Projection</code></a> over the same intent log the
+SQLite / Vamana / BM25 projections derive from. Consequences:</p>
+<ul>
+<li><strong>Incremental by construction (W-013/W-014).</strong> Each <code>Remember</code> /
+<code>Update</code> / <code>Forget</code> re-renders or removes exactly one page; there is
+no O(N) global re-render per ingest, and <code>log.md</code>/<code>index.md</code> are not
+rebuilt from scratch each write.</li>
+<li><strong>Complete by construction.</strong> The C2 store↔log reconcile guarantees
+every canonical memory has a log frame, so a replay rebuilds the full
+wiki faithfully.</li>
+<li><strong>Dormant until enabled.</strong> Registration is gated on <code>VELD_WIKI_RENDER</code>
+(default off), so this lands on <code>main</code> without changing default
+behaviour for any tenant.</li>
+</ul>
+<p>Safety is baked in from the first commit:</p>
+<ul>
+<li><strong>W-007 path confinement.</strong> Page files are named by memory UUID
+(<code>{uuid}.md</code>) — inherently free of path separators — and every write /
+remove resolves under the per-user wiki root via [<code>confine_under</code>].
+The human-readable slug is sanitised ([<code>sanitize_slug</code>]) and used only
+as frontmatter, never as a path component.</li>
+<li><strong>W-008 disk PII.</strong> Rendered bodies pass through
+<a href="../mif/pii/struct.PiiPatterns.html#method.redact" title="method veld::mif::pii::PiiPatterns::redact"><code>crate::mif::pii::PiiPatterns::redact</code></a> before any byte hits disk.</li>
+<li><strong>W-016 render eligibility.</strong> Tool-noise experience types
+(CodeEdit / FileAccess / Search / Command) are not page-worthy and are
+never rendered (and are removed if an update drops worthiness).</li>
+</ul>
+<p>Edit-back (the file watcher, W-003/W-004) and an authed manual-render
+endpoint (W-018) build on this foundation in follow-up commits.</p>
+</div></details><h2 id="modules" class="section-header">Modules<a href="#modules" class="anchor">§</a></h2><dl class="item-table"><dt><a class="mod" href="watcher/index.html" title="mod veld::wiki::watcher">watcher</a></dt><dd>Live wiki edit-back watcher (W-003/W-004 — optional layer).</dd></dl><h2 id="structs" class="section-header">Structs<a href="#structs" class="anchor">§</a></h2><dl class="item-table"><dt><a class="struct" href="struct.ParsedPage.html" title="struct veld::wiki::ParsedPage">Parsed<wbr>Page</a></dt><dd>A veld-rendered wiki page parsed back from disk: the canonical <code>id</code>, the
+<code>last_rendered_hash</code> the renderer recorded, whether the body was PII-
+redacted (and so can’t round-trip), and the body text.</dd><dt><a class="struct" href="struct.WikiProjection.html" title="struct veld::wiki::WikiProjection">Wiki<wbr>Projection</a></dt><dd>Wiki render projection: materialises page-worthy memories to markdown.
+One per tenant. Holds the resolved (canonicalised) output dir, a shared
+<a href="../intent_log/checkpoint_store/struct.CheckpointStore.html" title="struct veld::intent_log::checkpoint_store::CheckpointStore"><code>CheckpointStore</code></a>, the compiled PII patterns, and the last-applied LSN.</dd></dl><h2 id="enums" class="section-header">Enums<a href="#enums" class="anchor">§</a></h2><dl class="item-table"><dt><a class="enum" href="enum.WikiProjectionError.html" title="enum veld::wiki::WikiProjectionError">Wiki<wbr>Projection<wbr>Error</a></dt><dd>Errors raised by <a href="struct.WikiProjection.html" title="struct veld::wiki::WikiProjection"><code>WikiProjection</code></a>. Distinct from <code>anyhow::Error</code>
+because <a href="../intent_log/projection/trait.Projection.html#associatedtype.Error" title="associated type veld::intent_log::projection::Projection::Error"><code>Projection::Error</code></a> requires <code>std::error::Error</code>.</dd></dl><h2 id="constants" class="section-header">Constants<a href="#constants" class="anchor">§</a></h2><dl class="item-table"><dt><a class="constant" href="constant.COMMIT_EVERY.html" title="constant veld::wiki::COMMIT_EVERY">COMMIT_<wbr>EVERY</a></dt><dd>Persist the projection checkpoint every N applied records (replay and
+live writes). Page files are written atomically per record (temp +
+rename), so a crash only costs the un-checkpointed tail, which the next
+replay re-applies idempotently.</dd><dt><a class="constant" href="constant.PROJECTION_NAME.html" title="constant veld::wiki::PROJECTION_NAME">PROJECTION_<wbr>NAME</a></dt><dd>Checkpoint-store key + metrics label. Stable across versions — the
+checkpoint store is keyed on this string, so renaming it is a manual
+migration.</dd></dl><h2 id="functions" class="section-header">Functions<a href="#functions" class="anchor">§</a></h2><dl class="item-table"><dt><a class="fn" href="fn.body_sha256_hex.html" title="fn veld::wiki::body_sha256_hex">body_<wbr>sha256_<wbr>hex</a></dt><dd>Hex-encoded SHA-256 of a page body. The body is the editable region of a
+rendered page; <code>last_rendered_hash</code> in the frontmatter is this value at
+render time. Edit-back (W-003/W-004) compares the current body’s hash to
+the recorded one: equal → the page is still exactly what veld wrote (so a
+re-render event is veld’s own write — self-write suppression, W-004);
+different → the user edited the body and the change flows back.</dd><dt><a class="fn" href="fn.parse_rendered_page.html" title="fn veld::wiki::parse_rendered_page">parse_<wbr>rendered_<wbr>page</a></dt><dd>Parse a veld-rendered page. Returns <code>None</code> for any file that is not a
+veld page — it must open with our frontmatter and carry both <code>id</code> and
+<code>last_rendered_hash</code>. This is the ingestion-sink guard (W-007): a stray
+markdown file dropped into the wiki dir has no valid frontmatter and is
+never treated as an editable memory.</dd><dt><a class="fn" href="fn.wiki_render_enabled.html" title="fn veld::wiki::wiki_render_enabled">wiki_<wbr>render_<wbr>enabled</a></dt><dd>Is the wiki render projection enabled? Default OFF — the projection is
+only registered when <code>VELD_WIKI_RENDER</code> is truthy, so the feature is
+dormant on <code>main</code> until an operator opts in.</dd><dt><a class="fn" href="fn.wiki_target_dir.html" title="fn veld::wiki::wiki_target_dir">wiki_<wbr>target_<wbr>dir</a></dt><dd>Resolve the per-user wiki output directory. When <code>VELD_WIKI_DIR</code> is set
+it is treated as a shared root and each tenant renders under
+<code>{VELD_WIKI_DIR}/{user_id}</code>; otherwise pages live under
+<code>{user_path}/wiki</code> (already per-user isolated by the data layout).</dd></dl></section></div></main></body></html>

@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["too_many_requests_response","wait_time_cap_secs"],"struct":["RateLimitGovernanceLayer","RateLimitGovernanceService","ResetHandle"]};

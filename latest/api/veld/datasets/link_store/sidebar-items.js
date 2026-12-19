@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["LINK_TABLE"],"struct":["RelationalLinkStore"],"trait":["LinkStore"]};

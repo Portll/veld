@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["DEFAULT_ITEMS"],"fn":["analyze_ontology","generate_ontology_fixtures"]};

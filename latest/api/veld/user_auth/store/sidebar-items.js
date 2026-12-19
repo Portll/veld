@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["CF_USER_AUTH","THROTTLE_FAILURE_THRESHOLD","THROTTLE_LOCKOUT_MINUTES","THROTTLE_WINDOW_MINUTES"],"fn":["cf_descriptor"],"struct":["LoginThrottleRecord","UserAuthStore"]};

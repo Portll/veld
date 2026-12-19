@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["Variant"],"fn":["cosine","load_dataset","main","mrr_score","recall_at","run_variant"],"struct":["Args","ClassMetrics","Dataset","DatasetMemory","DatasetQuery","RunReport","VariantResult"]};

@@ -1,0 +1,331 @@
+<!DOCTYPE HTML>
+<html lang="en" class="rust sidebar-visible" dir="ltr">
+    <head>
+        <!-- Book generated using mdBook -->
+        <meta charset="UTF-8">
+        <title>0004 — Docs sidecar stack - Veld — Agentic Memory</title>
+
+
+        <!-- Custom HTML head -->
+
+        <meta name="description" content="">
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <meta name="theme-color" content="#ffffff">
+
+        <link rel="icon" href="../favicon.svg">
+        <link rel="shortcut icon" href="../favicon.png">
+        <link rel="stylesheet" href="../css/variables.css">
+        <link rel="stylesheet" href="../css/general.css">
+        <link rel="stylesheet" href="../css/chrome.css">
+        <link rel="stylesheet" href="../css/print.css" media="print">
+
+        <!-- Fonts -->
+        <link rel="stylesheet" href="../FontAwesome/css/font-awesome.css">
+        <link rel="stylesheet" href="../fonts/fonts.css">
+
+        <!-- Highlight.js Stylesheets -->
+        <link rel="stylesheet" id="highlight-css" href="../highlight.css">
+        <link rel="stylesheet" id="tomorrow-night-css" href="../tomorrow-night.css">
+        <link rel="stylesheet" id="ayu-highlight-css" href="../ayu-highlight.css">
+
+        <!-- Custom theme stylesheets -->
+
+
+        <!-- Provide site root and default themes to javascript -->
+        <script>
+            const path_to_root = "../";
+            const default_light_theme = "rust";
+            const default_dark_theme = "navy";
+            window.path_to_searchindex_js = "../searchindex.js";
+        </script>
+        <!-- Start loading toc.js asap -->
+        <script src="../toc.js"></script>
+    </head>
+    <body>
+    <div id="mdbook-help-container">
+        <div id="mdbook-help-popup">
+            <h2 class="mdbook-help-title">Keyboard shortcuts</h2>
+            <div>
+                <p>Press <kbd>←</kbd> or <kbd>→</kbd> to navigate between chapters</p>
+                <p>Press <kbd>S</kbd> or <kbd>/</kbd> to search in the book</p>
+                <p>Press <kbd>?</kbd> to show this help</p>
+                <p>Press <kbd>Esc</kbd> to hide this help</p>
+            </div>
+        </div>
+    </div>
+    <div id="body-container">
+        <!-- Work around some values being stored in localStorage wrapped in quotes -->
+        <script>
+            try {
+                let theme = localStorage.getItem('mdbook-theme');
+                let sidebar = localStorage.getItem('mdbook-sidebar');
+
+                if (theme.startsWith('"') && theme.endsWith('"')) {
+                    localStorage.setItem('mdbook-theme', theme.slice(1, theme.length - 1));
+                }
+
+                if (sidebar.startsWith('"') && sidebar.endsWith('"')) {
+                    localStorage.setItem('mdbook-sidebar', sidebar.slice(1, sidebar.length - 1));
+                }
+            } catch (e) { }
+        </script>
+
+        <!-- Set the theme before any content is loaded, prevents flash -->
+        <script>
+            const default_theme = window.matchMedia("(prefers-color-scheme: dark)").matches ? default_dark_theme : default_light_theme;
+            let theme;
+            try { theme = localStorage.getItem('mdbook-theme'); } catch(e) { }
+            if (theme === null || theme === undefined) { theme = default_theme; }
+            const html = document.documentElement;
+            html.classList.remove('rust')
+            html.classList.add(theme);
+            html.classList.add("js");
+        </script>
+
+        <input type="checkbox" id="sidebar-toggle-anchor" class="hidden">
+
+        <!-- Hide / unhide sidebar before it is displayed -->
+        <script>
+            let sidebar = null;
+            const sidebar_toggle = document.getElementById("sidebar-toggle-anchor");
+            if (document.body.clientWidth >= 1080) {
+                try { sidebar = localStorage.getItem('mdbook-sidebar'); } catch(e) { }
+                sidebar = sidebar || 'visible';
+            } else {
+                sidebar = 'hidden';
+                sidebar_toggle.checked = false;
+            }
+            if (sidebar === 'visible') {
+                sidebar_toggle.checked = true;
+            } else {
+                html.classList.remove('sidebar-visible');
+            }
+        </script>
+
+        <nav id="sidebar" class="sidebar" aria-label="Table of contents">
+            <!-- populated by js -->
+            <mdbook-sidebar-scrollbox class="sidebar-scrollbox"></mdbook-sidebar-scrollbox>
+            <noscript>
+                <iframe class="sidebar-iframe-outer" src="../toc.html"></iframe>
+            </noscript>
+            <div id="sidebar-resize-handle" class="sidebar-resize-handle">
+                <div class="sidebar-resize-indicator"></div>
+            </div>
+        </nav>
+
+        <div id="page-wrapper" class="page-wrapper">
+
+            <div class="page">
+                <div id="menu-bar-hover-placeholder"></div>
+                <div id="menu-bar" class="menu-bar sticky">
+                    <div class="left-buttons">
+                        <label id="sidebar-toggle" class="icon-button" for="sidebar-toggle-anchor" title="Toggle Table of Contents" aria-label="Toggle Table of Contents" aria-controls="sidebar">
+                            <i class="fa fa-bars"></i>
+                        </label>
+                        <button id="theme-toggle" class="icon-button" type="button" title="Change theme" aria-label="Change theme" aria-haspopup="true" aria-expanded="false" aria-controls="theme-list">
+                            <i class="fa fa-paint-brush"></i>
+                        </button>
+                        <ul id="theme-list" class="theme-popup" aria-label="Themes" role="menu">
+                            <li role="none"><button role="menuitem" class="theme" id="default_theme">Auto</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="light">Light</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="rust">Rust</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="coal">Coal</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="navy">Navy</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="ayu">Ayu</button></li>
+                        </ul>
+                        <button id="search-toggle" class="icon-button" type="button" title="Search (`/`)" aria-label="Toggle Searchbar" aria-expanded="false" aria-keyshortcuts="/ s" aria-controls="searchbar">
+                            <i class="fa fa-search"></i>
+                        </button>
+                    </div>
+
+                    <h1 class="menu-title">Veld — Agentic Memory</h1>
+
+                    <div class="right-buttons">
+                        <a href="../print.html" title="Print this book" aria-label="Print this book">
+                            <i id="print-button" class="fa fa-print"></i>
+                        </a>
+                        <a href="https://github.com/Portll/veld" title="Git repository" aria-label="Git repository">
+                            <i id="git-repository-button" class="fa fa-github"></i>
+                        </a>
+                        <a href="https://github.com/Portll/veld/edit/main/docs/src/decisions/0004-docs-sidecar-stack.md" title="Suggest an edit" aria-label="Suggest an edit" rel="edit">
+                            <i id="git-edit-button" class="fa fa-edit"></i>
+                        </a>
+
+                    </div>
+                </div>
+
+                <div id="search-wrapper" class="hidden">
+                    <form id="searchbar-outer" class="searchbar-outer">
+                        <div class="search-wrapper">
+                            <input type="search" id="searchbar" name="searchbar" placeholder="Search this book ..." aria-controls="searchresults-outer" aria-describedby="searchresults-header">
+                            <div class="spinner-wrapper">
+                                <i class="fa fa-spinner fa-spin"></i>
+                            </div>
+                        </div>
+                    </form>
+                    <div id="searchresults-outer" class="searchresults-outer hidden">
+                        <div id="searchresults-header" class="searchresults-header"></div>
+                        <ul id="searchresults">
+                        </ul>
+                    </div>
+                </div>
+
+                <!-- Apply ARIA attributes after the sidebar and the sidebar toggle button are added to the DOM -->
+                <script>
+                    document.getElementById('sidebar-toggle').setAttribute('aria-expanded', sidebar === 'visible');
+                    document.getElementById('sidebar').setAttribute('aria-hidden', sidebar !== 'visible');
+                    Array.from(document.querySelectorAll('#sidebar a')).forEach(function(link) {
+                        link.setAttribute('tabIndex', sidebar === 'visible' ? 0 : -1);
+                    });
+                </script>
+
+                <div id="content" class="content">
+                    <main>
+                        <hr />
+<h2>id: 0004
+title: Docs sidecar built on mdBook + Rust generators
+status: accepted
+date: 2026-05-28</h2>
+<h1 id="0004--docs-sidecar-built-on-mdbook--rust-generators"><a class="header" href="#0004--docs-sidecar-built-on-mdbook--rust-generators">0004 — Docs sidecar built on mdBook + Rust generators</a></h1>
+<h2 id="context"><a class="header" href="#context">Context</a></h2>
+<p>Veld needs a developer-facing documentation site that:</p>
+<ol>
+<li>Documents the HTTP API, MCP tools, configuration, errors, metrics, and
+architecture for integrators, contributors, and curious users.</li>
+<li><strong>Auto-updates from source</strong> as the codebase changes — new endpoints, new
+tools, new config keys should appear in the docs without anyone hand-writing
+them.</li>
+<li>Does not duplicate or compete with rustdoc (the Rust API reference).</li>
+<li>Does not conflate with the LLM Wiki (see <a href="0002-llm-wiki-dual-pathway.html">0002</a>) —
+the wiki renders per-user memory contents; this docs site documents the
+project itself.</li>
+</ol>
+<h2 id="stack-evaluated"><a class="header" href="#stack-evaluated">Stack evaluated</a></h2>
+<div class="table-wrapper"><table><thead><tr><th>Stack</th><th>Verdict</th></tr></thead><tbody>
+<tr><td><strong>mdBook</strong></td><td><strong>Selected.</strong> Rust-native, single binary, fast, built-in lunr search, mature (powers The Rust Book, The Cargo Book). Preprocessors are Rust binaries on stdin/stdout — trivial integration with generators.</td></tr>
+<tr><td>Docusaurus</td><td>Rejected — Node + React + 100s of deps; overkill; doesn't match veld's "single binary, runs offline" identity.</td></tr>
+<tr><td>VitePress</td><td>Rejected — adds Vue/Vite dependency to an otherwise pure-Rust project.</td></tr>
+<tr><td>Astro</td><td>Rejected — JS-heavy; content-collections add complexity we don't need.</td></tr>
+<tr><td>Zola</td><td>Rejected — solid SSG but mdBook has stronger docs-specific conventions and ecosystem fit.</td></tr>
+<tr><td>Hugo</td><td>Rejected — Go runtime introduces a third toolchain.</td></tr>
+<tr><td>Rustdoc alone</td><td>Rejected as standalone — doesn't cover HTTP/MCP API, config, guides. We still need mdBook on top. Rustdoc is built separately and stitched into <code>&lt;docs-site&gt;/api/</code>.</td></tr>
+</tbody></table>
+</div>
+<h2 id="decision"><a class="header" href="#decision">Decision</a></h2>
+<p><strong>Use mdBook for the docs shell, with ~5 small Rust generator binaries under
+<code>docs/generators/</code> that read veld source files and emit markdown into
+<code>docs/src/reference/</code>.</strong></p>
+<p>Generators implemented in this commit:</p>
+<div class="table-wrapper"><table><thead><tr><th>Generator</th><th>Input</th><th>Output</th></tr></thead><tbody>
+<tr><td><code>gen-http-api</code></td><td><code>src/handlers/router.rs</code> (parsed via <code>syn</code>)</td><td><code>docs/src/reference/http-api.md</code></td></tr>
+<tr><td><code>gen-mcp-tools</code></td><td><code>mcp-server/index.ts</code> (regex over <code>name:</code>/<code>description:</code>)</td><td><code>docs/src/reference/mcp-tools.md</code></td></tr>
+<tr><td><code>gen-config-ref</code></td><td><code>src/**/*.rs</code> (<code>env::var("VELD_*")</code> walk)</td><td><code>docs/src/reference/config.md</code></td></tr>
+<tr><td><code>gen-errors</code></td><td><code>src/errors.rs</code> (parsed via <code>syn</code>)</td><td><code>docs/src/reference/errors.md</code></td></tr>
+<tr><td><code>gen-metrics</code></td><td><code>src/**/*.rs</code> (LazyLock metric declarations)</td><td><code>docs/src/reference/metrics.md</code></td></tr>
+</tbody></table>
+</div>
+<p>Future generators on the roadmap (not implemented yet):</p>
+<ul>
+<li><code>gen-cli-ref</code> — runtime <code>veld --help</code> invocation</li>
+<li><code>gen-module-index</code> — <code>src/lib.rs</code> <code>pub mod</code> walk</li>
+<li><code>gen-schema-changelog</code> — parse <code>## Schema Version &amp; CHANGELOG</code> from CLAUDE.md
+(lands when LLM-Wiki Phase 1 ships)</li>
+<li><code>gen-claude-sections</code> — mirror named CLAUDE.md sections (<code>## Epistemic Hygiene</code>, <code>## Page Contract</code>, etc.)</li>
+<li><code>gen-changelog</code> — git-tag-based release notes</li>
+<li><code>lint-decisions</code> — ADR frontmatter / ID continuity check</li>
+</ul>
+<h2 id="consequences"><a class="header" href="#consequences">Consequences</a></h2>
+<ul>
+<li><strong>Pro:</strong> the docs site stays in sync with source by construction. A
+developer adding a route to <code>router.rs</code> runs <code>regenerate.sh</code> (or the
+pre-commit hook does it for them); the docs update in the same commit.</li>
+<li><strong>Pro:</strong> every generator is fast (&lt;1s); the full sweep finishes in seconds.</li>
+<li><strong>Pro:</strong> consistent toolchain — only Rust, no Node or Python in the docs
+pipeline.</li>
+<li><strong>Pro:</strong> generator output is deterministic — CI verifies <code>git diff --exit-code docs/src/</code> after running all generators, catching drift.</li>
+<li><strong>Con:</strong> when a generator misses an edge case (a non-literal route path,
+for example), it emits a <code>&lt;!-- WARNING --&gt;</code> comment and CI fails loudly.
+This is by design — silent miss is worse than loud failure.</li>
+<li><strong>Con:</strong> generators must be maintained alongside their source files. A
+major restructure of <code>router.rs</code> requires updating <code>gen-http-api</code>. The
+generators are small (each &lt;200 lines), so this is acceptable.</li>
+</ul>
+<h2 id="deployment"><a class="header" href="#deployment">Deployment</a></h2>
+<ul>
+<li><strong>Build:</strong> <code>bash docs/regenerate.sh</code> runs the generators, then <code>mdbook build docs</code> produces <code>docs/book/</code> as static HTML. (PowerShell &lt;7 users: <code>cd docs ; mdbook build</code> works as a <code>&amp;&amp;</code>-free equivalent.)</li>
+<li><strong>Deploy:</strong> GitHub Actions builds on push to <code>main</code> and deploys to
+<code>gh-pages</code> branch. Site lives at <code>portll.github.io/veld/</code> initially.</li>
+<li><strong>Versioning:</strong> mdBook has no native versioning. CI on tag push copies the
+build output to <code>docs/book/v{tag}/</code> subdir; main <code>gh-pages</code> deploy serves
+<code>latest</code> at the root. Custom domain <code>docs.veld.dev</code> optional later.</li>
+</ul>
+<h2 id="operational-details"><a class="header" href="#operational-details">Operational details</a></h2>
+<ul>
+<li>Pre-commit hook (<code>docs/regenerate.sh</code>) runs the cheap generators on every
+commit and stages generated files.</li>
+<li>CI runs the full generator set (including <code>gen-cli-ref</code> which needs a
+build) and verifies no drift.</li>
+<li>The <code>docs/generators/</code> workspace is <strong>standalone</strong> — it declares its own
+<code>[workspace]</code> so it does not interfere with veld's root workspace.</li>
+</ul>
+<h2 id="related"><a class="header" href="#related">Related</a></h2>
+<ul>
+<li>Full plan: <code>~/.claude/plans/veld-docs-sidecar-plan.md</code>.</li>
+<li>LLM Wiki: <a href="0002-llm-wiki-dual-pathway.html">0002</a> (independent system; docs
+sidecar mirrors selected CLAUDE.md sections that the wiki plan introduces).</li>
+</ul>
+
+                    </main>
+
+                    <nav class="nav-wrapper" aria-label="Page navigation">
+                        <!-- Mobile navigation buttons -->
+                            <a rel="prev" href="../decisions/0003-epistemic-hygiene-location.html" class="mobile-nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                                <i class="fa fa-angle-left"></i>
+                            </a>
+
+                            <a rel="next prefetch" href="../decisions/0005-facts-purge-and-narratives.html" class="mobile-nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                                <i class="fa fa-angle-right"></i>
+                            </a>
+
+                        <div style="clear: both"></div>
+                    </nav>
+                </div>
+            </div>
+
+            <nav class="nav-wide-wrapper" aria-label="Page navigation">
+                    <a rel="prev" href="../decisions/0003-epistemic-hygiene-location.html" class="nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                        <i class="fa fa-angle-left"></i>
+                    </a>
+
+                    <a rel="next prefetch" href="../decisions/0005-facts-purge-and-narratives.html" class="nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                        <i class="fa fa-angle-right"></i>
+                    </a>
+            </nav>
+
+        </div>
+
+
+
+
+        <script>
+            window.playground_copyable = true;
+        </script>
+
+
+        <script src="../elasticlunr.min.js"></script>
+        <script src="../mark.min.js"></script>
+        <script src="../searcher.js"></script>
+
+        <script src="../clipboard.min.js"></script>
+        <script src="../highlight.js"></script>
+        <script src="../book.js"></script>
+
+        <!-- Custom JS scripts -->
+        <script src="../mermaid.min.js"></script>
+        <script src="../mermaid-init.js"></script>
+
+
+
+    </div>
+    </body>
+</html>

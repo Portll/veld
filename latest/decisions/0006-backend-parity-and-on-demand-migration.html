@@ -1,0 +1,348 @@
+<!DOCTYPE HTML>
+<html lang="en" class="rust sidebar-visible" dir="ltr">
+    <head>
+        <!-- Book generated using mdBook -->
+        <meta charset="UTF-8">
+        <title>0006 — Backend parity and on-demand migration - Veld — Agentic Memory</title>
+
+
+        <!-- Custom HTML head -->
+
+        <meta name="description" content="">
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <meta name="theme-color" content="#ffffff">
+
+        <link rel="icon" href="../favicon.svg">
+        <link rel="shortcut icon" href="../favicon.png">
+        <link rel="stylesheet" href="../css/variables.css">
+        <link rel="stylesheet" href="../css/general.css">
+        <link rel="stylesheet" href="../css/chrome.css">
+        <link rel="stylesheet" href="../css/print.css" media="print">
+
+        <!-- Fonts -->
+        <link rel="stylesheet" href="../FontAwesome/css/font-awesome.css">
+        <link rel="stylesheet" href="../fonts/fonts.css">
+
+        <!-- Highlight.js Stylesheets -->
+        <link rel="stylesheet" id="highlight-css" href="../highlight.css">
+        <link rel="stylesheet" id="tomorrow-night-css" href="../tomorrow-night.css">
+        <link rel="stylesheet" id="ayu-highlight-css" href="../ayu-highlight.css">
+
+        <!-- Custom theme stylesheets -->
+
+
+        <!-- Provide site root and default themes to javascript -->
+        <script>
+            const path_to_root = "../";
+            const default_light_theme = "rust";
+            const default_dark_theme = "navy";
+            window.path_to_searchindex_js = "../searchindex.js";
+        </script>
+        <!-- Start loading toc.js asap -->
+        <script src="../toc.js"></script>
+    </head>
+    <body>
+    <div id="mdbook-help-container">
+        <div id="mdbook-help-popup">
+            <h2 class="mdbook-help-title">Keyboard shortcuts</h2>
+            <div>
+                <p>Press <kbd>←</kbd> or <kbd>→</kbd> to navigate between chapters</p>
+                <p>Press <kbd>S</kbd> or <kbd>/</kbd> to search in the book</p>
+                <p>Press <kbd>?</kbd> to show this help</p>
+                <p>Press <kbd>Esc</kbd> to hide this help</p>
+            </div>
+        </div>
+    </div>
+    <div id="body-container">
+        <!-- Work around some values being stored in localStorage wrapped in quotes -->
+        <script>
+            try {
+                let theme = localStorage.getItem('mdbook-theme');
+                let sidebar = localStorage.getItem('mdbook-sidebar');
+
+                if (theme.startsWith('"') && theme.endsWith('"')) {
+                    localStorage.setItem('mdbook-theme', theme.slice(1, theme.length - 1));
+                }
+
+                if (sidebar.startsWith('"') && sidebar.endsWith('"')) {
+                    localStorage.setItem('mdbook-sidebar', sidebar.slice(1, sidebar.length - 1));
+                }
+            } catch (e) { }
+        </script>
+
+        <!-- Set the theme before any content is loaded, prevents flash -->
+        <script>
+            const default_theme = window.matchMedia("(prefers-color-scheme: dark)").matches ? default_dark_theme : default_light_theme;
+            let theme;
+            try { theme = localStorage.getItem('mdbook-theme'); } catch(e) { }
+            if (theme === null || theme === undefined) { theme = default_theme; }
+            const html = document.documentElement;
+            html.classList.remove('rust')
+            html.classList.add(theme);
+            html.classList.add("js");
+        </script>
+
+        <input type="checkbox" id="sidebar-toggle-anchor" class="hidden">
+
+        <!-- Hide / unhide sidebar before it is displayed -->
+        <script>
+            let sidebar = null;
+            const sidebar_toggle = document.getElementById("sidebar-toggle-anchor");
+            if (document.body.clientWidth >= 1080) {
+                try { sidebar = localStorage.getItem('mdbook-sidebar'); } catch(e) { }
+                sidebar = sidebar || 'visible';
+            } else {
+                sidebar = 'hidden';
+                sidebar_toggle.checked = false;
+            }
+            if (sidebar === 'visible') {
+                sidebar_toggle.checked = true;
+            } else {
+                html.classList.remove('sidebar-visible');
+            }
+        </script>
+
+        <nav id="sidebar" class="sidebar" aria-label="Table of contents">
+            <!-- populated by js -->
+            <mdbook-sidebar-scrollbox class="sidebar-scrollbox"></mdbook-sidebar-scrollbox>
+            <noscript>
+                <iframe class="sidebar-iframe-outer" src="../toc.html"></iframe>
+            </noscript>
+            <div id="sidebar-resize-handle" class="sidebar-resize-handle">
+                <div class="sidebar-resize-indicator"></div>
+            </div>
+        </nav>
+
+        <div id="page-wrapper" class="page-wrapper">
+
+            <div class="page">
+                <div id="menu-bar-hover-placeholder"></div>
+                <div id="menu-bar" class="menu-bar sticky">
+                    <div class="left-buttons">
+                        <label id="sidebar-toggle" class="icon-button" for="sidebar-toggle-anchor" title="Toggle Table of Contents" aria-label="Toggle Table of Contents" aria-controls="sidebar">
+                            <i class="fa fa-bars"></i>
+                        </label>
+                        <button id="theme-toggle" class="icon-button" type="button" title="Change theme" aria-label="Change theme" aria-haspopup="true" aria-expanded="false" aria-controls="theme-list">
+                            <i class="fa fa-paint-brush"></i>
+                        </button>
+                        <ul id="theme-list" class="theme-popup" aria-label="Themes" role="menu">
+                            <li role="none"><button role="menuitem" class="theme" id="default_theme">Auto</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="light">Light</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="rust">Rust</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="coal">Coal</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="navy">Navy</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="ayu">Ayu</button></li>
+                        </ul>
+                        <button id="search-toggle" class="icon-button" type="button" title="Search (`/`)" aria-label="Toggle Searchbar" aria-expanded="false" aria-keyshortcuts="/ s" aria-controls="searchbar">
+                            <i class="fa fa-search"></i>
+                        </button>
+                    </div>
+
+                    <h1 class="menu-title">Veld — Agentic Memory</h1>
+
+                    <div class="right-buttons">
+                        <a href="../print.html" title="Print this book" aria-label="Print this book">
+                            <i id="print-button" class="fa fa-print"></i>
+                        </a>
+                        <a href="https://github.com/Portll/veld" title="Git repository" aria-label="Git repository">
+                            <i id="git-repository-button" class="fa fa-github"></i>
+                        </a>
+                        <a href="https://github.com/Portll/veld/edit/main/docs/src/decisions/0006-backend-parity-and-on-demand-migration.md" title="Suggest an edit" aria-label="Suggest an edit" rel="edit">
+                            <i id="git-edit-button" class="fa fa-edit"></i>
+                        </a>
+
+                    </div>
+                </div>
+
+                <div id="search-wrapper" class="hidden">
+                    <form id="searchbar-outer" class="searchbar-outer">
+                        <div class="search-wrapper">
+                            <input type="search" id="searchbar" name="searchbar" placeholder="Search this book ..." aria-controls="searchresults-outer" aria-describedby="searchresults-header">
+                            <div class="spinner-wrapper">
+                                <i class="fa fa-spinner fa-spin"></i>
+                            </div>
+                        </div>
+                    </form>
+                    <div id="searchresults-outer" class="searchresults-outer hidden">
+                        <div id="searchresults-header" class="searchresults-header"></div>
+                        <ul id="searchresults">
+                        </ul>
+                    </div>
+                </div>
+
+                <!-- Apply ARIA attributes after the sidebar and the sidebar toggle button are added to the DOM -->
+                <script>
+                    document.getElementById('sidebar-toggle').setAttribute('aria-expanded', sidebar === 'visible');
+                    document.getElementById('sidebar').setAttribute('aria-hidden', sidebar !== 'visible');
+                    Array.from(document.querySelectorAll('#sidebar a')).forEach(function(link) {
+                        link.setAttribute('tabIndex', sidebar === 'visible' ? 0 : -1);
+                    });
+                </script>
+
+                <div id="content" class="content">
+                    <main>
+                        <hr />
+<h2>id: 0006
+title: Backend parity and on-demand migration
+status: accepted
+date: 2026-09-11</h2>
+<h1 id="0006--backend-parity-and-on-demand-migration"><a class="header" href="#0006--backend-parity-and-on-demand-migration">0006 — Backend parity and on-demand migration</a></h1>
+<p>Supersedes the "Migration mechanics" section of <a href="0001-redb-migration.html">0001</a>, which describes a
+mechanism that is not implemented. Everything else in 0001 stands.</p>
+<h2 id="context--an-outage-and-what-it-proved"><a class="header" href="#context--an-outage-and-what-it-proved">Context — an outage, and what it proved</a></h2>
+<p>On 2026-09-10 a release build of veld was deployed to the live server. It reported
+<code>status: healthy</code>, <code>users_count: 25</code>, and returned <strong>zero records</strong> for every recall. Rolled back
+inside a minute; no data was lost or touched.</p>
+<p>The cause was not a bug in the new code. <code>Cargo.toml</code> carries <code>default = ["storage-redb"]</code>, the
+previous binary had been built without that feature, and <code>effective_storage_backend_for_current_build</code>
+had therefore been silently downgrading every redb request to RocksDB. The new binary honoured the
+request that config had been making all along, opened an empty redb store, and served it.</p>
+<p>That falsifies 0001's stated migration mechanic:</p>
+<blockquote>
+<p><em>"Cold-start re-indexing happens on first boot — there is no explicit 'migrate' command. The trait
+abstraction means each operation walks the legacy store on read and writes into Redb on update."</em></p>
+</blockquote>
+<p>There is no read-through. Flipping the backend does not migrate anything; it presents an empty
+store as a healthy one. A cutover plan that rests on a mechanism nobody implemented is worse than
+no plan, because it reads as a decision already taken.</p>
+<h2 id="what-is-already-built--the-surprising-part"><a class="header" href="#what-is-already-built--the-surprising-part">What is already built — the surprising part</a></h2>
+<p>The remediation is much smaller than the outage suggests, because almost all of it exists:</p>
+<ul>
+<li><strong>Trait parity is complete.</strong> Both backends implement all nine traits — <code>AuditStore</code>,
+<code>BackupStore</code>, <code>BatchWriter</code>, <code>ColumnStore</code>, <code>GraphStore</code>, <code>KeyValueStore</code>, <code>MigrationStore</code>,
+<code>PrimaryMemoryStore</code>, <code>StorageFactory</code>. The lists are identical.</li>
+<li><strong>The interchange format exists.</strong> <code>src/storage/portable.rs</code> is a shared codec with a <code>VELDPORT</code>
+magic and a trailer carrying the record count and a SHA-256 digest of every frame, checked before
+a reader returns anything. Its header states the reason precisely: a frame-by-frame reader hits
+EOF on a frame boundary and "reports success over a store missing everything after the cut".</li>
+<li><strong>Both directions are implemented against that one codec.</strong> <code>export_portable</code> exists on the
+RocksDB and redb <code>MigrationStore</code> impls, and the redb side additionally verifies via
+<code>read_trailer</code> before import.</li>
+</ul>
+<p>What is missing is <strong>only the wiring</strong>. Measured: nothing outside <code>src/storage/</code> calls
+export or import. <code>MigrationStore</code> appears outside that directory exactly once, as an unused import
+in <code>user_memory.rs</code>. There is no CLI subcommand and no HTTP route. A complete, integrity-checked
+migration facility is present in the binary and unreachable from outside it.</p>
+<h2 id="scope"><a class="header" href="#scope">Scope</a></h2>
+<p>Parity <strong>and</strong> on-demand migration. Four work packages, ordered so each is useful alone.</p>
+<h3 id="wp1--refuse-the-false-clean-small-and-the-one-that-had-to-exist-yesterday"><a class="header" href="#wp1--refuse-the-false-clean-small-and-the-one-that-had-to-exist-yesterday">WP1 — Refuse the false clean (small, and the one that had to exist yesterday)</a></h3>
+<p>A backend serving an empty store while the other backend holds data must not report healthy.</p>
+<ul>
+<li>At startup, after the backend resolves, compare <strong>content</strong>, not file presence. If the selected
+store is empty and the other is non-empty, refuse to serve and name the migrate command.
+Emptiness that blocks a boot is a stronger claim than emptiness that fills a dashboard, so it is
+decided by a key count, never by <code>Path::exists</code>.</li>
+<li><strong>File existence is already known to be worthless here.</strong> Four <code>.redb</code> files exist on the live
+box — <code>shared.redb</code>, <code>audit.redb</code>, <code>portll/storage.redb</code>, <code>portll/graph/graph.redb</code> — and all four
+are exactly 3,686,400 bytes, redb's empty-file allocation. A check keyed on existence concludes
+redb is initialised and skips migration forever.</li>
+<li><code>/health</code> reports per-backend record counts beside the backend names. <code>status: healthy</code> next to
+<code>users_count: 25</code> over an empty store is the defect, and the count is what distinguishes them.</li>
+</ul>
+<h3 id="wp2--wire-the-migration-that-already-exists"><a class="header" href="#wp2--wire-the-migration-that-already-exists">WP2 — Wire the migration that already exists</a></h3>
+<ul>
+<li>CLI: <code>veld export --user &lt;id|all&gt; --out &lt;path&gt;</code>, <code>veld import --in &lt;path&gt;</code>,
+<code>veld migrate --from &lt;backend&gt; --to &lt;backend&gt; [--user &lt;id|all&gt;] [--dry-run]</code>.</li>
+<li>HTTP routes for the same three, admin-key gated.</li>
+<li><strong>Verification is part of the command, not a follow-up.</strong> Post-import, re-derive the count and
+digest and compare against the trailer; refuse to report success on a mismatch. The codec already
+carries both — the failure mode to avoid is a migration that reports success because it read
+until EOF.</li>
+<li><strong>The source is never deleted.</strong> Migration writes the target and leaves the origin intact; removal
+is a separate, later, explicit act.</li>
+<li><strong><code>--dry-run</code> reports counts per user without writing.</strong> The payload is small enough to make this
+cheap: 195 MB of RocksDB across 21 users, of which <code>portll</code> is 169 MB.</li>
+<li>A re-POST of every record is <strong>not</strong> an acceptable fallback and must not be offered: it mints new
+ids and timestamps and destroys the history the records exist to carry.</li>
+</ul>
+<h3 id="wp3--finish-trait-adoption-and-ratchet-it"><a class="header" href="#wp3--finish-trait-adoption-and-ratchet-it">WP3 — Finish trait adoption, and ratchet it</a></h3>
+<p>Trait parity is complete; <strong>adoption</strong> is not. Measured 2026-09-11: 185 <code>rocksdb::</code> type uses in
+<code>src/</code>, of which 18 are inside <code>src/storage/</code> and <strong>167 are outside it</strong> — <code>memory</code> 91, <code>handlers</code>
+30, <code>backup</code> 16, <code>memory/sleep_time</code> 13, <code>user_auth</code> 8, <code>graph_memory</code> 7, <code>user_memory</code> 2. Against
+that, 70 references to the storage traits outside <code>src/storage/</code>. So the abstraction is real and
+half-adopted.</p>
+<ul>
+<li>Burn the 167 down module by module, largest first; <code>memory</code> alone is 55% of it.</li>
+<li><strong>Add a ratchet test</strong>: no new <code>rocksdb::</code> outside <code>src/storage/</code>, baselined at the current count,
+allowed only to fall. Without it this erodes continuously — see WP4.</li>
+<li><code>backup</code>'s 16 uses are the known gap: the comprehensive backup is a RocksDB <code>BackupEngine</code>
+facility, which is why five backup operations refuse under redb. WP2's export/import is the
+substrate that closes it, so WP3 should take <code>backup</code> after WP2 lands rather than before.</li>
+</ul>
+<h3 id="wp4--upstream-discipline"><a class="header" href="#wp4--upstream-discipline">WP4 — Upstream discipline</a></h3>
+<p>Upstream <code>shodh-memory</code> has <strong>131 <code>rocksdb::</code> uses and zero redb</strong>, and no storage abstraction. redb
+is entirely veld-local. Therefore "matching upstream" can only mean functional parity, never backend
+parity, and <strong>every upstream merge re-introduces RocksDB-typed code by construction</strong>. The WP3
+ratchet is what makes upstream merges safe to take; without it, parity decays every time we sync.</p>
+<h2 id="consequences"><a class="header" href="#consequences">Consequences</a></h2>
+<ul>
+<li>veld gains a real cutover story, and 0001's v0.9 target becomes reachable rather than assumed.</li>
+<li>The build-dependency win 0001 was chasing (no libclang, no <code>scripts/cargo-dev.sh</code>, smaller binary)
+stays blocked until WP3 completes, because RocksDB cannot be dropped while 167 uses remain.</li>
+<li>WP1 costs a startup refusal that will, correctly, stop a misconfigured server from booting. That
+is the intended behaviour and should not be softened to a warning: a warning is what the current
+<code>/health</code> already effectively is.</li>
+</ul>
+<h2 id="not-decided-here"><a class="header" href="#not-decided-here">Not decided here</a></h2>
+<p><strong>An external interchange format.</strong> The operator has asked to evaluate "OMIR" as the interchange
+representation. That name resolves to no standard I can find — the nearest actual artifact is the
+<strong>Open Memory Protocol</strong> (a portable JSON format for moving memories between servers). This is
+recorded as a backlog item, not a decision, and the name needs confirming before any spec work: the
+internal <code>portable.rs</code> codec is sufficient for backend-to-backend migration, and an external
+interchange format is a different problem with different constraints (lossy by nature, cross-vendor,
+versioned independently). Adopting one should not block WP1–WP4.</p>
+
+                    </main>
+
+                    <nav class="nav-wrapper" aria-label="Page navigation">
+                        <!-- Mobile navigation buttons -->
+                            <a rel="prev" href="../decisions/0005-facts-purge-and-narratives.html" class="mobile-nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                                <i class="fa fa-angle-left"></i>
+                            </a>
+
+                            <a rel="next prefetch" href="../decisions/0007-rocksdb-default-engine.html" class="mobile-nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                                <i class="fa fa-angle-right"></i>
+                            </a>
+
+                        <div style="clear: both"></div>
+                    </nav>
+                </div>
+            </div>
+
+            <nav class="nav-wide-wrapper" aria-label="Page navigation">
+                    <a rel="prev" href="../decisions/0005-facts-purge-and-narratives.html" class="nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                        <i class="fa fa-angle-left"></i>
+                    </a>
+
+                    <a rel="next prefetch" href="../decisions/0007-rocksdb-default-engine.html" class="nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                        <i class="fa fa-angle-right"></i>
+                    </a>
+            </nav>
+
+        </div>
+
+
+
+
+        <script>
+            window.playground_copyable = true;
+        </script>
+
+
+        <script src="../elasticlunr.min.js"></script>
+        <script src="../mark.min.js"></script>
+        <script src="../searcher.js"></script>
+
+        <script src="../clipboard.min.js"></script>
+        <script src="../highlight.js"></script>
+        <script src="../book.js"></script>
+
+        <!-- Custom JS scripts -->
+        <script src="../mermaid.min.js"></script>
+        <script src="../mermaid-init.js"></script>
+
+
+
+    </div>
+    </body>
+</html>

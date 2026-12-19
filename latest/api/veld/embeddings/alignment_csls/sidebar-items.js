@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["csls_adjust","local_means","topk_mean"]};

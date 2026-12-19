@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["TOTP_DIGITS","TOTP_SECRET_BYTES","TOTP_SKEW_STEPS","TOTP_STEP_SECS"],"fn":["current_unix_time","generate_secret","matching_step","provisioning_uri","verify_code"]};

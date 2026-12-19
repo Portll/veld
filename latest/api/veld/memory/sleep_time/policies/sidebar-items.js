@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["CF_SLEEP_TIME_BUDGET","CF_SLEEP_TIME_GLOBAL_BUDGET"],"struct":["BudgetTracker","DebounceTracker","PolicyLimits"]};

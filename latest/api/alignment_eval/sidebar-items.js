@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["PAIRS_VEC_MAGIC"],"enum":["Side"],"fn":["load_pairs_vec","main","pairs_vec_path","sha256_file"],"struct":["Args","Row"]};

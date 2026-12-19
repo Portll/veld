@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["MifTrigger"],"struct":["MifDocument","MifEmbedding","MifEntityRef","MifExportMeta","MifGenerator","MifGraphEntity","MifGraphEpisode","MifGraphRelationship","MifKnowledgeGraph","MifMemory","MifPrivacy","MifProject","MifRedaction","MifReminder","MifSource","MifTodo","MifTodoComment"]};

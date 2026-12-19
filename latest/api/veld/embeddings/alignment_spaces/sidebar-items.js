@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["ALIGNMENT_DIR","MIN_PAIRS"],"fn":["confidence_of","corpus_alignment_path","corpus_alignments","fit_bridge","load_alignment","pair_id_between","spaces_of"],"struct":["BridgeFit","BridgeReport"]};

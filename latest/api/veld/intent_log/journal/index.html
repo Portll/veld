@@ -1,0 +1,64 @@
+<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"><meta name="generator" content="rustdoc"><meta name="description" content="Writer-side primitive that ties log-append + sync + projection-apply into one operation."><title>veld::intent_log::journal - Rust</title><script>if(window.location.protocol!=="file:")document.head.insertAdjacentHTML("beforeend","SourceSerif4-Regular-6b053e98.ttf.woff2,FiraSans-Italic-81dc35de.woff2,FiraSans-Regular-0fe48ade.woff2,FiraSans-MediumItalic-ccf7e434.woff2,FiraSans-Medium-e1aa3f0a.woff2,SourceCodePro-Regular-8badfe75.ttf.woff2,SourceCodePro-Semibold-aa29a496.ttf.woff2".split(",").map(f=>`<link rel="preload" as="font" type="font/woff2"href="../../../static.files/${f}">`).join(""))</script><link rel="stylesheet" href="../../../static.files/normalize-9960930a.css"><link rel="stylesheet" href="../../../static.files/rustdoc-203241e4.css"><meta name="rustdoc-vars" data-root-path="../../../" data-static-root-path="../../../static.files/" data-current-crate="veld" data-themes="" data-resource-suffix="" data-rustdoc-version="1.100.1 (20ddd0171 2026-11-25)" data-channel="1.100.1" data-search-js="search-b167f383.js" data-stringdex-js="stringdex-b5109af9.js" data-settings-js="settings-170eb4bf.js" ><script src="../../../static.files/storage-41dd4d93.js"></script><script defer src="../sidebar-items.js"></script><script defer src="../../../static.files/main-1814ead3.js"></script><noscript><link rel="stylesheet" href="../../../static.files/noscript-9f56287d.css"></noscript><link rel="alternate icon" type="image/png" href="../../../static.files/favicon-32x32-eab170b8.png"><link rel="icon" type="image/svg+xml" href="../../../static.files/favicon-044be391.svg"></head><body class="rustdoc mod"><a class="skip-main-content" href="#main-content">Skip to main content</a><!--[if lte IE 11]><div class="warning">This old browser is unsupported and will most likely display funky things.</div><![endif]--><rustdoc-topbar><h2><a href="#">Module journal</a></h2></rustdoc-topbar><nav class="sidebar"><div class="sidebar-crate"><h2><a href="../../../veld/index.html">veld</a><span class="version">0.8.2</span></h2></div><div class="sidebar-elems"><section id="rustdoc-toc"><h2 class="location"><a href="#">Module journal</a></h2><h3><a href="#">Sections</a></h3><ul class="block top-toc"><li><a href="#the-log-first-invariant" title="The “log first” invariant">The “log first” invariant</a></li><li><a href="#why-this-lives-here-not-inline-at-the-call-site" title="Why this lives here, not inline at the call site">Why this lives here, not inline at the call site</a></li><li><a href="#deferred-projections" title="Deferred projections">Deferred projections</a></li><li><a href="#offset-hints" title="Offset hints">Offset hints</a></li></ul><h3><a href="#structs">Module Items</a></h3><ul class="block"><li><a href="#structs" title="Structs">Structs</a></li><li><a href="#enums" title="Enums">Enums</a></li><li><a href="#constants" title="Constants">Constants</a></li><li><a href="#traits" title="Traits">Traits</a></li></ul></section><div id="rustdoc-modnav"><h2><a href="../index.html">In veld::<wbr>intent_<wbr>log</a></h2></div></div></nav><div class="sidebar-resizer" title="Drag to resize sidebar"></div><main><div class="width-limiter"><section id="main-content" class="content" tabindex="-1"><div class="main-heading"><div class="rustdoc-breadcrumbs"><a href="../../index.html">veld</a>::<wbr><a href="../index.html">intent_log</a></div><h1>Module <span>journal</span>&nbsp;<button id="copy-path" title="Copy item path to clipboard">Copy item path</button></h1><rustdoc-toolbar></rustdoc-toolbar><span class="sub-heading"><a class="src" href="../../../src/veld/intent_log/journal.rs.html#1-1399">Source</a> </span></div><details class="toggle top-doc" open><summary class="hideme"><span>Expand description</span></summary><div class="docblock"><p>Writer-side primitive that ties log-append + sync + projection-apply
+into one operation.</p>
+<h3 id="the-log-first-invariant"><a class="doc-anchor" href="#the-log-first-invariant">§</a>The “log first” invariant</h3>
+<p>Every state-changing operation flows through one path:</p>
+<div class="example-wrap"><pre class="language-text"><code>  1. encode payload → bytes
+  2. log.append(bytes)              ← assigns LSN
+  3. log.sync()                     ← durable
+  4. for each projection: apply
+  5. record any apply errors and return</code></pre></div>
+<p>After step 3 the operation is <em>committed</em> — survives a crash. If any
+projection’s <code>apply</code> (step 4) fails, the failure is collected but the
+whole <code>record_and_apply</code> call still reports success, because the log
+holds the record and the replay driver will re-apply on restart. This
+is what the <code>Projection::apply</code> idempotency contract is for: replay
+after a crashed apply must not double-count.</p>
+<h3 id="why-this-lives-here-not-inline-at-the-call-site"><a class="doc-anchor" href="#why-this-lives-here-not-inline-at-the-call-site">§</a>Why this lives here, not inline at the call site</h3>
+<p>Doing the log+sync+apply dance by hand at every memory CRUD call site
+is exactly how <code>health_index</code> ended up as the unfixed twin of
+<code>health_ready</code> — copy-paste drift across paths that should share a
+structural rule. One writer primitive means one place to audit, one
+place to fix, one place to add metrics.</p>
+<h3 id="deferred-projections"><a class="doc-anchor" href="#deferred-projections">§</a>Deferred projections</h3>
+<p>Projections registered with <a href="struct.JournaledWriter.html#method.add_deferred_projection" title="method veld::intent_log::journal::JournaledWriter::add_deferred_projection"><code>JournaledWriter::add_deferred_projection</code></a>
+are derived, non-authoritative mirrors (the SQLite slow store). They are
+not applied inside <code>record_and_apply</code>: after step 3 the record is handed
+to a per-projection worker thread through a bounded queue, and the call
+returns without waiting for it. The worker applies records strictly in
+LSN order. Because the record is already durable in the log, a deferred
+apply that never happens (crash, abandoned drain) is recovered by the
+boot-time replay from the projection’s own checkpoint.</p>
+<ul>
+<li><strong>Back-pressure, never drop.</strong> A full queue makes the writer wait up
+to <a href="struct.DeferredLaneConfig.html#structfield.enqueue_wait" title="field veld::intent_log::journal::DeferredLaneConfig::enqueue_wait"><code>DeferredLaneConfig::enqueue_wait</code></a>; if there is still no room it
+applies the queued backlog and then the new record inline, under the
+projection’s lock, so LSN order is preserved and the mirror’s lag stays
+bounded by the queue capacity.</li>
+<li><strong>Failures hold the checkpoint.</strong> A failed deferred apply calls
+<a href="trait.TypedProjection.html#method.hold_checkpoint_below" title="method veld::intent_log::journal::TypedProjection::hold_checkpoint_below"><code>TypedProjection::hold_checkpoint_below</code></a> with the failed LSN, so the
+persisted checkpoint never moves past it and replay retries it.</li>
+<li><strong>Drain.</strong> <a href="struct.JournaledWriter.html#method.shutdown_deferred" title="method veld::intent_log::journal::JournaledWriter::shutdown_deferred"><code>JournaledWriter::shutdown_deferred</code></a> (also run on drop)
+and <a href="struct.DeferredDrainHandle.html#method.drain" title="method veld::intent_log::journal::DeferredDrainHandle::drain"><code>DeferredDrainHandle::drain</code></a> wait, bounded, for the queue to
+empty and then persist the checkpoint.</li>
+</ul>
+<h3 id="offset-hints"><a class="doc-anchor" href="#offset-hints">§</a>Offset hints</h3>
+<p>With a checkpoint store attached (<a href="struct.JournaledWriter.html#method.attach_checkpoint_store" title="method veld::intent_log::journal::JournaledWriter::attach_checkpoint_store"><code>JournaledWriter::attach_checkpoint_store</code></a>)
+the writer persists the log’s <a href="../struct.FrameIndex.html" title="struct veld::intent_log::FrameIndex"><code>super::FrameIndex</code></a> there after every
+<a href="../constant.FRAME_INDEX_STRIDE.html" title="constant veld::intent_log::FRAME_INDEX_STRIDE"><code>FRAME_INDEX_STRIDE</code></a>-th record and when it is dropped, so the next open
+of the log resumes its tail scan near the end instead of at the start.</p>
+</div></details><h2 id="structs" class="section-header">Structs<a href="#structs" class="anchor">§</a></h2><dl class="item-table"><dt><a class="struct" href="struct.ApplyError.html" title="struct veld::intent_log::journal::ApplyError">Apply<wbr>Error</a></dt><dd>One projection’s failed apply during a journaled write. Carried in
+<code>WriteOutcome.apply_errors</code> so the caller can log/metrics-emit per
+projection without taking down the whole write path.</dd><dt><a class="struct" href="struct.DeferredDrainHandle.html" title="struct veld::intent_log::journal::DeferredDrainHandle">Deferred<wbr>Drain<wbr>Handle</a></dt><dd>Cloneable handle that drains a writer’s deferred projections without
+holding the writer itself, so a slow drain never blocks journaled writes.</dd><dt><a class="struct" href="struct.DeferredLaneConfig.html" title="struct veld::intent_log::journal::DeferredLaneConfig">Deferred<wbr>Lane<wbr>Config</a></dt><dd>Tuning for one deferred projection’s queue.</dd><dt><a class="struct" href="struct.JournaledWriter.html" title="struct veld::intent_log::journal::JournaledWriter">Journaled<wbr>Writer</a></dt><dd>Ties an <a href="../struct.IntentLog.html" title="struct veld::intent_log::IntentLog"><code>IntentLog</code></a> together with a list of <a href="trait.TypedProjection.html" title="trait veld::intent_log::journal::TypedProjection"><code>TypedProjection</code></a>s and
+orchestrates the log-first write pattern.</dd><dt><a class="struct" href="struct.WriteOutcome.html" title="struct veld::intent_log::journal::WriteOutcome">Write<wbr>Outcome</a></dt><dd>Outcome of a successful <code>record_and_apply</code>. The LSN is the log
+position that was assigned; <code>apply_errors</code> holds any per-projection
+failures (these do not fail the call — the log entry survives, and
+replay will retry on restart).</dd></dl><h2 id="enums" class="section-header">Enums<a href="#enums" class="anchor">§</a></h2><dl class="item-table"><dt><a class="enum" href="enum.JournalError.html" title="enum veld::intent_log::journal::JournalError">Journal<wbr>Error</a></dt><dd>Errors raised by <a href="struct.JournaledWriter.html#method.record_and_apply" title="method veld::intent_log::journal::JournaledWriter::record_and_apply"><code>JournaledWriter::record_and_apply</code></a>.</dd></dl><h2 id="constants" class="section-header">Constants<a href="#constants" class="anchor">§</a></h2><dl class="item-table"><dt><a class="constant" href="constant.DEFERRED_DRAIN_TIMEOUT.html" title="constant veld::intent_log::journal::DEFERRED_DRAIN_TIMEOUT">DEFERRED_<wbr>DRAIN_<wbr>TIMEOUT</a></dt><dd>Upper bound on draining a deferred queue at shutdown, on drop, or before
+a restore swaps the projection’s files.</dd><dt><a class="constant" href="constant.DEFERRED_ENQUEUE_WAIT.html" title="constant veld::intent_log::journal::DEFERRED_ENQUEUE_WAIT">DEFERRED_<wbr>ENQUEUE_<wbr>WAIT</a></dt><dd>How long a writer waits for room in a full deferred queue before it
+applies inline instead. Kept well under a second because the writer holds
+the tenant’s journal mutex while it waits.</dd><dt><a class="constant" href="constant.DEFERRED_QUEUE_CAPACITY.html" title="constant veld::intent_log::journal::DEFERRED_QUEUE_CAPACITY">DEFERRED_<wbr>QUEUE_<wbr>CAPACITY</a></dt><dd>Records a deferred projection may have queued before a writer starts
+waiting for room.</dd></dl><h2 id="traits" class="section-header">Traits<a href="#traits" class="anchor">§</a></h2><dl class="item-table"><dt><a class="trait" href="trait.TypedProjection.html" title="trait veld::intent_log::journal::TypedProjection">Typed<wbr>Projection</a></dt><dd>Object-safe variant of <code>Projection</code> that takes a <em>typed</em> payload + the
+LSN it was assigned, instead of a raw <code>IntentRecord</code>. The static
+<code>Projection</code> trait still exists for replay-time consumers (which work
+from <code>IntentRecord</code> straight off the log); this dyn-friendly variant
+is what <code>JournaledWriter</code> calls during normal writes.</dd></dl></section></div></main></body></html>

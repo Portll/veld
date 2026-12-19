@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["FRAME_INDEX_KEY","INTENT_LOG_SIDE_DATA","LIVE_MEMORY_IDS_KEY","MAX_SIDE_DATA_BYTES","SIDE_DATA_COMPACT_EVERY_WRITES"],"enum":["CheckpointStoreError"],"struct":["CheckpointStore"]};

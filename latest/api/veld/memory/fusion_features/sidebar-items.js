@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["begin","is_armed","record_with","take"],"struct":["CandidateRow","FusionFeatures"]};

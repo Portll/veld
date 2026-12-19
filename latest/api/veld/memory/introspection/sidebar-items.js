@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["ConsolidationEvent","EdgeFormationReason","InterferenceType","PruningReason","StrengtheningReason"],"struct":["AssociationChange","ConsolidationEventBuffer","ConsolidationInterference","ConsolidationReport","ConsolidationStats","FactChange","MemoryChange","ReplayEvent","ReportPeriod"]};

@@ -1,0 +1,301 @@
+<!DOCTYPE HTML>
+<html lang="en" class="rust sidebar-visible" dir="ltr">
+    <head>
+        <!-- Book generated using mdBook -->
+        <meta charset="UTF-8">
+        <title>Metrics - Veld — Agentic Memory</title>
+
+
+        <!-- Custom HTML head -->
+
+        <meta name="description" content="">
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <meta name="theme-color" content="#ffffff">
+
+        <link rel="icon" href="../favicon.svg">
+        <link rel="shortcut icon" href="../favicon.png">
+        <link rel="stylesheet" href="../css/variables.css">
+        <link rel="stylesheet" href="../css/general.css">
+        <link rel="stylesheet" href="../css/chrome.css">
+        <link rel="stylesheet" href="../css/print.css" media="print">
+
+        <!-- Fonts -->
+        <link rel="stylesheet" href="../FontAwesome/css/font-awesome.css">
+        <link rel="stylesheet" href="../fonts/fonts.css">
+
+        <!-- Highlight.js Stylesheets -->
+        <link rel="stylesheet" id="highlight-css" href="../highlight.css">
+        <link rel="stylesheet" id="tomorrow-night-css" href="../tomorrow-night.css">
+        <link rel="stylesheet" id="ayu-highlight-css" href="../ayu-highlight.css">
+
+        <!-- Custom theme stylesheets -->
+
+
+        <!-- Provide site root and default themes to javascript -->
+        <script>
+            const path_to_root = "../";
+            const default_light_theme = "rust";
+            const default_dark_theme = "navy";
+            window.path_to_searchindex_js = "../searchindex.js";
+        </script>
+        <!-- Start loading toc.js asap -->
+        <script src="../toc.js"></script>
+    </head>
+    <body>
+    <div id="mdbook-help-container">
+        <div id="mdbook-help-popup">
+            <h2 class="mdbook-help-title">Keyboard shortcuts</h2>
+            <div>
+                <p>Press <kbd>←</kbd> or <kbd>→</kbd> to navigate between chapters</p>
+                <p>Press <kbd>S</kbd> or <kbd>/</kbd> to search in the book</p>
+                <p>Press <kbd>?</kbd> to show this help</p>
+                <p>Press <kbd>Esc</kbd> to hide this help</p>
+            </div>
+        </div>
+    </div>
+    <div id="body-container">
+        <!-- Work around some values being stored in localStorage wrapped in quotes -->
+        <script>
+            try {
+                let theme = localStorage.getItem('mdbook-theme');
+                let sidebar = localStorage.getItem('mdbook-sidebar');
+
+                if (theme.startsWith('"') && theme.endsWith('"')) {
+                    localStorage.setItem('mdbook-theme', theme.slice(1, theme.length - 1));
+                }
+
+                if (sidebar.startsWith('"') && sidebar.endsWith('"')) {
+                    localStorage.setItem('mdbook-sidebar', sidebar.slice(1, sidebar.length - 1));
+                }
+            } catch (e) { }
+        </script>
+
+        <!-- Set the theme before any content is loaded, prevents flash -->
+        <script>
+            const default_theme = window.matchMedia("(prefers-color-scheme: dark)").matches ? default_dark_theme : default_light_theme;
+            let theme;
+            try { theme = localStorage.getItem('mdbook-theme'); } catch(e) { }
+            if (theme === null || theme === undefined) { theme = default_theme; }
+            const html = document.documentElement;
+            html.classList.remove('rust')
+            html.classList.add(theme);
+            html.classList.add("js");
+        </script>
+
+        <input type="checkbox" id="sidebar-toggle-anchor" class="hidden">
+
+        <!-- Hide / unhide sidebar before it is displayed -->
+        <script>
+            let sidebar = null;
+            const sidebar_toggle = document.getElementById("sidebar-toggle-anchor");
+            if (document.body.clientWidth >= 1080) {
+                try { sidebar = localStorage.getItem('mdbook-sidebar'); } catch(e) { }
+                sidebar = sidebar || 'visible';
+            } else {
+                sidebar = 'hidden';
+                sidebar_toggle.checked = false;
+            }
+            if (sidebar === 'visible') {
+                sidebar_toggle.checked = true;
+            } else {
+                html.classList.remove('sidebar-visible');
+            }
+        </script>
+
+        <nav id="sidebar" class="sidebar" aria-label="Table of contents">
+            <!-- populated by js -->
+            <mdbook-sidebar-scrollbox class="sidebar-scrollbox"></mdbook-sidebar-scrollbox>
+            <noscript>
+                <iframe class="sidebar-iframe-outer" src="../toc.html"></iframe>
+            </noscript>
+            <div id="sidebar-resize-handle" class="sidebar-resize-handle">
+                <div class="sidebar-resize-indicator"></div>
+            </div>
+        </nav>
+
+        <div id="page-wrapper" class="page-wrapper">
+
+            <div class="page">
+                <div id="menu-bar-hover-placeholder"></div>
+                <div id="menu-bar" class="menu-bar sticky">
+                    <div class="left-buttons">
+                        <label id="sidebar-toggle" class="icon-button" for="sidebar-toggle-anchor" title="Toggle Table of Contents" aria-label="Toggle Table of Contents" aria-controls="sidebar">
+                            <i class="fa fa-bars"></i>
+                        </label>
+                        <button id="theme-toggle" class="icon-button" type="button" title="Change theme" aria-label="Change theme" aria-haspopup="true" aria-expanded="false" aria-controls="theme-list">
+                            <i class="fa fa-paint-brush"></i>
+                        </button>
+                        <ul id="theme-list" class="theme-popup" aria-label="Themes" role="menu">
+                            <li role="none"><button role="menuitem" class="theme" id="default_theme">Auto</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="light">Light</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="rust">Rust</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="coal">Coal</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="navy">Navy</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="ayu">Ayu</button></li>
+                        </ul>
+                        <button id="search-toggle" class="icon-button" type="button" title="Search (`/`)" aria-label="Toggle Searchbar" aria-expanded="false" aria-keyshortcuts="/ s" aria-controls="searchbar">
+                            <i class="fa fa-search"></i>
+                        </button>
+                    </div>
+
+                    <h1 class="menu-title">Veld — Agentic Memory</h1>
+
+                    <div class="right-buttons">
+                        <a href="../print.html" title="Print this book" aria-label="Print this book">
+                            <i id="print-button" class="fa fa-print"></i>
+                        </a>
+                        <a href="https://github.com/Portll/veld" title="Git repository" aria-label="Git repository">
+                            <i id="git-repository-button" class="fa fa-github"></i>
+                        </a>
+                        <a href="https://github.com/Portll/veld/edit/main/docs/src/reference/metrics.md" title="Suggest an edit" aria-label="Suggest an edit" rel="edit">
+                            <i id="git-edit-button" class="fa fa-edit"></i>
+                        </a>
+
+                    </div>
+                </div>
+
+                <div id="search-wrapper" class="hidden">
+                    <form id="searchbar-outer" class="searchbar-outer">
+                        <div class="search-wrapper">
+                            <input type="search" id="searchbar" name="searchbar" placeholder="Search this book ..." aria-controls="searchresults-outer" aria-describedby="searchresults-header">
+                            <div class="spinner-wrapper">
+                                <i class="fa fa-spinner fa-spin"></i>
+                            </div>
+                        </div>
+                    </form>
+                    <div id="searchresults-outer" class="searchresults-outer hidden">
+                        <div id="searchresults-header" class="searchresults-header"></div>
+                        <ul id="searchresults">
+                        </ul>
+                    </div>
+                </div>
+
+                <!-- Apply ARIA attributes after the sidebar and the sidebar toggle button are added to the DOM -->
+                <script>
+                    document.getElementById('sidebar-toggle').setAttribute('aria-expanded', sidebar === 'visible');
+                    document.getElementById('sidebar').setAttribute('aria-hidden', sidebar !== 'visible');
+                    Array.from(document.querySelectorAll('#sidebar a')).forEach(function(link) {
+                        link.setAttribute('tabIndex', sidebar === 'visible' ? 0 : -1);
+                    });
+                </script>
+
+                <div id="content" class="content">
+                    <main>
+                        <!-- GENERATED FILE — do not edit by hand.
+     Source: src/**/*.rs (register_* macro calls)
+     Generator: docs/generators/src/bin/gen-metrics.rs
+     Regenerate: bash docs/regenerate.sh
+     (or, inside docs/generators/, run `cargo run --bin gen-metrics`) -->
+<h1 id="metrics-reference"><a class="header" href="#metrics-reference">Metrics Reference</a></h1>
+<p>Veld exposes <strong>51</strong> Prometheus metrics on the <code>/metrics</code> endpoint. Visibility is configured by <code>VELD_METRICS_PUBLIC</code> — when <code>true</code>, <code>/metrics</code> is unauthenticated; otherwise it requires an API key.</p>
+<div class="table-wrapper"><table><thead><tr><th>Name</th><th>Kind</th><th>Help</th><th>Source</th></tr></thead><tbody>
+<tr><td><code>veld_batch_store_duration_seconds</code></td><td>Histogram</td><td>Batch memory store operation duration</td><td><code>src/metrics.rs</code></td></tr>
+<tr><td><code>veld_batch_store_size</code></td><td>Histogram</td><td>Number of memories in batch store operations</td><td><code>src/metrics.rs</code></td></tr>
+<tr><td><code>veld_checkpoint_persist_total</code></td><td>IntCounterVec</td><td>Total projection checkpoint persist operations</td><td><code>src/metrics.rs</code></td></tr>
+<tr><td><code>veld_consolidate_duration_seconds</code></td><td>Histogram</td><td>Memory consolidation operation duration</td><td><code>src/metrics.rs</code></td></tr>
+<tr><td><code>veld_consolidate_total</code></td><td>IntCounterVec</td><td>Total memory consolidation operations</td><td><code>src/metrics.rs</code></td></tr>
+<tr><td><code>veld_cross_encoder_pairs_total</code></td><td>IntCounter</td><td>Cross-encoder pairs scored, by source (model or cache)</td><td><code>src/metrics.rs</code></td></tr>
+<tr><td><code>veld_cross_encoder_sessions</code></td><td>IntGaugeVec</td><td>Open ONNX sessions per cross-encoder model</td><td><code>src/metrics.rs</code></td></tr>
+<tr><td><code>veld_embed_background_duration_seconds</code></td><td>Histogram</td><td>Background embed_and_index operation duration</td><td><code>src/metrics.rs</code></td></tr>
+<tr><td><code>veld_embedding_backlog_pending</code></td><td>IntGaugeVec</td><td>Memories stored without a vector, awaiting the embedder</td><td><code>src/metrics.rs</code></td></tr>
+<tr><td><code>veld_embedding_cache_content_total</code></td><td>IntCounterVec</td><td>Content embedding cache operations</td><td><code>src/metrics.rs</code></td></tr>
+<tr><td><code>veld_embedding_cache_query_total</code></td><td>IntCounter</td><td>Query embedding cache operations</td><td><code>src/metrics.rs</code></td></tr>
+<tr><td><code>veld_embedding_generate_duration_seconds</code></td><td>HistogramVec</td><td>Embedding generation duration</td><td><code>src/metrics.rs</code></td></tr>
+<tr><td><code>veld_embedding_generate_total</code></td><td>IntCounterVec</td><td>Total embedding generations</td><td><code>src/metrics.rs</code></td></tr>
+<tr><td><code>veld_errors_total</code></td><td>IntCounterVec</td><td>Total errors by type</td><td><code>src/metrics.rs</code></td></tr>
+<tr><td><code>veld_hebbian_reinforce_duration_seconds</code></td><td>HistogramVec</td><td>Hebbian reinforcement operation duration</td><td><code>src/metrics.rs</code></td></tr>
+<tr><td><code>veld_hebbian_reinforce_total</code></td><td>IntGauge</td><td>Total Hebbian reinforcement operations</td><td><code>src/metrics.rs</code></td></tr>
+<tr><td><code>veld_hebbian_strengthen_events_total</code></td><td>IntCounterVec</td><td>Synapse strengthening events by evidential outcome</td><td><code>src/metrics.rs</code></td></tr>
+<tr><td><code>veld_http_request_duration_seconds</code></td><td>HistogramVec</td><td>HTTP request duration in seconds</td><td><code>src/metrics.rs</code></td></tr>
+<tr><td><code>veld_http_requests_total</code></td><td>IntCounterVec</td><td>Total HTTP requests</td><td><code>src/metrics.rs</code></td></tr>
+<tr><td><code>veld_intent_log_append_duration_seconds</code></td><td>Histogram</td><td>Intent log append duration</td><td><code>src/metrics.rs</code></td></tr>
+<tr><td><code>veld_intent_log_append_total</code></td><td>IntCounterVec</td><td>Total intent log append operations</td><td><code>src/metrics.rs</code></td></tr>
+<tr><td><code>veld_intent_log_sync_duration_seconds</code></td><td>Histogram</td><td>Intent log sync (fsync) duration</td><td><code>src/metrics.rs</code></td></tr>
+<tr><td><code>veld_intent_log_sync_total</code></td><td>IntCounterVec</td><td>Total intent log sync (fsync) operations</td><td><code>src/metrics.rs</code></td></tr>
+<tr><td><code>veld_legacy_fallback_branch_total</code></td><td>HistogramVec</td><td>Total fallback deserialization branch hits</td><td><code>src/metrics.rs</code></td></tr>
+<tr><td><code>veld_memories_by_tier</code></td><td>IntGauge</td><td>Total memories by tier</td><td><code>src/metrics.rs</code></td></tr>
+<tr><td><code>veld_ontological_intent_confidence</code></td><td>Histogram</td><td>Distribution of inferred ontological intent confidence scores</td><td><code>src/metrics.rs</code></td></tr>
+<tr><td><code>veld_ontological_rerank_boost</code></td><td>Histogram</td><td>Distribution of ontological re-rank boost values applied to memories</td><td><code>src/metrics.rs</code></td></tr>
+<tr><td><code>veld_projection_apply_duration_seconds</code></td><td>HistogramVec</td><td>Projection apply duration (labelled per projection)</td><td><code>src/metrics.rs</code></td></tr>
+<tr><td><code>veld_projection_apply_total</code></td><td>IntGauge</td><td>Total projection apply operations</td><td><code>src/metrics.rs</code></td></tr>
+<tr><td><code>veld_projection_checkpoint_lsn</code></td><td>IntGaugeVec</td><td>Last persisted checkpoint LSN per projection</td><td><code>src/metrics.rs</code></td></tr>
+<tr><td><code>veld_projection_lag_records</code></td><td>IntGaugeVec</td><td>How far a projection lags the head of the intent log, in records</td><td><code>src/metrics.rs</code></td></tr>
+<tr><td><code>veld_projection_replay_records_total</code></td><td>IntCounterVec</td><td>Total records applied to a projection during replay</td><td><code>src/metrics.rs</code></td></tr>
+<tr><td><code>veld_recall_neighbour_candidates_total</code></td><td>IntCounterVec</td><td>Conversation turns neighbour expansion handed to the pre-rerank pool, by direction</td><td><code>src/metrics.rs</code></td></tr>
+<tr><td><code>veld_resource_limit_rejections</code></td><td>IntCounterVec</td><td>Requests rejected due to resource limits</td><td><code>src/metrics.rs</code></td></tr>
+<tr><td><code>veld_retrieval_variance_graph</code></td><td>Histogram</td><td>Average graph signal contribution to final retrieval score</td><td><code>src/metrics.rs</code></td></tr>
+<tr><td><code>veld_retrieval_variance_linguistic</code></td><td>Histogram</td><td>Average linguistic signal contribution to final retrieval score</td><td><code>src/metrics.rs</code></td></tr>
+<tr><td><code>veld_retrieval_variance_semantic</code></td><td>IntGauge</td><td>Average semantic signal contribution to final retrieval score</td><td><code>src/metrics.rs</code></td></tr>
+<tr><td><code>veld_retrieve_duration_seconds</code></td><td>HistogramVec</td><td>Memory retrieve operation duration</td><td><code>src/metrics.rs</code></td></tr>
+<tr><td><code>veld_retrieve_results</code></td><td>HistogramVec</td><td>Number of results returned per query</td><td><code>src/metrics.rs</code></td></tr>
+<tr><td><code>veld_retrieve_total</code></td><td>IntCounterVec</td><td>Total memory retrieve operations</td><td><code>src/metrics.rs</code></td></tr>
+<tr><td><code>veld_rocksdb_ops_total</code></td><td>Histogram</td><td>Total RocksDB operations</td><td><code>src/metrics.rs</code></td></tr>
+<tr><td><code>veld_similarity_bar_evaluated_total</code></td><td>IntCounterVec</td><td>Mapped-cosine comparisons against each similarity bar</td><td><code>src/metrics.rs</code></td></tr>
+<tr><td><code>veld_similarity_bar_fired_total</code></td><td>IntCounterVec</td><td>Mapped-cosine comparisons that crossed each similarity bar</td><td><code>src/metrics.rs</code></td></tr>
+<tr><td><code>veld_store_duration_seconds</code></td><td>Histogram</td><td>Memory store operation duration</td><td><code>src/metrics.rs</code></td></tr>
+<tr><td><code>veld_store_total</code></td><td>IntCounterVec</td><td>Total memory store operations</td><td><code>src/metrics.rs</code></td></tr>
+<tr><td><code>veld_turn_context_total</code></td><td>IntCounterVec</td><td>Conversation turns contextualised at ingest, by prior-turn source</td><td><code>src/metrics.rs</code></td></tr>
+<tr><td><code>veld_turn_derived_total</code></td><td>IntCounterVec</td><td>Episode links derived into linked memories at ingest, by field</td><td><code>src/metrics.rs</code></td></tr>
+<tr><td><code>veld_vector_search_total</code></td><td>IntGauge</td><td>Total vector search operations</td><td><code>src/metrics.rs</code></td></tr>
+<tr><td><code>veld_write_gate_duplicates_total</code></td><td>IntCounter</td><td>Memories kept and tagged as duplicates by the write gate, by kind</td><td><code>src/metrics.rs</code></td></tr>
+<tr><td><code>veld_write_stage_duration_seconds</code></td><td>HistogramVec</td><td>Duration of each stage of the memory write path</td><td><code>src/metrics.rs</code></td></tr>
+<tr><td><code>veld_write_stage_timeouts_total</code></td><td>IntCounterVec</td><td>Write-path stages that exceeded 30 seconds</td><td><code>src/metrics.rs</code></td></tr>
+</tbody></table>
+</div>
+<hr />
+<p><em>Metric kind is the suffix of the macro: <code>counter</code>, <code>gauge</code>, <code>histogram</code>, <code>int_counter</code>, <code>int_counter_vec</code>, <code>histogram_vec</code>, etc.</em></p>
+
+                    </main>
+
+                    <nav class="nav-wrapper" aria-label="Page navigation">
+                        <!-- Mobile navigation buttons -->
+                            <a rel="prev" href="../reference/errors.html" class="mobile-nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                                <i class="fa fa-angle-left"></i>
+                            </a>
+
+                            <a rel="next prefetch" href="../guides/claude-code-integration.html" class="mobile-nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                                <i class="fa fa-angle-right"></i>
+                            </a>
+
+                        <div style="clear: both"></div>
+                    </nav>
+                </div>
+            </div>
+
+            <nav class="nav-wide-wrapper" aria-label="Page navigation">
+                    <a rel="prev" href="../reference/errors.html" class="nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                        <i class="fa fa-angle-left"></i>
+                    </a>
+
+                    <a rel="next prefetch" href="../guides/claude-code-integration.html" class="nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                        <i class="fa fa-angle-right"></i>
+                    </a>
+            </nav>
+
+        </div>
+
+
+
+
+        <script>
+            window.playground_copyable = true;
+        </script>
+
+
+        <script src="../elasticlunr.min.js"></script>
+        <script src="../mark.min.js"></script>
+        <script src="../searcher.js"></script>
+
+        <script src="../clipboard.min.js"></script>
+        <script src="../highlight.js"></script>
+        <script src="../book.js"></script>
+
+        <!-- Custom JS scripts -->
+        <script src="../mermaid.min.js"></script>
+        <script src="../mermaid-init.js"></script>
+
+
+
+    </div>
+    </body>
+</html>

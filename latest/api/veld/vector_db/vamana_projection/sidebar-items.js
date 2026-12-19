@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["ID_MAP_PERSIST_EVERY"],"enum":["VamanaEmbeddingKind","VamanaProjectionError"],"struct":["VamanaProjection","VamanaProjectionBootstrap"]};

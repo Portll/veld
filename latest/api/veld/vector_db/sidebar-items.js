@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["SPANN_AUTO_THRESHOLD"],"enum":["BackendType","VectorIndexBackend"],"mod":["distance_inline","hnsw","pq","quantized","spann","vamana","vamana_persist","vamana_projection"],"struct":["BackendConfig"]};

@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["MAX_TABLE_NAME_LEN"],"enum":["DatasetError"],"fn":["sanitise_sql_identifier","sanitise_table_name"],"struct":["DatasetMeta","DatasetRef","DatasetRow","InMemoryDatasetStore"],"trait":["DatasetStore"]};

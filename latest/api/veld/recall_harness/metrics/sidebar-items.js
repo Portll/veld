@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["hit_at_k","map","mrr","ndcg_at_k","p_at_1","paired_bootstrap_ci","precision_at_k","recall_at_k"],"struct":["Metrics"]};

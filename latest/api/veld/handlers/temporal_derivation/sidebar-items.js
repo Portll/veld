@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["derive_answer_for_user_query"],"struct":["DerivedAnswer","TemporalFactWire"]};

@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["ARCTIC_XS_ID","QUERY_PREFIX"],"fn":["query_text"],"struct":["ArcticConfig","ArcticEmbedder"]};

@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["import_separate_db_into_cf","user_has_memories","visit_records_read_only","write_options"],"struct":["RocksDbAuditStore","RocksDbBackupStore","RocksDbBatchWriter","RocksDbColumnFamilyStore","RocksDbColumnStore","RocksDbDefaultKeyValueStore","RocksDbGraphStore","RocksDbMigrationStore","RocksDbPrimaryMemoryStore","RocksDbStorageFactory"]};

@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["MS_MARCO_MINILM_L6_ID","WARMUP_TEXT"],"fn":["cross_encoder_for","current_rerank_depth","default_cross_encoder","list_registered","load_cross_encoder","load_cross_encoder_from_env","lookup","prewarm","register"],"struct":["CrossEncoderConfig","CrossEncoderSpec","EnsembleCrossEncoder","OnnxCrossEncoder"],"trait":["CrossEncoderModel"]};

@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["get_dials","get_dials_schema","set_dials"],"struct":["DialSlider","DialsQuery","DialsSchemaResponse","SetDialsRequest"],"type":["AppState"]};

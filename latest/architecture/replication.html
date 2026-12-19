@@ -1,0 +1,473 @@
+<!DOCTYPE HTML>
+<html lang="en" class="rust sidebar-visible" dir="ltr">
+    <head>
+        <!-- Book generated using mdBook -->
+        <meta charset="UTF-8">
+        <title>Live replication - Veld — Agentic Memory</title>
+
+
+        <!-- Custom HTML head -->
+
+        <meta name="description" content="">
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <meta name="theme-color" content="#ffffff">
+
+        <link rel="icon" href="../favicon.svg">
+        <link rel="shortcut icon" href="../favicon.png">
+        <link rel="stylesheet" href="../css/variables.css">
+        <link rel="stylesheet" href="../css/general.css">
+        <link rel="stylesheet" href="../css/chrome.css">
+        <link rel="stylesheet" href="../css/print.css" media="print">
+
+        <!-- Fonts -->
+        <link rel="stylesheet" href="../FontAwesome/css/font-awesome.css">
+        <link rel="stylesheet" href="../fonts/fonts.css">
+
+        <!-- Highlight.js Stylesheets -->
+        <link rel="stylesheet" id="highlight-css" href="../highlight.css">
+        <link rel="stylesheet" id="tomorrow-night-css" href="../tomorrow-night.css">
+        <link rel="stylesheet" id="ayu-highlight-css" href="../ayu-highlight.css">
+
+        <!-- Custom theme stylesheets -->
+
+
+        <!-- Provide site root and default themes to javascript -->
+        <script>
+            const path_to_root = "../";
+            const default_light_theme = "rust";
+            const default_dark_theme = "navy";
+            window.path_to_searchindex_js = "../searchindex.js";
+        </script>
+        <!-- Start loading toc.js asap -->
+        <script src="../toc.js"></script>
+    </head>
+    <body>
+    <div id="mdbook-help-container">
+        <div id="mdbook-help-popup">
+            <h2 class="mdbook-help-title">Keyboard shortcuts</h2>
+            <div>
+                <p>Press <kbd>←</kbd> or <kbd>→</kbd> to navigate between chapters</p>
+                <p>Press <kbd>S</kbd> or <kbd>/</kbd> to search in the book</p>
+                <p>Press <kbd>?</kbd> to show this help</p>
+                <p>Press <kbd>Esc</kbd> to hide this help</p>
+            </div>
+        </div>
+    </div>
+    <div id="body-container">
+        <!-- Work around some values being stored in localStorage wrapped in quotes -->
+        <script>
+            try {
+                let theme = localStorage.getItem('mdbook-theme');
+                let sidebar = localStorage.getItem('mdbook-sidebar');
+
+                if (theme.startsWith('"') && theme.endsWith('"')) {
+                    localStorage.setItem('mdbook-theme', theme.slice(1, theme.length - 1));
+                }
+
+                if (sidebar.startsWith('"') && sidebar.endsWith('"')) {
+                    localStorage.setItem('mdbook-sidebar', sidebar.slice(1, sidebar.length - 1));
+                }
+            } catch (e) { }
+        </script>
+
+        <!-- Set the theme before any content is loaded, prevents flash -->
+        <script>
+            const default_theme = window.matchMedia("(prefers-color-scheme: dark)").matches ? default_dark_theme : default_light_theme;
+            let theme;
+            try { theme = localStorage.getItem('mdbook-theme'); } catch(e) { }
+            if (theme === null || theme === undefined) { theme = default_theme; }
+            const html = document.documentElement;
+            html.classList.remove('rust')
+            html.classList.add(theme);
+            html.classList.add("js");
+        </script>
+
+        <input type="checkbox" id="sidebar-toggle-anchor" class="hidden">
+
+        <!-- Hide / unhide sidebar before it is displayed -->
+        <script>
+            let sidebar = null;
+            const sidebar_toggle = document.getElementById("sidebar-toggle-anchor");
+            if (document.body.clientWidth >= 1080) {
+                try { sidebar = localStorage.getItem('mdbook-sidebar'); } catch(e) { }
+                sidebar = sidebar || 'visible';
+            } else {
+                sidebar = 'hidden';
+                sidebar_toggle.checked = false;
+            }
+            if (sidebar === 'visible') {
+                sidebar_toggle.checked = true;
+            } else {
+                html.classList.remove('sidebar-visible');
+            }
+        </script>
+
+        <nav id="sidebar" class="sidebar" aria-label="Table of contents">
+            <!-- populated by js -->
+            <mdbook-sidebar-scrollbox class="sidebar-scrollbox"></mdbook-sidebar-scrollbox>
+            <noscript>
+                <iframe class="sidebar-iframe-outer" src="../toc.html"></iframe>
+            </noscript>
+            <div id="sidebar-resize-handle" class="sidebar-resize-handle">
+                <div class="sidebar-resize-indicator"></div>
+            </div>
+        </nav>
+
+        <div id="page-wrapper" class="page-wrapper">
+
+            <div class="page">
+                <div id="menu-bar-hover-placeholder"></div>
+                <div id="menu-bar" class="menu-bar sticky">
+                    <div class="left-buttons">
+                        <label id="sidebar-toggle" class="icon-button" for="sidebar-toggle-anchor" title="Toggle Table of Contents" aria-label="Toggle Table of Contents" aria-controls="sidebar">
+                            <i class="fa fa-bars"></i>
+                        </label>
+                        <button id="theme-toggle" class="icon-button" type="button" title="Change theme" aria-label="Change theme" aria-haspopup="true" aria-expanded="false" aria-controls="theme-list">
+                            <i class="fa fa-paint-brush"></i>
+                        </button>
+                        <ul id="theme-list" class="theme-popup" aria-label="Themes" role="menu">
+                            <li role="none"><button role="menuitem" class="theme" id="default_theme">Auto</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="light">Light</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="rust">Rust</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="coal">Coal</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="navy">Navy</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="ayu">Ayu</button></li>
+                        </ul>
+                        <button id="search-toggle" class="icon-button" type="button" title="Search (`/`)" aria-label="Toggle Searchbar" aria-expanded="false" aria-keyshortcuts="/ s" aria-controls="searchbar">
+                            <i class="fa fa-search"></i>
+                        </button>
+                    </div>
+
+                    <h1 class="menu-title">Veld — Agentic Memory</h1>
+
+                    <div class="right-buttons">
+                        <a href="../print.html" title="Print this book" aria-label="Print this book">
+                            <i id="print-button" class="fa fa-print"></i>
+                        </a>
+                        <a href="https://github.com/Portll/veld" title="Git repository" aria-label="Git repository">
+                            <i id="git-repository-button" class="fa fa-github"></i>
+                        </a>
+                        <a href="https://github.com/Portll/veld/edit/main/docs/src/architecture/replication.md" title="Suggest an edit" aria-label="Suggest an edit" rel="edit">
+                            <i id="git-edit-button" class="fa fa-edit"></i>
+                        </a>
+
+                    </div>
+                </div>
+
+                <div id="search-wrapper" class="hidden">
+                    <form id="searchbar-outer" class="searchbar-outer">
+                        <div class="search-wrapper">
+                            <input type="search" id="searchbar" name="searchbar" placeholder="Search this book ..." aria-controls="searchresults-outer" aria-describedby="searchresults-header">
+                            <div class="spinner-wrapper">
+                                <i class="fa fa-spinner fa-spin"></i>
+                            </div>
+                        </div>
+                    </form>
+                    <div id="searchresults-outer" class="searchresults-outer hidden">
+                        <div id="searchresults-header" class="searchresults-header"></div>
+                        <ul id="searchresults">
+                        </ul>
+                    </div>
+                </div>
+
+                <!-- Apply ARIA attributes after the sidebar and the sidebar toggle button are added to the DOM -->
+                <script>
+                    document.getElementById('sidebar-toggle').setAttribute('aria-expanded', sidebar === 'visible');
+                    document.getElementById('sidebar').setAttribute('aria-hidden', sidebar !== 'visible');
+                    Array.from(document.querySelectorAll('#sidebar a')).forEach(function(link) {
+                        link.setAttribute('tabIndex', sidebar === 'visible' ? 0 : -1);
+                    });
+                </script>
+
+                <div id="content" class="content">
+                    <main>
+                        <h1 id="live-replication"><a class="header" href="#live-replication">Live replication</a></h1>
+<p>A follower instance tails a leader's per-user intent logs over HTTP and applies every
+frame to its own store, then journals the same frame locally so its projections and its own
+log follow. The intent log holds a full memory snapshot per <code>Remember</code>/<code>Update</code> and a
+<code>Forget</code>/<code>SetAnchored</code> otherwise (<code>Anchor</code> in older logs), so a follower that starts empty converges on the leader's
+memories by replaying from LSN 0 with ids and timestamps intact. Embeddings travel inside
+the snapshot: the follower never re-embeds.</p>
+<p>Code: <code>src/replication.rs</code> (feed, follower loop, apply), <code>src/handlers/replication.rs</code>
+(routes). Shipped in 0.8.0; coalescing and batching in 0.8.2; per-tenant isolation,
+divergence detection and transport rules in 0.8.3.</p>
+<h2 id="routes"><a class="header" href="#routes">Routes</a></h2>
+<p>All under <code>/api/admin/replication/</code>, on the protected router (per-user API key) with the
+admin key checked in-handler (<code>X-Admin-API-Key</code>, the leader's <code>VELD_ADMIN_API_KEY</code>). The
+feed carries every tenant's memories in the clear, which the per-user key alone must not
+reach.</p>
+<div class="table-wrapper"><table><thead><tr><th>Route</th><th>Role</th><th>Purpose</th></tr></thead><tbody>
+<tr><td><code>GET status</code></td><td>both</td><td><code>instance_id</code>, this process's id, new at every start; <code>users: [{user_id, log_bytes}]</code> this instance can feed; <code>followers</code> that polled it in the last 10 minutes, left out of the reply to a follower's own poll (one that sends <code>X-Veld-Instance-Id</code>); <code>following</code> when it tails a leader</td></tr>
+<tr><td><code>GET records?user_id&amp;after_lsn&amp;limit</code></td><td>leader</td><td>Frames after <code>after_lsn</code>, decrypted, base64, with <code>head_lsn</code>, <code>more</code> and <code>log_created</code>. 404 for a tenant with no log; it never creates one</td></tr>
+<tr><td><code>POST follow {source, admin_key, api_key?}</code></td><td>follower</td><td>Start tailing; refused when the source is this instance (any loopback name with this port, or a source whose status reports this process's <code>instance_id</code>) or already follows it. A leader whose status carries no <code>instance_id</code> (an older build) is followed</td></tr>
+<tr><td><code>POST unfollow</code></td><td>follower</td><td>Stop; a poll in progress stops at its next page; the cursor is kept</td></tr>
+</tbody></table>
+</div>
+<p>At boot: <code>VELD_REPLICATE_FROM</code>, <code>VELD_REPLICATE_ADMIN_KEY</code>, <code>VELD_REPLICATE_API_KEY</code>,
+<code>VELD_REPLICATE_INTERVAL_SECS</code> (default 2).</p>
+<h2 id="transport-and-keys"><a class="header" href="#transport-and-keys">Transport and keys</a></h2>
+<p>The admin key and API key ride every request. A leader on another host must be <code>https</code>;
+plain <code>http</code> is accepted only for loopback, or with <code>VELD_REPLICATE_INSECURE_HTTP=1</code> for a
+private link. URLs carrying credentials are refused. When no API key is given, the
+follower offers its own key only to a leader on this host; a remote leader must be given
+its key. A leader's error body is echoed back in at most 300 characters, and a reply over
+256 MB is refused.</p>
+<p><code>VELD_CA_CERT</code> adds a PEM bundle of trust roots to the built-in ones, for a leader whose
+certificate a private CA signed. <code>VELD_REPLICATE_CLIENT_CERT</code> and
+<code>VELD_REPLICATE_CLIENT_KEY</code>, set together, present a client certificate to a leader that
+requires one. The client is built when a follow starts, so a missing, unreadable or
+unparseable file fails the follow with the variable and the path named. See
+<a href="../guides/network-access.html">Network access</a>.</p>
+<h2 id="follower-loop"><a class="header" href="#follower-loop">Follower loop</a></h2>
+<p>Every interval: <code>GET status</code> on the leader; then each tenant is synced on its own:</p>
+<ul>
+<li><strong>Skipped</strong> when its log length is unchanged since its last clean sync, while it waits out
+its backoff after a failure, or while it is diverged.</li>
+<li><strong>Paged</strong> from its cursor through <code>records</code>. A page is <strong>coalesced</strong> before it is applied:
+for each memory id, only the last <code>Remember</code>/<code>Update</code> snapshot in the page and the frames
+after it (<code>Forget</code>, <code>SetAnchored</code>, <code>Anchor</code>) survive. Logs are Update-heavy because every access and
+consolidation re-journals a memory, so this removes more than half the writes. Surviving
+snapshots are upserted through <code>MemorySystem::upsert_memories</code> with one BM25 commit per
+page; then each surviving frame is journaled locally with <code>journal_and_apply</code>. A frame
+naming another tenant, or a snapshot whose memory id differs from its frame's, fails the
+page.</li>
+<li><strong>Cursor saved after every page</strong> under <code>&lt;data&gt;/replication/&lt;source&gt;.json</code>, so a
+restarted follower resumes at the last applied page. An unparseable cursor is renamed
+to <code>.json.unreadable</code>, logged, and the tenants replay from the start.</li>
+<li><strong>Failures are per tenant.</strong> A tenant whose page fails records the full error chain,
+retries on its own backoff (the interval doubled per failure, capped at five minutes),
+and does not hold up the tenants after it. Before 0.8.3 one failing tenant stopped every
+tenant sorted after it; on 2026-10-18 that held portll still for two hours.</li>
+<li><strong>Divergence.</strong> Each page reports the leader's next LSN and its log's identity (the
+creation time in its header). If the next LSN is not above what the follower applied,
+or the identity changed, the leader's log was restored, rolled back or recreated, and
+the follower's copy no longer matches it. The tenant is marked <code>diverged</code>, logged once
+at error level, and not synced again. To resync it, stop the follower, remove the
+tenant's directory on the follower, and start it: a diverged tenant with no local data
+replays from the start.</li>
+<li><strong>Leader unreachable.</strong> The loop backs off the same way and logs a warning only when the
+error changes.</li>
+<li><strong>Shutdown.</strong> At the shutdown signal the follower starts no request and no page; a page
+already being applied finishes and saves its cursor. The follower runs on the server's
+task tracker, so the shutdown drain (up to 10 s) waits for that page before the store
+flush and the vector-index save. Before this, it kept applying through both: on
+2026-10-19 the replica applied frames for 51 s after "Server shutdown complete".</li>
+</ul>
+<p>A <code>follow</code> or <code>unfollow</code> bumps a generation number; a poll started under an older
+generation stops at its next page and writes nothing, so switching targets cannot mix
+two leaders' cursors.</p>
+<p>Status reports, per tenant: applied LSN, the leader's next LSN, <code>lag</code> (leader frames not
+yet applied: <code>leader_head_lsn - 1 - applied_lsn</code>, or the whole log when nothing is
+applied), frames consumed and journaled, failures, last error and divergence; and overall:
+pages applied, polls (passes over every tenant) finished, when the current pass started
+(<code>pass_started</code>), the tenant it is syncing (<code>syncing</code>) and the last leader error. An
+initial sync is a single pass that can last hours, so <code>polls</code> stays at 0 through it;
+<code>pages</code>, <code>syncing</code> and <code>last_applied</code> show it moving.</p>
+<h2 id="a-follower-is-a-read-only-replica"><a class="header" href="#a-follower-is-a-read-only-replica">A follower is a read-only replica</a></h2>
+<p>While an instance follows a leader, only the frames it applies write to it:</p>
+<ul>
+<li><strong>Client writes are refused</strong> with <code>503 READ_ONLY_REPLICA</code> and <code>Retry-After: 30</code>.
+<code>src/handlers/replica.rs</code> classifies every protected route in <code>ROUTES</code>, one layer on the
+protected router applies the table, and a test holds the table to the routes
+<code>build_protected_routes</code> mounts. The body names the leader (<code>leader: {instance_id, url}</code>)
+to a caller whose API key was verified. A webhook arrives without one and is refused
+without the leader named.</li>
+<li><strong>Reads of stores replication does not carry</strong> answer <code>503 NOT_REPLICATED</code> rather than
+empty or stale data: todos and their comments, projects and project files, reminders,
+context blocks, the knowledge graph and tag provenance, facts, lineage, sessions, A/B
+tests, datasets, consolidation events and Claude session status. Memory reads (recall,
+list, get, search, export) are served. Where a served read also draws on such a store,
+it says so in <code>not_replicated</code>: <code>proactive_context</code> lists its <code>relevant_todos</code>,
+<code>due_reminders</code>, <code>context_reminders</code> and <code>relevant_facts</code> sections, and
+<code>/api/export/mif</code> lists <code>todos</code>, <code>projects</code>, <code>reminders</code> and, when asked for,
+<code>knowledge_graph</code>.</li>
+<li><strong>Recall makes no usage writes</strong>, as under <code>VELD_RECALL_READONLY=1</code>: no access counts,
+coactivation edges, interference, retrieval counter, reconsolidation boost or feedback.
+<code>proactive_context</code> does not auto-ingest, and its <code>ingested_memory_id</code> is empty.</li>
+<li><strong>Writers outside the router are refused too.</strong> <code>/api/stream</code> refuses the upgrade, and
+a socket opened before a runtime follow answers its next message with an error frame,
+<code>{type: "error", code: "READ_ONLY_REPLICA", fatal: true}</code>, then closes with code 1013
+(try again later). The zenoh remember, forget, stream and mission start and end
+handlers drop the sample and log the refusal under the same code; a zenoh auto-topic
+keeps its session and ingests again after an unfollow. Zenoh recall stores no pending
+feedback. <code>src/replication.rs</code> <code>Replication::client_writes_allowed</code> is the one check
+they share.</li>
+<li><strong>Maintenance changes no record.</strong> Decay write-back, tier promotion, compression,
+consolidation, fact extraction, graph strengthening and decay, the sleep-time passes and
+reminder cleanup are skipped; the heavy cycle's flush, cache pruning, vector-index
+compaction (a rebuild of an index past its rebuild or deleted-vector threshold) and
+journal erasure of forgotten memories (see <a href="intent-log.html">the intent log</a>) still run.
+Reminders do not fire and the embedding backlog does not drain; the embed queue still
+gives replicated memories vectors in the follower's own spaces (see
+<a href="#across-embedding-spaces">Across embedding spaces</a>). The sleep-time workers claim
+nothing. Work that began before a runtime follow stops writing: a
+maintenance cycle before its next tenant or write phase, a detached <code>/api/consolidate</code>
+or <code>/api/consolidation/sleep</code> pass before its next phase, and a sleep-time pass before
+it applies its rewrite (its queue item is released for after an unfollow).</li>
+<li><strong>Writable on a follower, because no leader owns them:</strong> the user-auth surface (this
+instance's logins, sessions and keyring), <code>follow</code> and <code>unfollow</code> (unfollowing is how
+an operator promotes a follower), backup create and purge, and vector-index rebuild
+and repair (<code>/api/index/rebuild</code>, <code>/api/index/repair</code>), which write the index and its
+id mappings from the stored records and no record, as does a space map fit
+(<code>/api/spaces/align</code>). <code>/api/spaces/retire</code> drops kept vectors from records, so it is
+refused.</li>
+</ul>
+<p><code>GET /api/replication/role</code> takes any API key, and neither the admin key nor a tenant. It
+reports <code>{role: leader|follower|standalone, instance_id, leader_instance_id?, leader_url?, lag_frames?, lag_seconds?, leader_contact_age_seconds?, followers_count?, max_lag_frames?}</code>. A leader is an instance that follows nothing and has been polled in
+the last 10 minutes; it reports how many followers did and the largest of their summed
+<code>lag_frames</code>. A follower reports <code>lag_frames</code>, the sum of its tenants' <code>lag</code>, and two
+times, whole seconds:</p>
+<ul>
+<li><code>lag_seconds</code> is how far behind the leader the follower was at its last catch-up: from
+the moment the last pass that left every tenant at its head asked the leader for its
+tenants, to the end of the last pass (a pass ends only once it has read the leader's
+status). It is absent until a pass has caught up since following began. It holds its
+value while the leader is unreachable, so it says how current the follower was when
+the leader went, which is what failover eligibility is decided on.</li>
+<li><code>leader_contact_age_seconds</code> is the time since a request to the leader last
+succeeded, its status or a page of its feed, measured when the response is built. It
+grows while the leader is unreachable, and stays within a poll interval through an
+initial sync, whose pages each reach the leader. It is absent until the first request
+succeeds after following began.</li>
+</ul>
+<p>A follower's responses to requests whose API key was verified carry them as
+<code>X-Veld-Replica-Lag-Seconds</code> and <code>X-Veld-Replica-Contact-Age-Seconds</code>, each only when
+known. <code>/health/ready</code> is unchanged: it is public and publishes no topology.</p>
+<h2 id="the-leaders-view-of-its-followers"><a class="header" href="#the-leaders-view-of-its-followers">The leader's view of its followers</a></h2>
+<p>A follower sends <code>X-Veld-Instance-Id</code> (its <code>instance_id</code>) on every <code>status</code> and <code>records</code>
+request, and <code>X-Veld-Follower-Url</code> with its TLS URL when it has a TLS listener. The
+leader keeps, in memory, one entry per follower that named itself, at most 64 (a new one
+evicts the one polled longest ago), and drops a follower that has not polled for 10
+minutes. <code>status</code> lists them:</p>
+<pre><code>followers: [{instance_id, url?, remote_addr, first_seen, last_poll,
+             users: {user_id: {requested_lsn, leader_head_lsn, lag_frames}}}]
+</code></pre>
+<ul>
+<li><code>url</code> is what the follower says it is: kept only if it parses as an http(s) URL of at
+most 512 bytes with no credentials, shown and never dialled. <code>remote_addr</code> is the
+socket's peer.</li>
+<li><code>requested_lsn</code> is the first LSN the follower asked for. Its <code>after_lsn</code> is its cursor,
+the last frame it applied, so it asks for <code>after_lsn + 1</code>, or 0 when it has applied
+nothing.</li>
+<li><code>lag_frames = leader_head_lsn - (requested_lsn + served)</code>, 0 at least, where <code>served</code>
+is the number of frames the reply carried: what the leader held that the follower had
+still not been sent when the reply left. The feed serves contiguous LSNs from
+<code>requested_lsn</code>, so a reply that carried everything up to the head records 0, and a
+page the limit cut short records what remains. A follower does not ask again for a
+tenant whose log is unchanged, so the value stands until that tenant's next change.
+Once the follower has applied the reply, its own <code>lag</code>
+(<code>leader_head_lsn - 1 - applied_lsn</code>) is the same count.</li>
+</ul>
+<h2 id="across-embedding-spaces"><a class="header" href="#across-embedding-spaces">Across embedding spaces</a></h2>
+<p>A follower may run another embedder than its leader. Every page says how the leader reads a
+vector slot that records no space (<code>slot_spaces</code>: its primary and secondary index spaces), and
+lists the spaces of the vectors its snapshots hold (<code>spaces</code>). The leader takes <code>slot_spaces</code>
+from the tenant's open memory system, else the space registry beside its store, else the corpus
+markers; it opens nothing to answer. The follower shows the last page's <code>spaces</code> per tenant
+as <code>leader_spaces</code> in its status.</p>
+<p>The follower reads each snapshot as the leader does, then keeps in its slots only vectors in its
+own spaces (<code>MemorySystem::normalise_replicated</code>):</p>
+<ul>
+<li>A slot recording no space takes the leader's space for it. A snapshot journaled before spaces
+were recorded, with a vector as wide as the follower's, is not read as the follower's.</li>
+<li>A vector in a space the follower does not write moves to the memory's kept vectors. The
+memory is queued for a vector in the follower's space, a batch per embedder call. A replica
+gets its vectors only: the write gate and interference detection are the leader's, and its
+frames carry what they decided.</li>
+<li>The frame journaled on the follower is the snapshot as the follower stores it, so its own
+projections never read the leader's vectors as its own.</li>
+</ul>
+<p>While the queue catches up, the follower counts the leader-space vectors it keeps. From 256 of
+them, it fits a map from its own space into the leader's on the memories already holding both
+(<code>POST /api/spaces/align</code> does the same by hand). A fit that finds too few pairs is tried again
+after twice as many arrivals. Once a map exists, the leader's space gets an index here from the
+kept vectors, and recall reaches a memory not yet embedded through it. A leader that predates
+spaces declares nothing; the follower then reads unrecorded slots as its own, as before.</p>
+<h2 id="limits-stated"><a class="header" href="#limits-stated">Limits, stated</a></h2>
+<ul>
+<li><strong>One direction.</strong> A follower is read-only (above). Two instances following each other
+would echo frames forever, so <code>follow</code> refuses a source that reports following us. A
+three-node cycle is not detected.</li>
+<li><strong>Memories only.</strong> Todos, reminders, projects, context blocks, the knowledge graph,
+facts, lineage, sessions, A/B tests, datasets and dials are not journaled and do not
+replicate. Consolidation does not run on a follower, so its knowledge graph is not
+rebuilt either: recall's graph legs find there only what the instance held before it
+followed.</li>
+<li><strong>Another embedder converges, then searches its own space.</strong> See
+<a href="#across-embedding-spaces">Across embedding spaces</a>.</li>
+<li><strong>Frames leave the leader decrypted</strong> and are sealed again by the follower's keystore on
+append.</li>
+<li><strong>Upgrade followers before the leader</strong> when the log gains a frame type. Anchoring now
+journals <code>SetAnchored</code>, which carries the flag and the importance after the change; a
+follower built before it cannot decode that frame, so the tenant's page fails and retries
+on its backoff until the follower is upgraded. Older logs carry <code>Anchor</code>, with the
+importance only: for those the follower reads a rise as an anchor and a fall as its
+release, and a release that leaves importance unchanged is not seen.</li>
+</ul>
+<h2 id="measured"><a class="header" href="#measured">Measured</a></h2>
+<p>2026-10-19, redb replica of the live RocksDB server, same host, 60 tenants, 584 MB of logs:</p>
+<div class="table-wrapper"><table><thead><tr><th>Follower</th><th>Consumed</th><th>Journaled</th><th>Note</th></tr></thead><tbody>
+<tr><td>per-frame apply (0.8.1)</td><td>1.1 frames/s</td><td>= consumed</td><td>fsync-bound at 2% CPU: store commit, reindex, Tantivy commit, journal sync per frame</td></tr>
+<tr><td>coalesced pages (0.8.2)</td><td>22 frames/s</td><td>45% of consumed</td><td>one BM25 commit per 500-frame page</td></tr>
+</tbody></table>
+</div>
+<p>The remaining per-memory cost is the store commit and the journal fsync; the durability
+class work in the redb-equivalence plan (task 2.2) is the next lever.</p>
+<p>A launchd-managed follower needs a file limit: two Tantivy indexes per tenant hold 20 to 30
+descriptors each. The server raises its own soft limit to the hard limit at start and logs
+the result once logging is up.</p>
+
+                    </main>
+
+                    <nav class="nav-wrapper" aria-label="Page navigation">
+                        <!-- Mobile navigation buttons -->
+                            <a rel="prev" href="../architecture/instance-registry.html" class="mobile-nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                                <i class="fa fa-angle-left"></i>
+                            </a>
+
+                            <a rel="next prefetch" href="../architecture/module-index.html" class="mobile-nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                                <i class="fa fa-angle-right"></i>
+                            </a>
+
+                        <div style="clear: both"></div>
+                    </nav>
+                </div>
+            </div>
+
+            <nav class="nav-wide-wrapper" aria-label="Page navigation">
+                    <a rel="prev" href="../architecture/instance-registry.html" class="nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                        <i class="fa fa-angle-left"></i>
+                    </a>
+
+                    <a rel="next prefetch" href="../architecture/module-index.html" class="nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                        <i class="fa fa-angle-right"></i>
+                    </a>
+            </nav>
+
+        </div>
+
+
+
+
+        <script>
+            window.playground_copyable = true;
+        </script>
+
+
+        <script src="../elasticlunr.min.js"></script>
+        <script src="../mark.min.js"></script>
+        <script src="../searcher.js"></script>
+
+        <script src="../clipboard.min.js"></script>
+        <script src="../highlight.js"></script>
+        <script src="../book.js"></script>
+
+        <!-- Custom JS scripts -->
+        <script src="../mermaid.min.js"></script>
+        <script src="../mermaid-init.js"></script>
+
+
+
+    </div>
+    </body>
+</html>

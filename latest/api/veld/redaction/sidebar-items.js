@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["Redacted"],"fn":["classify","content_redaction_enabled","is_non_semantic_id","redact_content","redact_content_for_storage","redact_entities"],"struct":["RedactionReport","RedactionSummary"]};

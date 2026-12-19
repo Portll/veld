@@ -1,0 +1,345 @@
+<!DOCTYPE HTML>
+<html lang="en" class="rust sidebar-visible" dir="ltr">
+    <head>
+        <!-- Book generated using mdBook -->
+        <meta charset="UTF-8">
+        <title>Glossary - Veld — Agentic Memory</title>
+
+
+        <!-- Custom HTML head -->
+
+        <meta name="description" content="">
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <meta name="theme-color" content="#ffffff">
+
+        <link rel="icon" href="favicon.svg">
+        <link rel="shortcut icon" href="favicon.png">
+        <link rel="stylesheet" href="css/variables.css">
+        <link rel="stylesheet" href="css/general.css">
+        <link rel="stylesheet" href="css/chrome.css">
+        <link rel="stylesheet" href="css/print.css" media="print">
+
+        <!-- Fonts -->
+        <link rel="stylesheet" href="FontAwesome/css/font-awesome.css">
+        <link rel="stylesheet" href="fonts/fonts.css">
+
+        <!-- Highlight.js Stylesheets -->
+        <link rel="stylesheet" id="highlight-css" href="highlight.css">
+        <link rel="stylesheet" id="tomorrow-night-css" href="tomorrow-night.css">
+        <link rel="stylesheet" id="ayu-highlight-css" href="ayu-highlight.css">
+
+        <!-- Custom theme stylesheets -->
+
+
+        <!-- Provide site root and default themes to javascript -->
+        <script>
+            const path_to_root = "";
+            const default_light_theme = "rust";
+            const default_dark_theme = "navy";
+            window.path_to_searchindex_js = "searchindex.js";
+        </script>
+        <!-- Start loading toc.js asap -->
+        <script src="toc.js"></script>
+    </head>
+    <body>
+    <div id="mdbook-help-container">
+        <div id="mdbook-help-popup">
+            <h2 class="mdbook-help-title">Keyboard shortcuts</h2>
+            <div>
+                <p>Press <kbd>←</kbd> or <kbd>→</kbd> to navigate between chapters</p>
+                <p>Press <kbd>S</kbd> or <kbd>/</kbd> to search in the book</p>
+                <p>Press <kbd>?</kbd> to show this help</p>
+                <p>Press <kbd>Esc</kbd> to hide this help</p>
+            </div>
+        </div>
+    </div>
+    <div id="body-container">
+        <!-- Work around some values being stored in localStorage wrapped in quotes -->
+        <script>
+            try {
+                let theme = localStorage.getItem('mdbook-theme');
+                let sidebar = localStorage.getItem('mdbook-sidebar');
+
+                if (theme.startsWith('"') && theme.endsWith('"')) {
+                    localStorage.setItem('mdbook-theme', theme.slice(1, theme.length - 1));
+                }
+
+                if (sidebar.startsWith('"') && sidebar.endsWith('"')) {
+                    localStorage.setItem('mdbook-sidebar', sidebar.slice(1, sidebar.length - 1));
+                }
+            } catch (e) { }
+        </script>
+
+        <!-- Set the theme before any content is loaded, prevents flash -->
+        <script>
+            const default_theme = window.matchMedia("(prefers-color-scheme: dark)").matches ? default_dark_theme : default_light_theme;
+            let theme;
+            try { theme = localStorage.getItem('mdbook-theme'); } catch(e) { }
+            if (theme === null || theme === undefined) { theme = default_theme; }
+            const html = document.documentElement;
+            html.classList.remove('rust')
+            html.classList.add(theme);
+            html.classList.add("js");
+        </script>
+
+        <input type="checkbox" id="sidebar-toggle-anchor" class="hidden">
+
+        <!-- Hide / unhide sidebar before it is displayed -->
+        <script>
+            let sidebar = null;
+            const sidebar_toggle = document.getElementById("sidebar-toggle-anchor");
+            if (document.body.clientWidth >= 1080) {
+                try { sidebar = localStorage.getItem('mdbook-sidebar'); } catch(e) { }
+                sidebar = sidebar || 'visible';
+            } else {
+                sidebar = 'hidden';
+                sidebar_toggle.checked = false;
+            }
+            if (sidebar === 'visible') {
+                sidebar_toggle.checked = true;
+            } else {
+                html.classList.remove('sidebar-visible');
+            }
+        </script>
+
+        <nav id="sidebar" class="sidebar" aria-label="Table of contents">
+            <!-- populated by js -->
+            <mdbook-sidebar-scrollbox class="sidebar-scrollbox"></mdbook-sidebar-scrollbox>
+            <noscript>
+                <iframe class="sidebar-iframe-outer" src="toc.html"></iframe>
+            </noscript>
+            <div id="sidebar-resize-handle" class="sidebar-resize-handle">
+                <div class="sidebar-resize-indicator"></div>
+            </div>
+        </nav>
+
+        <div id="page-wrapper" class="page-wrapper">
+
+            <div class="page">
+                <div id="menu-bar-hover-placeholder"></div>
+                <div id="menu-bar" class="menu-bar sticky">
+                    <div class="left-buttons">
+                        <label id="sidebar-toggle" class="icon-button" for="sidebar-toggle-anchor" title="Toggle Table of Contents" aria-label="Toggle Table of Contents" aria-controls="sidebar">
+                            <i class="fa fa-bars"></i>
+                        </label>
+                        <button id="theme-toggle" class="icon-button" type="button" title="Change theme" aria-label="Change theme" aria-haspopup="true" aria-expanded="false" aria-controls="theme-list">
+                            <i class="fa fa-paint-brush"></i>
+                        </button>
+                        <ul id="theme-list" class="theme-popup" aria-label="Themes" role="menu">
+                            <li role="none"><button role="menuitem" class="theme" id="default_theme">Auto</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="light">Light</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="rust">Rust</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="coal">Coal</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="navy">Navy</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="ayu">Ayu</button></li>
+                        </ul>
+                        <button id="search-toggle" class="icon-button" type="button" title="Search (`/`)" aria-label="Toggle Searchbar" aria-expanded="false" aria-keyshortcuts="/ s" aria-controls="searchbar">
+                            <i class="fa fa-search"></i>
+                        </button>
+                    </div>
+
+                    <h1 class="menu-title">Veld — Agentic Memory</h1>
+
+                    <div class="right-buttons">
+                        <a href="print.html" title="Print this book" aria-label="Print this book">
+                            <i id="print-button" class="fa fa-print"></i>
+                        </a>
+                        <a href="https://github.com/Portll/veld" title="Git repository" aria-label="Git repository">
+                            <i id="git-repository-button" class="fa fa-github"></i>
+                        </a>
+                        <a href="https://github.com/Portll/veld/edit/main/docs/src/glossary.md" title="Suggest an edit" aria-label="Suggest an edit" rel="edit">
+                            <i id="git-edit-button" class="fa fa-edit"></i>
+                        </a>
+
+                    </div>
+                </div>
+
+                <div id="search-wrapper" class="hidden">
+                    <form id="searchbar-outer" class="searchbar-outer">
+                        <div class="search-wrapper">
+                            <input type="search" id="searchbar" name="searchbar" placeholder="Search this book ..." aria-controls="searchresults-outer" aria-describedby="searchresults-header">
+                            <div class="spinner-wrapper">
+                                <i class="fa fa-spinner fa-spin"></i>
+                            </div>
+                        </div>
+                    </form>
+                    <div id="searchresults-outer" class="searchresults-outer hidden">
+                        <div id="searchresults-header" class="searchresults-header"></div>
+                        <ul id="searchresults">
+                        </ul>
+                    </div>
+                </div>
+
+                <!-- Apply ARIA attributes after the sidebar and the sidebar toggle button are added to the DOM -->
+                <script>
+                    document.getElementById('sidebar-toggle').setAttribute('aria-expanded', sidebar === 'visible');
+                    document.getElementById('sidebar').setAttribute('aria-hidden', sidebar !== 'visible');
+                    Array.from(document.querySelectorAll('#sidebar a')).forEach(function(link) {
+                        link.setAttribute('tabIndex', sidebar === 'visible' ? 0 : -1);
+                    });
+                </script>
+
+                <div id="content" class="content">
+                    <main>
+                        <h1 id="glossary"><a class="header" href="#glossary">Glossary</a></h1>
+<p>Terms used across veld's documentation and codebase.</p>
+<hr />
+<p><strong>Activation level</strong>
+A scoring signal (signal 17, 3% weight) tracking how recently a memory participated in a retrieval or consolidation cycle. High activation boosts rank; decaying activation reflects a memory moving toward the background.</p>
+<p><strong>Alignment (cross-embedder)</strong>
+A Procrustes + Ridge linear map from one embedder's vector space to another (e.g., MiniLM 384d → Nomic 768d). Alignment makes dual-embedder max-score merging meaningful by putting both embedders' outputs in a comparable space. See <code>src/bin/alignment-fit</code>.</p>
+<p><strong>Anchor</strong>
+An agent-pinned memory that resists decay. The <code>POST /api/anchor</code> endpoint sets the anchor flag. Useful for long-lived facts (e.g., "user prefers X over Y") that should never be archived.</p>
+<p><strong>Arousal</strong>
+A facet encoding the emotional intensity of a memory event. High-arousal memories (urgent, surprising, emotionally significant) are boosted in retrieval.</p>
+<p><strong>BM25</strong>
+Best Match 25 — a probabilistic keyword-based ranking function. Veld uses Tantivy's BM25 implementation as the full-text retrieval layer, combined with vector search and graph spreading activation.</p>
+<p><strong>Calibrated confidence</strong>
+A Bayesian α/β pair per memory encoding how confident the system is in the memory's factual accuracy. New memories start at a prior; observations (user confirmations, contradictions) update the posterior. Retrieval gates at 0.85–1.0 — low-confidence memories are surfaced for verification but do not pollute factual recall.</p>
+<p><strong>Context block</strong>
+A Letta-style mutable agent state entry (<code>key</code>, <code>content</code>, <code>max_tokens</code>, <code>version</code>). Unlike memories, context blocks are persistently editable — the agent can overwrite them. Distinct from the memory store; useful for working notes, current task, and agent identity.</p>
+<p><strong>Cross-encoder reranker</strong>
+A more expensive bi-directional text comparison model that scores query-memory pairs jointly (rather than independently as bi-encoders do). Opted in (<code>VELD_DIALS_USE_RERANKING=true</code>; it is off by default), veld runs the cross-encoder over the top 30 of the 50 candidates the initial retrieval pass keeps and blends the score at 50% (0 for identifier queries).</p>
+<p><strong>Decay</strong>
+The reduction in a memory's effective importance over time. Veld uses multi-time-scale decay (<code>src/decay.rs</code>) with Fourier-learned decay scales per memory type. Anchor and Hebbian strengthening counteract decay.</p>
+<p><strong>Derived memory</strong>
+A memory generated by consolidation from other memories, not directly from agent input. Examples: fact extraction summaries, merged near-duplicates.</p>
+<p><strong>Dual-embedder competition</strong>
+Running two embedding models in parallel (MiniLM 384d as primary, Nomic 768d as secondary) and taking the max similarity score across both. Implemented by <code>CompetitiveEmbedder</code> using <code>Arc&lt;dyn Embedder&gt;</code>.</p>
+<p><strong>EngramBinding</strong>
+A facet linking a memory to a specific learning episode or engram cluster. Supports episodic coherence scoring (signal 9).</p>
+<p><strong>Episode coherence</strong>
+Scoring signal 9 (8% weight). Memories that were encoded in the same session or share EngramBinding facets get a coherence boost when retrieved together.</p>
+<p><strong>External dimension scores</strong>
+Five scores pushed from Spine's evaluation engine via <code>POST /api/spine/dimensions</code> (<code>/api/sleight/dimensions</code> is a retained alias): density, coherence, closure, confidence, isotropy. These modulate retrieval rank as signal 20 when fresh. Allows Spine to exert fine-grained influence on which memories surface.</p>
+<p><strong>Facet</strong>
+A structured annotation attached to a memory. Facets include <code>Who</code>, <code>What</code>, <code>When</code>, <code>Where</code>, <code>Why</code>, <code>RecordKind</code>, <code>ContentKind</code>, <code>CausalLink</code>, <code>EngramBinding</code>, <code>Prediction</code>, <code>AgentRef</code>, <code>Place</code>. Used for graph-based retrieval and the wiki-render page taxonomy.</p>
+<p><strong>Feedback momentum</strong>
+Scoring signal 11 — an EMA (exponential moving average) over user-provided reinforcement signals (<code>POST /api/reinforce</code>). A memory that users consistently upvote accrues positive momentum; consistently downvoted memories decay faster.</p>
+<p><strong>Gap topology</strong>
+A subsystem (<code>src/memory/gap_topology/</code>) that identifies knowledge gaps in the graph. Uses Voronoi decomposition and persistent homology to find regions of memory space with sparse coverage. Surfaces gaps as hints for what the agent should learn next.</p>
+<p><strong>Hebbian learning</strong>
+"Neurons that fire together, wire together." In veld, memories that are retrieved together in the same context accumulate stronger graph edges. These edges feed graph spreading activation and boost the <code>graph_strength</code> signal (8%). See <code>src/memory/graph_retrieval.rs</code>.</p>
+<p><strong>HNSW</strong>
+Hierarchical Navigable Small World — an approximate nearest-neighbour index for high-dimensional vectors. Veld's default vector retrieval engine (<code>src/vector_db/</code>).</p>
+<p><strong>Intent log</strong>
+An append-only, event-sourced journal (<code>src/intent_log/</code>) that records every agent action (remember, recall, reinforce, etc.) as a typed <code>IntentPayload</code> with bincode encoding. The log is the ground truth for agent behaviour, independent of the memory store state.</p>
+<p><strong>Interference detection</strong>
+Layer 4.92 in the retrieval pipeline. Pairs of semantically opposing memories (e.g., "X is true" and "X is false") are detected; the older one is demoted to prevent contradictory results surfacing together.</p>
+<p><strong>Memory tier</strong>
+The lifecycle stage of a memory: <code>Working → Session → LongTerm → Archive</code>. Promoted by importance × access frequency × age. Agent can direct tier moves via <code>POST /api/memory/tier</code>. Working and Session tiers are brute-force scanned; LongTerm and Archive use HNSW.</p>
+<p><strong>MIF (Memory Interchange Format)</strong>
+Import/export adapters (<code>src/mif/</code>) for Mem0, Veld native, markdown, and generic formats. Includes PII handling for export.</p>
+<p><strong>Page contract</strong>
+A CLAUDE.md-defined schema that specifies what fields a rendered wiki "page" must contain. Used by the LLM-wiki render module to validate generated page output before it is committed. See the <a href="schema/page-contract.html">schema/page-contract.md</a> page (generated from CLAUDE.md).</p>
+<p><strong>Procrustes alignment</strong>
+An orthogonal linear transformation that rotates one matrix to best fit another in the least-squares sense. Used in the cross-embedder alignment pipeline to align MiniLM's 384d output to Nomic's 768d space.</p>
+<p><strong>Prospective memory</strong>
+A memory of type <code>ExperienceType::Intention</code> — a future-directed reminder. Filtered from normal recall; surfaces via <code>/api/reminders</code> or when spreading activation reaches it during a session.</p>
+<p><strong>Ridge regression</strong>
+A regularised linear regression (L2 penalty) used in the alignment pipeline to learn a linear map between embedder spaces when Procrustes is insufficient (non-square case, or when a bias term is needed).</p>
+<p><strong>Semantic proximity</strong>
+How similar the content of two memories is in embedding space. Used by interference detection and by deduplication during consolidation.</p>
+<p><strong>Signal attribution</strong>
+Per-retrieval-per-memory tracking of which of the 20 scoring signals contributed to a memory's rank. Enables adaptive weight learning: if a signal consistently predicts relevance, its weight can be increased; if it consistently misleads, it can be discounted.</p>
+<p><strong>Source tier</strong>
+A multiplier on source credibility (signal 10) based on the type of source: <code>User</code> (highest), <code>Agent</code>, <code>Document</code>, <code>Unknown</code> (lowest).</p>
+<p><strong>Spreading activation</strong>
+A graph-based retrieval technique where similarity scores propagate along Hebbian edges. A high-scoring memory activates its neighbours, which activates their neighbours, gradually surfacing related context that a pure vector search would miss.</p>
+<p><strong>Vamana / DiskANN</strong>
+An approximate nearest-neighbour index optimised for disk-resident data. Available in <code>src/vector_db/</code> alongside HNSW. Used for LongTerm-tier retrieval when the 768d Nomic secondary index is enabled.</p>
+<p><strong>Wavelet session</strong>
+A session-segmentation technique (<code>src/memory/wavelet_sessions.rs</code>) that uses wavelet analysis over the timeline of memory access patterns to detect session boundaries automatically, without relying on explicit "session start/end" signals.</p>
+<p><strong>Bincode</strong>
+A compact binary serialization format. Used for <code>IntentPayload</code> encoding in the intent log — chosen over JSON for size and parse speed.</p>
+<p><strong>ContentKind</strong>
+A facet describing the <em>form</em> of a memory's content: <code>Code</code>, <code>Prose</code>, <code>StructuredData</code>, etc. Distinct from <code>RecordKind</code> (which describes the <em>role</em> of the memory).</p>
+<p><strong>External dimension scores</strong>
+See full entry above; pushed by Spine via <code>POST /api/spine/dimensions</code>. Carry <code>is_stale()</code> for freshness checking.</p>
+<p><strong>Fortress</strong>
+A distribution-build feature flag. Strips tracing, replaces error messages with codes, installs a custom panic handler, and adds anti-debug + integrity checks. For shipping veld to untrusted environments.</p>
+<p><strong>Hosaka</strong>
+The internal codename for the multi-tenant collective-learning subsystem. Multiple veld tenants share a "collective store" with explicit access control. Behind the <code>multi-tenant</code> feature flag.</p>
+<p><strong>IntentPayload</strong>
+The typed enum variant inside the intent log. Each agent action (remember/recall/reinforce/anchor/forget/tier_move/etc.) has a corresponding variant. bincode-encoded for storage.</p>
+<p><strong>Letta-style mutable state</strong>
+A pattern from the Letta agent framework: persistently editable agent state distinct from immutable memories. Veld implements this as <code>ContextBlock</code> (see above) — agents can read, write, and version these without going through the consolidation pipeline.</p>
+<p><strong>MIF (Memory Interchange Format)</strong>
+A versioned export/import format (<a href="https://github.com/Portll/veld/tree/main/src/mif"><code>src/mif/</code></a>) with adapters for Mem0, Veld native, markdown, and a generic adapter. Supports PII handling on export.</p>
+<p><strong>ONNX</strong>
+Open Neural Network Exchange — the format veld uses for embedded embedder model files. MiniLM-L6-v2 is shipped as ONNX; loaded at runtime via <code>ort</code> crate.</p>
+<p><strong>Persistent homology</strong>
+A topological method used by gap topology to detect connectedness gaps in the knowledge graph. Identifies regions of memory space with sparse coverage that look like "holes" topologically.</p>
+<p><strong>PQ (Product Quantization)</strong>
+A vector compression codec. Used in <code>src/vector_db/pq.rs</code> to reduce embedding storage size while preserving approximate nearest-neighbour quality. Can be layered on top of HNSW or Vamana.</p>
+<p><strong>RecordKind</strong>
+A facet describing the <em>role</em> of a memory: <code>Episodic</code>, <code>Semantic</code>, <code>Procedural</code>, etc. Used by the wiki-render pipeline as part of the page-type taxonomy.</p>
+<p><strong>ScoringSignals</strong>
+The 20-field struct in <code>src/memory/types.rs</code> that holds the inputs to the composite ranking score. Populated during retrieval by extracting signals from each candidate memory.</p>
+<p><strong>Spine</strong>
+An external evaluation engine that pushes topological-health scores into veld via <code>POST /api/spine/dimensions</code> (<code>/api/sleight/dimensions</code> is a retained alias). Spine computes the scores using gap analysis + Voronoi decomposition on veld's graph API; veld consumes them as the 20th retrieval signal.</p>
+<p><strong>SPANN</strong>
+A vector ANN algorithm — Space Partition Approximate Nearest Neighbour. Two-level partitioned index for very large vector collections. Available in <code>src/vector_db/spann.rs</code> alongside HNSW.</p>
+<p><strong>Tantivy</strong>
+A Rust full-text search library, similar to Lucene. Veld uses Tantivy's BM25 implementation as the keyword-match layer in the hybrid retrieval pipeline.</p>
+<p><strong>Tokio task / <code>tokio::task::spawn</code></strong>
+The async-runtime primitive veld uses for background work. Consolidation runs as a detached task so it survives HTTP request cancellation. New write paths that need to outlive the request should follow the same pattern (see <code>consolidation.rs</code> <code>CONSOLIDATION_LOCKS</code>).</p>
+<p><strong>Voronoi decomposition</strong>
+A geometric tiling where each region contains the points closest to a chosen seed. Veld uses Voronoi over the knowledge graph to identify entity neighbourhoods — regions with sparse memory coverage become candidate "gaps" the agent should fill.</p>
+<p><strong>Zenoh</strong>
+Eclipse Foundation's protocol for distributed edge systems. ROS2-native pub/sub with low overhead. Veld's <code>zenoh</code> feature flag enables Zenoh transport for multi-node deployments (<code>src/zenoh_transport/</code>).</p>
+
+                    </main>
+
+                    <nav class="nav-wrapper" aria-label="Page navigation">
+                        <!-- Mobile navigation buttons -->
+                            <a rel="prev" href="contributing.html" class="mobile-nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                                <i class="fa fa-angle-left"></i>
+                            </a>
+
+                            <a rel="next prefetch" href="changelog.html" class="mobile-nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                                <i class="fa fa-angle-right"></i>
+                            </a>
+
+                        <div style="clear: both"></div>
+                    </nav>
+                </div>
+            </div>
+
+            <nav class="nav-wide-wrapper" aria-label="Page navigation">
+                    <a rel="prev" href="contributing.html" class="nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                        <i class="fa fa-angle-left"></i>
+                    </a>
+
+                    <a rel="next prefetch" href="changelog.html" class="nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                        <i class="fa fa-angle-right"></i>
+                    </a>
+            </nav>
+
+        </div>
+
+
+
+
+        <script>
+            window.playground_copyable = true;
+        </script>
+
+
+        <script src="elasticlunr.min.js"></script>
+        <script src="mark.min.js"></script>
+        <script src="searcher.js"></script>
+
+        <script src="clipboard.min.js"></script>
+        <script src="highlight.js"></script>
+        <script src="book.js"></script>
+
+        <!-- Custom JS scripts -->
+        <script src="mermaid.min.js"></script>
+        <script src="mermaid-init.js"></script>
+
+
+
+    </div>
+    </body>
+</html>

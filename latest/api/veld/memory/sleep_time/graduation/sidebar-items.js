@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["CF_SLEEP_TIME_GRADUATIONS","DEFAULT_GRADUATION_ACCESS_THRESHOLD"],"fn":["effective_origin","graduate_eligible_observations"],"struct":["GraduationPassResult","GraduationRecord","GraduationStore"]};

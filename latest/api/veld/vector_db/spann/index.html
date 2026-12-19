@@ -1,0 +1,54 @@
+<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"><meta name="generator" content="rustdoc"><meta name="description" content="SPANN - Scalable Proximity-graph ANN for billion-scale vector search"><title>veld::vector_db::spann - Rust</title><script>if(window.location.protocol!=="file:")document.head.insertAdjacentHTML("beforeend","SourceSerif4-Regular-6b053e98.ttf.woff2,FiraSans-Italic-81dc35de.woff2,FiraSans-Regular-0fe48ade.woff2,FiraSans-MediumItalic-ccf7e434.woff2,FiraSans-Medium-e1aa3f0a.woff2,SourceCodePro-Regular-8badfe75.ttf.woff2,SourceCodePro-Semibold-aa29a496.ttf.woff2".split(",").map(f=>`<link rel="preload" as="font" type="font/woff2"href="../../../static.files/${f}">`).join(""))</script><link rel="stylesheet" href="../../../static.files/normalize-9960930a.css"><link rel="stylesheet" href="../../../static.files/rustdoc-203241e4.css"><meta name="rustdoc-vars" data-root-path="../../../" data-static-root-path="../../../static.files/" data-current-crate="veld" data-themes="" data-resource-suffix="" data-rustdoc-version="1.100.1 (20ddd0171 2026-11-25)" data-channel="1.100.1" data-search-js="search-b167f383.js" data-stringdex-js="stringdex-b5109af9.js" data-settings-js="settings-170eb4bf.js" ><script src="../../../static.files/storage-41dd4d93.js"></script><script defer src="../sidebar-items.js"></script><script defer src="../../../static.files/main-1814ead3.js"></script><noscript><link rel="stylesheet" href="../../../static.files/noscript-9f56287d.css"></noscript><link rel="alternate icon" type="image/png" href="../../../static.files/favicon-32x32-eab170b8.png"><link rel="icon" type="image/svg+xml" href="../../../static.files/favicon-044be391.svg"></head><body class="rustdoc mod"><a class="skip-main-content" href="#main-content">Skip to main content</a><!--[if lte IE 11]><div class="warning">This old browser is unsupported and will most likely display funky things.</div><![endif]--><rustdoc-topbar><h2><a href="#">Module spann</a></h2></rustdoc-topbar><nav class="sidebar"><div class="sidebar-crate"><h2><a href="../../../veld/index.html">veld</a><span class="version">0.8.2</span></h2></div><div class="sidebar-elems"><section id="rustdoc-toc"><h2 class="location"><a href="#">Module spann</a></h2><h3><a href="#">Sections</a></h3><ul class="block top-toc"><li><a href="#architecture" title="Architecture">Architecture</a></li><li><a href="#file-format-v1" title="File Format (v1)">File Format (v1)</a></li><li><a href="#query-flow" title="Query Flow">Query Flow</a></li></ul><h3><a href="#structs">Module Items</a></h3><ul class="block"><li><a href="#structs" title="Structs">Structs</a></li></ul></section><div id="rustdoc-modnav"><h2><a href="../index.html">In veld::<wbr>vector_<wbr>db</a></h2></div></div></nav><div class="sidebar-resizer" title="Drag to resize sidebar"></div><main><div class="width-limiter"><section id="main-content" class="content" tabindex="-1"><div class="main-heading"><div class="rustdoc-breadcrumbs"><a href="../../index.html">veld</a>::<wbr><a href="../index.html">vector_db</a></div><h1>Module <span>spann</span>&nbsp;<button id="copy-path" title="Copy item path to clipboard">Copy item path</button></h1><rustdoc-toolbar></rustdoc-toolbar><span class="sub-heading"><a class="src" href="../../../src/veld/vector_db/spann.rs.html#1-1255">Source</a> </span></div><details class="toggle top-doc" open><summary class="hideme"><span>Expand description</span></summary><div class="docblock"><p>SPANN - Scalable Proximity-graph ANN for billion-scale vector search</p>
+<p>Implements disk-based IVF (Inverted File Index) with optional PQ compression.
+Designed for datasets that don’t fit in RAM.</p>
+<h2 id="architecture"><a class="doc-anchor" href="#architecture">§</a>Architecture</h2>
+<p>SPANN partitions vectors into √n clusters using k-means:</p>
+<ul>
+<li><strong>Centroids</strong>: Cluster centers stored in RAM for fast routing</li>
+<li><strong>Posting Lists</strong>: Vector assignments stored on disk, mmap’d on demand</li>
+<li><strong>PQ Compression</strong>: Optional product quantization for 32x storage reduction</li>
+</ul>
+<h2 id="file-format-v1"><a class="doc-anchor" href="#file-format-v1">§</a>File Format (v1)</h2><div class="example-wrap"><pre class="language-text"><code>┌─────────────────────────────────────────────────────────┐
+│ Header (128 bytes)                                      │
+│ ├── magic: [u8; 4] = &quot;SPAN&quot;                             │
+│ ├── version: u32 = 1                                    │
+│ ├── num_vectors: u64                                    │
+│ ├── num_partitions: u32                                 │
+│ ├── dimension: u32                                      │
+│ ├── pq_enabled: u8 (0 or 1)                             │
+│ ├── pq_subvectors: u32                                  │
+│ ├── distance_metric: u8                                 │
+│ ├── checksum: u64                                       │
+│ ├── centroids_offset: u64                               │
+│ ├── codebook_offset: u64                                │
+│ ├── posting_index_offset: u64                           │
+│ ├── posting_data_offset: u64                            │
+│ └── reserved: [u8; 60]                                  │
+├─────────────────────────────────────────────────────────┤
+│ Centroids Section (aligned to 64 bytes)                 │
+│ └── [[f32; dimension]; num_partitions]                  │
+├─────────────────────────────────────────────────────────┤
+│ PQ Codebook Section (if pq_enabled, aligned to 64)      │
+│ ├── num_subvectors: u32                                 │
+│ ├── num_centroids: u32 (always 256)                     │
+│ ├── subvec_dim: u32                                     │
+│ └── codebook: [[f32; subvec_dim]; 256] × num_subvectors │
+├─────────────────────────────────────────────────────────┤
+│ Posting List Index (12 bytes per partition)             │
+│ └── [(offset: u64, count: u32); num_partitions]         │
+├─────────────────────────────────────────────────────────┤
+│ Posting List Data                                       │
+│ └── For each partition:                                 │
+│     └── entries: [PostingEntry; count]                  │
+│         where PostingEntry =                            │
+│           - vector_id: u32                              │
+│           - pq_codes: [u8; num_subvectors] (if PQ)      │
+└─────────────────────────────────────────────────────────┘</code></pre></div><h2 id="query-flow"><a class="doc-anchor" href="#query-flow">§</a>Query Flow</h2>
+<ol>
+<li>Compute distances from query to all centroids</li>
+<li>Select top-k nearest partitions (multi-probe)</li>
+<li>Load posting lists for selected partitions</li>
+<li>Compute PQ distances (ADC) or exact distances</li>
+<li>Return top-k results across all probed partitions</li>
+</ol>
+</div></details><h2 id="structs" class="section-header">Structs<a href="#structs" class="anchor">§</a></h2><dl class="item-table"><dt><a class="struct" href="struct.Partition.html" title="struct veld::vector_db::spann::Partition">Partition</a></dt><dd>Partition metadata</dd><dt><a class="struct" href="struct.PostingEntry.html" title="struct veld::vector_db::spann::PostingEntry">Posting<wbr>Entry</a></dt><dd>Posting list entry - vector ID with optional PQ codes</dd><dt><a class="struct" href="struct.SpannConfig.html" title="struct veld::vector_db::spann::SpannConfig">Spann<wbr>Config</a></dt><dd>SPANN configuration</dd><dt><a class="struct" href="struct.SpannIndex.html" title="struct veld::vector_db::spann::SpannIndex">Spann<wbr>Index</a></dt><dd>SPANN Index - Scalable disk-based ANN</dd></dl></section></div></main></body></html>

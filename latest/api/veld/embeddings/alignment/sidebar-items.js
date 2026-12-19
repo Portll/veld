@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["MAGIC"],"fn":["read_alignment_file","resolve_alignment_path","save_alignment","unix_ts_now"],"struct":["AlignmentHeader","AlignmentPairId","IdentityAlignment"],"trait":["Alignment"]};

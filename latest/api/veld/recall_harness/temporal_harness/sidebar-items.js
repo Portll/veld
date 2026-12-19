@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["DEFAULT_SUBJECTS"],"fn":["analyze_temporal","generate_temporal_fixtures"]};

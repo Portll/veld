@@ -1,0 +1,728 @@
+<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"><meta name="generator" content="rustdoc"><meta name="description" content="Source of the Rust file `src/mif/export.rs`."><title>export.rs - source</title><script>if(window.location.protocol!=="file:")document.head.insertAdjacentHTML("beforeend","SourceSerif4-Regular-6b053e98.ttf.woff2,FiraSans-Italic-81dc35de.woff2,FiraSans-Regular-0fe48ade.woff2,FiraSans-MediumItalic-ccf7e434.woff2,FiraSans-Medium-e1aa3f0a.woff2,SourceCodePro-Regular-8badfe75.ttf.woff2,SourceCodePro-Semibold-aa29a496.ttf.woff2".split(",").map(f=>`<link rel="preload" as="font" type="font/woff2"href="../../../static.files/${f}">`).join(""))</script><link rel="stylesheet" href="../../../static.files/normalize-9960930a.css"><link rel="stylesheet" href="../../../static.files/rustdoc-203241e4.css"><meta name="rustdoc-vars" data-root-path="../../../" data-static-root-path="../../../static.files/" data-current-crate="veld" data-themes="" data-resource-suffix="" data-rustdoc-version="1.100.1 (20ddd0171 2026-11-25)" data-channel="1.100.1" data-search-js="search-b167f383.js" data-stringdex-js="stringdex-b5109af9.js" data-settings-js="settings-170eb4bf.js" ><script src="../../../static.files/storage-41dd4d93.js"></script><script defer src="../../../static.files/src-script-813739b1.js"></script><script defer src="../../../src-files.js"></script><script defer src="../../../static.files/main-1814ead3.js"></script><noscript><link rel="stylesheet" href="../../../static.files/noscript-9f56287d.css"></noscript><link rel="alternate icon" type="image/png" href="../../../static.files/favicon-32x32-eab170b8.png"><link rel="icon" type="image/svg+xml" href="../../../static.files/favicon-044be391.svg"></head><body class="rustdoc src"><a class="skip-main-content" href="#main-content">Skip to main content</a><!--[if lte IE 11]><div class="warning">This old browser is unsupported and will most likely display funky things.</div><![endif]--><nav class="sidebar"><div class="src-sidebar-title"><h2>Files</h2></div></nav><div class="sidebar-resizer" title="Drag to resize sidebar"></div><main><section id="main-content" class="content" tabindex="-1"><div class="main-heading"><h1><div class="sub-heading">veld/mif/</div>export.rs</h1><rustdoc-toolbar></rustdoc-toolbar></div><div class="example-wrap digits-3"><pre class="rust"><code><a href=#1 id=1 data-nosnippet>1</a><span class="doccomment">//! Streaming export from veld internals to MifDocument.
+<a href=#2 id=2 data-nosnippet>2</a>//!
+<a href=#3 id=3 data-nosnippet>3</a>//! Converts internal Memory, Todo, Project, Reminder, and Graph data
+<a href=#4 id=4 data-nosnippet>4</a>//! into the vendor-neutral MIF v2 schema. Entity types are preserved
+<a href=#5 id=5 data-nosnippet>5</a>//! by looking up EntityNode labels from the knowledge graph.
+<a href=#6 id=6 data-nosnippet>6</a>
+<a href=#7 id=7 data-nosnippet>7</a></span><span class="kw">use </span>std::collections::HashMap;
+<a href=#8 id=8 data-nosnippet>8</a>
+<a href=#9 id=9 data-nosnippet>9</a><span class="kw">use </span>anyhow::Result;
+<a href=#10 id=10 data-nosnippet>10</a><span class="kw">use </span>chrono::{DateTime, Utc};
+<a href=#11 id=11 data-nosnippet>11</a><span class="kw">use </span>sha2::{Digest, Sha256};
+<a href=#12 id=12 data-nosnippet>12</a><span class="kw">use </span>uuid::Uuid;
+<a href=#13 id=13 data-nosnippet>13</a>
+<a href=#14 id=14 data-nosnippet>14</a><span class="kw">use </span><span class="kw">crate</span>::graph_memory::{EntityLabel, GraphMemory, RelationshipEdge};
+<a href=#15 id=15 data-nosnippet>15</a><span class="kw">use </span><span class="kw">crate</span>::memory::types::{
+<a href=#16 id=16 data-nosnippet>16</a>    ExperienceType, Memory, ProspectiveTask, ProspectiveTrigger, SourceType, Todo, TodoPriority,
+<a href=#17 id=17 data-nosnippet>17</a>    TodoStatus,
+<a href=#18 id=18 data-nosnippet>18</a>};
+<a href=#19 id=19 data-nosnippet>19</a><span class="kw">use </span><span class="kw">crate</span>::memory::Project;
+<a href=#20 id=20 data-nosnippet>20</a>
+<a href=#21 id=21 data-nosnippet>21</a><span class="kw">use </span><span class="kw">super</span>::pii::PiiPatterns;
+<a href=#22 id=22 data-nosnippet>22</a><span class="kw">use </span><span class="kw">super</span>::schema::<span class="kw-2">*</span>;
+<a href=#23 id=23 data-nosnippet>23</a>
+<a href=#24 id=24 data-nosnippet>24</a><span class="doccomment">/// Options controlling what gets exported.
+<a href=#25 id=25 data-nosnippet>25</a></span><span class="attr">#[derive(Debug, Clone)]
+<a href=#26 id=26 data-nosnippet>26</a></span><span class="kw">pub struct </span>ExportOptions {
+<a href=#27 id=27 data-nosnippet>27</a>    <span class="kw">pub </span>user_id: String,
+<a href=#28 id=28 data-nosnippet>28</a>    <span class="kw">pub </span>include_embeddings: bool,
+<a href=#29 id=29 data-nosnippet>29</a>    <span class="kw">pub </span>include_graph: bool,
+<a href=#30 id=30 data-nosnippet>30</a>    <span class="kw">pub </span>redact_pii: bool,
+<a href=#31 id=31 data-nosnippet>31</a>    <span class="kw">pub </span>since: <span class="prelude-ty">Option</span>&lt;DateTime&lt;Utc&gt;&gt;,
+<a href=#32 id=32 data-nosnippet>32</a>    <span class="doccomment">/// The space the corpus's primary vectors are in, for vectors stored before spaces were
+<a href=#33 id=33 data-nosnippet>33</a>    /// recorded. An exported vector names the space it is in; a reader re-embeds one it cannot
+<a href=#34 id=34 data-nosnippet>34</a>    /// use instead of comparing it across spaces.
+<a href=#35 id=35 data-nosnippet>35</a>    </span><span class="kw">pub </span>index_space: <span class="prelude-ty">Option</span>&lt;<span class="kw">crate</span>::embeddings::space::SpaceId&gt;,
+<a href=#36 id=36 data-nosnippet>36</a>}
+<a href=#37 id=37 data-nosnippet>37</a>
+<a href=#38 id=38 data-nosnippet>38</a><span class="doccomment">/// Build a complete MIF v2 document from veld internals.
+<a href=#39 id=39 data-nosnippet>39</a>///
+<a href=#40 id=40 data-nosnippet>40</a>/// This function takes pre-fetched data (memories, graph, todos, etc.) so the
+<a href=#41 id=41 data-nosnippet>41</a>/// caller can control locking and streaming. Entity types are resolved from the
+<a href=#42 id=42 data-nosnippet>42</a>/// graph when available; otherwise fall back to "unknown".
+<a href=#43 id=43 data-nosnippet>43</a></span><span class="kw">pub fn </span>build_document(
+<a href=#44 id=44 data-nosnippet>44</a>    memories: <span class="kw-2">&amp;</span>[std::sync::Arc&lt;Memory&gt;],
+<a href=#45 id=45 data-nosnippet>45</a>    graph: <span class="prelude-ty">Option</span>&lt;<span class="kw-2">&amp;</span>GraphMemory&gt;,
+<a href=#46 id=46 data-nosnippet>46</a>    todos: <span class="kw-2">&amp;</span>[Todo],
+<a href=#47 id=47 data-nosnippet>47</a>    projects: <span class="kw-2">&amp;</span>[Project],
+<a href=#48 id=48 data-nosnippet>48</a>    reminders: <span class="kw-2">&amp;</span>[ProspectiveTask],
+<a href=#49 id=49 data-nosnippet>49</a>    options: <span class="kw-2">&amp;</span>ExportOptions,
+<a href=#50 id=50 data-nosnippet>50</a>) -&gt; <span class="prelude-ty">Result</span>&lt;MifDocument&gt; {
+<a href=#51 id=51 data-nosnippet>51</a>    <span class="kw">let </span>pii = <span class="kw">if </span>options.redact_pii {
+<a href=#52 id=52 data-nosnippet>52</a>        <span class="prelude-val">Some</span>(PiiPatterns::new())
+<a href=#53 id=53 data-nosnippet>53</a>    } <span class="kw">else </span>{
+<a href=#54 id=54 data-nosnippet>54</a>        <span class="prelude-val">None
+<a href=#55 id=55 data-nosnippet>55</a>    </span>};
+<a href=#56 id=56 data-nosnippet>56</a>
+<a href=#57 id=57 data-nosnippet>57</a>    <span class="kw">let </span><span class="kw-2">mut </span>privacy = MifPrivacy {
+<a href=#58 id=58 data-nosnippet>58</a>        pii_detected: <span class="bool-val">false</span>,
+<a href=#59 id=59 data-nosnippet>59</a>        secrets_detected: <span class="bool-val">false</span>,
+<a href=#60 id=60 data-nosnippet>60</a>        redacted_fields: Vec::new(),
+<a href=#61 id=61 data-nosnippet>61</a>    };
+<a href=#62 id=62 data-nosnippet>62</a>
+<a href=#63 id=63 data-nosnippet>63</a>    <span class="comment">// Build entity lookup maps from graph for type resolution.
+<a href=#64 id=64 data-nosnippet>64</a>    // Two maps: UUID-based (primary) and name-based (fallback), because
+<a href=#65 id=65 data-nosnippet>65</a>    // entity_refs on memories may store UUIDs that don't match graph entity UUIDs
+<a href=#66 id=66 data-nosnippet>66</a>    // when the NER pipeline created refs before the graph entity was consolidated.
+<a href=#67 id=67 data-nosnippet>67</a>    </span><span class="kw">let </span>(entity_map_by_id, entity_map_by_name): (
+<a href=#68 id=68 data-nosnippet>68</a>        HashMap&lt;Uuid, Vec&lt;String&gt;&gt;,
+<a href=#69 id=69 data-nosnippet>69</a>        HashMap&lt;String, Vec&lt;String&gt;&gt;,
+<a href=#70 id=70 data-nosnippet>70</a>    ) = <span class="kw">if let </span><span class="prelude-val">Some</span>(g) = graph {
+<a href=#71 id=71 data-nosnippet>71</a>        <span class="kw">let </span>entities = g.get_all_entities().unwrap_or_default();
+<a href=#72 id=72 data-nosnippet>72</a>        <span class="kw">let </span>by_id: HashMap&lt;Uuid, Vec&lt;String&gt;&gt; = entities
+<a href=#73 id=73 data-nosnippet>73</a>            .iter()
+<a href=#74 id=74 data-nosnippet>74</a>            .map(|e| {
+<a href=#75 id=75 data-nosnippet>75</a>                <span class="kw">let </span>types: Vec&lt;String&gt; = e.labels.iter().map(label_to_string).collect();
+<a href=#76 id=76 data-nosnippet>76</a>                (e.uuid, types)
+<a href=#77 id=77 data-nosnippet>77</a>            })
+<a href=#78 id=78 data-nosnippet>78</a>            .collect();
+<a href=#79 id=79 data-nosnippet>79</a>        <span class="kw">let </span>by_name: HashMap&lt;String, Vec&lt;String&gt;&gt; = entities
+<a href=#80 id=80 data-nosnippet>80</a>            .iter()
+<a href=#81 id=81 data-nosnippet>81</a>            .map(|e| {
+<a href=#82 id=82 data-nosnippet>82</a>                <span class="kw">let </span>types: Vec&lt;String&gt; = e.labels.iter().map(label_to_string).collect();
+<a href=#83 id=83 data-nosnippet>83</a>                (e.name.to_lowercase(), types)
+<a href=#84 id=84 data-nosnippet>84</a>            })
+<a href=#85 id=85 data-nosnippet>85</a>            .collect();
+<a href=#86 id=86 data-nosnippet>86</a>        (by_id, by_name)
+<a href=#87 id=87 data-nosnippet>87</a>    } <span class="kw">else </span>{
+<a href=#88 id=88 data-nosnippet>88</a>        (HashMap::new(), HashMap::new())
+<a href=#89 id=89 data-nosnippet>89</a>    };
+<a href=#90 id=90 data-nosnippet>90</a>
+<a href=#91 id=91 data-nosnippet>91</a>    <span class="comment">// Convert memories
+<a href=#92 id=92 data-nosnippet>92</a>    </span><span class="kw">let </span><span class="kw-2">mut </span>mif_memories = Vec::with_capacity(memories.len());
+<a href=#93 id=93 data-nosnippet>93</a>    <span class="kw">let </span><span class="kw-2">mut </span>vendor_memory_meta: HashMap&lt;String, serde_json::Value&gt; = HashMap::new();
+<a href=#94 id=94 data-nosnippet>94</a>
+<a href=#95 id=95 data-nosnippet>95</a>    <span class="kw">for </span>m <span class="kw">in </span>memories {
+<a href=#96 id=96 data-nosnippet>96</a>        <span class="kw">if let </span><span class="prelude-val">Some</span>(<span class="kw-2">ref </span>since) = options.since {
+<a href=#97 id=97 data-nosnippet>97</a>            <span class="kw">if </span>m.created_at &lt; <span class="kw-2">*</span>since {
+<a href=#98 id=98 data-nosnippet>98</a>                <span class="kw">continue</span>;
+<a href=#99 id=99 data-nosnippet>99</a>            }
+<a href=#100 id=100 data-nosnippet>100</a>        }
+<a href=#101 id=101 data-nosnippet>101</a>
+<a href=#102 id=102 data-nosnippet>102</a>        <span class="kw">let </span>(content, _redactions) = <span class="kw">if let </span><span class="prelude-val">Some</span>(<span class="kw-2">ref </span>patterns) = pii {
+<a href=#103 id=103 data-nosnippet>103</a>            <span class="kw">let </span>(redacted, records, found) = patterns.redact(<span class="kw-2">&amp;</span>m.experience.content);
+<a href=#104 id=104 data-nosnippet>104</a>            <span class="kw">if </span>found {
+<a href=#105 id=105 data-nosnippet>105</a>                privacy.pii_detected = <span class="bool-val">true</span>;
+<a href=#106 id=106 data-nosnippet>106</a>                <span class="kw">if </span>patterns.has_secrets(<span class="kw-2">&amp;</span>m.experience.content) {
+<a href=#107 id=107 data-nosnippet>107</a>                    privacy.secrets_detected = <span class="bool-val">true</span>;
+<a href=#108 id=108 data-nosnippet>108</a>                }
+<a href=#109 id=109 data-nosnippet>109</a>                <span class="kw">for </span>r <span class="kw">in </span><span class="kw-2">&amp;</span>records {
+<a href=#110 id=110 data-nosnippet>110</a>                    <span class="kw">if </span>!privacy.redacted_fields.contains(<span class="kw-2">&amp;</span>r.redaction_type) {
+<a href=#111 id=111 data-nosnippet>111</a>                        privacy.redacted_fields.push(r.redaction_type.clone());
+<a href=#112 id=112 data-nosnippet>112</a>                    }
+<a href=#113 id=113 data-nosnippet>113</a>                }
+<a href=#114 id=114 data-nosnippet>114</a>            }
+<a href=#115 id=115 data-nosnippet>115</a>            (
+<a href=#116 id=116 data-nosnippet>116</a>                redacted,
+<a href=#117 id=117 data-nosnippet>117</a>                <span class="kw">if </span>records.is_empty() {
+<a href=#118 id=118 data-nosnippet>118</a>                    <span class="prelude-val">None
+<a href=#119 id=119 data-nosnippet>119</a>                </span>} <span class="kw">else </span>{
+<a href=#120 id=120 data-nosnippet>120</a>                    <span class="prelude-val">Some</span>(records)
+<a href=#121 id=121 data-nosnippet>121</a>                },
+<a href=#122 id=122 data-nosnippet>122</a>            )
+<a href=#123 id=123 data-nosnippet>123</a>        } <span class="kw">else </span>{
+<a href=#124 id=124 data-nosnippet>124</a>            (m.experience.content.clone(), <span class="prelude-val">None</span>)
+<a href=#125 id=125 data-nosnippet>125</a>        };
+<a href=#126 id=126 data-nosnippet>126</a>
+<a href=#127 id=127 data-nosnippet>127</a>        <span class="comment">// Resolve entity types from graph (UUID lookup, then name fallback)
+<a href=#128 id=128 data-nosnippet>128</a>        </span><span class="kw">let </span>entities: Vec&lt;MifEntityRef&gt; = m
+<a href=#129 id=129 data-nosnippet>129</a>            .entity_refs
+<a href=#130 id=130 data-nosnippet>130</a>            .iter()
+<a href=#131 id=131 data-nosnippet>131</a>            .map(|eref| {
+<a href=#132 id=132 data-nosnippet>132</a>                <span class="kw">let </span>entity_type = entity_map_by_id
+<a href=#133 id=133 data-nosnippet>133</a>                    .get(<span class="kw-2">&amp;</span>eref.entity_id)
+<a href=#134 id=134 data-nosnippet>134</a>                    .and_then(|types| types.first().cloned())
+<a href=#135 id=135 data-nosnippet>135</a>                    .or_else(|| {
+<a href=#136 id=136 data-nosnippet>136</a>                        entity_map_by_name
+<a href=#137 id=137 data-nosnippet>137</a>                            .get(<span class="kw-2">&amp;</span>eref.name.to_lowercase())
+<a href=#138 id=138 data-nosnippet>138</a>                            .and_then(|types| types.first().cloned())
+<a href=#139 id=139 data-nosnippet>139</a>                    })
+<a href=#140 id=140 data-nosnippet>140</a>                    .unwrap_or_else(|| <span class="string">"unknown"</span>.to_string());
+<a href=#141 id=141 data-nosnippet>141</a>                MifEntityRef {
+<a href=#142 id=142 data-nosnippet>142</a>                    name: eref.name.clone(),
+<a href=#143 id=143 data-nosnippet>143</a>                    entity_type,
+<a href=#144 id=144 data-nosnippet>144</a>                    confidence: <span class="number">1.0</span>,
+<a href=#145 id=145 data-nosnippet>145</a>                }
+<a href=#146 id=146 data-nosnippet>146</a>            })
+<a href=#147 id=147 data-nosnippet>147</a>            .collect();
+<a href=#148 id=148 data-nosnippet>148</a>
+<a href=#149 id=149 data-nosnippet>149</a>        <span class="comment">// Also include experience.entities that didn't make it to entity_refs,
+<a href=#150 id=150 data-nosnippet>150</a>        // resolving types from the graph name map when possible.
+<a href=#151 id=151 data-nosnippet>151</a>        </span><span class="kw">let </span>ref_names: std::collections::HashSet&lt;<span class="kw-2">&amp;</span>str&gt; =
+<a href=#152 id=152 data-nosnippet>152</a>            m.entity_refs.iter().map(|r| r.name.as_str()).collect();
+<a href=#153 id=153 data-nosnippet>153</a>        <span class="kw">let </span><span class="kw-2">mut </span>extra_entities: Vec&lt;MifEntityRef&gt; = m
+<a href=#154 id=154 data-nosnippet>154</a>            .experience
+<a href=#155 id=155 data-nosnippet>155</a>            .entities
+<a href=#156 id=156 data-nosnippet>156</a>            .iter()
+<a href=#157 id=157 data-nosnippet>157</a>            .filter(|e| !ref_names.contains(e.as_str()))
+<a href=#158 id=158 data-nosnippet>158</a>            .map(|e| {
+<a href=#159 id=159 data-nosnippet>159</a>                <span class="kw">let </span>entity_type = entity_map_by_name
+<a href=#160 id=160 data-nosnippet>160</a>                    .get(<span class="kw-2">&amp;</span>e.to_lowercase())
+<a href=#161 id=161 data-nosnippet>161</a>                    .and_then(|types| types.first().cloned())
+<a href=#162 id=162 data-nosnippet>162</a>                    .unwrap_or_else(|| <span class="string">"unknown"</span>.to_string());
+<a href=#163 id=163 data-nosnippet>163</a>                MifEntityRef {
+<a href=#164 id=164 data-nosnippet>164</a>                    name: e.clone(),
+<a href=#165 id=165 data-nosnippet>165</a>                    entity_type,
+<a href=#166 id=166 data-nosnippet>166</a>                    confidence: <span class="number">0.8</span>,
+<a href=#167 id=167 data-nosnippet>167</a>                }
+<a href=#168 id=168 data-nosnippet>168</a>            })
+<a href=#169 id=169 data-nosnippet>169</a>            .collect();
+<a href=#170 id=170 data-nosnippet>170</a>
+<a href=#171 id=171 data-nosnippet>171</a>        <span class="kw">let </span><span class="kw-2">mut </span>all_entities = entities;
+<a href=#172 id=172 data-nosnippet>172</a>        all_entities.append(<span class="kw-2">&amp;mut </span>extra_entities);
+<a href=#173 id=173 data-nosnippet>173</a>
+<a href=#174 id=174 data-nosnippet>174</a>        <span class="kw">let </span>embeddings = <span class="kw">if </span>options.include_embeddings {
+<a href=#175 id=175 data-nosnippet>175</a>            m.experience.embeddings.as_ref().map(|v| {
+<a href=#176 id=176 data-nosnippet>176</a>                <span class="kw">let </span>space = <span class="kw">crate</span>::embeddings::space::resolve(
+<a href=#177 id=177 data-nosnippet>177</a>                    m.experience.embedding_space.as_ref(),
+<a href=#178 id=178 data-nosnippet>178</a>                    v.len(),
+<a href=#179 id=179 data-nosnippet>179</a>                    options.index_space.as_ref(),
+<a href=#180 id=180 data-nosnippet>180</a>                );
+<a href=#181 id=181 data-nosnippet>181</a>                MifEmbedding {
+<a href=#182 id=182 data-nosnippet>182</a>                    model: space.model().to_string(),
+<a href=#183 id=183 data-nosnippet>183</a>                    dimensions: space.dimension(),
+<a href=#184 id=184 data-nosnippet>184</a>                    vector: v.clone(),
+<a href=#185 id=185 data-nosnippet>185</a>                    normalized: <span class="bool-val">true</span>,
+<a href=#186 id=186 data-nosnippet>186</a>                }
+<a href=#187 id=187 data-nosnippet>187</a>            })
+<a href=#188 id=188 data-nosnippet>188</a>        } <span class="kw">else </span>{
+<a href=#189 id=189 data-nosnippet>189</a>            <span class="prelude-val">None
+<a href=#190 id=190 data-nosnippet>190</a>        </span>};
+<a href=#191 id=191 data-nosnippet>191</a>
+<a href=#192 id=192 data-nosnippet>192</a>        <span class="kw">let </span>(source_type, session_id) = m
+<a href=#193 id=193 data-nosnippet>193</a>            .experience
+<a href=#194 id=194 data-nosnippet>194</a>            .context
+<a href=#195 id=195 data-nosnippet>195</a>            .as_ref()
+<a href=#196 id=196 data-nosnippet>196</a>            .map(|ctx| {
+<a href=#197 id=197 data-nosnippet>197</a>                <span class="kw">let </span>src = source_type_to_string(<span class="kw-2">&amp;</span>ctx.source.source_type);
+<a href=#198 id=198 data-nosnippet>198</a>                <span class="kw">let </span>sess = ctx.episode.episode_id.clone();
+<a href=#199 id=199 data-nosnippet>199</a>                (src, sess)
+<a href=#200 id=200 data-nosnippet>200</a>            })
+<a href=#201 id=201 data-nosnippet>201</a>            .unwrap_or_else(|| (<span class="string">"unknown"</span>.to_string(), <span class="prelude-val">None</span>));
+<a href=#202 id=202 data-nosnippet>202</a>
+<a href=#203 id=203 data-nosnippet>203</a>        <span class="kw">let </span>agent_name = m
+<a href=#204 id=204 data-nosnippet>204</a>            .experience
+<a href=#205 id=205 data-nosnippet>205</a>            .context
+<a href=#206 id=206 data-nosnippet>206</a>            .as_ref()
+<a href=#207 id=207 data-nosnippet>207</a>            .and_then(|ctx| ctx.source.source_id.clone());
+<a href=#208 id=208 data-nosnippet>208</a>
+<a href=#209 id=209 data-nosnippet>209</a>        <span class="kw">let </span>tags: Vec&lt;String&gt; = m.experience.tags.clone();
+<a href=#210 id=210 data-nosnippet>210</a>
+<a href=#211 id=211 data-nosnippet>211</a>        <span class="kw">let </span>memory_type = experience_type_to_string(<span class="kw-2">&amp;</span>m.experience.experience_type);
+<a href=#212 id=212 data-nosnippet>212</a>
+<a href=#213 id=213 data-nosnippet>213</a>        <span class="kw">let </span>related_memory_ids: Vec&lt;Uuid&gt; = m
+<a href=#214 id=214 data-nosnippet>214</a>            .experience
+<a href=#215 id=215 data-nosnippet>215</a>            .related_memories
+<a href=#216 id=216 data-nosnippet>216</a>            .iter()
+<a href=#217 id=217 data-nosnippet>217</a>            .map(|id| id.<span class="number">0</span>)
+<a href=#218 id=218 data-nosnippet>218</a>            .collect();
+<a href=#219 id=219 data-nosnippet>219</a>        <span class="kw">let </span>related_todo_ids: Vec&lt;Uuid&gt; = m.related_todo_ids.iter().map(|id| id.<span class="number">0</span>).collect();
+<a href=#220 id=220 data-nosnippet>220</a>
+<a href=#221 id=221 data-nosnippet>221</a>        mif_memories.push(MifMemory {
+<a href=#222 id=222 data-nosnippet>222</a>            id: m.id.<span class="number">0</span>,
+<a href=#223 id=223 data-nosnippet>223</a>            content,
+<a href=#224 id=224 data-nosnippet>224</a>            memory_type,
+<a href=#225 id=225 data-nosnippet>225</a>            created_at: m.created_at,
+<a href=#226 id=226 data-nosnippet>226</a>            tags,
+<a href=#227 id=227 data-nosnippet>227</a>            entities: all_entities,
+<a href=#228 id=228 data-nosnippet>228</a>            metadata: m.experience.metadata.clone(),
+<a href=#229 id=229 data-nosnippet>229</a>            embeddings,
+<a href=#230 id=230 data-nosnippet>230</a>            source: <span class="prelude-val">Some</span>(MifSource {
+<a href=#231 id=231 data-nosnippet>231</a>                source_type,
+<a href=#232 id=232 data-nosnippet>232</a>                session_id,
+<a href=#233 id=233 data-nosnippet>233</a>                agent: agent_name,
+<a href=#234 id=234 data-nosnippet>234</a>            }),
+<a href=#235 id=235 data-nosnippet>235</a>            parent_id: m.parent_id.as_ref().map(|p| p.<span class="number">0</span>),
+<a href=#236 id=236 data-nosnippet>236</a>            related_memory_ids,
+<a href=#237 id=237 data-nosnippet>237</a>            related_todo_ids,
+<a href=#238 id=238 data-nosnippet>238</a>            agent_id: m.agent_id.clone(),
+<a href=#239 id=239 data-nosnippet>239</a>            external_id: m.external_id.clone(),
+<a href=#240 id=240 data-nosnippet>240</a>            version: m.version,
+<a href=#241 id=241 data-nosnippet>241</a>        });
+<a href=#242 id=242 data-nosnippet>242</a>
+<a href=#243 id=243 data-nosnippet>243</a>        <span class="comment">// Vendor extension: veld-specific metadata per memory
+<a href=#244 id=244 data-nosnippet>244</a>        </span>vendor_memory_meta.insert(
+<a href=#245 id=245 data-nosnippet>245</a>            m.id.<span class="number">0</span>.to_string(),
+<a href=#246 id=246 data-nosnippet>246</a>            <span class="macro">serde_json::json!</span>({
+<a href=#247 id=247 data-nosnippet>247</a>                <span class="string">"importance"</span>: m.importance(),
+<a href=#248 id=248 data-nosnippet>248</a>                <span class="string">"access_count"</span>: m.access_count(),
+<a href=#249 id=249 data-nosnippet>249</a>                <span class="string">"tier"</span>: <span class="macro">format!</span>(<span class="string">"{:?}"</span>, m.tier).to_lowercase(),
+<a href=#250 id=250 data-nosnippet>250</a>                <span class="string">"activation"</span>: m.importance(), <span class="comment">// activation approximated by importance
+<a href=#251 id=251 data-nosnippet>251</a>                </span><span class="string">"last_accessed"</span>: m.last_accessed().to_rfc3339(),
+<a href=#252 id=252 data-nosnippet>252</a>            }),
+<a href=#253 id=253 data-nosnippet>253</a>        );
+<a href=#254 id=254 data-nosnippet>254</a>    }
+<a href=#255 id=255 data-nosnippet>255</a>
+<a href=#256 id=256 data-nosnippet>256</a>    <span class="comment">// Convert knowledge graph
+<a href=#257 id=257 data-nosnippet>257</a>    </span><span class="kw">let </span>knowledge_graph = <span class="kw">if </span>options.include_graph {
+<a href=#258 id=258 data-nosnippet>258</a>        <span class="kw">if let </span><span class="prelude-val">Some</span>(g) = graph {
+<a href=#259 id=259 data-nosnippet>259</a>            <span class="prelude-val">Some</span>(build_knowledge_graph(g)<span class="question-mark">?</span>)
+<a href=#260 id=260 data-nosnippet>260</a>        } <span class="kw">else </span>{
+<a href=#261 id=261 data-nosnippet>261</a>            <span class="prelude-val">None
+<a href=#262 id=262 data-nosnippet>262</a>        </span>}
+<a href=#263 id=263 data-nosnippet>263</a>    } <span class="kw">else </span>{
+<a href=#264 id=264 data-nosnippet>264</a>        <span class="prelude-val">None
+<a href=#265 id=265 data-nosnippet>265</a>    </span>};
+<a href=#266 id=266 data-nosnippet>266</a>
+<a href=#267 id=267 data-nosnippet>267</a>    <span class="comment">// Convert todos
+<a href=#268 id=268 data-nosnippet>268</a>    </span><span class="kw">let </span>mif_todos: Vec&lt;MifTodo&gt; = todos.iter().map(convert_todo).collect();
+<a href=#269 id=269 data-nosnippet>269</a>
+<a href=#270 id=270 data-nosnippet>270</a>    <span class="comment">// Convert projects
+<a href=#271 id=271 data-nosnippet>271</a>    </span><span class="kw">let </span>mif_projects: Vec&lt;MifProject&gt; = projects.iter().map(convert_project).collect();
+<a href=#272 id=272 data-nosnippet>272</a>
+<a href=#273 id=273 data-nosnippet>273</a>    <span class="comment">// Convert reminders
+<a href=#274 id=274 data-nosnippet>274</a>    </span><span class="kw">let </span>mif_reminders: Vec&lt;MifReminder&gt; = reminders.iter().map(convert_reminder).collect();
+<a href=#275 id=275 data-nosnippet>275</a>
+<a href=#276 id=276 data-nosnippet>276</a>    <span class="comment">// Build vendor extensions
+<a href=#277 id=277 data-nosnippet>277</a>    </span><span class="kw">let </span><span class="kw-2">mut </span>vendor_extensions: HashMap&lt;String, serde_json::Value&gt; = HashMap::new();
+<a href=#278 id=278 data-nosnippet>278</a>    <span class="kw">let </span><span class="kw-2">mut </span>edge_metadata: HashMap&lt;String, serde_json::Value&gt; = HashMap::new();
+<a href=#279 id=279 data-nosnippet>279</a>
+<a href=#280 id=280 data-nosnippet>280</a>    <span class="kw">if let </span><span class="prelude-val">Some</span>(g) = graph {
+<a href=#281 id=281 data-nosnippet>281</a>        <span class="kw">for </span>edge <span class="kw">in </span>g.get_all_relationships().unwrap_or_default() {
+<a href=#282 id=282 data-nosnippet>282</a>            edge_metadata.insert(
+<a href=#283 id=283 data-nosnippet>283</a>                edge.uuid.to_string(),
+<a href=#284 id=284 data-nosnippet>284</a>                <span class="macro">serde_json::json!</span>({
+<a href=#285 id=285 data-nosnippet>285</a>                    <span class="string">"strength"</span>: edge.strength,
+<a href=#286 id=286 data-nosnippet>286</a>                    <span class="string">"forward_strength"</span>: edge.forward_strength,
+<a href=#287 id=287 data-nosnippet>287</a>                    <span class="string">"backward_strength"</span>: edge.backward_strength,
+<a href=#288 id=288 data-nosnippet>288</a>                    <span class="string">"ltp_status"</span>: <span class="macro">format!</span>(<span class="string">"{:?}"</span>, edge.ltp_status),
+<a href=#289 id=289 data-nosnippet>289</a>                    <span class="string">"tier"</span>: <span class="macro">format!</span>(<span class="string">"{:?}"</span>, edge.tier),
+<a href=#290 id=290 data-nosnippet>290</a>                    <span class="string">"activation_count"</span>: edge.activation_count,
+<a href=#291 id=291 data-nosnippet>291</a>                    <span class="string">"last_activated"</span>: edge.last_activated.to_rfc3339(),
+<a href=#292 id=292 data-nosnippet>292</a>                }),
+<a href=#293 id=293 data-nosnippet>293</a>            );
+<a href=#294 id=294 data-nosnippet>294</a>        }
+<a href=#295 id=295 data-nosnippet>295</a>    }
+<a href=#296 id=296 data-nosnippet>296</a>
+<a href=#297 id=297 data-nosnippet>297</a>    vendor_extensions.insert(
+<a href=#298 id=298 data-nosnippet>298</a>        <span class="string">"veld"</span>.to_string(),
+<a href=#299 id=299 data-nosnippet>299</a>        <span class="macro">serde_json::json!</span>({
+<a href=#300 id=300 data-nosnippet>300</a>            <span class="string">"version"</span>: <span class="macro">env!</span>(<span class="string">"VELD_VERSION_FULL"</span>),
+<a href=#301 id=301 data-nosnippet>301</a>            <span class="string">"memory_metadata"</span>: vendor_memory_meta,
+<a href=#302 id=302 data-nosnippet>302</a>            <span class="string">"edge_metadata"</span>: edge_metadata,
+<a href=#303 id=303 data-nosnippet>303</a>        }),
+<a href=#304 id=304 data-nosnippet>304</a>    );
+<a href=#305 id=305 data-nosnippet>305</a>
+<a href=#306 id=306 data-nosnippet>306</a>    <span class="comment">// Build checksum
+<a href=#307 id=307 data-nosnippet>307</a>    </span><span class="kw">let </span><span class="kw-2">mut </span>hasher = Sha256::new();
+<a href=#308 id=308 data-nosnippet>308</a>    hasher.update(<span class="macro">format!</span>(
+<a href=#309 id=309 data-nosnippet>309</a>        <span class="string">"{}:{}:{}:{}"</span>,
+<a href=#310 id=310 data-nosnippet>310</a>        mif_memories.len(),
+<a href=#311 id=311 data-nosnippet>311</a>        mif_todos.len(),
+<a href=#312 id=312 data-nosnippet>312</a>        mif_projects.len(),
+<a href=#313 id=313 data-nosnippet>313</a>        mif_reminders.len()
+<a href=#314 id=314 data-nosnippet>314</a>    ));
+<a href=#315 id=315 data-nosnippet>315</a>    <span class="kw">let </span>checksum = <span class="macro">format!</span>(<span class="string">"sha256:{}"</span>, hex::encode(hasher.finalize()));
+<a href=#316 id=316 data-nosnippet>316</a>
+<a href=#317 id=317 data-nosnippet>317</a>    <span class="kw">let </span>now = Utc::now();
+<a href=#318 id=318 data-nosnippet>318</a>    <span class="kw">let </span>export_id = Uuid::new_v4().to_string();
+<a href=#319 id=319 data-nosnippet>319</a>
+<a href=#320 id=320 data-nosnippet>320</a>    <span class="prelude-val">Ok</span>(MifDocument {
+<a href=#321 id=321 data-nosnippet>321</a>        mif_version: <span class="string">"2.0"</span>.to_string(),
+<a href=#322 id=322 data-nosnippet>322</a>        generator: MifGenerator {
+<a href=#323 id=323 data-nosnippet>323</a>            name: <span class="string">"veld"</span>.to_string(),
+<a href=#324 id=324 data-nosnippet>324</a>            version: <span class="macro">env!</span>(<span class="string">"VELD_VERSION_FULL"</span>).to_string(),
+<a href=#325 id=325 data-nosnippet>325</a>        },
+<a href=#326 id=326 data-nosnippet>326</a>        export_meta: MifExportMeta {
+<a href=#327 id=327 data-nosnippet>327</a>            id: export_id,
+<a href=#328 id=328 data-nosnippet>328</a>            created_at: now,
+<a href=#329 id=329 data-nosnippet>329</a>            user_id: options.user_id.clone(),
+<a href=#330 id=330 data-nosnippet>330</a>            checksum,
+<a href=#331 id=331 data-nosnippet>331</a>            privacy: <span class="prelude-val">Some</span>(privacy),
+<a href=#332 id=332 data-nosnippet>332</a>        },
+<a href=#333 id=333 data-nosnippet>333</a>        memories: mif_memories,
+<a href=#334 id=334 data-nosnippet>334</a>        knowledge_graph,
+<a href=#335 id=335 data-nosnippet>335</a>        todos: mif_todos,
+<a href=#336 id=336 data-nosnippet>336</a>        projects: mif_projects,
+<a href=#337 id=337 data-nosnippet>337</a>        reminders: mif_reminders,
+<a href=#338 id=338 data-nosnippet>338</a>        vendor_extensions,
+<a href=#339 id=339 data-nosnippet>339</a>    })
+<a href=#340 id=340 data-nosnippet>340</a>}
+<a href=#341 id=341 data-nosnippet>341</a>
+<a href=#342 id=342 data-nosnippet>342</a><span class="kw">fn </span>build_knowledge_graph(graph: <span class="kw-2">&amp;</span>GraphMemory) -&gt; <span class="prelude-ty">Result</span>&lt;MifKnowledgeGraph&gt; {
+<a href=#343 id=343 data-nosnippet>343</a>    <span class="kw">let </span>entities = graph
+<a href=#344 id=344 data-nosnippet>344</a>        .get_all_entities()
+<a href=#345 id=345 data-nosnippet>345</a>        .unwrap_or_default()
+<a href=#346 id=346 data-nosnippet>346</a>        .into_iter()
+<a href=#347 id=347 data-nosnippet>347</a>        .map(|e| MifGraphEntity {
+<a href=#348 id=348 data-nosnippet>348</a>            id: e.uuid,
+<a href=#349 id=349 data-nosnippet>349</a>            name: e.name,
+<a href=#350 id=350 data-nosnippet>350</a>            types: e.labels.iter().map(label_to_string).collect(),
+<a href=#351 id=351 data-nosnippet>351</a>            attributes: e.attributes,
+<a href=#352 id=352 data-nosnippet>352</a>            summary: e.summary,
+<a href=#353 id=353 data-nosnippet>353</a>            created_at: e.created_at,
+<a href=#354 id=354 data-nosnippet>354</a>            last_seen_at: e.last_seen_at,
+<a href=#355 id=355 data-nosnippet>355</a>        })
+<a href=#356 id=356 data-nosnippet>356</a>        .collect();
+<a href=#357 id=357 data-nosnippet>357</a>
+<a href=#358 id=358 data-nosnippet>358</a>    <span class="kw">let </span>relationships = graph
+<a href=#359 id=359 data-nosnippet>359</a>        .get_all_relationships()
+<a href=#360 id=360 data-nosnippet>360</a>        .unwrap_or_default()
+<a href=#361 id=361 data-nosnippet>361</a>        .into_iter()
+<a href=#362 id=362 data-nosnippet>362</a>        .map(|e| convert_relationship(<span class="kw-2">&amp;</span>e))
+<a href=#363 id=363 data-nosnippet>363</a>        .collect();
+<a href=#364 id=364 data-nosnippet>364</a>
+<a href=#365 id=365 data-nosnippet>365</a>    <span class="prelude-val">Ok</span>(MifKnowledgeGraph {
+<a href=#366 id=366 data-nosnippet>366</a>        entities,
+<a href=#367 id=367 data-nosnippet>367</a>        relationships,
+<a href=#368 id=368 data-nosnippet>368</a>        episodes: Vec::new(), <span class="comment">// Episodes exported via entity_ids references
+<a href=#369 id=369 data-nosnippet>369</a>    </span>})
+<a href=#370 id=370 data-nosnippet>370</a>}
+<a href=#371 id=371 data-nosnippet>371</a>
+<a href=#372 id=372 data-nosnippet>372</a><span class="kw">fn </span>convert_relationship(edge: <span class="kw-2">&amp;</span>RelationshipEdge) -&gt; MifGraphRelationship {
+<a href=#373 id=373 data-nosnippet>373</a>    <span class="kw">let </span>confidence = <span class="prelude-val">Some</span>(edge.strength.clamp(<span class="number">0.0</span>, <span class="number">1.0</span>));
+<a href=#374 id=374 data-nosnippet>374</a>    MifGraphRelationship {
+<a href=#375 id=375 data-nosnippet>375</a>        id: edge.uuid,
+<a href=#376 id=376 data-nosnippet>376</a>        source_entity_id: edge.from_entity,
+<a href=#377 id=377 data-nosnippet>377</a>        target_entity_id: edge.to_entity,
+<a href=#378 id=378 data-nosnippet>378</a>        relation_type: relation_type_to_string(<span class="kw-2">&amp;</span>edge.relation_type),
+<a href=#379 id=379 data-nosnippet>379</a>        context: edge.context.clone(),
+<a href=#380 id=380 data-nosnippet>380</a>        confidence,
+<a href=#381 id=381 data-nosnippet>381</a>        created_at: edge.created_at,
+<a href=#382 id=382 data-nosnippet>382</a>        valid_at: edge.valid_at,
+<a href=#383 id=383 data-nosnippet>383</a>        invalidated_at: edge.invalidated_at,
+<a href=#384 id=384 data-nosnippet>384</a>    }
+<a href=#385 id=385 data-nosnippet>385</a>}
+<a href=#386 id=386 data-nosnippet>386</a>
+<a href=#387 id=387 data-nosnippet>387</a><span class="kw">fn </span>convert_todo(t: <span class="kw-2">&amp;</span>Todo) -&gt; MifTodo {
+<a href=#388 id=388 data-nosnippet>388</a>    <span class="kw">let </span>comments: Vec&lt;MifTodoComment&gt; = t
+<a href=#389 id=389 data-nosnippet>389</a>        .comments
+<a href=#390 id=390 data-nosnippet>390</a>        .iter()
+<a href=#391 id=391 data-nosnippet>391</a>        .map(|c| MifTodoComment {
+<a href=#392 id=392 data-nosnippet>392</a>            id: c.id.<span class="number">0</span>,
+<a href=#393 id=393 data-nosnippet>393</a>            content: c.content.clone(),
+<a href=#394 id=394 data-nosnippet>394</a>            comment_type: <span class="macro">format!</span>(<span class="string">"{:?}"</span>, c.comment_type).to_lowercase(),
+<a href=#395 id=395 data-nosnippet>395</a>            created_at: c.created_at,
+<a href=#396 id=396 data-nosnippet>396</a>            author: <span class="prelude-val">Some</span>(c.author.clone()),
+<a href=#397 id=397 data-nosnippet>397</a>        })
+<a href=#398 id=398 data-nosnippet>398</a>        .collect();
+<a href=#399 id=399 data-nosnippet>399</a>
+<a href=#400 id=400 data-nosnippet>400</a>    MifTodo {
+<a href=#401 id=401 data-nosnippet>401</a>        id: t.id.<span class="number">0</span>,
+<a href=#402 id=402 data-nosnippet>402</a>        content: t.content.clone(),
+<a href=#403 id=403 data-nosnippet>403</a>        status: todo_status_to_string(<span class="kw-2">&amp;</span>t.status),
+<a href=#404 id=404 data-nosnippet>404</a>        priority: todo_priority_to_string(<span class="kw-2">&amp;</span>t.priority),
+<a href=#405 id=405 data-nosnippet>405</a>        created_at: t.created_at,
+<a href=#406 id=406 data-nosnippet>406</a>        updated_at: t.updated_at,
+<a href=#407 id=407 data-nosnippet>407</a>        due_date: t.due_date,
+<a href=#408 id=408 data-nosnippet>408</a>        completed_at: t.completed_at,
+<a href=#409 id=409 data-nosnippet>409</a>        project_id: t.project_id.as_ref().map(|p| p.<span class="number">0</span>),
+<a href=#410 id=410 data-nosnippet>410</a>        parent_id: t.parent_id.as_ref().map(|p| p.<span class="number">0</span>),
+<a href=#411 id=411 data-nosnippet>411</a>        tags: t.tags.clone(),
+<a href=#412 id=412 data-nosnippet>412</a>        contexts: t.contexts.clone(),
+<a href=#413 id=413 data-nosnippet>413</a>        notes: t.notes.clone(),
+<a href=#414 id=414 data-nosnippet>414</a>        blocked_on: t.blocked_on.clone(),
+<a href=#415 id=415 data-nosnippet>415</a>        recurrence: t
+<a href=#416 id=416 data-nosnippet>416</a>            .recurrence
+<a href=#417 id=417 data-nosnippet>417</a>            .as_ref()
+<a href=#418 id=418 data-nosnippet>418</a>            .map(|r| <span class="macro">format!</span>(<span class="string">"{r:?}"</span>).to_lowercase()),
+<a href=#419 id=419 data-nosnippet>419</a>        comments,
+<a href=#420 id=420 data-nosnippet>420</a>        related_memory_ids: t.related_memory_ids.iter().map(|id| id.<span class="number">0</span>).collect(),
+<a href=#421 id=421 data-nosnippet>421</a>        external_id: t.external_id.clone(),
+<a href=#422 id=422 data-nosnippet>422</a>    }
+<a href=#423 id=423 data-nosnippet>423</a>}
+<a href=#424 id=424 data-nosnippet>424</a>
+<a href=#425 id=425 data-nosnippet>425</a><span class="kw">fn </span>convert_project(p: <span class="kw-2">&amp;</span>Project) -&gt; MifProject {
+<a href=#426 id=426 data-nosnippet>426</a>    MifProject {
+<a href=#427 id=427 data-nosnippet>427</a>        id: p.id.<span class="number">0</span>,
+<a href=#428 id=428 data-nosnippet>428</a>        name: p.name.clone(),
+<a href=#429 id=429 data-nosnippet>429</a>        prefix: p.prefix.clone().unwrap_or_default(),
+<a href=#430 id=430 data-nosnippet>430</a>        description: p.description.clone(),
+<a href=#431 id=431 data-nosnippet>431</a>        status: <span class="macro">format!</span>(<span class="string">"{:?}"</span>, p.status).to_lowercase(),
+<a href=#432 id=432 data-nosnippet>432</a>        created_at: p.created_at,
+<a href=#433 id=433 data-nosnippet>433</a>        color: p.color.clone(),
+<a href=#434 id=434 data-nosnippet>434</a>        icon: <span class="prelude-val">None</span>,
+<a href=#435 id=435 data-nosnippet>435</a>    }
+<a href=#436 id=436 data-nosnippet>436</a>}
+<a href=#437 id=437 data-nosnippet>437</a>
+<a href=#438 id=438 data-nosnippet>438</a><span class="kw">fn </span>convert_reminder(r: <span class="kw-2">&amp;</span>ProspectiveTask) -&gt; MifReminder {
+<a href=#439 id=439 data-nosnippet>439</a>    <span class="kw">let </span>trigger = <span class="kw">match </span><span class="kw-2">&amp;</span>r.trigger {
+<a href=#440 id=440 data-nosnippet>440</a>        ProspectiveTrigger::AtTime { at } =&gt; MifTrigger::Time { at: <span class="kw-2">*</span>at },
+<a href=#441 id=441 data-nosnippet>441</a>        ProspectiveTrigger::AfterDuration { seconds, from } =&gt; MifTrigger::Duration {
+<a href=#442 id=442 data-nosnippet>442</a>            seconds: <span class="kw-2">*</span>seconds,
+<a href=#443 id=443 data-nosnippet>443</a>            from: <span class="kw-2">*</span>from,
+<a href=#444 id=444 data-nosnippet>444</a>        },
+<a href=#445 id=445 data-nosnippet>445</a>        ProspectiveTrigger::OnContext {
+<a href=#446 id=446 data-nosnippet>446</a>            keywords,
+<a href=#447 id=447 data-nosnippet>447</a>            threshold,
+<a href=#448 id=448 data-nosnippet>448</a>        } =&gt; MifTrigger::Context {
+<a href=#449 id=449 data-nosnippet>449</a>            keywords: keywords.clone(),
+<a href=#450 id=450 data-nosnippet>450</a>            threshold: <span class="kw-2">*</span>threshold,
+<a href=#451 id=451 data-nosnippet>451</a>        },
+<a href=#452 id=452 data-nosnippet>452</a>    };
+<a href=#453 id=453 data-nosnippet>453</a>
+<a href=#454 id=454 data-nosnippet>454</a>    MifReminder {
+<a href=#455 id=455 data-nosnippet>455</a>        id: r.id.<span class="number">0</span>,
+<a href=#456 id=456 data-nosnippet>456</a>        content: r.content.clone(),
+<a href=#457 id=457 data-nosnippet>457</a>        trigger,
+<a href=#458 id=458 data-nosnippet>458</a>        status: <span class="macro">format!</span>(<span class="string">"{:?}"</span>, r.status).to_lowercase(),
+<a href=#459 id=459 data-nosnippet>459</a>        priority: r.priority,
+<a href=#460 id=460 data-nosnippet>460</a>        tags: r.tags.clone(),
+<a href=#461 id=461 data-nosnippet>461</a>        created_at: r.created_at,
+<a href=#462 id=462 data-nosnippet>462</a>        triggered_at: r.triggered_at,
+<a href=#463 id=463 data-nosnippet>463</a>        dismissed_at: r.dismissed_at,
+<a href=#464 id=464 data-nosnippet>464</a>    }
+<a href=#465 id=465 data-nosnippet>465</a>}
+<a href=#466 id=466 data-nosnippet>466</a>
+<a href=#467 id=467 data-nosnippet>467</a><span class="comment">// =============================================================================
+<a href=#468 id=468 data-nosnippet>468</a>// STRING CONVERSION HELPERS
+<a href=#469 id=469 data-nosnippet>469</a>// =============================================================================
+<a href=#470 id=470 data-nosnippet>470</a>
+<a href=#471 id=471 data-nosnippet>471</a></span><span class="kw">fn </span>label_to_string(label: <span class="kw-2">&amp;</span>EntityLabel) -&gt; String {
+<a href=#472 id=472 data-nosnippet>472</a>    <span class="kw">match </span>label {
+<a href=#473 id=473 data-nosnippet>473</a>        EntityLabel::Person =&gt; <span class="string">"person"</span>.to_string(),
+<a href=#474 id=474 data-nosnippet>474</a>        EntityLabel::Organization =&gt; <span class="string">"organization"</span>.to_string(),
+<a href=#475 id=475 data-nosnippet>475</a>        EntityLabel::Location =&gt; <span class="string">"location"</span>.to_string(),
+<a href=#476 id=476 data-nosnippet>476</a>        EntityLabel::Technology =&gt; <span class="string">"technology"</span>.to_string(),
+<a href=#477 id=477 data-nosnippet>477</a>        EntityLabel::Concept =&gt; <span class="string">"concept"</span>.to_string(),
+<a href=#478 id=478 data-nosnippet>478</a>        EntityLabel::Event =&gt; <span class="string">"event"</span>.to_string(),
+<a href=#479 id=479 data-nosnippet>479</a>        EntityLabel::Date =&gt; <span class="string">"date"</span>.to_string(),
+<a href=#480 id=480 data-nosnippet>480</a>        EntityLabel::Product =&gt; <span class="string">"product"</span>.to_string(),
+<a href=#481 id=481 data-nosnippet>481</a>        EntityLabel::Skill =&gt; <span class="string">"skill"</span>.to_string(),
+<a href=#482 id=482 data-nosnippet>482</a>        EntityLabel::Keyword =&gt; <span class="string">"keyword"</span>.to_string(),
+<a href=#483 id=483 data-nosnippet>483</a>        EntityLabel::Project =&gt; <span class="string">"project"</span>.to_string(),
+<a href=#484 id=484 data-nosnippet>484</a>        EntityLabel::Task =&gt; <span class="string">"task"</span>.to_string(),
+<a href=#485 id=485 data-nosnippet>485</a>        EntityLabel::Document =&gt; <span class="string">"document"</span>.to_string(),
+<a href=#486 id=486 data-nosnippet>486</a>        EntityLabel::Repository =&gt; <span class="string">"repository"</span>.to_string(),
+<a href=#487 id=487 data-nosnippet>487</a>        EntityLabel::Service =&gt; <span class="string">"service"</span>.to_string(),
+<a href=#488 id=488 data-nosnippet>488</a>        EntityLabel::Database =&gt; <span class="string">"database"</span>.to_string(),
+<a href=#489 id=489 data-nosnippet>489</a>        EntityLabel::Metric =&gt; <span class="string">"metric"</span>.to_string(),
+<a href=#490 id=490 data-nosnippet>490</a>        EntityLabel::Configuration =&gt; <span class="string">"configuration"</span>.to_string(),
+<a href=#491 id=491 data-nosnippet>491</a>        EntityLabel::Environment =&gt; <span class="string">"environment"</span>.to_string(),
+<a href=#492 id=492 data-nosnippet>492</a>        EntityLabel::Pipeline =&gt; <span class="string">"pipeline"</span>.to_string(),
+<a href=#493 id=493 data-nosnippet>493</a>        EntityLabel::Team =&gt; <span class="string">"team"</span>.to_string(),
+<a href=#494 id=494 data-nosnippet>494</a>        EntityLabel::Role =&gt; <span class="string">"role"</span>.to_string(),
+<a href=#495 id=495 data-nosnippet>495</a>        EntityLabel::Module =&gt; <span class="string">"module"</span>.to_string(),
+<a href=#496 id=496 data-nosnippet>496</a>        EntityLabel::Other(s) =&gt; s.to_lowercase(),
+<a href=#497 id=497 data-nosnippet>497</a>        EntityLabel::FilePath =&gt; <span class="string">"filepath"</span>.to_string(),
+<a href=#498 id=498 data-nosnippet>498</a>        EntityLabel::Commit =&gt; <span class="string">"commit"</span>.to_string(),
+<a href=#499 id=499 data-nosnippet>499</a>        EntityLabel::Symbol =&gt; <span class="string">"symbol"</span>.to_string(),
+<a href=#500 id=500 data-nosnippet>500</a>        EntityLabel::Session =&gt; <span class="string">"session"</span>.to_string(),
+<a href=#501 id=501 data-nosnippet>501</a>        EntityLabel::Agent =&gt; <span class="string">"agent"</span>.to_string(),
+<a href=#502 id=502 data-nosnippet>502</a>        EntityLabel::Tool =&gt; <span class="string">"tool"</span>.to_string(),
+<a href=#503 id=503 data-nosnippet>503</a>        EntityLabel::Template =&gt; <span class="string">"template"</span>.to_string(),
+<a href=#504 id=504 data-nosnippet>504</a>    }
+<a href=#505 id=505 data-nosnippet>505</a>}
+<a href=#506 id=506 data-nosnippet>506</a>
+<a href=#507 id=507 data-nosnippet>507</a><span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">fn </span>experience_type_to_string(t: <span class="kw-2">&amp;</span>ExperienceType) -&gt; String {
+<a href=#508 id=508 data-nosnippet>508</a>    <span class="kw">match </span>t {
+<a href=#509 id=509 data-nosnippet>509</a>        ExperienceType::Observation =&gt; <span class="string">"observation"</span>,
+<a href=#510 id=510 data-nosnippet>510</a>        ExperienceType::Decision =&gt; <span class="string">"decision"</span>,
+<a href=#511 id=511 data-nosnippet>511</a>        ExperienceType::Learning =&gt; <span class="string">"learning"</span>,
+<a href=#512 id=512 data-nosnippet>512</a>        ExperienceType::Error =&gt; <span class="string">"error"</span>,
+<a href=#513 id=513 data-nosnippet>513</a>        ExperienceType::Discovery =&gt; <span class="string">"discovery"</span>,
+<a href=#514 id=514 data-nosnippet>514</a>        ExperienceType::Pattern =&gt; <span class="string">"pattern"</span>,
+<a href=#515 id=515 data-nosnippet>515</a>        ExperienceType::Context =&gt; <span class="string">"context"</span>,
+<a href=#516 id=516 data-nosnippet>516</a>        ExperienceType::Task =&gt; <span class="string">"task"</span>,
+<a href=#517 id=517 data-nosnippet>517</a>        ExperienceType::CodeEdit =&gt; <span class="string">"code_edit"</span>,
+<a href=#518 id=518 data-nosnippet>518</a>        ExperienceType::FileAccess =&gt; <span class="string">"file_access"</span>,
+<a href=#519 id=519 data-nosnippet>519</a>        ExperienceType::Search =&gt; <span class="string">"search"</span>,
+<a href=#520 id=520 data-nosnippet>520</a>        ExperienceType::Command =&gt; <span class="string">"command"</span>,
+<a href=#521 id=521 data-nosnippet>521</a>        ExperienceType::Conversation =&gt; <span class="string">"conversation"</span>,
+<a href=#522 id=522 data-nosnippet>522</a>        ExperienceType::Intention =&gt; <span class="string">"intention"</span>,
+<a href=#523 id=523 data-nosnippet>523</a>        ExperienceType::Episodic =&gt; <span class="string">"episodic"</span>,
+<a href=#524 id=524 data-nosnippet>524</a>    }
+<a href=#525 id=525 data-nosnippet>525</a>    .to_string()
+<a href=#526 id=526 data-nosnippet>526</a>}
+<a href=#527 id=527 data-nosnippet>527</a>
+<a href=#528 id=528 data-nosnippet>528</a><span class="kw">fn </span>source_type_to_string(s: <span class="kw-2">&amp;</span>SourceType) -&gt; String {
+<a href=#529 id=529 data-nosnippet>529</a>    <span class="kw">match </span>s {
+<a href=#530 id=530 data-nosnippet>530</a>        SourceType::User =&gt; <span class="string">"user"</span>,
+<a href=#531 id=531 data-nosnippet>531</a>        SourceType::System =&gt; <span class="string">"system"</span>,
+<a href=#532 id=532 data-nosnippet>532</a>        SourceType::ExternalApi =&gt; <span class="string">"api"</span>,
+<a href=#533 id=533 data-nosnippet>533</a>        SourceType::File =&gt; <span class="string">"file"</span>,
+<a href=#534 id=534 data-nosnippet>534</a>        SourceType::Web =&gt; <span class="string">"web"</span>,
+<a href=#535 id=535 data-nosnippet>535</a>        SourceType::AiGenerated =&gt; <span class="string">"ai_generated"</span>,
+<a href=#536 id=536 data-nosnippet>536</a>        SourceType::Inferred =&gt; <span class="string">"inferred"</span>,
+<a href=#537 id=537 data-nosnippet>537</a>        SourceType::Unknown =&gt; <span class="string">"unknown"</span>,
+<a href=#538 id=538 data-nosnippet>538</a>    }
+<a href=#539 id=539 data-nosnippet>539</a>    .to_string()
+<a href=#540 id=540 data-nosnippet>540</a>}
+<a href=#541 id=541 data-nosnippet>541</a>
+<a href=#542 id=542 data-nosnippet>542</a><span class="kw">fn </span>relation_type_to_string(r: <span class="kw-2">&amp;</span><span class="kw">crate</span>::graph_memory::RelationType) -&gt; String {
+<a href=#543 id=543 data-nosnippet>543</a>    <span class="kw">use </span><span class="kw">crate</span>::graph_memory::RelationType;
+<a href=#544 id=544 data-nosnippet>544</a>    <span class="kw">match </span>r {
+<a href=#545 id=545 data-nosnippet>545</a>        RelationType::WorksWith =&gt; <span class="string">"works_with"</span>,
+<a href=#546 id=546 data-nosnippet>546</a>        RelationType::WorksAt =&gt; <span class="string">"works_at"</span>,
+<a href=#547 id=547 data-nosnippet>547</a>        RelationType::EmployedBy =&gt; <span class="string">"employed_by"</span>,
+<a href=#548 id=548 data-nosnippet>548</a>        RelationType::PartOf =&gt; <span class="string">"part_of"</span>,
+<a href=#549 id=549 data-nosnippet>549</a>        RelationType::Contains =&gt; <span class="string">"contains"</span>,
+<a href=#550 id=550 data-nosnippet>550</a>        RelationType::OwnedBy =&gt; <span class="string">"owned_by"</span>,
+<a href=#551 id=551 data-nosnippet>551</a>        RelationType::LocatedIn =&gt; <span class="string">"located_in"</span>,
+<a href=#552 id=552 data-nosnippet>552</a>        RelationType::LocatedAt =&gt; <span class="string">"located_at"</span>,
+<a href=#553 id=553 data-nosnippet>553</a>        RelationType::Uses =&gt; <span class="string">"uses"</span>,
+<a href=#554 id=554 data-nosnippet>554</a>        RelationType::CreatedBy =&gt; <span class="string">"created_by"</span>,
+<a href=#555 id=555 data-nosnippet>555</a>        RelationType::DevelopedBy =&gt; <span class="string">"developed_by"</span>,
+<a href=#556 id=556 data-nosnippet>556</a>        RelationType::Causes =&gt; <span class="string">"causes"</span>,
+<a href=#557 id=557 data-nosnippet>557</a>        RelationType::ResultsIn =&gt; <span class="string">"results_in"</span>,
+<a href=#558 id=558 data-nosnippet>558</a>        RelationType::Learned =&gt; <span class="string">"learned"</span>,
+<a href=#559 id=559 data-nosnippet>559</a>        RelationType::Knows =&gt; <span class="string">"knows"</span>,
+<a href=#560 id=560 data-nosnippet>560</a>        RelationType::Teaches =&gt; <span class="string">"teaches"</span>,
+<a href=#561 id=561 data-nosnippet>561</a>        RelationType::RelatedTo =&gt; <span class="string">"related_to"</span>,
+<a href=#562 id=562 data-nosnippet>562</a>        RelationType::AssociatedWith =&gt; <span class="string">"associated_with"</span>,
+<a href=#563 id=563 data-nosnippet>563</a>        RelationType::CoRetrieved =&gt; <span class="string">"co_retrieved"</span>,
+<a href=#564 id=564 data-nosnippet>564</a>        RelationType::CoOccurs =&gt; <span class="string">"co_occurs"</span>,
+<a href=#565 id=565 data-nosnippet>565</a>        RelationType::Manages =&gt; <span class="string">"manages"</span>,
+<a href=#566 id=566 data-nosnippet>566</a>        RelationType::DependsOn =&gt; <span class="string">"depends_on"</span>,
+<a href=#567 id=567 data-nosnippet>567</a>        RelationType::Requires =&gt; <span class="string">"requires"</span>,
+<a href=#568 id=568 data-nosnippet>568</a>        RelationType::Configures =&gt; <span class="string">"configures"</span>,
+<a href=#569 id=569 data-nosnippet>569</a>        RelationType::Prefers =&gt; <span class="string">"prefers"</span>,
+<a href=#570 id=570 data-nosnippet>570</a>        RelationType::Recommends =&gt; <span class="string">"recommends"</span>,
+<a href=#571 id=571 data-nosnippet>571</a>        RelationType::Documents =&gt; <span class="string">"documents"</span>,
+<a href=#572 id=572 data-nosnippet>572</a>        RelationType::Implements =&gt; <span class="string">"implements"</span>,
+<a href=#573 id=573 data-nosnippet>573</a>        RelationType::DeploysTo =&gt; <span class="string">"deploys_to"</span>,
+<a href=#574 id=574 data-nosnippet>574</a>        RelationType::Monitors =&gt; <span class="string">"monitors"</span>,
+<a href=#575 id=575 data-nosnippet>575</a>        RelationType::Triggers =&gt; <span class="string">"triggers"</span>,
+<a href=#576 id=576 data-nosnippet>576</a>        RelationType::SupersededBy =&gt; <span class="string">"superseded_by"</span>,
+<a href=#577 id=577 data-nosnippet>577</a>        RelationType::AlternativeTo =&gt; <span class="string">"alternative_to"</span>,
+<a href=#578 id=578 data-nosnippet>578</a>        RelationType::AssignedTo =&gt; <span class="string">"assigned_to"</span>,
+<a href=#579 id=579 data-nosnippet>579</a>        RelationType::Approves =&gt; <span class="string">"approves"</span>,
+<a href=#580 id=580 data-nosnippet>580</a>        <span class="comment">// Verbatim, NOT lowercased. Import maps any unrecognised name straight
+<a href=#581 id=581 data-nosnippet>581</a>        // back to Custom(name), so lowercasing here silently renamed the
+<a href=#582 id=582 data-nosnippet>582</a>        // relation across a round trip: Custom("Subsumes") returned as
+<a href=#583 id=583 data-nosnippet>583</a>        // Custom("subsumes"), and edge matching compares RelationType exactly.
+<a href=#584 id=584 data-nosnippet>584</a>        // A backup/restore therefore changed a relation's identity with no
+<a href=#585 id=585 data-nosnippet>585</a>        // error, and every query filtering on the original spelling stopped
+<a href=#586 id=586 data-nosnippet>586</a>        // matching. Case is part of the name because the name is user-supplied.
+<a href=#587 id=587 data-nosnippet>587</a>        </span>RelationType::Custom(s) =&gt; <span class="kw">return </span>s.clone(),
+<a href=#588 id=588 data-nosnippet>588</a>    }
+<a href=#589 id=589 data-nosnippet>589</a>    .to_string()
+<a href=#590 id=590 data-nosnippet>590</a>}
+<a href=#591 id=591 data-nosnippet>591</a>
+<a href=#592 id=592 data-nosnippet>592</a><span class="kw">fn </span>todo_status_to_string(s: <span class="kw-2">&amp;</span>TodoStatus) -&gt; String {
+<a href=#593 id=593 data-nosnippet>593</a>    <span class="kw">match </span>s {
+<a href=#594 id=594 data-nosnippet>594</a>        TodoStatus::Backlog =&gt; <span class="string">"backlog"</span>,
+<a href=#595 id=595 data-nosnippet>595</a>        TodoStatus::Todo =&gt; <span class="string">"todo"</span>,
+<a href=#596 id=596 data-nosnippet>596</a>        TodoStatus::InProgress =&gt; <span class="string">"in_progress"</span>,
+<a href=#597 id=597 data-nosnippet>597</a>        TodoStatus::Blocked =&gt; <span class="string">"blocked"</span>,
+<a href=#598 id=598 data-nosnippet>598</a>        TodoStatus::Done =&gt; <span class="string">"done"</span>,
+<a href=#599 id=599 data-nosnippet>599</a>        TodoStatus::Cancelled =&gt; <span class="string">"cancelled"</span>,
+<a href=#600 id=600 data-nosnippet>600</a>    }
+<a href=#601 id=601 data-nosnippet>601</a>    .to_string()
+<a href=#602 id=602 data-nosnippet>602</a>}
+<a href=#603 id=603 data-nosnippet>603</a>
+<a href=#604 id=604 data-nosnippet>604</a><span class="kw">fn </span>todo_priority_to_string(p: <span class="kw-2">&amp;</span>TodoPriority) -&gt; String {
+<a href=#605 id=605 data-nosnippet>605</a>    <span class="kw">match </span>p {
+<a href=#606 id=606 data-nosnippet>606</a>        TodoPriority::Urgent =&gt; <span class="string">"urgent"</span>,
+<a href=#607 id=607 data-nosnippet>607</a>        TodoPriority::High =&gt; <span class="string">"high"</span>,
+<a href=#608 id=608 data-nosnippet>608</a>        TodoPriority::Medium =&gt; <span class="string">"medium"</span>,
+<a href=#609 id=609 data-nosnippet>609</a>        TodoPriority::Low =&gt; <span class="string">"low"</span>,
+<a href=#610 id=610 data-nosnippet>610</a>        TodoPriority::None =&gt; <span class="string">"none"</span>,
+<a href=#611 id=611 data-nosnippet>611</a>    }
+<a href=#612 id=612 data-nosnippet>612</a>    .to_string()
+<a href=#613 id=613 data-nosnippet>613</a>}
+<a href=#614 id=614 data-nosnippet>614</a>
+<a href=#615 id=615 data-nosnippet>615</a><span class="attr">#[cfg(test)]
+<a href=#616 id=616 data-nosnippet>616</a></span><span class="kw">mod </span>tests {
+<a href=#617 id=617 data-nosnippet>617</a>    <span class="kw">use </span><span class="kw">super</span>::relation_type_to_string;
+<a href=#618 id=618 data-nosnippet>618</a>    <span class="kw">use </span><span class="kw">crate</span>::graph_memory::RelationType;
+<a href=#619 id=619 data-nosnippet>619</a>    <span class="kw">use </span><span class="kw">crate</span>::mif::import::parse_relation_type;
+<a href=#620 id=620 data-nosnippet>620</a>
+<a href=#621 id=621 data-nosnippet>621</a>    <span class="doccomment">/// An exported vector names the space it is in, and an import reads it back as that space:
+<a href=#622 id=622 data-nosnippet>622</a>    /// the exporter used to label every vector `minilm-l6-v2` whatever wrote it.
+<a href=#623 id=623 data-nosnippet>623</a>    </span><span class="attr">#[test]
+<a href=#624 id=624 data-nosnippet>624</a>    </span><span class="kw">fn </span>an_exported_vector_names_its_space_and_the_import_reads_it() {
+<a href=#625 id=625 data-nosnippet>625</a>        <span class="kw">use </span><span class="kw">crate</span>::embeddings::space::SpaceId;
+<a href=#626 id=626 data-nosnippet>626</a>        <span class="kw">use </span><span class="kw">crate</span>::memory::types::{Experience, Memory, MemoryId};
+<a href=#627 id=627 data-nosnippet>627</a>        <span class="kw">let </span>nomic = SpaceId::new(<span class="string">"nomic-embed-text-v1.5"</span>, <span class="number">8</span>);
+<a href=#628 id=628 data-nosnippet>628</a>        <span class="kw">let </span><span class="kw-2">mut </span>stamped = Experience {
+<a href=#629 id=629 data-nosnippet>629</a>            content: <span class="string">"written by nomic"</span>.to_string(),
+<a href=#630 id=630 data-nosnippet>630</a>            ..Default::default()
+<a href=#631 id=631 data-nosnippet>631</a>        };
+<a href=#632 id=632 data-nosnippet>632</a>        stamped.set_primary_vector(<span class="macro">vec!</span>[<span class="number">0.5</span>; <span class="number">8</span>], nomic.clone());
+<a href=#633 id=633 data-nosnippet>633</a>        <span class="kw">let </span>legacy = Experience {
+<a href=#634 id=634 data-nosnippet>634</a>            content: <span class="string">"written before spaces were recorded"</span>.to_string(),
+<a href=#635 id=635 data-nosnippet>635</a>            embeddings: <span class="prelude-val">Some</span>(<span class="macro">vec!</span>[<span class="number">0.5</span>; <span class="number">8</span>]),
+<a href=#636 id=636 data-nosnippet>636</a>            ..Default::default()
+<a href=#637 id=637 data-nosnippet>637</a>        };
+<a href=#638 id=638 data-nosnippet>638</a>        <span class="kw">let </span>memories: Vec&lt;std::sync::Arc&lt;Memory&gt;&gt; = [stamped, legacy]
+<a href=#639 id=639 data-nosnippet>639</a>            .into_iter()
+<a href=#640 id=640 data-nosnippet>640</a>            .map(|e| {
+<a href=#641 id=641 data-nosnippet>641</a>                std::sync::Arc::new(Memory::new(
+<a href=#642 id=642 data-nosnippet>642</a>                    MemoryId(uuid::Uuid::new_v4()),
+<a href=#643 id=643 data-nosnippet>643</a>                    e,
+<a href=#644 id=644 data-nosnippet>644</a>                    <span class="number">0.5</span>,
+<a href=#645 id=645 data-nosnippet>645</a>                    <span class="prelude-val">None</span>,
+<a href=#646 id=646 data-nosnippet>646</a>                    <span class="prelude-val">None</span>,
+<a href=#647 id=647 data-nosnippet>647</a>                    <span class="prelude-val">None</span>,
+<a href=#648 id=648 data-nosnippet>648</a>                    <span class="prelude-val">None</span>,
+<a href=#649 id=649 data-nosnippet>649</a>                ))
+<a href=#650 id=650 data-nosnippet>650</a>            })
+<a href=#651 id=651 data-nosnippet>651</a>            .collect();
+<a href=#652 id=652 data-nosnippet>652</a>        <span class="kw">let </span>corpus = SpaceId::new(<span class="string">"minilm-l6-v2"</span>, <span class="number">8</span>);
+<a href=#653 id=653 data-nosnippet>653</a>        <span class="kw">let </span>doc = <span class="kw">super</span>::build_document(
+<a href=#654 id=654 data-nosnippet>654</a>            <span class="kw-2">&amp;</span>memories,
+<a href=#655 id=655 data-nosnippet>655</a>            <span class="prelude-val">None</span>,
+<a href=#656 id=656 data-nosnippet>656</a>            <span class="kw-2">&amp;</span>[],
+<a href=#657 id=657 data-nosnippet>657</a>            <span class="kw-2">&amp;</span>[],
+<a href=#658 id=658 data-nosnippet>658</a>            <span class="kw-2">&amp;</span>[],
+<a href=#659 id=659 data-nosnippet>659</a>            <span class="kw-2">&amp;</span><span class="kw">super</span>::ExportOptions {
+<a href=#660 id=660 data-nosnippet>660</a>                user_id: <span class="string">"u"</span>.to_string(),
+<a href=#661 id=661 data-nosnippet>661</a>                include_embeddings: <span class="bool-val">true</span>,
+<a href=#662 id=662 data-nosnippet>662</a>                include_graph: <span class="bool-val">false</span>,
+<a href=#663 id=663 data-nosnippet>663</a>                redact_pii: <span class="bool-val">false</span>,
+<a href=#664 id=664 data-nosnippet>664</a>                since: <span class="prelude-val">None</span>,
+<a href=#665 id=665 data-nosnippet>665</a>                index_space: <span class="prelude-val">Some</span>(corpus.clone()),
+<a href=#666 id=666 data-nosnippet>666</a>            },
+<a href=#667 id=667 data-nosnippet>667</a>        )
+<a href=#668 id=668 data-nosnippet>668</a>        .unwrap();
+<a href=#669 id=669 data-nosnippet>669</a>        <span class="kw">let </span>models: Vec&lt;<span class="kw-2">&amp;</span>str&gt; = doc
+<a href=#670 id=670 data-nosnippet>670</a>            .memories
+<a href=#671 id=671 data-nosnippet>671</a>            .iter()
+<a href=#672 id=672 data-nosnippet>672</a>            .map(|m| m.embeddings.as_ref().unwrap().model.as_str())
+<a href=#673 id=673 data-nosnippet>673</a>            .collect();
+<a href=#674 id=674 data-nosnippet>674</a>        <span class="macro">assert!</span>(models.contains(<span class="kw-2">&amp;</span><span class="string">"nomic-embed-text-v1.5"</span>), <span class="string">"{models:?}"</span>);
+<a href=#675 id=675 data-nosnippet>675</a>        <span class="macro">assert!</span>(
+<a href=#676 id=676 data-nosnippet>676</a>            models.contains(<span class="kw-2">&amp;</span><span class="string">"minilm-l6-v2"</span>),
+<a href=#677 id=677 data-nosnippet>677</a>            <span class="string">"a vector with no recorded space is the corpus's: {models:?}"
+<a href=#678 id=678 data-nosnippet>678</a>        </span>);
+<a href=#679 id=679 data-nosnippet>679</a>
+<a href=#680 id=680 data-nosnippet>680</a>        <span class="kw">let </span>(prepared, <span class="kw">_</span>) = <span class="kw">crate</span>::mif::import::prepare_memories(
+<a href=#681 id=681 data-nosnippet>681</a>            <span class="kw-2">&amp;</span>doc,
+<a href=#682 id=682 data-nosnippet>682</a>            <span class="kw-2">&amp;</span>Default::default(),
+<a href=#683 id=683 data-nosnippet>683</a>            <span class="kw-2">&amp;</span><span class="kw">crate</span>::mif::import::ImportOptions {
+<a href=#684 id=684 data-nosnippet>684</a>                user_id: <span class="string">"u"</span>.to_string(),
+<a href=#685 id=685 data-nosnippet>685</a>                skip_duplicates: <span class="bool-val">false</span>,
+<a href=#686 id=686 data-nosnippet>686</a>            },
+<a href=#687 id=687 data-nosnippet>687</a>        );
+<a href=#688 id=688 data-nosnippet>688</a>        <span class="kw">let </span>spaces: Vec&lt;<span class="prelude-ty">Option</span>&lt;SpaceId&gt;&gt; = prepared
+<a href=#689 id=689 data-nosnippet>689</a>            .iter()
+<a href=#690 id=690 data-nosnippet>690</a>            .map(|(<span class="kw">_</span>, e, <span class="kw">_</span>)| e.embedding_space.clone())
+<a href=#691 id=691 data-nosnippet>691</a>            .collect();
+<a href=#692 id=692 data-nosnippet>692</a>        <span class="macro">assert!</span>(spaces.contains(<span class="kw-2">&amp;</span><span class="prelude-val">Some</span>(nomic)));
+<a href=#693 id=693 data-nosnippet>693</a>        <span class="macro">assert!</span>(spaces.contains(<span class="kw-2">&amp;</span><span class="prelude-val">Some</span>(corpus)));
+<a href=#694 id=694 data-nosnippet>694</a>    }
+<a href=#695 id=695 data-nosnippet>695</a>
+<a href=#696 id=696 data-nosnippet>696</a>    <span class="doccomment">/// Regression: export lowercased Custom relation names while import maps any
+<a href=#697 id=697 data-nosnippet>697</a>    /// unrecognised name back to Custom verbatim, so a backup/restore renamed the
+<a href=#698 id=698 data-nosnippet>698</a>    /// relation — Custom("Subsumes") returned as Custom("subsumes"). Edge matching
+<a href=#699 id=699 data-nosnippet>699</a>    /// compares RelationType exactly, so every query on the original spelling
+<a href=#700 id=700 data-nosnippet>700</a>    /// silently stopped matching, with no error at any point.
+<a href=#701 id=701 data-nosnippet>701</a>    </span><span class="attr">#[test]
+<a href=#702 id=702 data-nosnippet>702</a>    </span><span class="kw">fn </span>custom_relation_survives_round_trip_with_case_intact() {
+<a href=#703 id=703 data-nosnippet>703</a>        <span class="kw">for </span>name <span class="kw">in </span>[<span class="string">"Subsumes"</span>, <span class="string">"EntailedBy"</span>, <span class="string">"SpecialisationOf"</span>, <span class="string">"STPA_Triple"</span>] {
+<a href=#704 id=704 data-nosnippet>704</a>            <span class="kw">let </span>original = RelationType::Custom(name.to_string());
+<a href=#705 id=705 data-nosnippet>705</a>            <span class="kw">let </span>wire = relation_type_to_string(<span class="kw-2">&amp;</span>original);
+<a href=#706 id=706 data-nosnippet>706</a>            <span class="macro">assert_eq!</span>(wire, name, <span class="string">"export must not rewrite a user-supplied name"</span>);
+<a href=#707 id=707 data-nosnippet>707</a>
+<a href=#708 id=708 data-nosnippet>708</a>            <span class="kw">let </span>restored = parse_relation_type(<span class="kw-2">&amp;</span>wire);
+<a href=#709 id=709 data-nosnippet>709</a>            <span class="macro">assert_eq!</span>(
+<a href=#710 id=710 data-nosnippet>710</a>                restored, original,
+<a href=#711 id=711 data-nosnippet>711</a>                <span class="string">"round trip changed the relation's identity for {name}"
+<a href=#712 id=712 data-nosnippet>712</a>            </span>);
+<a href=#713 id=713 data-nosnippet>713</a>        }
+<a href=#714 id=714 data-nosnippet>714</a>    }
+<a href=#715 id=715 data-nosnippet>715</a>
+<a href=#716 id=716 data-nosnippet>716</a>    <span class="doccomment">/// Built-in relations keep their existing canonical lowercase wire form —
+<a href=#717 id=717 data-nosnippet>717</a>    /// the fix above must not widen into a format change.
+<a href=#718 id=718 data-nosnippet>718</a>    </span><span class="attr">#[test]
+<a href=#719 id=719 data-nosnippet>719</a>    </span><span class="kw">fn </span>builtin_relations_keep_canonical_wire_form() {
+<a href=#720 id=720 data-nosnippet>720</a>        <span class="macro">assert_eq!</span>(relation_type_to_string(<span class="kw-2">&amp;</span>RelationType::PartOf), <span class="string">"part_of"</span>);
+<a href=#721 id=721 data-nosnippet>721</a>        <span class="macro">assert_eq!</span>(
+<a href=#722 id=722 data-nosnippet>722</a>            relation_type_to_string(<span class="kw-2">&amp;</span>RelationType::SupersededBy),
+<a href=#723 id=723 data-nosnippet>723</a>            <span class="string">"superseded_by"
+<a href=#724 id=724 data-nosnippet>724</a>        </span>);
+<a href=#725 id=725 data-nosnippet>725</a>        <span class="macro">assert_eq!</span>(parse_relation_type(<span class="string">"part_of"</span>), RelationType::PartOf);
+<a href=#726 id=726 data-nosnippet>726</a>    }
+<a href=#727 id=727 data-nosnippet>727</a>}
+</code></pre></div></section></main></body></html>

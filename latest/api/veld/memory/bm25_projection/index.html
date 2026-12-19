@@ -1,0 +1,88 @@
+<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"><meta name="generator" content="rustdoc"><meta name="description" content="Second real intent-log projection: the BM25 inverted index (tantivy)."><title>veld::memory::bm25_projection - Rust</title><script>if(window.location.protocol!=="file:")document.head.insertAdjacentHTML("beforeend","SourceSerif4-Regular-6b053e98.ttf.woff2,FiraSans-Italic-81dc35de.woff2,FiraSans-Regular-0fe48ade.woff2,FiraSans-MediumItalic-ccf7e434.woff2,FiraSans-Medium-e1aa3f0a.woff2,SourceCodePro-Regular-8badfe75.ttf.woff2,SourceCodePro-Semibold-aa29a496.ttf.woff2".split(",").map(f=>`<link rel="preload" as="font" type="font/woff2"href="../../../static.files/${f}">`).join(""))</script><link rel="stylesheet" href="../../../static.files/normalize-9960930a.css"><link rel="stylesheet" href="../../../static.files/rustdoc-203241e4.css"><meta name="rustdoc-vars" data-root-path="../../../" data-static-root-path="../../../static.files/" data-current-crate="veld" data-themes="" data-resource-suffix="" data-rustdoc-version="1.100.1 (20ddd0171 2026-11-25)" data-channel="1.100.1" data-search-js="search-b167f383.js" data-stringdex-js="stringdex-b5109af9.js" data-settings-js="settings-170eb4bf.js" ><script src="../../../static.files/storage-41dd4d93.js"></script><script defer src="../sidebar-items.js"></script><script defer src="../../../static.files/main-1814ead3.js"></script><noscript><link rel="stylesheet" href="../../../static.files/noscript-9f56287d.css"></noscript><link rel="alternate icon" type="image/png" href="../../../static.files/favicon-32x32-eab170b8.png"><link rel="icon" type="image/svg+xml" href="../../../static.files/favicon-044be391.svg"></head><body class="rustdoc mod"><a class="skip-main-content" href="#main-content">Skip to main content</a><!--[if lte IE 11]><div class="warning">This old browser is unsupported and will most likely display funky things.</div><![endif]--><rustdoc-topbar><h2><a href="#">Module bm25_projection</a></h2></rustdoc-topbar><nav class="sidebar"><div class="sidebar-crate"><h2><a href="../../../veld/index.html">veld</a><span class="version">0.8.2</span></h2></div><div class="sidebar-elems"><section id="rustdoc-toc"><h2 class="location"><a href="#">Module bm25_<wbr>projection</a></h2><h3><a href="#">Sections</a></h3><ul class="block top-toc"><li><a href="#why-this-projection-exists" title="Why this projection exists">Why this projection exists</a></li><li><a href="#indexed-fields" title="Indexed fields">Indexed fields</a></li><li><a href="#commit-cadence" title="Commit cadence">Commit cadence</a></li><li><a href="#idempotency" title="Idempotency">Idempotency</a></li></ul><h3><a href="#structs">Module Items</a></h3><ul class="block"><li><a href="#structs" title="Structs">Structs</a></li><li><a href="#enums" title="Enums">Enums</a></li><li><a href="#constants" title="Constants">Constants</a></li><li><a href="#traits" title="Traits">Traits</a></li></ul></section><div id="rustdoc-modnav"><h2><a href="../index.html">In veld::<wbr>memory</a></h2></div></div></nav><div class="sidebar-resizer" title="Drag to resize sidebar"></div><main><div class="width-limiter"><section id="main-content" class="content" tabindex="-1"><div class="main-heading"><div class="rustdoc-breadcrumbs"><a href="../../index.html">veld</a>::<wbr><a href="../index.html">memory</a></div><h1>Module <span>bm25_<wbr>projection</span>&nbsp;<button id="copy-path" title="Copy item path to clipboard">Copy item path</button></h1><rustdoc-toolbar></rustdoc-toolbar><span class="sub-heading"><a class="src" href="../../../src/veld/memory/bm25_projection.rs.html#1-1064">Source</a> </span></div><details class="toggle top-doc" open><summary class="hideme"><span>Expand description</span></summary><div class="docblock"><p>Second real intent-log projection: the BM25 inverted index (tantivy).</p>
+<h3 id="why-this-projection-exists"><a class="doc-anchor" href="#why-this-projection-exists">§</a>Why this projection exists</h3>
+<p>The SQLite slow store landed as the first real projection of the W5
+intent log — every CRUD operation now journals through
+<a href="../../intent_log/journal/struct.JournaledWriter.html#method.record_and_apply" title="method veld::intent_log::journal::JournaledWriter::record_and_apply"><code>crate::intent_log::JournaledWriter::record_and_apply</code></a> which calls
+<code>SqliteProjection::apply</code>. This module does the same job for BM25:
+the tantivy-backed inverted index used by hybrid search now derives
+its state from the same intent log instead of being a side-effect of
+the in-process write path.</p>
+<p>Why bother? Because the goal of W5 is “RocksDB is source of truth;
+everything else is rebuildable from the log”. As soon as BM25 ceases
+to be a true projection it drifts — a write may land in RocksDB,
+sync to SQLite, but never make it into the BM25 index, and search
+quietly returns stale results until the next backfill. Closing that
+gap is the whole point of the projection layer.</p>
+<ul>
+<li>Live writes flow through
+<a href="../../intent_log/journal/struct.JournaledWriter.html#method.record_and_apply" title="method veld::intent_log::journal::JournaledWriter::record_and_apply"><code>crate::intent_log::JournaledWriter::record_and_apply</code></a> which calls
+the <a href="../../intent_log/journal/trait.TypedProjection.html" title="trait veld::intent_log::journal::TypedProjection"><code>TypedProjection</code></a> arm on <a href="struct.Bm25Projection.html" title="struct veld::memory::bm25_projection::Bm25Projection"><code>Bm25Projection</code></a>.</li>
+<li>On startup the same projection is fed to
+<a href="../../intent_log/projection/fn.replay.html" title="fn veld::intent_log::projection::replay"><code>crate::intent_log::projection::replay</code></a> via the <a href="../../intent_log/projection/trait.Projection.html" title="trait veld::intent_log::projection::Projection"><code>Projection</code></a>
+arm so any LSNs the BM25 index missed catch up before traffic
+resumes.</li>
+</ul>
+<p>Both arms are wired here, in one place, so the live-write and replay
+code paths never drift apart.</p>
+<h3 id="indexed-fields"><a class="doc-anchor" href="#indexed-fields">§</a>Indexed fields</h3>
+<p>Every <code>Remember</code> / <code>Update</code> decodes the bincoded <code>Memory</code> snapshot and
+pushes the following text into tantivy:</p>
+<ul>
+<li><code>content</code> — <code>Memory::experience::content</code> (the primary indexable
+surface form),</li>
+<li><code>tags</code>    — <code>Memory::experience::tags</code>, space-joined,</li>
+<li><code>entities</code> — <code>Memory::experience::entities</code>, space-joined.</li>
+</ul>
+<p>A conversation turn with the <code>turn_context</code> dial on gets its contextualised
+text instead (<code>memory::index_text</code>): the date and the entities of the turn
+its <code>preceding_memory_id</code> names, through the tenant’s
+<a href="trait.Bm25DocumentSource.html" title="trait veld::memory::bm25_projection::Bm25DocumentSource"><code>Bm25DocumentSource</code></a>.</p>
+<p>These mirror what the existing
+<a href="../hybrid_search/struct.HybridSearchEngine.html#method.index_memory" title="method veld::memory::hybrid_search::HybridSearchEngine::index_memory"><code>crate::memory::HybridSearchEngine::index_memory</code></a> backfill writes, so
+a projection-driven rebuild and a backfill-driven rebuild produce the
+same searchable corpus.</p>
+<h3 id="commit-cadence"><a class="doc-anchor" href="#commit-cadence">§</a>Commit cadence</h3>
+<p>Tantivy <code>IndexWriter</code> writes are buffered: an <code>add_document</code> /
+<code>delete_term</code> call doesn’t make the change visible to the index reader
+until <code>commit()</code> runs. Committing on every record is correct but slow
+(each commit fsyncs the segment + bumps the meta), so the projection
+commits in batches.</p>
+<p>On the live-write path a batch closes at whichever comes first:
+<a href="constant.COMMIT_EVERY.html" title="constant veld::memory::bm25_projection::COMMIT_EVERY"><code>COMMIT_EVERY</code></a> applies, or an apply arriving when the index’s last
+commit is older than <a href="constant.COMMIT_INTERVAL.html" title="constant veld::memory::bm25_projection::COMMIT_INTERVAL"><code>COMMIT_INTERVAL</code></a>. There is no timer thread; a
+quiet tenant’s tail stays buffered until the next apply or until a search
+calls <a href="../hybrid_search/struct.HybridSearchEngine.html#method.commit_pending" title="method veld::memory::hybrid_search::HybridSearchEngine::commit_pending"><code>crate::memory::HybridSearchEngine::commit_pending</code></a>, which is how a
+recall sees a memory written just before it.</p>
+<p>The batch size is owned in one place — <a href="constant.COMMIT_EVERY.html" title="constant veld::memory::bm25_projection::COMMIT_EVERY"><code>COMMIT_EVERY</code></a> — and the replay
+driver is told to persist the projection checkpoint with the same
+period via <code>replay(..., Some(COMMIT_EVERY))</code>. This means the
+on-disk BM25 segments and the persisted intent-log checkpoint advance
+together: a crash that loses an unflushed batch also loses the
+checkpoint for that batch, so on restart the replay driver re-applies
+exactly the records the BM25 index never durably saw.</p>
+<h3 id="idempotency"><a class="doc-anchor" href="#idempotency">§</a>Idempotency</h3>
+<p>Every operation is keyed by <code>memory_id</code> (the UUID inside <code>MemoryId</code>):</p>
+<ul>
+<li><code>Remember</code> / <code>Update</code> — <code>BM25Index::upsert</code> does a <code>delete_term</code> on
+the <code>id</code> field followed by <code>add_document</code>. Replaying the same LSN
+twice produces exactly one document in the index.</li>
+<li><code>Forget</code> — <code>BM25Index::delete</code> is a <code>delete_term</code> on <code>id</code>. Deleting a
+missing document is a no-op in tantivy.</li>
+<li><code>Anchor</code> — no-op. Anchoring affects importance/decay, not text
+content; the BM25 corpus is unchanged.</li>
+</ul>
+<p>Re-applying any LSN twice produces the same state — the trait contract
+the replay driver depends on.</p>
+</div></details><h2 id="structs" class="section-header">Structs<a href="#structs" class="anchor">§</a></h2><dl class="item-table"><dt><a class="struct" href="struct.Bm25DocumentSlot.html" title="struct veld::memory::bm25_projection::Bm25DocumentSlot">Bm25<wbr>Document<wbr>Slot</a></dt><dd>A tenant’s <a href="trait.Bm25DocumentSource.html" title="trait veld::memory::bm25_projection::Bm25DocumentSource"><code>Bm25DocumentSource</code></a>, bound once its memory system opens.</dd><dt><a class="struct" href="struct.Bm25Projection.html" title="struct veld::memory::bm25_projection::Bm25Projection">Bm25<wbr>Projection</a></dt><dd>Bridge between the intent log and the BM25 inverted index.</dd></dl><h2 id="enums" class="section-header">Enums<a href="#enums" class="anchor">§</a></h2><dl class="item-table"><dt><a class="enum" href="enum.Bm25ProjectionError.html" title="enum veld::memory::bm25_projection::Bm25ProjectionError">Bm25<wbr>Projection<wbr>Error</a></dt><dd>Errors raised by <a href="struct.Bm25Projection.html" title="struct veld::memory::bm25_projection::Bm25Projection"><code>Bm25Projection</code></a>. Distinct from <code>anyhow::Error</code>
+because <a href="../../intent_log/projection/trait.Projection.html#associatedtype.Error" title="associated type veld::intent_log::projection::Projection::Error"><code>Projection::Error</code></a> requires <code>std::error::Error</code> and
+<code>anyhow::Error</code> does not implement it.</dd></dl><h2 id="constants" class="section-header">Constants<a href="#constants" class="anchor">§</a></h2><dl class="item-table"><dt><a class="constant" href="constant.COMMIT_EVERY.html" title="constant veld::memory::bm25_projection::COMMIT_EVERY">COMMIT_<wbr>EVERY</a></dt><dd>Number of successful applies between <code>IndexWriter::commit</code> calls in
+the live-write path AND between <code>persist_checkpoint</code> calls in the
+replay path.</dd><dt><a class="constant" href="constant.COMMIT_INTERVAL.html" title="constant veld::memory::bm25_projection::COMMIT_INTERVAL">COMMIT_<wbr>INTERVAL</a></dt><dd>Age of the index’s last commit past which the next live apply commits,
+whatever the batch size. Bounds how long a journaled write stays invisible
+to a reader that does not itself flush (searches flush via
+<a href="../hybrid_search/struct.HybridSearchEngine.html#method.commit_pending" title="method veld::memory::hybrid_search::HybridSearchEngine::commit_pending"><code>crate::memory::HybridSearchEngine::commit_pending</code></a>).</dd><dt><a class="constant" href="constant.PROJECTION_NAME.html" title="constant veld::memory::bm25_projection::PROJECTION_NAME">PROJECTION_<wbr>NAME</a></dt><dd>Name reported to the <a href="../../intent_log/checkpoint_store/struct.CheckpointStore.html" title="struct veld::intent_log::checkpoint_store::CheckpointStore"><code>CheckpointStore</code></a> and to the
+<code>projection_apply_*</code> Prometheus metrics. Stable across versions — the
+checkpoint store is keyed on this string, so renaming it is a manual
+migration.</dd></dl><h2 id="traits" class="section-header">Traits<a href="#traits" class="anchor">§</a></h2><dl class="item-table"><dt><a class="trait" href="trait.Bm25DocumentSource.html" title="trait veld::memory::bm25_projection::Bm25DocumentSource">Bm25<wbr>Document<wbr>Source</a></dt><dd>Supplies the contextualised BM25 text of a stored record (a conversation turn’s date
+and the entities of the turn it follows, <code>memory::index_text</code>). <code>None</code> indexes the
+record’s own content, tags and entities.</dd></dl></section></div></main></body></html>

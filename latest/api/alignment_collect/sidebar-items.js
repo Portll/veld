@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["chunk_text","collect_filesystem","collect_jsonl","default_max","default_min","hash_text","main","write_row"],"struct":["Args","PairRow","SourceSpec"]};

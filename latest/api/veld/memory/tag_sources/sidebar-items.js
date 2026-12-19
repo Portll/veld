@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["TAG_SOURCES_SCHEMA"],"enum":["TagSource"],"struct":["RedactedCounts","SourcedTag","TagAssembly","TagSourceStore","TagSources"]};

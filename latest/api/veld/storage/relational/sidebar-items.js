@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"mod":["blocking","erased","sqlite","store","types"],"struct":["BoxError"]};

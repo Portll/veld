@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["GraphPredicate","RelationalPredicate"],"struct":["Query","StageCaps","VectorPredicate"]};

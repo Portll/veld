@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["InputFormat"],"fn":["detect_format","extract_text"],"mod":["extractors","gdrive","github","tabular"],"struct":["ContentMetadata","ExtractedContent"]};

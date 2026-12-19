@@ -1,0 +1,361 @@
+<!DOCTYPE HTML>
+<html lang="en" class="rust sidebar-visible" dir="ltr">
+    <head>
+        <!-- Book generated using mdBook -->
+        <meta charset="UTF-8">
+        <title>Benchmarks - Veld — Agentic Memory</title>
+
+
+        <!-- Custom HTML head -->
+
+        <meta name="description" content="">
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <meta name="theme-color" content="#ffffff">
+
+        <link rel="icon" href="favicon.svg">
+        <link rel="shortcut icon" href="favicon.png">
+        <link rel="stylesheet" href="css/variables.css">
+        <link rel="stylesheet" href="css/general.css">
+        <link rel="stylesheet" href="css/chrome.css">
+        <link rel="stylesheet" href="css/print.css" media="print">
+
+        <!-- Fonts -->
+        <link rel="stylesheet" href="FontAwesome/css/font-awesome.css">
+        <link rel="stylesheet" href="fonts/fonts.css">
+
+        <!-- Highlight.js Stylesheets -->
+        <link rel="stylesheet" id="highlight-css" href="highlight.css">
+        <link rel="stylesheet" id="tomorrow-night-css" href="tomorrow-night.css">
+        <link rel="stylesheet" id="ayu-highlight-css" href="ayu-highlight.css">
+
+        <!-- Custom theme stylesheets -->
+
+
+        <!-- Provide site root and default themes to javascript -->
+        <script>
+            const path_to_root = "";
+            const default_light_theme = "rust";
+            const default_dark_theme = "navy";
+            window.path_to_searchindex_js = "searchindex.js";
+        </script>
+        <!-- Start loading toc.js asap -->
+        <script src="toc.js"></script>
+    </head>
+    <body>
+    <div id="mdbook-help-container">
+        <div id="mdbook-help-popup">
+            <h2 class="mdbook-help-title">Keyboard shortcuts</h2>
+            <div>
+                <p>Press <kbd>←</kbd> or <kbd>→</kbd> to navigate between chapters</p>
+                <p>Press <kbd>S</kbd> or <kbd>/</kbd> to search in the book</p>
+                <p>Press <kbd>?</kbd> to show this help</p>
+                <p>Press <kbd>Esc</kbd> to hide this help</p>
+            </div>
+        </div>
+    </div>
+    <div id="body-container">
+        <!-- Work around some values being stored in localStorage wrapped in quotes -->
+        <script>
+            try {
+                let theme = localStorage.getItem('mdbook-theme');
+                let sidebar = localStorage.getItem('mdbook-sidebar');
+
+                if (theme.startsWith('"') && theme.endsWith('"')) {
+                    localStorage.setItem('mdbook-theme', theme.slice(1, theme.length - 1));
+                }
+
+                if (sidebar.startsWith('"') && sidebar.endsWith('"')) {
+                    localStorage.setItem('mdbook-sidebar', sidebar.slice(1, sidebar.length - 1));
+                }
+            } catch (e) { }
+        </script>
+
+        <!-- Set the theme before any content is loaded, prevents flash -->
+        <script>
+            const default_theme = window.matchMedia("(prefers-color-scheme: dark)").matches ? default_dark_theme : default_light_theme;
+            let theme;
+            try { theme = localStorage.getItem('mdbook-theme'); } catch(e) { }
+            if (theme === null || theme === undefined) { theme = default_theme; }
+            const html = document.documentElement;
+            html.classList.remove('rust')
+            html.classList.add(theme);
+            html.classList.add("js");
+        </script>
+
+        <input type="checkbox" id="sidebar-toggle-anchor" class="hidden">
+
+        <!-- Hide / unhide sidebar before it is displayed -->
+        <script>
+            let sidebar = null;
+            const sidebar_toggle = document.getElementById("sidebar-toggle-anchor");
+            if (document.body.clientWidth >= 1080) {
+                try { sidebar = localStorage.getItem('mdbook-sidebar'); } catch(e) { }
+                sidebar = sidebar || 'visible';
+            } else {
+                sidebar = 'hidden';
+                sidebar_toggle.checked = false;
+            }
+            if (sidebar === 'visible') {
+                sidebar_toggle.checked = true;
+            } else {
+                html.classList.remove('sidebar-visible');
+            }
+        </script>
+
+        <nav id="sidebar" class="sidebar" aria-label="Table of contents">
+            <!-- populated by js -->
+            <mdbook-sidebar-scrollbox class="sidebar-scrollbox"></mdbook-sidebar-scrollbox>
+            <noscript>
+                <iframe class="sidebar-iframe-outer" src="toc.html"></iframe>
+            </noscript>
+            <div id="sidebar-resize-handle" class="sidebar-resize-handle">
+                <div class="sidebar-resize-indicator"></div>
+            </div>
+        </nav>
+
+        <div id="page-wrapper" class="page-wrapper">
+
+            <div class="page">
+                <div id="menu-bar-hover-placeholder"></div>
+                <div id="menu-bar" class="menu-bar sticky">
+                    <div class="left-buttons">
+                        <label id="sidebar-toggle" class="icon-button" for="sidebar-toggle-anchor" title="Toggle Table of Contents" aria-label="Toggle Table of Contents" aria-controls="sidebar">
+                            <i class="fa fa-bars"></i>
+                        </label>
+                        <button id="theme-toggle" class="icon-button" type="button" title="Change theme" aria-label="Change theme" aria-haspopup="true" aria-expanded="false" aria-controls="theme-list">
+                            <i class="fa fa-paint-brush"></i>
+                        </button>
+                        <ul id="theme-list" class="theme-popup" aria-label="Themes" role="menu">
+                            <li role="none"><button role="menuitem" class="theme" id="default_theme">Auto</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="light">Light</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="rust">Rust</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="coal">Coal</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="navy">Navy</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="ayu">Ayu</button></li>
+                        </ul>
+                        <button id="search-toggle" class="icon-button" type="button" title="Search (`/`)" aria-label="Toggle Searchbar" aria-expanded="false" aria-keyshortcuts="/ s" aria-controls="searchbar">
+                            <i class="fa fa-search"></i>
+                        </button>
+                    </div>
+
+                    <h1 class="menu-title">Veld — Agentic Memory</h1>
+
+                    <div class="right-buttons">
+                        <a href="print.html" title="Print this book" aria-label="Print this book">
+                            <i id="print-button" class="fa fa-print"></i>
+                        </a>
+                        <a href="https://github.com/Portll/veld" title="Git repository" aria-label="Git repository">
+                            <i id="git-repository-button" class="fa fa-github"></i>
+                        </a>
+                        <a href="https://github.com/Portll/veld/edit/main/docs/src/benchmarks.md" title="Suggest an edit" aria-label="Suggest an edit" rel="edit">
+                            <i id="git-edit-button" class="fa fa-edit"></i>
+                        </a>
+
+                    </div>
+                </div>
+
+                <div id="search-wrapper" class="hidden">
+                    <form id="searchbar-outer" class="searchbar-outer">
+                        <div class="search-wrapper">
+                            <input type="search" id="searchbar" name="searchbar" placeholder="Search this book ..." aria-controls="searchresults-outer" aria-describedby="searchresults-header">
+                            <div class="spinner-wrapper">
+                                <i class="fa fa-spinner fa-spin"></i>
+                            </div>
+                        </div>
+                    </form>
+                    <div id="searchresults-outer" class="searchresults-outer hidden">
+                        <div id="searchresults-header" class="searchresults-header"></div>
+                        <ul id="searchresults">
+                        </ul>
+                    </div>
+                </div>
+
+                <!-- Apply ARIA attributes after the sidebar and the sidebar toggle button are added to the DOM -->
+                <script>
+                    document.getElementById('sidebar-toggle').setAttribute('aria-expanded', sidebar === 'visible');
+                    document.getElementById('sidebar').setAttribute('aria-hidden', sidebar !== 'visible');
+                    Array.from(document.querySelectorAll('#sidebar a')).forEach(function(link) {
+                        link.setAttribute('tabIndex', sidebar === 'visible' ? 0 : -1);
+                    });
+                </script>
+
+                <div id="content" class="content">
+                    <main>
+                        <h1 id="benchmarks"><a class="header" href="#benchmarks">Benchmarks</a></h1>
+<p>Retrieval-quality benchmarks are tracked in
+<a href="https://github.com/Portll/veld/blob/main/BENCHMARKS.md">BENCHMARKS.md</a> and
+<a href="https://github.com/Portll/veld/blob/main/benchmark_report.json">benchmark_report.json</a>
+in the repo. This page summarises the most recent snapshot.</p>
+<h2 id="most-recent-measurement-locomo-1531-questions"><a class="header" href="#most-recent-measurement-locomo-1531-questions">Most recent measurement: LoCoMo, 1,531 questions</a></h2>
+<p>Measured 2026-10-20 at <code>4656be7f</code> on 1,531 questions from the LoCoMo dataset's 10 conversations
+(single-hop, multi-hop, temporal and open-domain; the adversarial category is left out), with the
+MiniLM embedder and the mxbai-rerank-xsmall-v1 cross-encoder reranking the top 20.</p>
+<div class="table-wrapper"><table><thead><tr><th>Metric</th><th>Value</th></tr></thead><tbody>
+<tr><td><strong>p@1</strong> (gold memory ranked first)</td><td>0.406</td></tr>
+<tr><td><strong>MRR</strong> (Mean Reciprocal Rank)</td><td>0.492</td></tr>
+<tr><td><strong>recall@10</strong></td><td>0.589</td></tr>
+<tr><td><strong>nDCG@10</strong></td><td>0.493</td></tr>
+</tbody></table>
+</div>
+<p>By category, nDCG@10 is 0.551 single-hop (841 questions), 0.593 temporal (320), 0.294
+multi-hop (281) and 0.221 open-domain (89).</p>
+<p>These are retrieval metrics: whether the gold turn was ranked, and where. They are not
+end-to-end answer accuracy. Published LoCoMo figures for Mem0, Zep, Letta and others are
+LLM-judged answer accuracy ("J"), so the two are on different scales and do not compare. The
+1,531 questions also include the 100-question gate (conversation conv-42) that recall changes are
+tuned against, so the run is not a fully held-out measurement; a held-out set without conv-42,
+with confidence intervals, is task 7 of plan <code>veld-review-remediation-20261020</code>.</p>
+<h2 id="held-out-the-reranker-sweep-2026-11-18"><a class="header" href="#held-out-the-reranker-sweep-2026-11-18">Held-out: the reranker sweep, 2026-11-18</a></h2>
+<p>The hold-out (<code>locomo-holdout</code>: 1,161 questions over the nine conversations that are not the
+gate's, less every case someone has examined) was run once per arm on main <code>fcf28bc</code>/<code>880c674</code>,
+and each arm compared with the shipped settings case by case with <code>scripts/recall_compare.py</code>.
+The per-conversation columns are the ones to read: an exact sign-flip test over the nine
+conversations, whose floor is p = 0.0039.</p>
+<div class="table-wrapper"><table><thead><tr><th>Arm</th><th>p@1</th><th>MRR</th><th>recall@10</th><th>nDCG@10</th><th>per-conversation p (p@1 / MRR)</th></tr></thead><tbody>
+<tr><td>Shipped until now: 18% share (more for some shapes), top 20 of 30</td><td>0.470</td><td>0.548</td><td>0.630</td><td>0.545</td><td>—</td></tr>
+<tr><td>Share 1.0, top 20 of 30</td><td>0.487</td><td>0.560</td><td>0.630</td><td>0.553</td><td>0.094 / 0.027</td></tr>
+<tr><td>Share 1.0, top 30 of 50</td><td>0.490</td><td>0.566</td><td>0.645</td><td>0.560</td><td>0.086 / 0.012</td></tr>
+<tr><td><strong>Share 0.5, top 30 of 50 (now the default)</strong></td><td><strong>0.496</strong></td><td><strong>0.570</strong></td><td><strong>0.648</strong></td><td><strong>0.565</strong></td><td><strong>0.012 / 0.0039</strong></td></tr>
+<tr><td>Share 1.0, top 50 of 100</td><td>0.491</td><td>0.570</td><td>0.653</td><td>0.566</td><td>0.063 / 0.0039</td></tr>
+<tr><td>Upstream's setup: ms-marco-MiniLM-L-6-v2, share 1.0, top 30 of 30</td><td>0.479</td><td>0.554</td><td>0.637</td><td>0.552</td><td>0.34 / 0.30</td></tr>
+</tbody></table>
+</div>
+<p>The new default raised MRR, recall@10 and nDCG@10 in every one of the nine conversations; 39
+questions gained the top rank and 9 lost it. The branch that ships it reproduced the 0.5 arm
+case for case. Upstream reports +16.5pp p@1 for its reranker against no reranker; veld already
+blended one in, and upstream's exact setup gains nothing measurable over veld's old one here.</p>
+<p>Embedding each turn with the turn before it (the harness's <code>index_context=previous_turn</code>, branch
+<code>feat/index-context-20261118</code>) lost p@1 0.470 → 0.453 and nDCG@10 0.545 → 0.527, per-conversation
+p 0.031 and 0.020, and was not merged. The <code>directional</code> suite scores p@1 0.500: chance.</p>
+<h2 id="withdrawn-figures"><a class="header" href="#withdrawn-figures">Withdrawn figures</a></h2>
+<p>Earlier pages quoted MRR 0.925 for v0.7.2, and a changelog entry quotes MRR 0.917 (<code>6dae51f6</code>).
+Both came from <code>benchmarks/locomo_api_benchmark.py</code>, which stores 20 synthetic memories and asks
+20 questions about them. That is not the LoCoMo dataset, and a store of 20 memories leaves a
+retriever very few candidates to rank, so the figures do not describe veld's retrieval. They are
+withdrawn; the table above replaces them.</p>
+<h2 id="not-yet-measured-on-the-full-suite"><a class="header" href="#not-yet-measured-on-the-full-suite">Not yet measured on the full suite</a></h2>
+<p>Main has gained these since <code>4656be7f</code>; the 100-question LoCoMo gate measured each one on its
+own, and a full-suite run of all of them together is part of the v0.8 track:</p>
+<ul>
+<li>Recall embeds the query, and each sub-query, on the embedder's query side.</li>
+<li>Layer 3.7: a date-window candidate leg for questions that name a day or a month and year.</li>
+<li>Reranker dials: which cross-encoder (<code>rerank_model</code>), how many candidates it sees
+(<code>rerank_pool</code>) and how many it scores (<code>rerank_count</code>).</li>
+<li>Faster cross-encoding: pairs batched by length, a second session under concurrent load, and a
+cache of pair scores.</li>
+<li>snowflake-arctic-embed-xs as an optional embedder.</li>
+</ul>
+<h2 id="running-benchmarks-locally"><a class="header" href="#running-benchmarks-locally">Running benchmarks locally</a></h2>
+<p>The benchmark harness lives in <code>benches/</code> (Criterion) and
+<a href="https://github.com/Portll/veld/tree/main/evaluations">evaluations/</a>.</p>
+<pre><code class="language-sh">cargo bench --workspace                  # Criterion benches
+cargo run --bin alignment-eval --release # alignment retrieval eval
+</code></pre>
+<p>Each <code>cargo bench</code> produces HTML reports under <code>target/criterion/</code>.</p>
+<h2 id="throughput"><a class="header" href="#throughput">Throughput</a></h2>
+<p>Throughput numbers are platform-dependent and the current focus is on
+retrieval <em>quality</em>, not throughput. Rough order-of-magnitude on a modern
+laptop (M2 Pro / Ryzen 7950X equivalent) with default config:</p>
+<div class="table-wrapper"><table><thead><tr><th>Operation</th><th>Throughput</th></tr></thead><tbody>
+<tr><td><code>POST /api/remember</code> (single)</td><td>~500-2000 req/s</td></tr>
+<tr><td><code>POST /api/recall</code> (single, cold)</td><td>~50-200 req/s</td></tr>
+<tr><td><code>POST /api/recall</code> (single, cached embedder)</td><td>~200-800 req/s</td></tr>
+<tr><td><code>POST /api/proactive_context</code></td><td>~50-200 req/s</td></tr>
+</tbody></table>
+</div>
+<p>Cross-encoder reranking is the dominant cost in recall; reducing the
+rerank top-K trades quality for latency.</p>
+<p>Rate limit defaults: 4000 req/s per API key, 200 concurrent requests. See
+<a href="reference/config.html">Configuration reference</a> for tuning.</p>
+<h2 id="engine-comparison-rocksdb-vs-redb"><a class="header" href="#engine-comparison-rocksdb-vs-redb">Engine comparison (RocksDB vs redb)</a></h2>
+<p>Not yet measured on this branch. The table below is empty on purpose: run the commands, then paste the script output into it. Do not quote numbers from other machines or from the older sections of this document for this comparison.</p>
+<h3 id="commands"><a class="header" href="#commands">Commands</a></h3>
+<p>End-to-end through the HTTP API, one run per memory count. Build the release binary first, then:</p>
+<pre><code class="language-sh">VELD_BIN=target/release/veld scripts/bench/http_engine_compare.sh --memories 10000
+VELD_BIN=target/release/veld scripts/bench/http_engine_compare.sh --memories 100000
+</code></pre>
+<p>The script starts <code>veld server</code> once per engine (default <code>rocksdb redb</code>) on a fresh temporary data dir and a free port, seeds the memories through <code>POST /api/remember</code>, runs <code>POST /api/recall</code> twice over the same deterministic queries (cold, then warm), runs <code>POST /api/proactive_context</code> with <code>auto_ingest</code> off, and records server RSS after seeding and after recall plus the data dir size. It writes one JSON file per engine to <code>bench-results/&lt;timestamp&gt;/</code> and prints the side-by-side table.</p>
+<p>Flags: <code>--engines "A B"</code>, <code>--memories N</code> (default 10000), <code>--queries N</code> (default 2000), <code>--proactive-queries N</code> (default 200), <code>--concurrency C</code> (default 16), <code>--results-dir DIR</code>, <code>--bin PATH</code>, <code>--api-key KEY</code>, <code>--corpus-seed N</code>. Run <code>scripts/bench/http_engine_compare.sh --help</code> for the full text.</p>
+<p>Tuning variables set in the calling environment are passed to the server unchanged: <code>VELD_STORAGE_DURABILITY</code> (<code>immediate</code> or <code>eventual</code>), <code>VELD_REDB_CACHE_BYTES</code>, <code>VELD_ROCKSDB_WRITE_BUFFER_BYTES</code>, <code>VELD_ROCKSDB_BLOCK_CACHE_BYTES</code>, plus the embedder selection <code>VELD_EMBEDDER</code> and <code>VELD_EMBEDDING_API_URL</code>. Record the values you used next to the results. The values are also saved in each JSON file.</p>
+<p>Micro and cold-start benches, which isolate the engines from the HTTP and embedding layers:</p>
+<pre><code class="language-sh">cargo bench --bench storage_engine_benchmarks
+cargo bench --bench cold_start_benchmarks
+</code></pre>
+<h3 id="what-the-numbers-include"><a class="header" href="#what-the-numbers-include">What the numbers include</a></h3>
+<p>No deterministic or network-free embedder exists, so remember throughput and cold recall include the cost of embedding each request, and both engines pay it equally. Warm recall repeats the same queries and is served from the query embedding cache, so it is the closest end-to-end figure to storage and index cost. Use one embedder for every run and compare engines with each other on the same machine, not against other hardware. The Criterion benches above are the storage-only numbers.</p>
+<h3 id="results"><a class="header" href="#results">Results</a></h3>
+<p>Paste the script table for each run below. Columns are filled per engine and memory count.</p>
+<div class="table-wrapper"><table><thead><tr><th>Metric</th><th>RocksDB 10k</th><th>redb 10k</th><th>RocksDB 100k</th><th>redb 100k</th></tr></thead><tbody>
+<tr><td>remember req/s</td><td></td><td></td><td></td><td></td></tr>
+<tr><td>remember p95</td><td></td><td></td><td></td><td></td></tr>
+<tr><td>recall cold req/s</td><td></td><td></td><td></td><td></td></tr>
+<tr><td>recall warm req/s</td><td></td><td></td><td></td><td></td></tr>
+<tr><td>recall p95 warm</td><td></td><td></td><td></td><td></td></tr>
+<tr><td>proactive_context req/s</td><td></td><td></td><td></td><td></td></tr>
+<tr><td>RSS after seed</td><td></td><td></td><td></td><td></td></tr>
+<tr><td>RSS after recall</td><td></td><td></td><td></td><td></td></tr>
+<tr><td>data dir size</td><td></td><td></td><td></td><td></td></tr>
+</tbody></table>
+</div>
+<h2 id="see-also"><a class="header" href="#see-also">See also</a></h2>
+<ul>
+<li><a href="guides/tuning-retrieval.html">Tuning retrieval</a></li>
+<li><a href="architecture/retrieval.html">Retrieval pipeline</a></li>
+<li><a href="https://github.com/Portll/veld/blob/main/PROGRESS.md">PROGRESS.md</a></li>
+<li><a href="https://github.com/Portll/veld/blob/main/BENCHMARKS.md">BENCHMARKS.md</a></li>
+</ul>
+
+                    </main>
+
+                    <nav class="nav-wrapper" aria-label="Page navigation">
+                        <!-- Mobile navigation buttons -->
+                            <a rel="prev" href="security.html" class="mobile-nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                                <i class="fa fa-angle-left"></i>
+                            </a>
+
+                            <a rel="next prefetch" href="contributing.html" class="mobile-nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                                <i class="fa fa-angle-right"></i>
+                            </a>
+
+                        <div style="clear: both"></div>
+                    </nav>
+                </div>
+            </div>
+
+            <nav class="nav-wide-wrapper" aria-label="Page navigation">
+                    <a rel="prev" href="security.html" class="nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                        <i class="fa fa-angle-left"></i>
+                    </a>
+
+                    <a rel="next prefetch" href="contributing.html" class="nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                        <i class="fa fa-angle-right"></i>
+                    </a>
+            </nav>
+
+        </div>
+
+
+
+
+        <script>
+            window.playground_copyable = true;
+        </script>
+
+
+        <script src="elasticlunr.min.js"></script>
+        <script src="mark.min.js"></script>
+        <script src="searcher.js"></script>
+
+        <script src="clipboard.min.js"></script>
+        <script src="highlight.js"></script>
+        <script src="book.js"></script>
+
+        <!-- Custom JS scripts -->
+        <script src="mermaid.min.js"></script>
+        <script src="mermaid-init.js"></script>
+
+
+
+    </div>
+    </body>
+</html>

@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["MigrationKind"],"fn":["log_tick","tick_settings"],"struct":["MigrationProgress","MigrationStep","SpaceMigration","SpaceMigrationStore"]};

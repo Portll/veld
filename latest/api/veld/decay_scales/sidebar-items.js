@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["learn_decay_scales"],"struct":["LearnedScales"]};

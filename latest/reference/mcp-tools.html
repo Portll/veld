@@ -1,0 +1,306 @@
+<!DOCTYPE HTML>
+<html lang="en" class="rust sidebar-visible" dir="ltr">
+    <head>
+        <!-- Book generated using mdBook -->
+        <meta charset="UTF-8">
+        <title>MCP tools - Veld — Agentic Memory</title>
+
+
+        <!-- Custom HTML head -->
+
+        <meta name="description" content="">
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <meta name="theme-color" content="#ffffff">
+
+        <link rel="icon" href="../favicon.svg">
+        <link rel="shortcut icon" href="../favicon.png">
+        <link rel="stylesheet" href="../css/variables.css">
+        <link rel="stylesheet" href="../css/general.css">
+        <link rel="stylesheet" href="../css/chrome.css">
+        <link rel="stylesheet" href="../css/print.css" media="print">
+
+        <!-- Fonts -->
+        <link rel="stylesheet" href="../FontAwesome/css/font-awesome.css">
+        <link rel="stylesheet" href="../fonts/fonts.css">
+
+        <!-- Highlight.js Stylesheets -->
+        <link rel="stylesheet" id="highlight-css" href="../highlight.css">
+        <link rel="stylesheet" id="tomorrow-night-css" href="../tomorrow-night.css">
+        <link rel="stylesheet" id="ayu-highlight-css" href="../ayu-highlight.css">
+
+        <!-- Custom theme stylesheets -->
+
+
+        <!-- Provide site root and default themes to javascript -->
+        <script>
+            const path_to_root = "../";
+            const default_light_theme = "rust";
+            const default_dark_theme = "navy";
+            window.path_to_searchindex_js = "../searchindex.js";
+        </script>
+        <!-- Start loading toc.js asap -->
+        <script src="../toc.js"></script>
+    </head>
+    <body>
+    <div id="mdbook-help-container">
+        <div id="mdbook-help-popup">
+            <h2 class="mdbook-help-title">Keyboard shortcuts</h2>
+            <div>
+                <p>Press <kbd>←</kbd> or <kbd>→</kbd> to navigate between chapters</p>
+                <p>Press <kbd>S</kbd> or <kbd>/</kbd> to search in the book</p>
+                <p>Press <kbd>?</kbd> to show this help</p>
+                <p>Press <kbd>Esc</kbd> to hide this help</p>
+            </div>
+        </div>
+    </div>
+    <div id="body-container">
+        <!-- Work around some values being stored in localStorage wrapped in quotes -->
+        <script>
+            try {
+                let theme = localStorage.getItem('mdbook-theme');
+                let sidebar = localStorage.getItem('mdbook-sidebar');
+
+                if (theme.startsWith('"') && theme.endsWith('"')) {
+                    localStorage.setItem('mdbook-theme', theme.slice(1, theme.length - 1));
+                }
+
+                if (sidebar.startsWith('"') && sidebar.endsWith('"')) {
+                    localStorage.setItem('mdbook-sidebar', sidebar.slice(1, sidebar.length - 1));
+                }
+            } catch (e) { }
+        </script>
+
+        <!-- Set the theme before any content is loaded, prevents flash -->
+        <script>
+            const default_theme = window.matchMedia("(prefers-color-scheme: dark)").matches ? default_dark_theme : default_light_theme;
+            let theme;
+            try { theme = localStorage.getItem('mdbook-theme'); } catch(e) { }
+            if (theme === null || theme === undefined) { theme = default_theme; }
+            const html = document.documentElement;
+            html.classList.remove('rust')
+            html.classList.add(theme);
+            html.classList.add("js");
+        </script>
+
+        <input type="checkbox" id="sidebar-toggle-anchor" class="hidden">
+
+        <!-- Hide / unhide sidebar before it is displayed -->
+        <script>
+            let sidebar = null;
+            const sidebar_toggle = document.getElementById("sidebar-toggle-anchor");
+            if (document.body.clientWidth >= 1080) {
+                try { sidebar = localStorage.getItem('mdbook-sidebar'); } catch(e) { }
+                sidebar = sidebar || 'visible';
+            } else {
+                sidebar = 'hidden';
+                sidebar_toggle.checked = false;
+            }
+            if (sidebar === 'visible') {
+                sidebar_toggle.checked = true;
+            } else {
+                html.classList.remove('sidebar-visible');
+            }
+        </script>
+
+        <nav id="sidebar" class="sidebar" aria-label="Table of contents">
+            <!-- populated by js -->
+            <mdbook-sidebar-scrollbox class="sidebar-scrollbox"></mdbook-sidebar-scrollbox>
+            <noscript>
+                <iframe class="sidebar-iframe-outer" src="../toc.html"></iframe>
+            </noscript>
+            <div id="sidebar-resize-handle" class="sidebar-resize-handle">
+                <div class="sidebar-resize-indicator"></div>
+            </div>
+        </nav>
+
+        <div id="page-wrapper" class="page-wrapper">
+
+            <div class="page">
+                <div id="menu-bar-hover-placeholder"></div>
+                <div id="menu-bar" class="menu-bar sticky">
+                    <div class="left-buttons">
+                        <label id="sidebar-toggle" class="icon-button" for="sidebar-toggle-anchor" title="Toggle Table of Contents" aria-label="Toggle Table of Contents" aria-controls="sidebar">
+                            <i class="fa fa-bars"></i>
+                        </label>
+                        <button id="theme-toggle" class="icon-button" type="button" title="Change theme" aria-label="Change theme" aria-haspopup="true" aria-expanded="false" aria-controls="theme-list">
+                            <i class="fa fa-paint-brush"></i>
+                        </button>
+                        <ul id="theme-list" class="theme-popup" aria-label="Themes" role="menu">
+                            <li role="none"><button role="menuitem" class="theme" id="default_theme">Auto</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="light">Light</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="rust">Rust</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="coal">Coal</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="navy">Navy</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="ayu">Ayu</button></li>
+                        </ul>
+                        <button id="search-toggle" class="icon-button" type="button" title="Search (`/`)" aria-label="Toggle Searchbar" aria-expanded="false" aria-keyshortcuts="/ s" aria-controls="searchbar">
+                            <i class="fa fa-search"></i>
+                        </button>
+                    </div>
+
+                    <h1 class="menu-title">Veld — Agentic Memory</h1>
+
+                    <div class="right-buttons">
+                        <a href="../print.html" title="Print this book" aria-label="Print this book">
+                            <i id="print-button" class="fa fa-print"></i>
+                        </a>
+                        <a href="https://github.com/Portll/veld" title="Git repository" aria-label="Git repository">
+                            <i id="git-repository-button" class="fa fa-github"></i>
+                        </a>
+                        <a href="https://github.com/Portll/veld/edit/main/docs/src/reference/mcp-tools.md" title="Suggest an edit" aria-label="Suggest an edit" rel="edit">
+                            <i id="git-edit-button" class="fa fa-edit"></i>
+                        </a>
+
+                    </div>
+                </div>
+
+                <div id="search-wrapper" class="hidden">
+                    <form id="searchbar-outer" class="searchbar-outer">
+                        <div class="search-wrapper">
+                            <input type="search" id="searchbar" name="searchbar" placeholder="Search this book ..." aria-controls="searchresults-outer" aria-describedby="searchresults-header">
+                            <div class="spinner-wrapper">
+                                <i class="fa fa-spinner fa-spin"></i>
+                            </div>
+                        </div>
+                    </form>
+                    <div id="searchresults-outer" class="searchresults-outer hidden">
+                        <div id="searchresults-header" class="searchresults-header"></div>
+                        <ul id="searchresults">
+                        </ul>
+                    </div>
+                </div>
+
+                <!-- Apply ARIA attributes after the sidebar and the sidebar toggle button are added to the DOM -->
+                <script>
+                    document.getElementById('sidebar-toggle').setAttribute('aria-expanded', sidebar === 'visible');
+                    document.getElementById('sidebar').setAttribute('aria-hidden', sidebar !== 'visible');
+                    Array.from(document.querySelectorAll('#sidebar a')).forEach(function(link) {
+                        link.setAttribute('tabIndex', sidebar === 'visible' ? 0 : -1);
+                    });
+                </script>
+
+                <div id="content" class="content">
+                    <main>
+                        <!-- GENERATED FILE — do not edit by hand.
+     Source: mcp-server/index.ts
+     Generator: docs/generators/src/bin/gen-mcp-tools.rs
+     Regenerate: bash docs/regenerate.sh
+     (or, inside docs/generators/, run `cargo run --bin gen-mcp-tools`) -->
+<h1 id="mcp-tools"><a class="header" href="#mcp-tools">MCP Tools</a></h1>
+<p>The TypeScript MCP server (<code>@veld/memory-mcp</code>) exposes <strong>55</strong> tools over the HTTP API. The Rust binary (<code>veld serve</code>) exposes the same tools via stdio MCP using <code>rmcp</code>.</p>
+<p>Tools are listed alphabetically. For full parameter schemas, see <a href="https://github.com/Portll/veld/blob/main/mcp-server/index.ts">mcp-server/index.ts</a>.</p>
+<div class="table-wrapper"><table><thead><tr><th>Tool</th><th>Description</th></tr></thead><tbody>
+<tr><td><code>add_project</code></td><td>Create a new project to group todos. Use parent to create a sub-project under another project.</td></tr>
+<tr><td><code>add_todo</code></td><td>Add a task to your todo list. Supports GTD workflow with projects, contexts (@computer, @phone), priorities, due dates, and subtasks (via parent_id).</td></tr>
+<tr><td><code>add_todo_comment</code></td><td>Add a comment to a todo. Use to track progress, notes, or resolution details.</td></tr>
+<tr><td><code>archive_project</code></td><td>Archive a project. Archived projects are hidden by default but can be restored.</td></tr>
+<tr><td><code>backup_create</code></td><td>Create a backup of all memories. Returns backup metadata including ID, size, and checksum. Backups are stored locally and can be restored later.</td></tr>
+<tr><td><code>backup_list</code></td><td>List all available backups for this user. Returns backup history with IDs, timestamps, and sizes.</td></tr>
+<tr><td><code>backup_purge</code></td><td>Purge old backups, keeping only the most recent N. Useful for managing disk space.</td></tr>
+<tr><td><code>backup_restore</code></td><td>Restore a previously created backup by ID. This replaces all current data for the user with the backup contents. Server restart is recommended after restore.</td></tr>
+<tr><td><code>backup_verify</code></td><td>Verify backup integrity using SHA-256 checksum. Use to check if a backup is corrupted before restoring.</td></tr>
+<tr><td><code>complete_todo</code></td><td>Mark a todo as complete. For recurring tasks, automatically creates the next occurrence.</td></tr>
+<tr><td><code>consolidation_report</code></td><td>Get a report of what the memory system has been learning. Shows memory strengthening/decay events, edge formation, fact extraction, and maintenance cycles. Use this to understand how your memories are evolving.</td></tr>
+<tr><td><code>context_summary</code></td><td>Get a condensed summary of recent learnings, decisions, and context. Use this at the start of a session to quickly understand what you've learned before.</td></tr>
+<tr><td><code>count</code></td><td>Number of memories (default: 10)</td></tr>
+<tr><td><code>dataset_create</code></td><td>Create a relational dataset (table) for tabular data. Requires a configured relational backend.</td></tr>
+<tr><td><code>dataset_link</code></td><td>Link a dataset row to a knowledge-graph entity or a memory.</td></tr>
+<tr><td><code>dataset_list</code></td><td>List the datasets you own, with row counts.</td></tr>
+<tr><td><code>dataset_query</code></td><td>Run a parametrised SELECT over a dataset. Optional where_clause is a SQL fragment (no WHERE keyword) with ? placeholders bound by params in order.</td></tr>
+<tr><td><code>delete_project</code></td><td>Permanently delete a project. Use delete_todos=true to also delete all todos in the project.</td></tr>
+<tr><td><code>delete_todo</code></td><td>Delete a todo permanently.</td></tr>
+<tr><td><code>delete_todo_comment</code></td><td>Delete a comment from a todo.</td></tr>
+<tr><td><code>dismiss_reminder</code></td><td>Dismiss/acknowledge a triggered reminder. Call this after you've handled a reminder.</td></tr>
+<tr><td><code>fact_narratives</code></td><td>Get synthesized narratives from accumulated semantic facts, clustered by shared entities with confidence levels and heuristic causal chains. Shows what the system has learned, organized into coherent themes. Read-only; never modifies stored facts. Purged and time-invalidated facts are automatically excluded.</td></tr>
+<tr><td><code>facts_preview_purge</code></td><td>Preview the blast radius of a fact-purge pattern WITHOUT deleting anything. Returns a bucketed match count (none / few / some / many) — not an exact count — so the preview cannot become an oracle for fact existence. Use this BEFORE any destructive purge: agents should always preview-check a pattern, surface the bucket to the user, and only escalate to the destructive <code>/api/facts/purge</code> route after explicit confirmation. Pattern is substring match (not regex), case-insensitive, minimum 3 characters.</td></tr>
+<tr><td><code>forget</code></td><td>Delete a specific memory by ID</td></tr>
+<tr><td><code>get_dials</code></td><td>Read the current cognitive dials for this user: reconsolidation plasticity (labile-window close + graph/entity/embedding re-encode) and retrieval fast/accurate overrides.</td></tr>
+<tr><td><code>list_memories</code></td><td>List all stored memories</td></tr>
+<tr><td><code>list_projects</code></td><td>List all projects with todo counts and status breakdown.</td></tr>
+<tr><td><code>list_reminders</code></td><td>List all pending reminders. Use to check what reminders are scheduled.</td></tr>
+<tr><td><code>list_subtasks</code></td><td>List subtasks of a parent todo. Use add_todo with parent_id to create subtasks.</td></tr>
+<tr><td><code>list_todo_comments</code></td><td>List all comments and activity history for a specific todo.</td></tr>
+<tr><td><code>list_todos</code></td><td>List or search todos. Supports semantic search via query parameter, or GTD-style filtering. Returns Linear-style formatted output grouped by status.</td></tr>
+<tr><td><code>memory_health</code></td><td>Check memory system status and statistics</td></tr>
+<tr><td><code>memory_stats</code></td><td>Get statistics about stored memories</td></tr>
+<tr><td><code>pending_work</code></td><td>Show todos and incomplete tasks</td></tr>
+<tr><td><code>proactive_context</code></td><td>Surface memories relevant to the current task or question, ranked by entities, semantic similarity and recency. Call it when the task turns to something past sessions may have covered (a decision, a prior bug, a preference); it takes one to several seconds, so do not call it on every message. Pass the task or question as context. Set auto_ingest to true only when the context itself is worth remembering; hooks already record conversation turns.</td></tr>
+<tr><td><code>query</code></td><td>What to search for in memories</td></tr>
+<tr><td><code>quick_recall</code></td><td>Search your memories for relevant context</td></tr>
+<tr><td><code>read_memory</code></td><td>Read the FULL content of a specific memory by ID. Use this when you need to see the complete text of a memory that was truncated in search results.</td></tr>
+<tr><td><code>recall</code></td><td>Search memories AND todos using semantic similarity. Returns both relevant memories and matching todos. Use this to find past experiences, decisions, context, or pending work. Modes: 'semantic' (vector similarity), 'associative' (graph traversal), 'hybrid' (combined).</td></tr>
+<tr><td><code>recall_by_tags</code></td><td>Find memories by tags, newest first. Returns memories whose writer gave them ANY of <code>tags</code> and ALL of <code>all_tags</code>, e.g. tags ['kind:decision'] with all_tags ['project:veld'] for the newest decisions in one project.</td></tr>
+<tr><td><code>recent_memories</code></td><td>Show recently created memories</td></tr>
+<tr><td><code>reorder_todo</code></td><td>Move a todo up or down within its status group. Use to prioritize tasks manually.</td></tr>
+<tr><td><code>repair_index</code></td><td>Repair vector index by re-indexing orphaned memories. Use this when verify_index shows unhealthy status. Returns count of repaired memories.</td></tr>
+<tr><td><code>reset_token_session</code></td><td>Reset the token counter for a new session. Call this when starting a new conversation or after context has been compressed/summarized.</td></tr>
+<tr><td><code>seed_project</code></td><td>Scan a project directory and create foundational memories from config files, README, and source code. Enables rapid bootstrapping of memory for a new project. Idempotent: re-running deletes old seed memories first.</td></tr>
+<tr><td><code>session_summary</code></td><td>Get a summary of recent learnings, decisions, and context</td></tr>
+<tr><td><code>set_dials</code></td><td>Tune the cognitive dials for this user. Only the fields you set change; unset fields keep their current value. Reconsolidation re-encode runs in background maintenance (off the recall hot path); retrieval overrides apply per query. All reconsolidation toggles default OFF.</td></tr>
+<tr><td><code>set_reminder</code></td><td>Set a reminder for the future. Triggers on time (at specific time or after duration) or context match (when keywords appear in conversation). Reminders will surface automatically when conditions are met.</td></tr>
+<tr><td><code>todo_stats</code></td><td>Get statistics about your todos - counts by status, overdue items, etc.</td></tr>
+<tr><td><code>token_status</code></td><td>Get current token usage status for this session. Returns tokens used, budget remaining, and percentage consumed. Use this to check context window health.</td></tr>
+<tr><td><code>topic</code></td><td>The topic to explore</td></tr>
+<tr><td><code>update_todo</code></td><td>Update a todo's properties. Use short ID prefix (e.g., SHO-1a2b) or full ID.</td></tr>
+<tr><td><code>update_todo_comment</code></td><td>Update an existing comment on a todo.</td></tr>
+<tr><td><code>verify_index</code></td><td>Verify vector index integrity - diagnose orphaned memories that are stored but not searchable. Returns health status and count of orphaned memories.</td></tr>
+<tr><td><code>what_i_know</code></td><td>Surface everything related to a topic</td></tr>
+</tbody></table>
+</div>
+<hr />
+<p><em>To use these from Claude Code or VS Code Copilot, see the <a href="../guides/claude-code-integration.html">Claude Code integration guide</a> or <a href="../guides/vscode-copilot.html">VS Code Copilot guide</a>.</em></p>
+
+                    </main>
+
+                    <nav class="nav-wrapper" aria-label="Page navigation">
+                        <!-- Mobile navigation buttons -->
+                            <a rel="prev" href="../reference/schemas.html" class="mobile-nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                                <i class="fa fa-angle-left"></i>
+                            </a>
+
+                            <a rel="next prefetch" href="../reference/config.html" class="mobile-nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                                <i class="fa fa-angle-right"></i>
+                            </a>
+
+                        <div style="clear: both"></div>
+                    </nav>
+                </div>
+            </div>
+
+            <nav class="nav-wide-wrapper" aria-label="Page navigation">
+                    <a rel="prev" href="../reference/schemas.html" class="nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                        <i class="fa fa-angle-left"></i>
+                    </a>
+
+                    <a rel="next prefetch" href="../reference/config.html" class="nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                        <i class="fa fa-angle-right"></i>
+                    </a>
+            </nav>
+
+        </div>
+
+
+
+
+        <script>
+            window.playground_copyable = true;
+        </script>
+
+
+        <script src="../elasticlunr.min.js"></script>
+        <script src="../mark.min.js"></script>
+        <script src="../searcher.js"></script>
+
+        <script src="../clipboard.min.js"></script>
+        <script src="../highlight.js"></script>
+        <script src="../book.js"></script>
+
+        <!-- Custom JS scripts -->
+        <script src="../mermaid.min.js"></script>
+        <script src="../mermaid-init.js"></script>
+
+
+
+    </div>
+    </body>
+</html>

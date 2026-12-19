@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["LEGACY_KEY_ENV"],"fn":["check_config","legacy_key","open_legacy_content","parse_legacy_key"]};

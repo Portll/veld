@@ -1,0 +1,59 @@
+<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"><meta name="generator" content="rustdoc"><meta name="description" content="W1-C — bridge-stressing benchmark."><title>veld::recall_harness::bridge_harness - Rust</title><script>if(window.location.protocol!=="file:")document.head.insertAdjacentHTML("beforeend","SourceSerif4-Regular-6b053e98.ttf.woff2,FiraSans-Italic-81dc35de.woff2,FiraSans-Regular-0fe48ade.woff2,FiraSans-MediumItalic-ccf7e434.woff2,FiraSans-Medium-e1aa3f0a.woff2,SourceCodePro-Regular-8badfe75.ttf.woff2,SourceCodePro-Semibold-aa29a496.ttf.woff2".split(",").map(f=>`<link rel="preload" as="font" type="font/woff2"href="../../../static.files/${f}">`).join(""))</script><link rel="stylesheet" href="../../../static.files/normalize-9960930a.css"><link rel="stylesheet" href="../../../static.files/rustdoc-203241e4.css"><meta name="rustdoc-vars" data-root-path="../../../" data-static-root-path="../../../static.files/" data-current-crate="veld" data-themes="" data-resource-suffix="" data-rustdoc-version="1.100.1 (20ddd0171 2026-11-25)" data-channel="1.100.1" data-search-js="search-b167f383.js" data-stringdex-js="stringdex-b5109af9.js" data-settings-js="settings-170eb4bf.js" ><script src="../../../static.files/storage-41dd4d93.js"></script><script defer src="../sidebar-items.js"></script><script defer src="../../../static.files/main-1814ead3.js"></script><noscript><link rel="stylesheet" href="../../../static.files/noscript-9f56287d.css"></noscript><link rel="alternate icon" type="image/png" href="../../../static.files/favicon-32x32-eab170b8.png"><link rel="icon" type="image/svg+xml" href="../../../static.files/favicon-044be391.svg"></head><body class="rustdoc mod"><a class="skip-main-content" href="#main-content">Skip to main content</a><!--[if lte IE 11]><div class="warning">This old browser is unsupported and will most likely display funky things.</div><![endif]--><rustdoc-topbar><h2><a href="#">Module bridge_harness</a></h2></rustdoc-topbar><nav class="sidebar"><div class="sidebar-crate"><h2><a href="../../../veld/index.html">veld</a><span class="version">0.8.2</span></h2></div><div class="sidebar-elems"><section id="rustdoc-toc"><h2 class="location"><a href="#">Module bridge_<wbr>harness</a></h2><h3><a href="#">Sections</a></h3><ul class="block top-toc"><li><a href="#topology" title="Topology">Topology</a></li><li><a href="#what-it-measures" title="What it measures">What it measures</a></li><li><a href="#entity-surfaces-why-the-topology-forms" title="Entity surfaces (why the topology forms)">Entity surfaces (why the topology forms)</a></li><li><a href="#determinism" title="Determinism">Determinism</a></li></ul><h3><a href="#structs">Module Items</a></h3><ul class="block"><li><a href="#structs" title="Structs">Structs</a></li><li><a href="#constants" title="Constants">Constants</a></li><li><a href="#functions" title="Functions">Functions</a></li></ul></section><div id="rustdoc-modnav"><h2><a href="../index.html">In veld::<wbr>recall_<wbr>harness</a></h2></div></div></nav><div class="sidebar-resizer" title="Drag to resize sidebar"></div><main><div class="width-limiter"><section id="main-content" class="content" tabindex="-1"><div class="main-heading"><div class="rustdoc-breadcrumbs"><a href="../../index.html">veld</a>::<wbr><a href="../index.html">recall_harness</a></div><h1>Module <span>bridge_<wbr>harness</span>&nbsp;<button id="copy-path" title="Copy item path to clipboard">Copy item path</button></h1><rustdoc-toolbar></rustdoc-toolbar><span class="sub-heading"><a class="src" href="../../../src/veld/recall_harness/bridge_harness.rs.html#1-1000">Source</a> </span></div><details class="toggle top-doc" open><summary class="hideme"><span>Expand description</span></summary><div class="docblock"><p>W1-C — bridge-stressing benchmark.</p>
+<p>Existing recall benchmarks (LoCoMo / LongMemEval) keep the gold answer mostly
+reachable WITHOUT crossing a graph bridge, so improvements to the graph leg
+(spreading activation over entity→entity edges) are invisible on them. This
+harness makes bridge-dependent retrieval MEASURABLE with a synthetic topology
+whose gold answers are reachable ONLY by traversing a small set of bridge
+memories. It is the prerequisite gate for topology-aware decay and GNCA
+propagation: those features must be shown to protect the exact structure this
+benchmark stresses.</p>
+<h2 id="topology"><a class="doc-anchor" href="#topology">§</a>Topology</h2>
+<p>Each <em>unit</em> is an isolated two-cluster world with its own entity namespace
+(so units never contaminate each other’s graph):</p>
+<ul>
+<li><strong>Cluster A</strong> — <code>cluster_size</code> memories that all co-mention the unit’s A-hub
+entity and its A-anchor entity (a person). Dense internal co-occurrence.</li>
+<li><strong>Cluster B</strong> — <code>cluster_size</code> memories that all co-mention the unit’s B-hub
+entity. One of them is the <strong>gold</strong> memory, which ALSO mentions the unit’s
+B-target entity.</li>
+<li><strong>Bridge(s)</strong> — <code>bridges_per_unit</code> memories that co-mention the A-anchor AND
+the B-target, and NOTHING else. This is the ONLY place the A-anchor and the
+B-target co-occur, so it is the ONLY edge joining the two clusters.</li>
+</ul>
+<p>The bridge-crossing <strong>query</strong> names the A-anchor verbatim (its natural surface
+anchors in cluster A) and asks for the downstream result — whose gold lives in
+cluster B and shares NO surface token with the query. The only path is
+<code>A-anchor ─(bridge)→ B-target ─→ gold</code>. Vector/BM25 cannot reach it; spreading
+activation across the bridge can.</p>
+<h2 id="what-it-measures"><a class="doc-anchor" href="#what-it-measures">§</a>What it measures</h2>
+<ol>
+<li><strong>Bridge-present recall@10</strong> — baseline, all bridges intact.</li>
+<li><strong>Bridge-deleted recall@10</strong> — every bridge memory deleted; MUST collapse.
+That collapse is the benchmark’s own validity check: if recall survives
+bridge deletion, the queries were not actually bridge-dependent and the
+harness is measuring nothing.</li>
+<li><strong>Damage-fidelity curves</strong> — delete k% of nodes (k = 5/10/15) two ways:
+random-node vs targeted-bridge. Targeted deletion collapses recall far
+faster than random at equal budget; that asymmetry is precisely what
+topology-aware decay is meant to defend.</li>
+</ol>
+<h2 id="entity-surfaces-why-the-topology-forms"><a class="doc-anchor" href="#entity-surfaces-why-the-topology-forms">§</a>Entity surfaces (why the topology forms)</h2>
+<p>The graph is built by <code>process_experience_into_graph</code>, which — when a memory
+carries pre-extracted <code>ner_entities</code> (it always does here: <code>ingest_corpus</code>
+runs the neural NER over each memory’s content) — mints its entity nodes from
+the <strong>NER spans</strong>, NOT from the fixture tags. So the bridge topology forms
+only if the production typer (GLiNER) reliably recognises the bridge-crossing
+surfaces in the content. The load-bearing surfaces are therefore chosen to be
+high-confidence proper nouns: the A-anchor is a two-token <strong>person</strong> name and
+the B-target is a two-token proper <strong>codename</strong> (<code>b_target_name</code>) — the typer’s
+most stable single-span shapes — so the A-anchor↔B-target co-occurrence in the
+bridge memory and the B-target mention in the gold memory resolve to the same
+entity nodes. A determiner+common-noun phrase (<code>"the X protocol"</code>) is split by
+the typer into competing spans and must not be used for a bridge surface.</p>
+<h2 id="determinism"><a class="doc-anchor" href="#determinism">§</a>Determinism</h2>
+<p>Every name, timestamp, and “random” deletion order is a pure function of the
+fixed seed constants and the node id — no <code>Utc::now</code>, no unseeded RNG (CI
+enforces determinism). The NER backend itself is pinned single-threaded, so
+extraction (hence the graph topology) is reproducible run to run.</p>
+</div></details><h2 id="structs" class="section-header">Structs<a href="#structs" class="anchor">§</a></h2><dl class="item-table"><dt><a class="struct" href="struct.BridgeCase.html" title="struct veld::recall_harness::bridge_harness::BridgeCase">Bridge<wbr>Case</a></dt><dd>One bridge-crossing query case (one per unit).</dd><dt><a class="struct" href="struct.BridgeFixtures.html" title="struct veld::recall_harness::bridge_harness::BridgeFixtures">Bridge<wbr>Fixtures</a></dt><dd>Generated bridge topology: corpus + cases + the bridge / gold id sets.</dd></dl><h2 id="constants" class="section-header">Constants<a href="#constants" class="anchor">§</a></h2><dl class="item-table"><dt><a class="constant" href="constant.BRIDGE_K.html" title="constant veld::recall_harness::bridge_harness::BRIDGE_K">BRIDGE_<wbr>K</a></dt><dd>recall@k cutoff (matches the rest of the harness suite).</dd><dt><a class="constant" href="constant.DAMAGE_FRACTIONS.html" title="constant veld::recall_harness::bridge_harness::DAMAGE_FRACTIONS">DAMAGE_<wbr>FRACTIONS</a></dt><dd>Node-deletion budgets (fraction of total memory nodes) for the damage curves.</dd><dt><a class="constant" href="constant.DEFAULT_BRIDGES.html" title="constant veld::recall_harness::bridge_harness::DEFAULT_BRIDGES">DEFAULT_<wbr>BRIDGES</a></dt><dd>Default bridge memories per world (single-points-of-failure).</dd><dt><a class="constant" href="constant.DEFAULT_CLUSTER_SIZE.html" title="constant veld::recall_harness::bridge_harness::DEFAULT_CLUSTER_SIZE">DEFAULT_<wbr>CLUSTER_<wbr>SIZE</a></dt><dd>Default memories per cluster (per world).</dd><dt><a class="constant" href="constant.DEFAULT_UNITS.html" title="constant veld::recall_harness::bridge_harness::DEFAULT_UNITS">DEFAULT_<wbr>UNITS</a></dt><dd>Default number of independent two-cluster worlds.</dd></dl><h2 id="functions" class="section-header">Functions<a href="#functions" class="anchor">§</a></h2><dl class="item-table"><dt><a class="fn" href="fn.analyze_bridge_recall.html" title="fn veld::recall_harness::bridge_harness::analyze_bridge_recall">analyze_<wbr>bridge_<wbr>recall</a></dt><dd>Full W1-C study: bridge-present vs bridge-deleted recall (the validity check),
+plus the random-vs-targeted damage-fidelity curves.</dd><dt><a class="fn" href="fn.generate_bridge_fixtures.html" title="fn veld::recall_harness::bridge_harness::generate_bridge_fixtures">generate_<wbr>bridge_<wbr>fixtures</a></dt><dd>Build the synthetic bridge topology. Pure and deterministic.</dd></dl></section></div></main></body></html>

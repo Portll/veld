@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["execute_merge","fact_cites_memory","find_merge_candidates","gc_merge_tombstones","replay_merge_audits","resolve_loser","run_merge_pass"],"struct":["MergeAudit","MergeCandidate","TombstoneRecord"]};

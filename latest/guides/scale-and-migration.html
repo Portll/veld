@@ -1,0 +1,276 @@
+<!DOCTYPE HTML>
+<html lang="en" class="rust sidebar-visible" dir="ltr">
+    <head>
+        <!-- Book generated using mdBook -->
+        <meta charset="UTF-8">
+        <title>Scale and migration - Veld — Agentic Memory</title>
+
+
+        <!-- Custom HTML head -->
+
+        <meta name="description" content="">
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <meta name="theme-color" content="#ffffff">
+
+        <link rel="icon" href="../favicon.svg">
+        <link rel="shortcut icon" href="../favicon.png">
+        <link rel="stylesheet" href="../css/variables.css">
+        <link rel="stylesheet" href="../css/general.css">
+        <link rel="stylesheet" href="../css/chrome.css">
+        <link rel="stylesheet" href="../css/print.css" media="print">
+
+        <!-- Fonts -->
+        <link rel="stylesheet" href="../FontAwesome/css/font-awesome.css">
+        <link rel="stylesheet" href="../fonts/fonts.css">
+
+        <!-- Highlight.js Stylesheets -->
+        <link rel="stylesheet" id="highlight-css" href="../highlight.css">
+        <link rel="stylesheet" id="tomorrow-night-css" href="../tomorrow-night.css">
+        <link rel="stylesheet" id="ayu-highlight-css" href="../ayu-highlight.css">
+
+        <!-- Custom theme stylesheets -->
+
+
+        <!-- Provide site root and default themes to javascript -->
+        <script>
+            const path_to_root = "../";
+            const default_light_theme = "rust";
+            const default_dark_theme = "navy";
+            window.path_to_searchindex_js = "../searchindex.js";
+        </script>
+        <!-- Start loading toc.js asap -->
+        <script src="../toc.js"></script>
+    </head>
+    <body>
+    <div id="mdbook-help-container">
+        <div id="mdbook-help-popup">
+            <h2 class="mdbook-help-title">Keyboard shortcuts</h2>
+            <div>
+                <p>Press <kbd>←</kbd> or <kbd>→</kbd> to navigate between chapters</p>
+                <p>Press <kbd>S</kbd> or <kbd>/</kbd> to search in the book</p>
+                <p>Press <kbd>?</kbd> to show this help</p>
+                <p>Press <kbd>Esc</kbd> to hide this help</p>
+            </div>
+        </div>
+    </div>
+    <div id="body-container">
+        <!-- Work around some values being stored in localStorage wrapped in quotes -->
+        <script>
+            try {
+                let theme = localStorage.getItem('mdbook-theme');
+                let sidebar = localStorage.getItem('mdbook-sidebar');
+
+                if (theme.startsWith('"') && theme.endsWith('"')) {
+                    localStorage.setItem('mdbook-theme', theme.slice(1, theme.length - 1));
+                }
+
+                if (sidebar.startsWith('"') && sidebar.endsWith('"')) {
+                    localStorage.setItem('mdbook-sidebar', sidebar.slice(1, sidebar.length - 1));
+                }
+            } catch (e) { }
+        </script>
+
+        <!-- Set the theme before any content is loaded, prevents flash -->
+        <script>
+            const default_theme = window.matchMedia("(prefers-color-scheme: dark)").matches ? default_dark_theme : default_light_theme;
+            let theme;
+            try { theme = localStorage.getItem('mdbook-theme'); } catch(e) { }
+            if (theme === null || theme === undefined) { theme = default_theme; }
+            const html = document.documentElement;
+            html.classList.remove('rust')
+            html.classList.add(theme);
+            html.classList.add("js");
+        </script>
+
+        <input type="checkbox" id="sidebar-toggle-anchor" class="hidden">
+
+        <!-- Hide / unhide sidebar before it is displayed -->
+        <script>
+            let sidebar = null;
+            const sidebar_toggle = document.getElementById("sidebar-toggle-anchor");
+            if (document.body.clientWidth >= 1080) {
+                try { sidebar = localStorage.getItem('mdbook-sidebar'); } catch(e) { }
+                sidebar = sidebar || 'visible';
+            } else {
+                sidebar = 'hidden';
+                sidebar_toggle.checked = false;
+            }
+            if (sidebar === 'visible') {
+                sidebar_toggle.checked = true;
+            } else {
+                html.classList.remove('sidebar-visible');
+            }
+        </script>
+
+        <nav id="sidebar" class="sidebar" aria-label="Table of contents">
+            <!-- populated by js -->
+            <mdbook-sidebar-scrollbox class="sidebar-scrollbox"></mdbook-sidebar-scrollbox>
+            <noscript>
+                <iframe class="sidebar-iframe-outer" src="../toc.html"></iframe>
+            </noscript>
+            <div id="sidebar-resize-handle" class="sidebar-resize-handle">
+                <div class="sidebar-resize-indicator"></div>
+            </div>
+        </nav>
+
+        <div id="page-wrapper" class="page-wrapper">
+
+            <div class="page">
+                <div id="menu-bar-hover-placeholder"></div>
+                <div id="menu-bar" class="menu-bar sticky">
+                    <div class="left-buttons">
+                        <label id="sidebar-toggle" class="icon-button" for="sidebar-toggle-anchor" title="Toggle Table of Contents" aria-label="Toggle Table of Contents" aria-controls="sidebar">
+                            <i class="fa fa-bars"></i>
+                        </label>
+                        <button id="theme-toggle" class="icon-button" type="button" title="Change theme" aria-label="Change theme" aria-haspopup="true" aria-expanded="false" aria-controls="theme-list">
+                            <i class="fa fa-paint-brush"></i>
+                        </button>
+                        <ul id="theme-list" class="theme-popup" aria-label="Themes" role="menu">
+                            <li role="none"><button role="menuitem" class="theme" id="default_theme">Auto</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="light">Light</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="rust">Rust</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="coal">Coal</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="navy">Navy</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="ayu">Ayu</button></li>
+                        </ul>
+                        <button id="search-toggle" class="icon-button" type="button" title="Search (`/`)" aria-label="Toggle Searchbar" aria-expanded="false" aria-keyshortcuts="/ s" aria-controls="searchbar">
+                            <i class="fa fa-search"></i>
+                        </button>
+                    </div>
+
+                    <h1 class="menu-title">Veld — Agentic Memory</h1>
+
+                    <div class="right-buttons">
+                        <a href="../print.html" title="Print this book" aria-label="Print this book">
+                            <i id="print-button" class="fa fa-print"></i>
+                        </a>
+                        <a href="https://github.com/Portll/veld" title="Git repository" aria-label="Git repository">
+                            <i id="git-repository-button" class="fa fa-github"></i>
+                        </a>
+                        <a href="https://github.com/Portll/veld/edit/main/docs/src/guides/scale-and-migration.md" title="Suggest an edit" aria-label="Suggest an edit" rel="edit">
+                            <i id="git-edit-button" class="fa fa-edit"></i>
+                        </a>
+
+                    </div>
+                </div>
+
+                <div id="search-wrapper" class="hidden">
+                    <form id="searchbar-outer" class="searchbar-outer">
+                        <div class="search-wrapper">
+                            <input type="search" id="searchbar" name="searchbar" placeholder="Search this book ..." aria-controls="searchresults-outer" aria-describedby="searchresults-header">
+                            <div class="spinner-wrapper">
+                                <i class="fa fa-spinner fa-spin"></i>
+                            </div>
+                        </div>
+                    </form>
+                    <div id="searchresults-outer" class="searchresults-outer hidden">
+                        <div id="searchresults-header" class="searchresults-header"></div>
+                        <ul id="searchresults">
+                        </ul>
+                    </div>
+                </div>
+
+                <!-- Apply ARIA attributes after the sidebar and the sidebar toggle button are added to the DOM -->
+                <script>
+                    document.getElementById('sidebar-toggle').setAttribute('aria-expanded', sidebar === 'visible');
+                    document.getElementById('sidebar').setAttribute('aria-hidden', sidebar !== 'visible');
+                    Array.from(document.querySelectorAll('#sidebar a')).forEach(function(link) {
+                        link.setAttribute('tabIndex', sidebar === 'visible' ? 0 : -1);
+                    });
+                </script>
+
+                <div id="content" class="content">
+                    <main>
+                        <!-- GENERATED FILE — do not edit by hand.
+     Source: CLAUDE.md (## Scale & Migration)
+     Generator: docs/generators/src/bin/gen-claude-sections.rs
+     Regenerate: bash docs/regenerate.sh
+     (or, inside docs/generators/, run `cargo run --bin gen-claude-sections`) -->
+<h1 id="scale--migration"><a class="header" href="#scale--migration">Scale &amp; Migration</a></h1>
+<blockquote>
+<p>Mirrored from CLAUDE.md. Edit the source there, not this file.</p>
+</blockquote>
+<p>How veld behaves as data grows, and the migration paths between tiers / backends / schemas.</p>
+<h3 id="retrieval-scale-cheap--expensive"><a class="header" href="#retrieval-scale-cheap--expensive">Retrieval scale (cheap → expensive)</a></h3>
+<div class="table-wrapper"><table><thead><tr><th>Memory count</th><th>Default retrieval path</th></tr></thead><tbody>
+<tr><td>&lt; 1 000</td><td>Working/Session brute-force cosine (Layer 3.5) covers everything</td></tr>
+<tr><td>1 000 – 50 000</td><td>HNSW + BM25 (Tantivy) hybrid kicks in for the LongTerm tier</td></tr>
+<tr><td>50 000 – 500 000</td><td>With reranking on (it is off by default), the cross-encoder budget (top 30 of a 50-candidate pool, 50% blend) is the dominant cost; consider tuning <a href="../architecture/dials.html"><code>CognitiveDials</code></a> to reduce rerank K</td></tr>
+<tr><td>500 000+</td><td>Vamana / SPANN large-collection indexes available in <a href="https://github.com/Portll/veld/blob/main/src/vector_db/">src/vector_db/</a>; SQLite slow store for gap topology queries</td></tr>
+</tbody></table>
+</div>
+<h3 id="tier-promotion-drives-whats-hot-vs-cold"><a class="header" href="#tier-promotion-drives-whats-hot-vs-cold">Tier promotion (drives what's hot vs cold)</a></h3>
+<p><code>Working → Session → LongTerm → Archive</code>. Promotion is <code>age × importance × access_count</code> against the <code>TIER_PROMOTION_*</code> constants in <a href="https://github.com/Portll/veld/blob/main/src/constants.rs">src/constants.rs</a>. Archive-tier memories stay indexed in HNSW but are excluded from default <code>/api/recall</code>; surface them explicitly with <code>/api/recall?include_archived=true</code>.</p>
+<h3 id="storage-backend-migration-rocksdb-and-redb-on-demand"><a class="header" href="#storage-backend-migration-rocksdb-and-redb-on-demand">Storage backend migration (RocksDB and redb, on demand)</a></h3>
+<p><code>veld migrate</code> copies one engine's stores into the other inside the same data directory and never modifies the source. Each unit is verified by frame count and SHA-256 digest. It needs a build with both engines (the default build). Try it first with a dry run, which writes nothing:</p>
+<pre><code class="language-bash">veld migrate --from rocksdb --to redb --user all --dry-run
+</code></pre>
+<p><code>veld export</code> and <code>veld import</code> use the same VELDPORT codec (<a href="https://github.com/Portll/veld/blob/main/src/storage/portable.rs">src/storage/portable.rs</a>). Migrating an encrypted tenant needs <code>VELD_MASTER_PASSPHRASE</code> (or <code>VELD_KMS_WRAP_KEY</code>), including for the dry run. The boot guard (<a href="https://github.com/Portll/veld/blob/main/src/storage/boot_guard.rs">src/storage/boot_guard.rs</a>) refuses to serve an empty store while the other engine holds data, so a forgotten migration fails loudly instead of serving nothing. Back up before migrating: <code>POST /api/backup/create</code> covers RocksDB; for redb use <code>veld export</code>.</p>
+<p>Engine speed is unmeasured in this document. The comparison benches are <a href="https://github.com/Portll/veld/blob/main/benches/storage_engine_benchmarks.rs">benches/storage_engine_benchmarks.rs</a>, being added on the redb-parity branch; do not quote a figure until they have run.</p>
+<p>See <a href="../decisions/0001-redb-migration.html">decision 0001</a> (amended) and <a href="../decisions/0007-rocksdb-default-engine.html">decision 0007</a> for context; src/storage/README.md is canonical.</p>
+<h3 id="record-schema-migration"><a class="header" href="#record-schema-migration">Record-schema migration</a></h3>
+<p><code>Memory</code> is bincode-encoded by position, and so is every type reachable from it, <code>Experience</code> included. <code>#[serde(default)]</code> does nothing there: a field added, removed or reordered on any of those types makes every record written before it undecodable (4a54053 appended two fields to <code>AgentSession</code> and 24 live records stopped decoding). <code>tests/persisted_layout.rs</code> snapshots the traced layout and fails at the commit that changes it.</p>
+<p>In order of preference:</p>
+<ol>
+<li><strong>Keep the data off the record.</strong> Write-time-only data travels as a parameter, as the graph build's <code>Option&lt;&amp;TagSources&gt;</code> does. Data that must persist can live beside the record in the user's key-value keyspace, keyed by memory id, as <code>memory::tag_sources</code> does.</li>
+<li><strong>If it must be on the record</strong>, add a legacy decode arm for the old shape (the <code>Legacy*</code> structs in <a href="https://github.com/Portll/veld/blob/main/src/memory/storage.rs">src/memory/storage.rs</a>), then accept the new layout as the header of <code>tests/persisted_layout.rs</code> describes.</li>
+</ol>
+<p>The legacy <code>bincode1</code> format support in <a href="https://github.com/Portll/veld/blob/main/Cargo.toml">Cargo.toml</a> handles pre-2.0 memories. These changes are rare and should land paired with a <code>## Schema Version &amp; CHANGELOG</code> entry once that section exists (LLM-Wiki Phase 1).</p>
+<h3 id="distribution-binary-scaling"><a class="header" href="#distribution-binary-scaling">Distribution-binary scaling</a></h3>
+<p>The default release binary is ~30 MB. <code>--features embedded-docs</code> adds ~3-5 MB for the mdBook output. <code>--features fortress</code> strips tracing and adds obfuscation (smaller binary, harder to debug). <code>--features telemetry</code> adds OpenTelemetry exporters (~200 extra crates) — only enable in cloud / multi-node deployments where you want distributed tracing.</p>
+<hr />
+
+                    </main>
+
+                    <nav class="nav-wrapper" aria-label="Page navigation">
+                        <!-- Mobile navigation buttons -->
+                            <a rel="prev" href="../guides/python-bindings.html" class="mobile-nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                                <i class="fa fa-angle-left"></i>
+                            </a>
+
+                            <a rel="next prefetch" href="../guides/tool-coupling.html" class="mobile-nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                                <i class="fa fa-angle-right"></i>
+                            </a>
+
+                        <div style="clear: both"></div>
+                    </nav>
+                </div>
+            </div>
+
+            <nav class="nav-wide-wrapper" aria-label="Page navigation">
+                    <a rel="prev" href="../guides/python-bindings.html" class="nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                        <i class="fa fa-angle-left"></i>
+                    </a>
+
+                    <a rel="next prefetch" href="../guides/tool-coupling.html" class="nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                        <i class="fa fa-angle-right"></i>
+                    </a>
+            </nav>
+
+        </div>
+
+
+
+
+        <script>
+            window.playground_copyable = true;
+        </script>
+
+
+        <script src="../elasticlunr.min.js"></script>
+        <script src="../mark.min.js"></script>
+        <script src="../searcher.js"></script>
+
+        <script src="../clipboard.min.js"></script>
+        <script src="../highlight.js"></script>
+        <script src="../book.js"></script>
+
+        <!-- Custom JS scripts -->
+        <script src="../mermaid.min.js"></script>
+        <script src="../mermaid-init.js"></script>
+
+
+
+    </div>
+    </body>
+</html>

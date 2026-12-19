@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["push_dimensions"],"struct":["SleightDimensionsRequest","SleightDimensionsResponse"],"type":["AppState","WintermuteDosDimensionsRequest","WintermuteDosDimensionsResponse"]};

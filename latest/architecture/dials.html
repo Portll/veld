@@ -1,0 +1,518 @@
+<!DOCTYPE HTML>
+<html lang="en" class="rust sidebar-visible" dir="ltr">
+    <head>
+        <!-- Book generated using mdBook -->
+        <meta charset="UTF-8">
+        <title>Cognitive dials - Veld — Agentic Memory</title>
+
+
+        <!-- Custom HTML head -->
+
+        <meta name="description" content="">
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <meta name="theme-color" content="#ffffff">
+
+        <link rel="icon" href="../favicon.svg">
+        <link rel="shortcut icon" href="../favicon.png">
+        <link rel="stylesheet" href="../css/variables.css">
+        <link rel="stylesheet" href="../css/general.css">
+        <link rel="stylesheet" href="../css/chrome.css">
+        <link rel="stylesheet" href="../css/print.css" media="print">
+
+        <!-- Fonts -->
+        <link rel="stylesheet" href="../FontAwesome/css/font-awesome.css">
+        <link rel="stylesheet" href="../fonts/fonts.css">
+
+        <!-- Highlight.js Stylesheets -->
+        <link rel="stylesheet" id="highlight-css" href="../highlight.css">
+        <link rel="stylesheet" id="tomorrow-night-css" href="../tomorrow-night.css">
+        <link rel="stylesheet" id="ayu-highlight-css" href="../ayu-highlight.css">
+
+        <!-- Custom theme stylesheets -->
+
+
+        <!-- Provide site root and default themes to javascript -->
+        <script>
+            const path_to_root = "../";
+            const default_light_theme = "rust";
+            const default_dark_theme = "navy";
+            window.path_to_searchindex_js = "../searchindex.js";
+        </script>
+        <!-- Start loading toc.js asap -->
+        <script src="../toc.js"></script>
+    </head>
+    <body>
+    <div id="mdbook-help-container">
+        <div id="mdbook-help-popup">
+            <h2 class="mdbook-help-title">Keyboard shortcuts</h2>
+            <div>
+                <p>Press <kbd>←</kbd> or <kbd>→</kbd> to navigate between chapters</p>
+                <p>Press <kbd>S</kbd> or <kbd>/</kbd> to search in the book</p>
+                <p>Press <kbd>?</kbd> to show this help</p>
+                <p>Press <kbd>Esc</kbd> to hide this help</p>
+            </div>
+        </div>
+    </div>
+    <div id="body-container">
+        <!-- Work around some values being stored in localStorage wrapped in quotes -->
+        <script>
+            try {
+                let theme = localStorage.getItem('mdbook-theme');
+                let sidebar = localStorage.getItem('mdbook-sidebar');
+
+                if (theme.startsWith('"') && theme.endsWith('"')) {
+                    localStorage.setItem('mdbook-theme', theme.slice(1, theme.length - 1));
+                }
+
+                if (sidebar.startsWith('"') && sidebar.endsWith('"')) {
+                    localStorage.setItem('mdbook-sidebar', sidebar.slice(1, sidebar.length - 1));
+                }
+            } catch (e) { }
+        </script>
+
+        <!-- Set the theme before any content is loaded, prevents flash -->
+        <script>
+            const default_theme = window.matchMedia("(prefers-color-scheme: dark)").matches ? default_dark_theme : default_light_theme;
+            let theme;
+            try { theme = localStorage.getItem('mdbook-theme'); } catch(e) { }
+            if (theme === null || theme === undefined) { theme = default_theme; }
+            const html = document.documentElement;
+            html.classList.remove('rust')
+            html.classList.add(theme);
+            html.classList.add("js");
+        </script>
+
+        <input type="checkbox" id="sidebar-toggle-anchor" class="hidden">
+
+        <!-- Hide / unhide sidebar before it is displayed -->
+        <script>
+            let sidebar = null;
+            const sidebar_toggle = document.getElementById("sidebar-toggle-anchor");
+            if (document.body.clientWidth >= 1080) {
+                try { sidebar = localStorage.getItem('mdbook-sidebar'); } catch(e) { }
+                sidebar = sidebar || 'visible';
+            } else {
+                sidebar = 'hidden';
+                sidebar_toggle.checked = false;
+            }
+            if (sidebar === 'visible') {
+                sidebar_toggle.checked = true;
+            } else {
+                html.classList.remove('sidebar-visible');
+            }
+        </script>
+
+        <nav id="sidebar" class="sidebar" aria-label="Table of contents">
+            <!-- populated by js -->
+            <mdbook-sidebar-scrollbox class="sidebar-scrollbox"></mdbook-sidebar-scrollbox>
+            <noscript>
+                <iframe class="sidebar-iframe-outer" src="../toc.html"></iframe>
+            </noscript>
+            <div id="sidebar-resize-handle" class="sidebar-resize-handle">
+                <div class="sidebar-resize-indicator"></div>
+            </div>
+        </nav>
+
+        <div id="page-wrapper" class="page-wrapper">
+
+            <div class="page">
+                <div id="menu-bar-hover-placeholder"></div>
+                <div id="menu-bar" class="menu-bar sticky">
+                    <div class="left-buttons">
+                        <label id="sidebar-toggle" class="icon-button" for="sidebar-toggle-anchor" title="Toggle Table of Contents" aria-label="Toggle Table of Contents" aria-controls="sidebar">
+                            <i class="fa fa-bars"></i>
+                        </label>
+                        <button id="theme-toggle" class="icon-button" type="button" title="Change theme" aria-label="Change theme" aria-haspopup="true" aria-expanded="false" aria-controls="theme-list">
+                            <i class="fa fa-paint-brush"></i>
+                        </button>
+                        <ul id="theme-list" class="theme-popup" aria-label="Themes" role="menu">
+                            <li role="none"><button role="menuitem" class="theme" id="default_theme">Auto</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="light">Light</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="rust">Rust</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="coal">Coal</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="navy">Navy</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="ayu">Ayu</button></li>
+                        </ul>
+                        <button id="search-toggle" class="icon-button" type="button" title="Search (`/`)" aria-label="Toggle Searchbar" aria-expanded="false" aria-keyshortcuts="/ s" aria-controls="searchbar">
+                            <i class="fa fa-search"></i>
+                        </button>
+                    </div>
+
+                    <h1 class="menu-title">Veld — Agentic Memory</h1>
+
+                    <div class="right-buttons">
+                        <a href="../print.html" title="Print this book" aria-label="Print this book">
+                            <i id="print-button" class="fa fa-print"></i>
+                        </a>
+                        <a href="https://github.com/Portll/veld" title="Git repository" aria-label="Git repository">
+                            <i id="git-repository-button" class="fa fa-github"></i>
+                        </a>
+                        <a href="https://github.com/Portll/veld/edit/main/docs/src/architecture/dials.md" title="Suggest an edit" aria-label="Suggest an edit" rel="edit">
+                            <i id="git-edit-button" class="fa fa-edit"></i>
+                        </a>
+
+                    </div>
+                </div>
+
+                <div id="search-wrapper" class="hidden">
+                    <form id="searchbar-outer" class="searchbar-outer">
+                        <div class="search-wrapper">
+                            <input type="search" id="searchbar" name="searchbar" placeholder="Search this book ..." aria-controls="searchresults-outer" aria-describedby="searchresults-header">
+                            <div class="spinner-wrapper">
+                                <i class="fa fa-spinner fa-spin"></i>
+                            </div>
+                        </div>
+                    </form>
+                    <div id="searchresults-outer" class="searchresults-outer hidden">
+                        <div id="searchresults-header" class="searchresults-header"></div>
+                        <ul id="searchresults">
+                        </ul>
+                    </div>
+                </div>
+
+                <!-- Apply ARIA attributes after the sidebar and the sidebar toggle button are added to the DOM -->
+                <script>
+                    document.getElementById('sidebar-toggle').setAttribute('aria-expanded', sidebar === 'visible');
+                    document.getElementById('sidebar').setAttribute('aria-hidden', sidebar !== 'visible');
+                    Array.from(document.querySelectorAll('#sidebar a')).forEach(function(link) {
+                        link.setAttribute('tabIndex', sidebar === 'visible' ? 0 : -1);
+                    });
+                </script>
+
+                <div id="content" class="content">
+                    <main>
+                        <h1 id="cognitive-dials"><a class="header" href="#cognitive-dials">Cognitive Dials</a></h1>
+<p><code>CognitiveDials</code> is the unified, runtime-tunable surface for veld's cognitive
+system. One place to toggle or tune the parameters a human (via the monitor's
+"Dials" tab) or Spine (via the automated-tuning path) can drive at runtime —
+rather than a second tuning system beside
+<a href="../reference/http-api.html"><code>FeedbackStore</code></a>'s learned weights and the
+Spine-pushed <a href="knowledge-graph.html#external-dimension-scores"><code>ExternalDimensionScores</code></a>.</p>
+<p>Source: <a href="https://github.com/Portll/veld/blob/main/src/memory/dials.rs">src/memory/dials.rs</a>.</p>
+<h2 id="two-groups-of-dials"><a class="header" href="#two-groups-of-dials">Two groups of dials</a></h2>
+<div class="table-wrapper"><table><thead><tr><th>Group</th><th>Touches</th><th>Where it runs</th></tr></thead><tbody>
+<tr><td><strong>Reconsolidation (plasticity)</strong></td><td>The FIX-R1 labile-window close and the composable re-encode layers</td><td><code>run_maintenance</code> — background, off the synchronous recall hot path</td></tr>
+<tr><td><strong>Retrieval (fast ↔ accurate)</strong></td><td>Optional overrides for the hybrid-search knobs (cross-encoder budget, RRF k, refiner mode, etc.)</td><td>The recall hot path itself, when set</td></tr>
+</tbody></table>
+</div>
+<p><code>Default</code> is everything OFF / <code>None</code>. A freshly-seeded <code>CognitiveDials</code>
+changes nothing — every retrieval dial is <code>None</code> so the engine uses its
+learned-weight default; every plasticity dial is <code>false</code>/zero so
+reconsolidation behaves exactly as it did pre-dials.</p>
+<h3 id="ingest-dial-turn_context"><a class="header" href="#ingest-dial-turn_context">Ingest dial: <code>turn_context</code></a></h3>
+<p>One retrieval dial acts at write time rather than on the recall path.
+<code>turn_context: Option&lt;bool&gt;</code> controls whether a linked memory (a <code>Conversation</code>
+turn, or any memory its writer threaded into an episode with an <code>episode_id</code> or
+a <code>preceding_memory_id</code>) is indexed with its date and the memory it follows (<code>src/memory/index_text.rs</code>,
+<a href="../decisions/0009-index-text-derived-not-stored.html">ADR 0009</a>). <code>None</code>
+keeps the engine default, which is <strong>on</strong>; <code>Some(false)</code> indexes the bare
+content. Env seed: <code>VELD_DIALS_TURN_CONTEXT=0|1</code>. Flipping it changes what
+the embedder is fed for turns written afterwards; records already written
+keep their embedding until re-indexed. Prior-turn resolution is counted in
+<code>veld_turn_context_total{source="preceding_id"|"conversation_key"|"none"}</code>.</p>
+<h3 id="ingest-dial-turn_derivation"><a class="header" href="#ingest-dial-turn_derivation">Ingest dial: <code>turn_derivation</code></a></h3>
+<p><code>turn_derivation: Option&lt;bool&gt;</code> controls whether <code>remember</code> writes into a
+linked memory the episode links its writer left out: the conversation key as
+<code>episode_id</code>, the prior turn resolved from that key as <code>preceding_memory_id</code>,
+and the next <code>sequence_number</code> (<code>thread_links</code> in <code>src/memory/index_text.rs</code>).
+The key is the memory's <code>episode_id</code>, else its first <code>conv-*</code> tag, else the
+transcript (<code>transcript:&lt;id&gt;</code>) or session (<code>session:&lt;id&gt;</code>) its writer declared.
+A field the writer sent is kept; a <code>preceding_memory_id</code> naming no stored
+memory is replaced by the turn resolved from the key. Numbering continues the
+prior turn's, or the chain tail's across a session gap, and starts at 1 for a
+conversation with no tail. After a restart that evicted a conversation's tail
+from working memory, its numbering starts again at 1. <code>None</code> keeps the engine
+default, which is <strong>on</strong>; <code>Some(false)</code> stores the record as the writer sent
+it. Env seed: <code>VELD_DIALS_TURN_DERIVATION=0|1</code>. <code>turn_context</code> governs only
+the index text, so a record is threaded with <code>turn_context</code> off. Derived
+fields are counted in
+<code>veld_turn_derived_total{field="episode_id"|"sequence_number"|"preceding_memory_id"}</code>.</p>
+<h3 id="recall-dials-neighbour-expansion"><a class="header" href="#recall-dials-neighbour-expansion">Recall dials: neighbour expansion</a></h3>
+<p>An anaphoric reply ("Nate: I've had them for 3 years now!") shares no word
+with the question about it ("How long has Nate had his turtles?"), but the
+turn it answers usually does. Neighbour expansion (recall Layer 4.97, after
+fusion and before the pre-rerank cut) brings the turn that followed a
+well-ranked linked memory into the pool just below it, and the
+cross-encoder judges it on its own text. A linked memory is a conversation
+turn or an episode-threaded memory, so an agent session's fix follows the
+error it fixed the way a reply follows its question.</p>
+<div class="table-wrapper"><table><thead><tr><th>Dial</th><th>Env</th><th>Default</th><th>What it switches</th></tr></thead><tbody>
+<tr><td><code>neighbour_expansion</code></td><td><code>VELD_DIALS_NEIGHBOUR_EXPANSION=0|1</code></td><td><code>None</code> (on)</td><td>For each of the top <code>neighbour_expansion_top</code> fused candidates that is a live linked memory, the memories recorded as following it (at most two) join the pool at the parent's fused score × <code>NEIGHBOUR_EXPANSION_SCORE_DECAY</code> (0.95, <code>src/constants.rs</code>). A neighbour already in the pool below that score is lifted to it. A neighbour always scores below its parent, so the top fused candidate does not change. <code>Some(false)</code> leaves the pool as fusion built it.</td></tr>
+<tr><td><code>neighbour_expansion_top</code></td><td><code>VELD_DIALS_NEIGHBOUR_EXPANSION_TOP=&lt;n&gt;</code></td><td><code>None</code> (10)</td><td>How many top fused candidates are read as parents. Sanitised to <code>1..=50</code> (50 is the widest pre-rerank pool, a decomposed query's).</td></tr>
+<tr><td><code>neighbour_expansion_predecessor</code></td><td><code>VELD_DIALS_NEIGHBOUR_EXPANSION_PREDECESSOR=0|1</code></td><td><code>None</code> (on)</td><td>Also brings in the turn each ranked turn follows (its <code>preceding_memory_id</code>), at the parent's score times <code>neighbour_expansion_predecessor_decay</code>, so a question asked in the words of a fix reaches the error it fixed. <code>Some(false)</code> runs the successor leg alone. Has no effect while <code>neighbour_expansion</code> is off.</td></tr>
+<tr><td><code>neighbour_expansion_decay</code></td><td><code>VELD_DIALS_NEIGHBOUR_EXPANSION_DECAY=&lt;0..1&gt;</code></td><td><code>None</code> (0.95)</td><td>The fraction of its parent's fused score a successor joins the pool at.</td></tr>
+<tr><td><code>neighbour_expansion_predecessor_decay</code></td><td><code>VELD_DIALS_NEIGHBOUR_EXPANSION_PREDECESSOR_DECAY=&lt;0..1&gt;</code></td><td><code>None</code> (0.95 with rerank on, 0.6 off)</td><td>The fraction of its parent's fused score a predecessor joins the pool at. Without the cross-encoder nothing re-sorts the pool, so at 0.95 a predecessor of the rank-1 hit takes rank 2 on no signal of its own.</td></tr>
+<tr><td><code>neighbour_expansion_predecessor_lift_only</code></td><td><code>VELD_DIALS_NEIGHBOUR_EXPANSION_PREDECESSOR_LIFT_ONLY=0|1</code></td><td><code>None</code> (off)</td><td>A predecessor only lifts a candidate already in the fused pool; one the pool does not hold is left out.</td></tr>
+</tbody></table>
+</div>
+<p>The successors come from a per-user index written by <code>remember</code>
+(<code>src/memory/turn_successors.rs</code>, one KV row per prior → successor pair,
+the same on RocksDB and redb), so a turn ranked after a restart still finds
+its reply. A row is written only when the stored record names the turn it
+follows, which its writer sent or <code>turn_derivation</code> derived: turns written
+while <code>turn_derivation</code> is off have rows only where the writer threaded them.
+A successor forgotten since its row was written is
+skipped. The leg runs in the <code>Full</code> layer mode only, so the layer-attribution
+rungs below it are unchanged. Turns placed are counted in
+<code>veld_recall_neighbour_candidates_total{direction="successor"|"predecessor"}</code>,
+and the gold funnel records the leg's own list as the <code>neighbour</code> stage.</p>
+<h3 id="scope-preference"><a class="header" href="#scope-preference">Scope preference</a></h3>
+<p><code>scope_boost</code> (<code>VELD_TUNE_SCOPE_BOOST</code>, default <code>0</code>, off) weighs where a question is asked
+from. A caller that sends <code>scope</code> (<code>{"repo": ..., "branch": ...}</code> on <code>`POST /api/recall`</code>
+and <code>`POST /api/proactive_context`</code>) has every candidate from that repository multiplied by
+<code>1 + scope_boost * agreement</code> at recall Layer 5.375: agreement is 1 on the asker's branch, or
+in the repository when the scope names no branch, and 0.5 in the repository off that branch.
+It is a preference and hides nothing; <code>repo</code> on the same routes is the filter. A memory's
+repository and branch are the <code>repo</code> and <code>branch</code> it was written with. <code>`POST /api/remember`</code>,
+<code>`POST /api/remember/batch`</code> (per item) and <code>`POST /api/upsert`</code> take <code>branch</code> beside
+<code>repo</code>; a branch without a repo is refused (a 400, or a failed item in a batch). An upsert
+update that sends <code>repo</code> replaces the repository and branch together, so one sent without
+<code>branch</code> clears the stored branch, and an update that sends neither keeps both. Memories that
+<code>`POST /api/proactive_context`</code> auto-ingests into its <code>repo</code> record the branch of its
+<code>scope</code> when the scope names the same repository. A memory written with no branch scores the
+half step whenever the scope names one.</p>
+<p>The <code>scoped</code> recall suite measures it (<code>tests/recall/README.md</code>). With the dial at 0 the
+suite reads p@1 0.167 on <code>scope_project</code>, 0.500 on <code>scope_branch</code> and 1.000 on <code>scope_cross</code>
+(run 49986137665, 2026-12-17, both engines): the floor a retriever that ignores scope scores.</p>
+<p>Retrieval competition respects the same places. Two memories recorded in different
+repositories, or on different branches of one repository, do not compete: before this, a
+competition between two projects' answers to the same question deleted one of them ahead of
+the scope preference (in run 50011222902, at <code>scope_boost</code> 0.3, the gold led its twins in 29 of
+33 missed <code>scope_project</code> cases until competition removed it). A memory with no repository,
+and a pair where one side names no branch, compete as before. <code>competition_place</code> in
+<code>disabled_signals</code> restores the old behaviour for an ablation arm.</p>
+<h3 id="objective-lensing"><a class="header" href="#objective-lensing">Objective lensing</a></h3>
+<p><code>objective_kappa</code> (<code>VELD_TUNE_OBJECTIVE_KAPPA</code>, default <code>0</code>, off, range 0 to 2) weighs what the
+caller is working on in the graph leg. A caller that sends <code>objective</code> (free text such as the
+active plan and task title, at most 2000 characters, on <code>`POST /api/recall`</code> and
+<code>`POST /api/proactive_context`</code>) has each edge of the personalized PageRank walk multiplied
+by <code>1 + objective_kappa * a</code>, where <code>a</code> is the mean alignment of the edge's two endpoint
+entities with the objective. An entity's alignment is the share of its name's content stems
+(stopwords dropped, English stemmer) that the objective's content stems contain: <code>lantern</code>
+against "fix the lantern relays" is 1, <code>lantern harbour</code> is 0.5, an entity the objective does
+not name is 0.</p>
+<p>It is a field and not a filter. The walk reaches the same entities and edges it does without
+an objective, and an edge between two entities the objective does not name keeps its whole
+weight; what moves is the share of each entity's out-flow its edges carry. With an objective
+set, the walk reads each entity its edges touch once more to read its name, at most
+<code>RECALL_PPR_MAX_NODES</code> (2000) entity reads per recall. With no objective, or the dial at 0,
+no entity is read for it and the walk is unchanged.</p>
+<p>Alignment is lexical. Entities carry a stored <code>name_embedding</code>, but only those written while
+the embedder was reachable and not deferred, in whichever space was current then, so an
+embedding alignment would read some entities as unaligned for reasons unrelated to the
+objective; stems hold for every entity. Synonyms the objective does not spell out are not
+matched. No value has been measured; the <code>disabled_signals</code> id is <code>objective</code>.</p>
+<h3 id="candidate-generation-switches"><a class="header" href="#candidate-generation-switches">Candidate-generation switches</a></h3>
+<div class="table-wrapper"><table><thead><tr><th>Dial</th><th>Env</th><th>Default</th><th>What it switches</th></tr></thead><tbody>
+<tr><td><code>date_window_leg</code></td><td><code>VELD_DIALS_DATE_WINDOW_LEG</code></td><td><code>None</code> (on)</td><td>The date window candidate leg (recall Layer 3.7). When a query names a calendar day ("1 May, 2022") or month-year ("April 2022"), the memories whose <code>created_at</code> falls in that window — a day widened by one day either side, a month as written — enter Layer 4 fusion as their own list, ranked by similarity to the query and capped at <code>candidate_count</code> (or <code>max_results × 8</code>). Year-only mentions never fire it. <code>Some(false)</code> leaves dated queries to the Layer 4.55 temporal boost alone.</td></tr>
+<tr><td><code>fusion</code></td><td><code>VELD_DIALS_FUSION</code> (<code>rrf</code> or <code>flat</code>)</td><td><code>None</code> (<code>rrf</code>)</td><td>How recall Layer 4 joins its lists. <code>rrf</code> adds <code>weight / (k + rank)</code> per list, k from <code>rrf_k_outer</code>. <code>flat</code>, shodh-memory's calibrated max: each list adds its weight times the candidate's score over the list's best score, and the vector and BM25 lists join as the stronger plus <code>FLAT_CONSENSUS</code> (0.3) of the weaker. On the LoCoMo hold-out FLAT lost p@1 −0.050 against main while gaining recall@10 +0.032; reciprocal rank under the same boosts gained both (+0.023, +0.043). Unset, upstream's <code>SHODH_FUSION_FLAT=1</code> also selects <code>flat</code>; a set dial wins.</td></tr>
+<tr><td><code>graph_candidates_only</code></td><td><code>VELD_DIALS_GRAPH_CANDIDATES_ONLY</code></td><td><code>None</code> (off)</td><td>Whether the graph leg only admits candidates. On, a graph hit joins the Layer 4 pool but its score comes from the vector and BM25 lists alone: a hit neither list returned is scored as the vector list would have scored it (its cosine over the list's best; under <code>rrf</code>, ranked after the hybrid list), and the graph's activation and hop weight add nothing, in Layer 4 or Layer 5. Off, the graph term is its weight times activation over the leg's highest, times <code>1 + graph_w × 0.3 × activation</code>.</td></tr>
+</tbody></table>
+</div>
+<p>The recall gate records the overrides a run was measured under
+(<code>retrieval_dials</code> in <code>tests/recall/locomo-gate-baseline.json</code>) and refuses to
+diff two runs that overrode them differently.</p>
+<h3 id="signal-switches"><a class="header" href="#signal-switches">Signal switches</a></h3>
+<p><code>disabled_signals</code> (<code>VELD_DIALS_DISABLE_SIGNALS=id,id</code>) switches named recall
+signals off; every signal runs by default. <code>turn_context</code>,
+<code>turn_derivation</code> and <code>neighbour_expansion</code> honour it too, so one build runs an
+arm with them off.</p>
+<p><code>enabled_signals</code> (<code>VELD_DIALS_ENABLE_SIGNALS=id,id</code>) switches on opt-in
+signals: ranking changes kept measurable on one build that did not earn a
+default. Each was measured on <code>locomo-holdout</code> (1,166 cases) on 2026-10-21 at
+pool 100 / count 50 / blend 0.4, by switching it off from the set of all of them:</p>
+<div class="table-wrapper"><table><thead><tr><th>Opt-in signal</th><th>What it changes</th><th>Off from the full set</th></tr></thead><tbody>
+<tr><td><code>rerank_context</code></td><td>The cross-encoder reads a linked memory with its date and the memory it follows.</td><td>recall@10 −0.030 [−0.042, −0.018], MRR −0.019: it pays, but every reranked passage of a linked memory gets longer, so it waits for the rerank-depth decision and a paired latency measurement.</td></tr>
+<tr><td><code>topic_dedup_topical</code></td><td>Layer 4.54 ignores entities that a quarter of the candidates carry.</td><td>0 cases moved.</td></tr>
+<tr><td><code>competition_demote</code></td><td>A competition's loser is kept, ×0.85, instead of deleted.</td><td>1 case moved.</td></tr>
+</tbody></table>
+</div>
+<p>The fourth signal measured then, <code>entity_overlap_relative</code>, is gone: Layer 4.525
+now weighs every word match by how few candidates carry it and scales the fused
+score by default, and Layer 4.54 demotes a memory once whatever the signal.</p>
+<h2 id="lifecycle"><a class="header" href="#lifecycle">Lifecycle</a></h2>
+<pre class="mermaid">flowchart LR
+    ENV[VELD_DIALS_*&lt;br/&gt;env vars] --&gt;|from_env| INIT[Seed at startup]
+    KV[(KV store&lt;br/&gt;per-user blob)] --&gt;|deserialize + overlay| INIT
+    INIT --&gt; ARC[&quot;Arc&lt;RwLock&lt;CognitiveDials&gt;&gt;&quot;]
+    ARC --&gt; HS[hybrid_search_engine.attach_dials]
+    ARC --&gt; MS[MemorySystem]
+    PUT[PUT /api/dials] --&gt;|sanitize + stamp updated_at| ARC
+    ARC --&gt;|serde_json::to_vec| KV
+</pre>
+<ol>
+<li><strong>Seed from env</strong> — <code>CognitiveDials::from_env()</code> reads <code>VELD_DIALS_*</code>
+variables once at startup.</li>
+<li><strong>Overlay from KV</strong> — if the user has a persisted blob at
+<code>COGNITIVE_DIALS_KEY</code>, deserialize and <code>sanitized()</code>-overlay it. A corrupt
+blob is logged and skipped (not fatal).</li>
+<li><strong>Attach</strong> — the <code>Arc&lt;RwLock&lt;CognitiveDials&gt;&gt;</code> is handed to the hybrid
+search engine and stored on <code>MemorySystem</code>. The engine's recall path
+reads through this handle on every call, so a runtime change takes
+effect immediately.</li>
+<li><strong>Persist</strong> — <code>PUT /api/dials</code> replaces the in-memory state, calls
+<code>sanitized()</code> to clamp values into legal ranges, stamps <code>updated_at</code>,
+and writes the JSON blob back to the KV store.</li>
+</ol>
+<h2 id="rest-surface"><a class="header" href="#rest-surface">REST surface</a></h2>
+<p>Two routes on the <strong>protected</strong> router (per-user, X-API-Key required):</p>
+<pre><code>GET /api/dials?user_id=…   → CognitiveDials JSON
+PUT /api/dials             → replace with the body's CognitiveDials JSON
+</code></pre>
+<p>Full-replace REST semantics — the client GETs, edits, and PUTs the whole
+struct. There is no PATCH; partial updates would race against
+Spine-driven updates on the same key.</p>
+<p>Source: <a href="https://github.com/Portll/veld/blob/main/src/handlers/dials.rs">src/handlers/dials.rs</a>.</p>
+<h2 id="tui-surface"><a class="header" href="#tui-surface">TUI surface</a></h2>
+<p>The Veld Monitor exposes a <strong>"Dials" tab</strong> (see
+<a href="https://github.com/Portll/veld/blob/main/tui/src/tabs/dials.rs">tui/src/tabs/dials.rs</a>)
+that GETs the current dials, renders each value as a tunable widget, and
+PUTs on commit. Real-time visibility on what's currently set + an easy way
+to undo experiments.</p>
+<h2 id="reranker-dials"><a class="header" href="#reranker-dials">Reranker dials</a></h2>
+<p>Five retrieval dials drive the Layer 5.3 cross-encoder
+(<a href="retrieval.html#cross-encoder-reranking">retrieval.md</a>):</p>
+<div class="table-wrapper"><table><thead><tr><th>Dial</th><th>Type</th><th><code>None</code> means</th><th>Env seed</th></tr></thead><tbody>
+<tr><td><code>use_reranking</code></td><td><code>Option&lt;bool&gt;</code></td><td><code>RERANK_ENABLED_DEFAULT</code>: the layer is skipped</td><td><code>VELD_DIALS_USE_RERANKING</code></td></tr>
+<tr><td><code>rerank_count</code></td><td><code>Option&lt;usize&gt;</code>, clamped to 1..=200</td><td><code>RERANK_COUNT_DEFAULT</code> (30) candidates, whatever <code>max_results</code> is; a set value is the budget itself</td><td><code>VELD_DIALS_RERANK_COUNT</code></td></tr>
+<tr><td><code>rerank_pool</code></td><td><code>Option&lt;usize&gt;</code>, clamped to 10..=500</td><td>Layer 4 keeps <code>RERANK_POOL_DEFAULT</code> (50) fused candidates for the layer; never fewer than <code>rerank_count</code></td><td><code>VELD_DIALS_RERANK_POOL</code></td></tr>
+<tr><td><code>ce_blend</code></td><td><code>Option&lt;f32&gt;</code>, clamped to 0..=1</td><td>each query shape takes its own cross-encoder share (<code>ce_blend_&lt;shape&gt;</code>, else <code>constants::CE_BLEND_*</code>); a set value is the share for every shape, and a decomposed query never takes less than its own</td><td><code>VELD_TUNE_CE_BLEND</code></td></tr>
+<tr><td><code>rerank_model</code></td><td><code>Option&lt;String&gt;</code>, a registry id</td><td>the process-wide model: <code>VELD_CROSS_ENCODER</code>, else <code>mxbai-rerank-xsmall-v1</code></td><td><code>VELD_DIALS_RERANK_MODEL</code></td></tr>
+</tbody></table>
+</div>
+<p>Depth takes all three of <code>rerank_pool</code>, <code>rerank_count</code> and <code>ce_blend</code>. On the LoCoMo
+gate a quarter of all gold sits between rank 11 and rank 100. A larger <code>rerank_count</code>
+cannot reach gold that Layer 4 already cut, and at a small share the cross-encoder moves a
+candidate a few places, not from rank 40 into the top ten. Each candidate in the budget is one
+cross-encoder forward pass, so latency grows with <code>rerank_count</code>. The shipped 0.5 share over the
+top 30 of 50 was chosen by a sweep on the hold-out (2026-11-18): against the earlier 18% over 20 of
+30 it gained p@1 +0.026 and MRR +0.023, and a share of 1.0, or a depth of 50 over a pool of 100,
+gained no more.</p>
+<p><code>rerank_model</code> is applied when the dials are loaded at startup and on every
+<code>PUT /api/dials</code>: the user's <code>CrossEncoderReranker</code> switches to the named
+model, keeps every model it has selected before loaded, and pre-fetches a new
+one in the background. <code>sanitized()</code> drops an id the registry does not know, and
+a model that cannot be built clears the dial before it is stored, so
+<code>GET /api/dials</code> never names a model that is not reranking. Both dials default to
+<code>None</code>: the shipped pipeline is unchanged until someone turns them.</p>
+<p>The recall gate records the model, cap, pool and blend it measured under
+(<code>RerankSetting</code> in <code>src/recall_harness/report.rs</code>) and refuses to gate across
+them. <code>recall.yml</code> takes <code>rerank_model</code>, <code>rerank_count</code>, <code>rerank_pool</code> and
+<code>ce_blend</code> as dispatch inputs for a comparison run (<code>record=true</code>). The baseline
+is <code>mxbai-rerank-xsmall-v1</code> at cap 20 with the shipped pool and blend, and the
+parity arm against upstream shodh-memory is <code>ms-marco-MiniLM-L-6-v2</code> at cap 30.</p>
+<p>Selectable models (<code>src/embeddings/cross_encoder.rs</code>). Two are pinned to a
+revision and verified by SHA-256 before they load; the rest follow their
+repository's <code>main</code> branch and should be pinned before they are relied on for a
+measurement.</p>
+<div class="table-wrapper"><table><thead><tr><th>Registry id</th><th>Params</th><th>Licence</th><th>Pinned</th></tr></thead><tbody>
+<tr><td><code>mxbai-rerank-xsmall-v1</code> (default)</td><td>70 M</td><td>Apache-2.0</td><td><code>b5c6e9da</code></td></tr>
+<tr><td><code>ms-marco-MiniLM-L-6-v2</code> (parity arm)</td><td>22 M</td><td>Apache-2.0</td><td><code>233902d2</code></td></tr>
+<tr><td><code>mxbai-rerank-base-v1</code></td><td>184 M</td><td>Apache-2.0</td><td>no</td></tr>
+<tr><td><code>mxbai-rerank-large-v1</code></td><td>435 M</td><td>Apache-2.0</td><td>no</td></tr>
+<tr><td><code>jina-reranker-v1-tiny-en</code></td><td>33 M</td><td>Apache-2.0</td><td>no</td></tr>
+<tr><td><code>jina-reranker-v1-turbo-en</code></td><td>37 M</td><td>Apache-2.0</td><td>no</td></tr>
+<tr><td><code>bge-reranker-v2-m3</code> (hooman650 ONNX export)</td><td>568 M</td><td>Apache-2.0</td><td>no</td></tr>
+<tr><td><code>jina-reranker-v2-base-multilingual</code></td><td>278 M</td><td>CC-BY-NC-4.0 (non-commercial; never a default)</td><td>no</td></tr>
+</tbody></table>
+</div>
+<p>Each entry's licence is the <code>license</code> field of its <code>CrossEncoderConfig</code>, as the
+model card declared it at the revision recorded here.</p>
+<h2 id="forward-compatible-serialisation"><a class="header" href="#forward-compatible-serialisation">Forward-compatible serialisation</a></h2>
+<p>Every field in <code>CognitiveDials</code> carries <code>#[serde(default)]</code> so older
+persisted blobs decode forward-compatibly when new dials land. The
+sanitisation pass clamps each retrieval dial to its valid range
+(<code>None</code> is always valid) before the value reaches the engine — a corrupt
+or out-of-range write cannot destabilise retrieval.</p>
+<h2 id="why-dials-not-just-config"><a class="header" href="#why-dials-not-just-config">Why dials, not just config</a></h2>
+<p><code>ServerConfig</code> and the <code>VELD_*</code> env vars are <em>startup-time</em> knobs. Dials are
+the <em>runtime</em> surface for things that benefit from being tweaked while the
+server is live:</p>
+<ul>
+<li>Quick A/B sweeps without a restart.</li>
+<li>Spine-driven automated tuning that wants to push a new RRF k or
+cross-encoder budget every few minutes based on quality signals.</li>
+<li>Per-user overrides — every user's dials are independent.</li>
+</ul>
+<p>The boundary is: structural choices (storage backend, embedder URL, bind
+address) stay in config; behavioural-tuning choices (rerank budget, decay
+factor, refiner mode) live in dials.</p>
+<h2 id="orphan-repair-mode"><a class="header" href="#orphan-repair-mode">Orphan repair mode</a></h2>
+<p>One runtime switch is process-wide rather than per user, so it is not a dial: the orphan
+repair, which embeds and indexes memories stored without a vector at tenant load, in heavy
+maintenance and on <code>`POST /api/index/repair`</code>. <code>VELD_ORPHAN_REPAIR</code> sets it at start:</p>
+<div class="table-wrapper"><table><thead><tr><th>Mode</th><th>Effect</th></tr></thead><tbody>
+<tr><td><code>on</code> (default)</td><td>Repairs run as they always have.</td></tr>
+<tr><td><code>off</code></td><td>No repair starts on its own; one already running on its own stops before its next memory. <code>POST /api/index/repair</code> still runs.</td></tr>
+<tr><td><code>pause</code></td><td>No repair starts; a running one saves its progress and waits before its next memory. <code>on</code> resumes it; <code>off</code> stops it unless it was requested.</td></tr>
+</tbody></table>
+</div>
+<p><code>`GET /api/index/repair/mode`</code> reads the mode and <code>`POST /api/index/repair/mode`</code> with
+<code>{"mode": "on" | "off" | "pause"}</code> changes it until the process restarts. Both need an API key
+and a loopback peer; any other peer gets 403. While a repair waits, the thread that runs it
+waits too: a repair begun at tenant load holds that tenant's load, and one begun in
+maintenance holds the maintenance pass, every later tenant's included, until the mode changes.</p>
+<h2 id="see-also"><a class="header" href="#see-also">See also</a></h2>
+<ul>
+<li><a href="retrieval.html">Retrieval pipeline</a> — the 20-signal pipeline whose
+cross-encoder / RRF / refiner knobs the retrieval dials override.</li>
+<li><a href="consolidation.html">Consolidation</a> — the plasticity dials gate the
+reconsolidation paths that run inside <code>run_maintenance</code>.</li>
+<li><a href="instance-registry.html">Instance registry</a> — sibling subsystem that the
+monitor's other tabs read from.</li>
+</ul>
+
+                    </main>
+
+                    <nav class="nav-wrapper" aria-label="Page navigation">
+                        <!-- Mobile navigation buttons -->
+                            <a rel="prev" href="../architecture/epistemic-hygiene.html" class="mobile-nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                                <i class="fa fa-angle-left"></i>
+                            </a>
+
+                            <a rel="next prefetch" href="../architecture/instance-registry.html" class="mobile-nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                                <i class="fa fa-angle-right"></i>
+                            </a>
+
+                        <div style="clear: both"></div>
+                    </nav>
+                </div>
+            </div>
+
+            <nav class="nav-wide-wrapper" aria-label="Page navigation">
+                    <a rel="prev" href="../architecture/epistemic-hygiene.html" class="nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                        <i class="fa fa-angle-left"></i>
+                    </a>
+
+                    <a rel="next prefetch" href="../architecture/instance-registry.html" class="nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                        <i class="fa fa-angle-right"></i>
+                    </a>
+            </nav>
+
+        </div>
+
+
+
+
+        <script>
+            window.playground_copyable = true;
+        </script>
+
+
+        <script src="../elasticlunr.min.js"></script>
+        <script src="../mark.min.js"></script>
+        <script src="../searcher.js"></script>
+
+        <script src="../clipboard.min.js"></script>
+        <script src="../highlight.js"></script>
+        <script src="../book.js"></script>
+
+        <!-- Custom JS scripts -->
+        <script src="../mermaid.min.js"></script>
+        <script src="../mermaid-init.js"></script>
+
+
+
+    </div>
+    </body>
+</html>

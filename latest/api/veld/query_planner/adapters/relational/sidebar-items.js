@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["ALLOWED_RELATIONAL_COLUMNS"],"struct":["RealRelationalQuerier"]};

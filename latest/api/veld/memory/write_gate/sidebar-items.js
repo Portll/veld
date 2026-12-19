@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["chain_is_writes_closed"],"struct":["WriteGate","WritesClosed"]};

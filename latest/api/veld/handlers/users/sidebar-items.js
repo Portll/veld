@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["delete_user","get_stats_query","get_user_stats","list_users"],"struct":["DeleteUserResponse","StatsQuery"]};

@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["DELETION_RATIO_THRESHOLD","EXACT_SEARCH_MAX_VECTORS","MIN_ACCEPTABLE_RECALL","REBUILD_THRESHOLD","REPAIR_THRESHOLD"],"enum":["DistanceMetric"],"struct":["VamanaConfig","VamanaIndex"]};

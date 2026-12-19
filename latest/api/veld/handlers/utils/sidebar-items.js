@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["classify_experience_type","default_change_type","default_recall_limit","default_recall_mode","default_true","get_allcaps_regex","get_issue_id_regex","is_bare_question","is_boilerplate_response","is_empty_content","resolve_request_user_id","strip_mcp_response_noise","strip_system_noise"]};

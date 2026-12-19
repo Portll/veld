@@ -1,0 +1,326 @@
+<!DOCTYPE HTML>
+<html lang="en" class="rust sidebar-visible" dir="ltr">
+    <head>
+        <!-- Book generated using mdBook -->
+        <meta charset="UTF-8">
+        <title>0002 — LLM wiki dual-pathway - Veld — Agentic Memory</title>
+
+
+        <!-- Custom HTML head -->
+
+        <meta name="description" content="">
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <meta name="theme-color" content="#ffffff">
+
+        <link rel="icon" href="../favicon.svg">
+        <link rel="shortcut icon" href="../favicon.png">
+        <link rel="stylesheet" href="../css/variables.css">
+        <link rel="stylesheet" href="../css/general.css">
+        <link rel="stylesheet" href="../css/chrome.css">
+        <link rel="stylesheet" href="../css/print.css" media="print">
+
+        <!-- Fonts -->
+        <link rel="stylesheet" href="../FontAwesome/css/font-awesome.css">
+        <link rel="stylesheet" href="../fonts/fonts.css">
+
+        <!-- Highlight.js Stylesheets -->
+        <link rel="stylesheet" id="highlight-css" href="../highlight.css">
+        <link rel="stylesheet" id="tomorrow-night-css" href="../tomorrow-night.css">
+        <link rel="stylesheet" id="ayu-highlight-css" href="../ayu-highlight.css">
+
+        <!-- Custom theme stylesheets -->
+
+
+        <!-- Provide site root and default themes to javascript -->
+        <script>
+            const path_to_root = "../";
+            const default_light_theme = "rust";
+            const default_dark_theme = "navy";
+            window.path_to_searchindex_js = "../searchindex.js";
+        </script>
+        <!-- Start loading toc.js asap -->
+        <script src="../toc.js"></script>
+    </head>
+    <body>
+    <div id="mdbook-help-container">
+        <div id="mdbook-help-popup">
+            <h2 class="mdbook-help-title">Keyboard shortcuts</h2>
+            <div>
+                <p>Press <kbd>←</kbd> or <kbd>→</kbd> to navigate between chapters</p>
+                <p>Press <kbd>S</kbd> or <kbd>/</kbd> to search in the book</p>
+                <p>Press <kbd>?</kbd> to show this help</p>
+                <p>Press <kbd>Esc</kbd> to hide this help</p>
+            </div>
+        </div>
+    </div>
+    <div id="body-container">
+        <!-- Work around some values being stored in localStorage wrapped in quotes -->
+        <script>
+            try {
+                let theme = localStorage.getItem('mdbook-theme');
+                let sidebar = localStorage.getItem('mdbook-sidebar');
+
+                if (theme.startsWith('"') && theme.endsWith('"')) {
+                    localStorage.setItem('mdbook-theme', theme.slice(1, theme.length - 1));
+                }
+
+                if (sidebar.startsWith('"') && sidebar.endsWith('"')) {
+                    localStorage.setItem('mdbook-sidebar', sidebar.slice(1, sidebar.length - 1));
+                }
+            } catch (e) { }
+        </script>
+
+        <!-- Set the theme before any content is loaded, prevents flash -->
+        <script>
+            const default_theme = window.matchMedia("(prefers-color-scheme: dark)").matches ? default_dark_theme : default_light_theme;
+            let theme;
+            try { theme = localStorage.getItem('mdbook-theme'); } catch(e) { }
+            if (theme === null || theme === undefined) { theme = default_theme; }
+            const html = document.documentElement;
+            html.classList.remove('rust')
+            html.classList.add(theme);
+            html.classList.add("js");
+        </script>
+
+        <input type="checkbox" id="sidebar-toggle-anchor" class="hidden">
+
+        <!-- Hide / unhide sidebar before it is displayed -->
+        <script>
+            let sidebar = null;
+            const sidebar_toggle = document.getElementById("sidebar-toggle-anchor");
+            if (document.body.clientWidth >= 1080) {
+                try { sidebar = localStorage.getItem('mdbook-sidebar'); } catch(e) { }
+                sidebar = sidebar || 'visible';
+            } else {
+                sidebar = 'hidden';
+                sidebar_toggle.checked = false;
+            }
+            if (sidebar === 'visible') {
+                sidebar_toggle.checked = true;
+            } else {
+                html.classList.remove('sidebar-visible');
+            }
+        </script>
+
+        <nav id="sidebar" class="sidebar" aria-label="Table of contents">
+            <!-- populated by js -->
+            <mdbook-sidebar-scrollbox class="sidebar-scrollbox"></mdbook-sidebar-scrollbox>
+            <noscript>
+                <iframe class="sidebar-iframe-outer" src="../toc.html"></iframe>
+            </noscript>
+            <div id="sidebar-resize-handle" class="sidebar-resize-handle">
+                <div class="sidebar-resize-indicator"></div>
+            </div>
+        </nav>
+
+        <div id="page-wrapper" class="page-wrapper">
+
+            <div class="page">
+                <div id="menu-bar-hover-placeholder"></div>
+                <div id="menu-bar" class="menu-bar sticky">
+                    <div class="left-buttons">
+                        <label id="sidebar-toggle" class="icon-button" for="sidebar-toggle-anchor" title="Toggle Table of Contents" aria-label="Toggle Table of Contents" aria-controls="sidebar">
+                            <i class="fa fa-bars"></i>
+                        </label>
+                        <button id="theme-toggle" class="icon-button" type="button" title="Change theme" aria-label="Change theme" aria-haspopup="true" aria-expanded="false" aria-controls="theme-list">
+                            <i class="fa fa-paint-brush"></i>
+                        </button>
+                        <ul id="theme-list" class="theme-popup" aria-label="Themes" role="menu">
+                            <li role="none"><button role="menuitem" class="theme" id="default_theme">Auto</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="light">Light</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="rust">Rust</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="coal">Coal</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="navy">Navy</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="ayu">Ayu</button></li>
+                        </ul>
+                        <button id="search-toggle" class="icon-button" type="button" title="Search (`/`)" aria-label="Toggle Searchbar" aria-expanded="false" aria-keyshortcuts="/ s" aria-controls="searchbar">
+                            <i class="fa fa-search"></i>
+                        </button>
+                    </div>
+
+                    <h1 class="menu-title">Veld — Agentic Memory</h1>
+
+                    <div class="right-buttons">
+                        <a href="../print.html" title="Print this book" aria-label="Print this book">
+                            <i id="print-button" class="fa fa-print"></i>
+                        </a>
+                        <a href="https://github.com/Portll/veld" title="Git repository" aria-label="Git repository">
+                            <i id="git-repository-button" class="fa fa-github"></i>
+                        </a>
+                        <a href="https://github.com/Portll/veld/edit/main/docs/src/decisions/0002-llm-wiki-dual-pathway.md" title="Suggest an edit" aria-label="Suggest an edit" rel="edit">
+                            <i id="git-edit-button" class="fa fa-edit"></i>
+                        </a>
+
+                    </div>
+                </div>
+
+                <div id="search-wrapper" class="hidden">
+                    <form id="searchbar-outer" class="searchbar-outer">
+                        <div class="search-wrapper">
+                            <input type="search" id="searchbar" name="searchbar" placeholder="Search this book ..." aria-controls="searchresults-outer" aria-describedby="searchresults-header">
+                            <div class="spinner-wrapper">
+                                <i class="fa fa-spinner fa-spin"></i>
+                            </div>
+                        </div>
+                    </form>
+                    <div id="searchresults-outer" class="searchresults-outer hidden">
+                        <div id="searchresults-header" class="searchresults-header"></div>
+                        <ul id="searchresults">
+                        </ul>
+                    </div>
+                </div>
+
+                <!-- Apply ARIA attributes after the sidebar and the sidebar toggle button are added to the DOM -->
+                <script>
+                    document.getElementById('sidebar-toggle').setAttribute('aria-expanded', sidebar === 'visible');
+                    document.getElementById('sidebar').setAttribute('aria-hidden', sidebar !== 'visible');
+                    Array.from(document.querySelectorAll('#sidebar a')).forEach(function(link) {
+                        link.setAttribute('tabIndex', sidebar === 'visible' ? 0 : -1);
+                    });
+                </script>
+
+                <div id="content" class="content">
+                    <main>
+                        <hr />
+<h2>id: 0002
+title: LLM wiki as rendered projection over veld
+status: accepted
+date: 2026-05-28</h2>
+<h1 id="0002--llm-wiki-as-rendered-projection-over-veld"><a class="header" href="#0002--llm-wiki-as-rendered-projection-over-veld">0002 — LLM wiki as rendered projection over veld</a></h1>
+<h2 id="context"><a class="header" href="#context">Context</a></h2>
+<p>The <a href="https://kasari.io/llm-wiki/">LLM Wiki pattern</a> (published 2026) proposes
+that, instead of pure RAG retrieval from immutable sources, the LLM
+incrementally builds and maintains a persistent, interlinked markdown wiki
+between the user and their raw sources. The wiki is a fixed-point that drifts
+forward — every ingest folds a new source into the existing structure. The user
+browses the wiki in Obsidian; the LLM owns the writing.</p>
+<p>Veld is veld's most coherent intellectual rival to this idea. Veld bets on
+<strong>invisible substrate + retrieval + decay</strong>. LLM Wiki bets on <strong>visible
+artifact + compilation + lint</strong>. The user wants both — to keep veld's HNSW,
+Hebbian, calibrated-confidence retrieval, <em>and</em> to gain the audit/trust benefit
+of a browsable markdown layer.</p>
+<p>Four architectures were evaluated:</p>
+<ul>
+<li><strong>Option A — Wiki canonical, veld derived:</strong> throws away veld's HNSW /
+Hebbian / decay.</li>
+<li><strong>Option B — Veld canonical, wiki as rendered projection:</strong> memory records
+are canonical; the wiki is a derived markdown view. Edit-back through a
+watched filesystem.</li>
+<li><strong>Option C — Dual independent writes:</strong> two-phase commit, version vectors.</li>
+<li><strong>Option D — Single canonical RocksDB/Redb store, two views:</strong> functionally
+identical to B.</li>
+</ul>
+<h2 id="decision"><a class="header" href="#decision">Decision</a></h2>
+<p><strong>Adopt Option B/D (collapsed):</strong> veld remains the canonical store. A new
+<code>src/wiki/</code> module renders the current per-user state into a configurable
+markdown directory (<code>~/veld-wiki/&lt;user-id&gt;/</code>). The render is event-driven and
+incremental — when a memory changes, the affected pages re-render through a
+per-user queue.</p>
+<p>The wiki is <strong>never canonical</strong>. Direct edits in Obsidian feed back into veld
+through a file watcher + hash check + REVERSE-conflict detection (page hash
+stored alongside the memory record).</p>
+<h2 id="consequences"><a class="header" href="#consequences">Consequences</a></h2>
+<ul>
+<li><strong>Pro:</strong> preserves veld's retrieval strengths entirely.</li>
+<li><strong>Pro:</strong> time-coherence is a single-source-of-truth problem, not a
+distributed-systems one. The <code>intent_log/</code> module already provides an
+append-only journal that projects bit-for-bit into the wiki's <code>log.md</code>.</li>
+<li><strong>Pro:</strong> existing veld primitives map cleanly:
+<ul>
+<li><code>RecordKind</code> + <code>ExperienceType</code> → page-type taxonomy</li>
+<li><code>RelationshipEdge</code> → wikilinks</li>
+<li><code>ContextBlock</code> (Letta-style mutable state) → synthesis pages</li>
+<li><code>MemoryTier::Archive</code> → archive-tier pages</li>
+<li>Per-user <code>CONSOLIDATION_LOCKS</code> → render serialization</li>
+</ul>
+</li>
+<li><strong>Con:</strong> introduces a new write path (Obsidian → veld) that did not exist
+before. The REVERSE-conflict surface is novel and needs explicit testing.</li>
+<li><strong>Con:</strong> materialization cost grows with wiki size. Incremental render plus
+the archive tier keep this bounded.</li>
+</ul>
+<h2 id="foundations-the-wiki-layer-requires"><a class="header" href="#foundations-the-wiki-layer-requires">Foundations the wiki layer requires</a></h2>
+<p>The full implementation plan is in
+<code>~/.claude/plans/veld-llm-wiki-dual-pathway-plan.md</code>. Critical foundations
+(landed in Phase 1):</p>
+<ul>
+<li><code>cited_sources</code> field on <code>Memory</code> — slug-form provenance citations.</li>
+<li><code>is_derived: bool</code> on <code>Memory</code> — distinguishes raw observations from
+LLM-synthesized summaries. Anti-autophagy guard.</li>
+<li><code>page_type: PageType</code> derived from <code>RecordKind</code> + tags.</li>
+<li><code>schema_version: u32</code> on <code>Memory</code> — records which schema version
+authored the record.</li>
+</ul>
+<p>Without provenance + derived flag, the wiki's epistemic hygiene story (see
+<a href="0003-epistemic-hygiene-location.html">0003</a>) cannot land.</p>
+<h2 id="time-coherence-guarantee"><a class="header" href="#time-coherence-guarantee">Time-coherence guarantee</a></h2>
+<p>At any time <em>T</em>, the wiki reflects veld's state at some <em>T'</em> ≤ <em>T</em>. The wiki
+never displays a state veld never held. Bound: render lag p99 &lt; 2 seconds under
+no load; tunable via <code>VELD_WIKI_RENDER_LAG_MS</code>.</p>
+<h2 id="out-of-scope-deferred"><a class="header" href="#out-of-scope-deferred">Out of scope (deferred)</a></h2>
+<ul>
+<li><strong>Cross-wiki citations</strong> (J6 in the source evaluation chain): deferred until
+the user maintains multiple wikis.</li>
+<li><strong>Multi-user wiki collaboration:</strong> veld's per-user lock model doesn't cover
+concurrent writers from different users; deferred.</li>
+</ul>
+<h2 id="related"><a class="header" href="#related">Related</a></h2>
+<ul>
+<li><a href="0003-epistemic-hygiene-location.html">0003</a> — epistemic hygiene placement.</li>
+<li><code>~/.claude/plans/veld-llm-wiki-dual-pathway-plan.md</code> — full phased plan.</li>
+</ul>
+
+                    </main>
+
+                    <nav class="nav-wrapper" aria-label="Page navigation">
+                        <!-- Mobile navigation buttons -->
+                            <a rel="prev" href="../decisions/0001-redb-migration.html" class="mobile-nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                                <i class="fa fa-angle-left"></i>
+                            </a>
+
+                            <a rel="next prefetch" href="../decisions/0003-epistemic-hygiene-location.html" class="mobile-nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                                <i class="fa fa-angle-right"></i>
+                            </a>
+
+                        <div style="clear: both"></div>
+                    </nav>
+                </div>
+            </div>
+
+            <nav class="nav-wide-wrapper" aria-label="Page navigation">
+                    <a rel="prev" href="../decisions/0001-redb-migration.html" class="nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                        <i class="fa fa-angle-left"></i>
+                    </a>
+
+                    <a rel="next prefetch" href="../decisions/0003-epistemic-hygiene-location.html" class="nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                        <i class="fa fa-angle-right"></i>
+                    </a>
+            </nav>
+
+        </div>
+
+
+
+
+        <script>
+            window.playground_copyable = true;
+        </script>
+
+
+        <script src="../elasticlunr.min.js"></script>
+        <script src="../mark.min.js"></script>
+        <script src="../searcher.js"></script>
+
+        <script src="../clipboard.min.js"></script>
+        <script src="../highlight.js"></script>
+        <script src="../book.js"></script>
+
+        <!-- Custom JS scripts -->
+        <script src="../mermaid.min.js"></script>
+        <script src="../mermaid-init.js"></script>
+
+
+
+    </div>
+    </body>
+</html>

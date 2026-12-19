@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["BRIDGE_K","DAMAGE_FRACTIONS","DEFAULT_BRIDGES","DEFAULT_CLUSTER_SIZE","DEFAULT_UNITS"],"fn":["analyze_bridge_recall","generate_bridge_fixtures"],"struct":["BridgeCase","BridgeFixtures"]};

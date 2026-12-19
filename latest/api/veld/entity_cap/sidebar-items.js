@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["cap_by_selectivity","derived_cap","derived_tag_is_well_formed","well_formed_derived"],"struct":["CapReport"]};

@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["apply_edge_proposals"],"struct":["EdgeApplicationResult"]};

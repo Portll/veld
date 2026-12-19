@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"struct":["GitHubBranch","GitHubClient","GitHubCommit","GitHubCommitAuthor","GitHubCommitData","GitHubCommitFile","GitHubCommitStats","GitHubIssue","GitHubLabel","GitHubMilestone","GitHubPullRequest","GitHubRepository","GitHubSyncRequest","GitHubSyncResponse","GitHubUser","GitHubWebhook","GitHubWebhookPayload"]};

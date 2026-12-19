@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["StartRefused","SwapPhase","SwapState"],"fn":["begin","cancel","min_free_bytes","resume","start","status","target_wait"],"struct":["EmbedderSwap","StartRequest","SwapStatus","TenantFailure"],"type":["AppState"]};

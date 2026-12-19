@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["BACKUP_FORMAT"],"struct":["BackupManifest","Component","PendingBackup","RedbBackupEngine","RestoreReport","UnitRecord","VerifyReport"]};

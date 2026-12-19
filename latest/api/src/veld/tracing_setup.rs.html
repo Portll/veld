@@ -1,0 +1,178 @@
+<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"><meta name="generator" content="rustdoc"><meta name="description" content="Source of the Rust file `src/tracing_setup.rs`."><title>tracing_setup.rs - source</title><script>if(window.location.protocol!=="file:")document.head.insertAdjacentHTML("beforeend","SourceSerif4-Regular-6b053e98.ttf.woff2,FiraSans-Italic-81dc35de.woff2,FiraSans-Regular-0fe48ade.woff2,FiraSans-MediumItalic-ccf7e434.woff2,FiraSans-Medium-e1aa3f0a.woff2,SourceCodePro-Regular-8badfe75.ttf.woff2,SourceCodePro-Semibold-aa29a496.ttf.woff2".split(",").map(f=>`<link rel="preload" as="font" type="font/woff2"href="../../static.files/${f}">`).join(""))</script><link rel="stylesheet" href="../../static.files/normalize-9960930a.css"><link rel="stylesheet" href="../../static.files/rustdoc-203241e4.css"><meta name="rustdoc-vars" data-root-path="../../" data-static-root-path="../../static.files/" data-current-crate="veld" data-themes="" data-resource-suffix="" data-rustdoc-version="1.100.1 (20ddd0171 2026-11-25)" data-channel="1.100.1" data-search-js="search-b167f383.js" data-stringdex-js="stringdex-b5109af9.js" data-settings-js="settings-170eb4bf.js" ><script src="../../static.files/storage-41dd4d93.js"></script><script defer src="../../static.files/src-script-813739b1.js"></script><script defer src="../../src-files.js"></script><script defer src="../../static.files/main-1814ead3.js"></script><noscript><link rel="stylesheet" href="../../static.files/noscript-9f56287d.css"></noscript><link rel="alternate icon" type="image/png" href="../../static.files/favicon-32x32-eab170b8.png"><link rel="icon" type="image/svg+xml" href="../../static.files/favicon-044be391.svg"></head><body class="rustdoc src"><a class="skip-main-content" href="#main-content">Skip to main content</a><!--[if lte IE 11]><div class="warning">This old browser is unsupported and will most likely display funky things.</div><![endif]--><nav class="sidebar"><div class="src-sidebar-title"><h2>Files</h2></div></nav><div class="sidebar-resizer" title="Drag to resize sidebar"></div><main><section id="main-content" class="content" tabindex="-1"><div class="main-heading"><h1><div class="sub-heading">veld/</div>tracing_setup.rs</h1><rustdoc-toolbar></rustdoc-toolbar></div><div class="example-wrap digits-3"><pre class="rust"><code><a href=#1 id=1 data-nosnippet>1</a><span class="doccomment">//! P1.6: Distributed tracing with OpenTelemetry (OPTIONAL)
+<a href=#2 id=2 data-nosnippet>2</a>//!
+<a href=#3 id=3 data-nosnippet>3</a>//! Enables distributed tracing for production observability:
+<a href=#4 id=4 data-nosnippet>4</a>//! - End-to-end request tracking across services
+<a href=#5 id=5 data-nosnippet>5</a>//! - Performance bottleneck identification
+<a href=#6 id=6 data-nosnippet>6</a>//! - Latency analysis per operation
+<a href=#7 id=7 data-nosnippet>7</a>//! - Integration with Jaeger, Tempo, or any OTLP-compatible backend
+<a href=#8 id=8 data-nosnippet>8</a>//!
+<a href=#9 id=9 data-nosnippet>9</a>//! **Feature flag: `telemetry`**
+<a href=#10 id=10 data-nosnippet>10</a>//! - Enable with: `cargo build --features telemetry`
+<a href=#11 id=11 data-nosnippet>11</a>//! - Disabled by default for edge devices (saves ~200 packages)
+<a href=#12 id=12 data-nosnippet>12</a>
+<a href=#13 id=13 data-nosnippet>13</a></span><span class="attr">#[cfg(feature = <span class="string">"telemetry"</span>)]
+<a href=#14 id=14 data-nosnippet>14</a></span><span class="kw">use </span>opentelemetry::{global, trace::TracerProvider <span class="kw">as _</span>, KeyValue};
+<a href=#15 id=15 data-nosnippet>15</a><span class="attr">#[cfg(feature = <span class="string">"telemetry"</span>)]
+<a href=#16 id=16 data-nosnippet>16</a></span><span class="kw">use </span>opentelemetry_otlp::{SpanExporter, WithExportConfig};
+<a href=#17 id=17 data-nosnippet>17</a><span class="attr">#[cfg(feature = <span class="string">"telemetry"</span>)]
+<a href=#18 id=18 data-nosnippet>18</a></span><span class="kw">use </span>opentelemetry_sdk::{
+<a href=#19 id=19 data-nosnippet>19</a>    trace::{RandomIdGenerator, Sampler, SdkTracerProvider},
+<a href=#20 id=20 data-nosnippet>20</a>    Resource,
+<a href=#21 id=21 data-nosnippet>21</a>};
+<a href=#22 id=22 data-nosnippet>22</a><span class="attr">#[cfg(feature = <span class="string">"telemetry"</span>)]
+<a href=#23 id=23 data-nosnippet>23</a></span><span class="kw">use </span>tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt, EnvFilter};
+<a href=#24 id=24 data-nosnippet>24</a>
+<a href=#25 id=25 data-nosnippet>25</a><span class="doccomment">/// Global tracer provider for shutdown
+<a href=#26 id=26 data-nosnippet>26</a></span><span class="attr">#[cfg(feature = <span class="string">"telemetry"</span>)]
+<a href=#27 id=27 data-nosnippet>27</a></span><span class="kw">static </span>TRACER_PROVIDER: std::sync::OnceLock&lt;SdkTracerProvider&gt; = std::sync::OnceLock::new();
+<a href=#28 id=28 data-nosnippet>28</a>
+<a href=#29 id=29 data-nosnippet>29</a><span class="doccomment">/// Initialize distributed tracing with OpenTelemetry
+<a href=#30 id=30 data-nosnippet>30</a>///
+<a href=#31 id=31 data-nosnippet>31</a>/// Configuration via environment variables:
+<a href=#32 id=32 data-nosnippet>32</a>/// - OTEL_EXPORTER_OTLP_TRACES_ENDPOINT: OTLP endpoint for traces; takes precedence over
+<a href=#33 id=33 data-nosnippet>33</a>///   OTEL_EXPORTER_OTLP_ENDPOINT
+<a href=#34 id=34 data-nosnippet>34</a>/// - OTEL_EXPORTER_OTLP_ENDPOINT: OTLP endpoint (default: http://localhost:4317)
+<a href=#35 id=35 data-nosnippet>35</a>/// - OTEL_SERVICE_NAME: Service name (default: veld)
+<a href=#36 id=36 data-nosnippet>36</a>/// - OTEL_TRACE_SAMPLER: Sampling strategy (default: parentbased_always_on)
+<a href=#37 id=37 data-nosnippet>37</a>/// - RUST_LOG: Log level filter (default: info)
+<a href=#38 id=38 data-nosnippet>38</a></span><span class="attr">#[cfg(feature = <span class="string">"telemetry"</span>)]
+<a href=#39 id=39 data-nosnippet>39</a></span><span class="kw">pub fn </span>init_tracing() -&gt; <span class="prelude-ty">Result</span>&lt;(), Box&lt;<span class="kw">dyn </span>std::error::Error&gt;&gt; {
+<a href=#40 id=40 data-nosnippet>40</a>    <span class="comment">// Read configuration from environment. The traces-specific variable wins over the
+<a href=#41 id=41 data-nosnippet>41</a>    // general one, as the exporter itself resolved them before opentelemetry-otlp 0.28;
+<a href=#42 id=42 data-nosnippet>42</a>    // since then an endpoint set in code overrides both, so it is resolved here.
+<a href=#43 id=43 data-nosnippet>43</a>    </span><span class="kw">let </span>otlp_endpoint = std::env::var(<span class="string">"OTEL_EXPORTER_OTLP_TRACES_ENDPOINT"</span>)
+<a href=#44 id=44 data-nosnippet>44</a>        .or_else(|<span class="kw">_</span>| std::env::var(<span class="string">"OTEL_EXPORTER_OTLP_ENDPOINT"</span>))
+<a href=#45 id=45 data-nosnippet>45</a>        .unwrap_or_else(|<span class="kw">_</span>| <span class="string">"http://localhost:4317"</span>.to_string());
+<a href=#46 id=46 data-nosnippet>46</a>
+<a href=#47 id=47 data-nosnippet>47</a>    <span class="kw">let </span>service_name = std::env::var(<span class="string">"OTEL_SERVICE_NAME"</span>).unwrap_or_else(|<span class="kw">_</span>| <span class="string">"veld"</span>.to_string());
+<a href=#48 id=48 data-nosnippet>48</a>
+<a href=#49 id=49 data-nosnippet>49</a>    <span class="comment">// Build span exporter (gRPC over tonic)
+<a href=#50 id=50 data-nosnippet>50</a>    </span><span class="kw">let </span>exporter = SpanExporter::builder()
+<a href=#51 id=51 data-nosnippet>51</a>        .with_tonic()
+<a href=#52 id=52 data-nosnippet>52</a>        .with_endpoint(<span class="kw-2">&amp;</span>otlp_endpoint)
+<a href=#53 id=53 data-nosnippet>53</a>        .build()<span class="question-mark">?</span>;
+<a href=#54 id=54 data-nosnippet>54</a>
+<a href=#55 id=55 data-nosnippet>55</a>    <span class="comment">// Build resource with service metadata. `builder_empty` carries only these two
+<a href=#56 id=56 data-nosnippet>56</a>    // attributes, without the SDK's default resource detectors.
+<a href=#57 id=57 data-nosnippet>57</a>    </span><span class="kw">let </span>resource = Resource::builder_empty()
+<a href=#58 id=58 data-nosnippet>58</a>        .with_attributes([
+<a href=#59 id=59 data-nosnippet>59</a>            KeyValue::new(<span class="string">"service.name"</span>, service_name.clone()),
+<a href=#60 id=60 data-nosnippet>60</a>            KeyValue::new(<span class="string">"service.version"</span>, <span class="macro">env!</span>(<span class="string">"VELD_VERSION_FULL"</span>)),
+<a href=#61 id=61 data-nosnippet>61</a>        ])
+<a href=#62 id=62 data-nosnippet>62</a>        .build();
+<a href=#63 id=63 data-nosnippet>63</a>
+<a href=#64 id=64 data-nosnippet>64</a>    <span class="comment">// Build tracer provider. The batch span processor exports from its own
+<a href=#65 id=65 data-nosnippet>65</a>    // background thread; the tonic exporter is built here, inside the Tokio runtime.
+<a href=#66 id=66 data-nosnippet>66</a>    </span><span class="kw">let </span>tracer_provider = SdkTracerProvider::builder()
+<a href=#67 id=67 data-nosnippet>67</a>        .with_batch_exporter(exporter)
+<a href=#68 id=68 data-nosnippet>68</a>        .with_sampler(Sampler::ParentBased(Box::new(Sampler::AlwaysOn)))
+<a href=#69 id=69 data-nosnippet>69</a>        .with_id_generator(RandomIdGenerator::default())
+<a href=#70 id=70 data-nosnippet>70</a>        .with_resource(resource)
+<a href=#71 id=71 data-nosnippet>71</a>        .build();
+<a href=#72 id=72 data-nosnippet>72</a>
+<a href=#73 id=73 data-nosnippet>73</a>    <span class="comment">// Get tracer from provider
+<a href=#74 id=74 data-nosnippet>74</a>    </span><span class="kw">let </span>tracer = tracer_provider.tracer(<span class="string">"veld"</span>);
+<a href=#75 id=75 data-nosnippet>75</a>
+<a href=#76 id=76 data-nosnippet>76</a>    <span class="comment">// Store provider for shutdown
+<a href=#77 id=77 data-nosnippet>77</a>    </span><span class="kw">let _ </span>= TRACER_PROVIDER.set(tracer_provider.clone());
+<a href=#78 id=78 data-nosnippet>78</a>
+<a href=#79 id=79 data-nosnippet>79</a>    <span class="comment">// Set as global provider
+<a href=#80 id=80 data-nosnippet>80</a>    </span>global::set_tracer_provider(tracer_provider);
+<a href=#81 id=81 data-nosnippet>81</a>
+<a href=#82 id=82 data-nosnippet>82</a>    <span class="comment">// Create OpenTelemetry tracing layer
+<a href=#83 id=83 data-nosnippet>83</a>    </span><span class="kw">let </span>telemetry_layer = tracing_opentelemetry::layer().with_tracer(tracer);
+<a href=#84 id=84 data-nosnippet>84</a>
+<a href=#85 id=85 data-nosnippet>85</a>    <span class="comment">// Configure log filter (RUST_LOG env var or default to info)
+<a href=#86 id=86 data-nosnippet>86</a>    </span><span class="kw">let </span>env_filter = EnvFilter::try_from_default_env().unwrap_or_else(|<span class="kw">_</span>| EnvFilter::new(<span class="string">"info"</span>));
+<a href=#87 id=87 data-nosnippet>87</a>
+<a href=#88 id=88 data-nosnippet>88</a>    <span class="comment">// Set up tracing subscriber with both console and OpenTelemetry layers
+<a href=#89 id=89 data-nosnippet>89</a>    </span>tracing_subscriber::registry()
+<a href=#90 id=90 data-nosnippet>90</a>        .with(env_filter)
+<a href=#91 id=91 data-nosnippet>91</a>        .with(tracing_subscriber::fmt::layer())
+<a href=#92 id=92 data-nosnippet>92</a>        .with(telemetry_layer)
+<a href=#93 id=93 data-nosnippet>93</a>        .init();
+<a href=#94 id=94 data-nosnippet>94</a>
+<a href=#95 id=95 data-nosnippet>95</a>    <span class="macro">tracing::info!</span>(
+<a href=#96 id=96 data-nosnippet>96</a>        service_name = %service_name,
+<a href=#97 id=97 data-nosnippet>97</a>        otlp_endpoint = %otlp_endpoint,
+<a href=#98 id=98 data-nosnippet>98</a>        <span class="string">"OpenTelemetry tracing initialized"
+<a href=#99 id=99 data-nosnippet>99</a>    </span>);
+<a href=#100 id=100 data-nosnippet>100</a>
+<a href=#101 id=101 data-nosnippet>101</a>    <span class="prelude-val">Ok</span>(())
+<a href=#102 id=102 data-nosnippet>102</a>}
+<a href=#103 id=103 data-nosnippet>103</a>
+<a href=#104 id=104 data-nosnippet>104</a><span class="doccomment">/// Shutdown tracing and flush remaining spans
+<a href=#105 id=105 data-nosnippet>105</a>///
+<a href=#106 id=106 data-nosnippet>106</a>/// Call this during graceful shutdown to ensure all traces are exported
+<a href=#107 id=107 data-nosnippet>107</a></span><span class="attr">#[cfg(feature = <span class="string">"telemetry"</span>)]
+<a href=#108 id=108 data-nosnippet>108</a></span><span class="kw">pub fn </span>shutdown_tracing() {
+<a href=#109 id=109 data-nosnippet>109</a>    <span class="macro">tracing::info!</span>(<span class="string">"Shutting down OpenTelemetry tracing"</span>);
+<a href=#110 id=110 data-nosnippet>110</a>    <span class="kw">if let </span><span class="prelude-val">Some</span>(provider) = TRACER_PROVIDER.get() {
+<a href=#111 id=111 data-nosnippet>111</a>        <span class="kw">if let </span><span class="prelude-val">Err</span>(e) = provider.shutdown() {
+<a href=#112 id=112 data-nosnippet>112</a>            <span class="macro">tracing::error!</span>(<span class="string">"Error shutting down tracer provider: {:?}"</span>, e);
+<a href=#113 id=113 data-nosnippet>113</a>        }
+<a href=#114 id=114 data-nosnippet>114</a>    }
+<a href=#115 id=115 data-nosnippet>115</a>}
+<a href=#116 id=116 data-nosnippet>116</a>
+<a href=#117 id=117 data-nosnippet>117</a><span class="doccomment">/// Middleware for propagating trace context through HTTP headers
+<a href=#118 id=118 data-nosnippet>118</a>///
+<a href=#119 id=119 data-nosnippet>119</a>/// Extracts trace context from incoming requests and injects it into outgoing requests
+<a href=#120 id=120 data-nosnippet>120</a>/// following W3C Trace Context specification (traceparent/tracestate headers)
+<a href=#121 id=121 data-nosnippet>121</a></span><span class="attr">#[cfg(feature = <span class="string">"telemetry"</span>)]
+<a href=#122 id=122 data-nosnippet>122</a></span><span class="kw">pub mod </span>trace_propagation {
+<a href=#123 id=123 data-nosnippet>123</a>    <span class="kw">use </span>axum::{extract::Request, middleware::Next, response::Response};
+<a href=#124 id=124 data-nosnippet>124</a>    <span class="kw">use </span>opentelemetry::global;
+<a href=#125 id=125 data-nosnippet>125</a>    <span class="kw">use </span>opentelemetry::propagation::Extractor;
+<a href=#126 id=126 data-nosnippet>126</a>    <span class="kw">use </span>tracing::Span;
+<a href=#127 id=127 data-nosnippet>127</a>    <span class="kw">use </span>tracing_opentelemetry::OpenTelemetrySpanExt;
+<a href=#128 id=128 data-nosnippet>128</a>
+<a href=#129 id=129 data-nosnippet>129</a>    <span class="doccomment">/// HTTP header extractor for OpenTelemetry context propagation
+<a href=#130 id=130 data-nosnippet>130</a>    </span><span class="kw">struct </span>HeaderExtractor&lt;<span class="lifetime">'a</span>&gt; {
+<a href=#131 id=131 data-nosnippet>131</a>        headers: <span class="kw-2">&amp;</span><span class="lifetime">'a </span>axum::http::HeaderMap,
+<a href=#132 id=132 data-nosnippet>132</a>    }
+<a href=#133 id=133 data-nosnippet>133</a>
+<a href=#134 id=134 data-nosnippet>134</a>    <span class="kw">impl</span>&lt;<span class="lifetime">'a</span>&gt; Extractor <span class="kw">for </span>HeaderExtractor&lt;<span class="lifetime">'a</span>&gt; {
+<a href=#135 id=135 data-nosnippet>135</a>        <span class="kw">fn </span>get(<span class="kw-2">&amp;</span><span class="self">self</span>, key: <span class="kw-2">&amp;</span>str) -&gt; <span class="prelude-ty">Option</span>&lt;<span class="kw-2">&amp;</span>str&gt; {
+<a href=#136 id=136 data-nosnippet>136</a>            <span class="self">self</span>.headers.get(key)<span class="question-mark">?</span>.to_str().ok()
+<a href=#137 id=137 data-nosnippet>137</a>        }
+<a href=#138 id=138 data-nosnippet>138</a>
+<a href=#139 id=139 data-nosnippet>139</a>        <span class="kw">fn </span>keys(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; Vec&lt;<span class="kw-2">&amp;</span>str&gt; {
+<a href=#140 id=140 data-nosnippet>140</a>            <span class="self">self</span>.headers.keys().map(|k| k.as_str()).collect()
+<a href=#141 id=141 data-nosnippet>141</a>        }
+<a href=#142 id=142 data-nosnippet>142</a>    }
+<a href=#143 id=143 data-nosnippet>143</a>
+<a href=#144 id=144 data-nosnippet>144</a>    <span class="doccomment">/// Middleware to extract trace context from HTTP headers
+<a href=#145 id=145 data-nosnippet>145</a>    </span><span class="kw">pub async fn </span>propagate_trace_context(req: Request, next: Next) -&gt; Response {
+<a href=#146 id=146 data-nosnippet>146</a>        <span class="comment">// Extract parent trace context from headers
+<a href=#147 id=147 data-nosnippet>147</a>        </span><span class="kw">let </span>extractor = HeaderExtractor {
+<a href=#148 id=148 data-nosnippet>148</a>            headers: req.headers(),
+<a href=#149 id=149 data-nosnippet>149</a>        };
+<a href=#150 id=150 data-nosnippet>150</a>        <span class="kw">let </span>parent_cx =
+<a href=#151 id=151 data-nosnippet>151</a>            global::get_text_map_propagator(|propagator| propagator.extract(<span class="kw-2">&amp;</span>extractor));
+<a href=#152 id=152 data-nosnippet>152</a>
+<a href=#153 id=153 data-nosnippet>153</a>        <span class="comment">// Set parent context on current span. A span that no subscriber records has no
+<a href=#154 id=154 data-nosnippet>154</a>        // OpenTelemetry data to re-parent, and the request proceeds without one.
+<a href=#155 id=155 data-nosnippet>155</a>        </span><span class="kw">let </span>current_span = Span::current();
+<a href=#156 id=156 data-nosnippet>156</a>        <span class="kw">if let </span><span class="prelude-val">Err</span>(e) = current_span.set_parent(parent_cx) {
+<a href=#157 id=157 data-nosnippet>157</a>            <span class="macro">tracing::trace!</span>(<span class="string">"trace context not attached to the request span: {e}"</span>);
+<a href=#158 id=158 data-nosnippet>158</a>        }
+<a href=#159 id=159 data-nosnippet>159</a>
+<a href=#160 id=160 data-nosnippet>160</a>        <span class="comment">// Continue processing
+<a href=#161 id=161 data-nosnippet>161</a>        </span>next.run(req).<span class="kw">await
+<a href=#162 id=162 data-nosnippet>162</a>    </span>}
+<a href=#163 id=163 data-nosnippet>163</a>}
+<a href=#164 id=164 data-nosnippet>164</a>
+<a href=#165 id=165 data-nosnippet>165</a><span class="attr">#[cfg(all(test, feature = <span class="string">"telemetry"</span>))]
+<a href=#166 id=166 data-nosnippet>166</a></span><span class="kw">mod </span>tests {
+<a href=#167 id=167 data-nosnippet>167</a>    <span class="kw">use super</span>::<span class="kw-2">*</span>;
+<a href=#168 id=168 data-nosnippet>168</a>
+<a href=#169 id=169 data-nosnippet>169</a>    <span class="attr">#[tokio::test]
+<a href=#170 id=170 data-nosnippet>170</a>    </span><span class="kw">async fn </span>test_tracing_init_no_panic() {
+<a href=#171 id=171 data-nosnippet>171</a>        <span class="comment">// Test that init doesn't panic even if OTLP endpoint is unavailable
+<a href=#172 id=172 data-nosnippet>172</a>        // In production, traces will be buffered and retried. The tonic exporter
+<a href=#173 id=173 data-nosnippet>173</a>        // spawns its channel worker on the Tokio runtime, so init runs inside one,
+<a href=#174 id=174 data-nosnippet>174</a>        // as it does in `async_main`.
+<a href=#175 id=175 data-nosnippet>175</a>        </span><span class="kw">let _ </span>= init_tracing();
+<a href=#176 id=176 data-nosnippet>176</a>    }
+<a href=#177 id=177 data-nosnippet>177</a>}
+</code></pre></div></section></main></body></html>

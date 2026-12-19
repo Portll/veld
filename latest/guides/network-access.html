@@ -1,0 +1,449 @@
+<!DOCTYPE HTML>
+<html lang="en" class="rust sidebar-visible" dir="ltr">
+    <head>
+        <!-- Book generated using mdBook -->
+        <meta charset="UTF-8">
+        <title>Network access - Veld — Agentic Memory</title>
+
+
+        <!-- Custom HTML head -->
+
+        <meta name="description" content="">
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <meta name="theme-color" content="#ffffff">
+
+        <link rel="icon" href="../favicon.svg">
+        <link rel="shortcut icon" href="../favicon.png">
+        <link rel="stylesheet" href="../css/variables.css">
+        <link rel="stylesheet" href="../css/general.css">
+        <link rel="stylesheet" href="../css/chrome.css">
+        <link rel="stylesheet" href="../css/print.css" media="print">
+
+        <!-- Fonts -->
+        <link rel="stylesheet" href="../FontAwesome/css/font-awesome.css">
+        <link rel="stylesheet" href="../fonts/fonts.css">
+
+        <!-- Highlight.js Stylesheets -->
+        <link rel="stylesheet" id="highlight-css" href="../highlight.css">
+        <link rel="stylesheet" id="tomorrow-night-css" href="../tomorrow-night.css">
+        <link rel="stylesheet" id="ayu-highlight-css" href="../ayu-highlight.css">
+
+        <!-- Custom theme stylesheets -->
+
+
+        <!-- Provide site root and default themes to javascript -->
+        <script>
+            const path_to_root = "../";
+            const default_light_theme = "rust";
+            const default_dark_theme = "navy";
+            window.path_to_searchindex_js = "../searchindex.js";
+        </script>
+        <!-- Start loading toc.js asap -->
+        <script src="../toc.js"></script>
+    </head>
+    <body>
+    <div id="mdbook-help-container">
+        <div id="mdbook-help-popup">
+            <h2 class="mdbook-help-title">Keyboard shortcuts</h2>
+            <div>
+                <p>Press <kbd>←</kbd> or <kbd>→</kbd> to navigate between chapters</p>
+                <p>Press <kbd>S</kbd> or <kbd>/</kbd> to search in the book</p>
+                <p>Press <kbd>?</kbd> to show this help</p>
+                <p>Press <kbd>Esc</kbd> to hide this help</p>
+            </div>
+        </div>
+    </div>
+    <div id="body-container">
+        <!-- Work around some values being stored in localStorage wrapped in quotes -->
+        <script>
+            try {
+                let theme = localStorage.getItem('mdbook-theme');
+                let sidebar = localStorage.getItem('mdbook-sidebar');
+
+                if (theme.startsWith('"') && theme.endsWith('"')) {
+                    localStorage.setItem('mdbook-theme', theme.slice(1, theme.length - 1));
+                }
+
+                if (sidebar.startsWith('"') && sidebar.endsWith('"')) {
+                    localStorage.setItem('mdbook-sidebar', sidebar.slice(1, sidebar.length - 1));
+                }
+            } catch (e) { }
+        </script>
+
+        <!-- Set the theme before any content is loaded, prevents flash -->
+        <script>
+            const default_theme = window.matchMedia("(prefers-color-scheme: dark)").matches ? default_dark_theme : default_light_theme;
+            let theme;
+            try { theme = localStorage.getItem('mdbook-theme'); } catch(e) { }
+            if (theme === null || theme === undefined) { theme = default_theme; }
+            const html = document.documentElement;
+            html.classList.remove('rust')
+            html.classList.add(theme);
+            html.classList.add("js");
+        </script>
+
+        <input type="checkbox" id="sidebar-toggle-anchor" class="hidden">
+
+        <!-- Hide / unhide sidebar before it is displayed -->
+        <script>
+            let sidebar = null;
+            const sidebar_toggle = document.getElementById("sidebar-toggle-anchor");
+            if (document.body.clientWidth >= 1080) {
+                try { sidebar = localStorage.getItem('mdbook-sidebar'); } catch(e) { }
+                sidebar = sidebar || 'visible';
+            } else {
+                sidebar = 'hidden';
+                sidebar_toggle.checked = false;
+            }
+            if (sidebar === 'visible') {
+                sidebar_toggle.checked = true;
+            } else {
+                html.classList.remove('sidebar-visible');
+            }
+        </script>
+
+        <nav id="sidebar" class="sidebar" aria-label="Table of contents">
+            <!-- populated by js -->
+            <mdbook-sidebar-scrollbox class="sidebar-scrollbox"></mdbook-sidebar-scrollbox>
+            <noscript>
+                <iframe class="sidebar-iframe-outer" src="../toc.html"></iframe>
+            </noscript>
+            <div id="sidebar-resize-handle" class="sidebar-resize-handle">
+                <div class="sidebar-resize-indicator"></div>
+            </div>
+        </nav>
+
+        <div id="page-wrapper" class="page-wrapper">
+
+            <div class="page">
+                <div id="menu-bar-hover-placeholder"></div>
+                <div id="menu-bar" class="menu-bar sticky">
+                    <div class="left-buttons">
+                        <label id="sidebar-toggle" class="icon-button" for="sidebar-toggle-anchor" title="Toggle Table of Contents" aria-label="Toggle Table of Contents" aria-controls="sidebar">
+                            <i class="fa fa-bars"></i>
+                        </label>
+                        <button id="theme-toggle" class="icon-button" type="button" title="Change theme" aria-label="Change theme" aria-haspopup="true" aria-expanded="false" aria-controls="theme-list">
+                            <i class="fa fa-paint-brush"></i>
+                        </button>
+                        <ul id="theme-list" class="theme-popup" aria-label="Themes" role="menu">
+                            <li role="none"><button role="menuitem" class="theme" id="default_theme">Auto</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="light">Light</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="rust">Rust</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="coal">Coal</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="navy">Navy</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="ayu">Ayu</button></li>
+                        </ul>
+                        <button id="search-toggle" class="icon-button" type="button" title="Search (`/`)" aria-label="Toggle Searchbar" aria-expanded="false" aria-keyshortcuts="/ s" aria-controls="searchbar">
+                            <i class="fa fa-search"></i>
+                        </button>
+                    </div>
+
+                    <h1 class="menu-title">Veld — Agentic Memory</h1>
+
+                    <div class="right-buttons">
+                        <a href="../print.html" title="Print this book" aria-label="Print this book">
+                            <i id="print-button" class="fa fa-print"></i>
+                        </a>
+                        <a href="https://github.com/Portll/veld" title="Git repository" aria-label="Git repository">
+                            <i id="git-repository-button" class="fa fa-github"></i>
+                        </a>
+                        <a href="https://github.com/Portll/veld/edit/main/docs/src/guides/network-access.md" title="Suggest an edit" aria-label="Suggest an edit" rel="edit">
+                            <i id="git-edit-button" class="fa fa-edit"></i>
+                        </a>
+
+                    </div>
+                </div>
+
+                <div id="search-wrapper" class="hidden">
+                    <form id="searchbar-outer" class="searchbar-outer">
+                        <div class="search-wrapper">
+                            <input type="search" id="searchbar" name="searchbar" placeholder="Search this book ..." aria-controls="searchresults-outer" aria-describedby="searchresults-header">
+                            <div class="spinner-wrapper">
+                                <i class="fa fa-spinner fa-spin"></i>
+                            </div>
+                        </div>
+                    </form>
+                    <div id="searchresults-outer" class="searchresults-outer hidden">
+                        <div id="searchresults-header" class="searchresults-header"></div>
+                        <ul id="searchresults">
+                        </ul>
+                    </div>
+                </div>
+
+                <!-- Apply ARIA attributes after the sidebar and the sidebar toggle button are added to the DOM -->
+                <script>
+                    document.getElementById('sidebar-toggle').setAttribute('aria-expanded', sidebar === 'visible');
+                    document.getElementById('sidebar').setAttribute('aria-hidden', sidebar !== 'visible');
+                    Array.from(document.querySelectorAll('#sidebar a')).forEach(function(link) {
+                        link.setAttribute('tabIndex', sidebar === 'visible' ? 0 : -1);
+                    });
+                </script>
+
+                <div id="content" class="content">
+                    <main>
+                        <h1 id="reaching-veld-from-another-machine"><a class="header" href="#reaching-veld-from-another-machine">Reaching Veld from another machine</a></h1>
+<p><code>veld server</code> listens on <code>127.0.0.1:3030</code> in plain HTTP by default. Every protected request
+carries the API key (<code>X-API-Key</code> or <code>Authorization: Bearer</code>), the replication routes also
+carry the admin key, and the bodies carry memory content. This page covers the three ways
+to reach the server from another machine, and how each client is configured to trust it.</p>
+<div class="table-wrapper"><table><thead><tr><th>Option</th><th>Veld listens on</th><th>Who can reach it</th><th>Certificates</th></tr></thead><tbody>
+<tr><td><a href="#option-1-tailscale-serve">Tailscale Serve</a></td><td>loopback only</td><td>devices on your tailnet</td><td>issued by Tailscale</td></tr>
+<tr><td><a href="#option-2-native-tls-listener">Native TLS listener</a></td><td>loopback HTTP plus a TLS port</td><td>whoever can reach the TLS port</td><td>yours, optionally with client certificates</td></tr>
+<tr><td><a href="#option-3-tls-terminating-reverse-proxy">Reverse proxy</a></td><td>loopback, or an interface the proxy reaches</td><td>whoever can reach the proxy</td><td>managed by the proxy</td></tr>
+</tbody></table>
+</div>
+<h2 id="why-not-veld_host0000-alone"><a class="header" href="#why-not-veld_host0000-alone">Why not <code>VELD_HOST=0.0.0.0</code> alone</a></h2>
+<p><code>VELD_HOST=0.0.0.0</code> makes the HTTP listener answer on every interface, still in plain HTTP:</p>
+<ul>
+<li>The API key, the admin key and memory content cross the network in cleartext. Anyone on
+the path can read them and reuse the key.</li>
+<li>Rate limiting switches on. Outside production mode, a server bound to <code>127.0.0.1</code>,
+<code>localhost</code> or <code>::1</code> runs with no rate limit unless <code>VELD_RATE_LIMIT</code> is set; any other
+bind gets the default of 4000 requests per second, counted per client IP address
+(<code>VELD_RATE_LIMIT</code>, <code>VELD_RATE_BURST</code>).</li>
+<li>The key-management routes (<code>/api/user_auth/admin/keys/*</code>, which carry passphrases) answer
+<code>403 TLS_REQUIRED</code> on a non-loopback bind unless <code>VELD_TLS_ACK=true</code> or the request
+arrived over the native TLS listener.</li>
+</ul>
+<p>Use one of the options below instead.</p>
+<h2 id="option-1-tailscale-serve"><a class="header" href="#option-1-tailscale-serve">Option 1: Tailscale Serve</a></h2>
+<p>Keep Veld on loopback and let Tailscale terminate TLS. On the machine running Veld:</p>
+<pre><code class="language-sh">tailscale serve --bg --https=3030 http://127.0.0.1:3030
+</code></pre>
+<p>Clients on the tailnet use <code>https://&lt;machine&gt;.&lt;tailnet&gt;.ts.net:3030</code>. The certificate is
+issued by Tailscale for that name from a public CA, so clients need no extra trust
+configuration; HTTPS certificates must be enabled for the tailnet. <code>tailscale serve status</code>
+shows the mapping and <code>tailscale serve reset</code> removes it.</p>
+<p>Do not use <code>tailscale funnel</code>: it publishes the port to the internet.</p>
+<p>Veld sees every request arrive from <code>127.0.0.1</code>. Its bind is loopback, so rate limiting
+stays off and the key-management routes accept requests; the API key still gates every
+protected route, and the tailnet's access rules decide which devices reach the port.</p>
+<p>Pick this when every client is on the same tailnet. Nothing changes on the Veld side.</p>
+<h2 id="option-2-native-tls-listener"><a class="header" href="#option-2-native-tls-listener">Option 2: Native TLS listener</a></h2>
+<p>Veld can run a TLS listener beside the loopback HTTP listener, which stays as it is:</p>
+<div class="table-wrapper"><table><thead><tr><th>Variable</th><th>Meaning</th></tr></thead><tbody>
+<tr><td><code>VELD_TLS_CERT</code></td><td>Server certificate chain, PEM file</td></tr>
+<tr><td><code>VELD_TLS_KEY</code></td><td>Server private key, PEM file</td></tr>
+<tr><td><code>VELD_TLS_PORT</code></td><td>Port of the TLS listener</td></tr>
+<tr><td><code>VELD_TLS_HOST</code></td><td>Address the TLS listener binds (default <code>0.0.0.0</code>)</td></tr>
+<tr><td><code>VELD_TLS_CLIENT_CA</code></td><td>Optional. PEM bundle of the CA that signs client certificates; setting it enables mutual TLS on the TLS listener</td></tr>
+</tbody></table>
+</div>
+<p>The same settings are <code>tls_cert</code>, <code>tls_key</code>, <code>tls_port</code>, <code>tls_host</code> and <code>tls_client_ca</code> in
+<code>config.toml</code>, and <code>--tls-cert</code>, <code>--tls-key</code>, <code>--tls-port</code>, <code>--tls-host</code> and
+<code>--tls-client-ca</code> on <code>veld server</code>.</p>
+<ul>
+<li><strong>All or none.</strong> The listener starts when <code>VELD_TLS_CERT</code>, <code>VELD_TLS_KEY</code> and
+<code>VELD_TLS_PORT</code> are all set. Values are trimmed, and a blank one counts as unset, from
+the environment, <code>config.toml</code> or the command line alike. Any of the five set without
+those three refuses to boot,
+naming what is set and what is missing; so does a certificate, key or client CA that does
+not parse, a key that does not match the certificate, or the plain listener's port on an
+overlapping host. The refusal comes before any store opens.</li>
+<li><strong>Certificate rotation.</strong> The certificate and key files are checked every 30 seconds and
+reloaded when either changes; on Unix, <code>SIGHUP</code> reloads them at once. A reload that fails
+logs an error naming the file and keeps serving the previous certificate. While the TLS
+listener runs, <code>SIGHUP</code> no longer stops the process. The client CA is read at start only.</li>
+<li><strong>Handshakes</strong> run off the accept loop, each with a 10-second limit, so a client that
+connects and stays silent does not hold up others. At most 256 run at a time, and at
+most 16 from one IP address. One IP address may also hold at most 64 TLS connections,
+handshaking or established. A connection over either per-address cap is closed as soon
+as it is accepted. The caps bound what one host can hold; they do not stop a flood from
+many addresses.</li>
+<li><strong>Protocols:</strong> TLS 1.2 and 1.3, ALPN <code>http/1.1</code> only. A client that offers <code>h2</code> gets
+HTTP/1.1, so WebSocket upgrades, the <code>?api_key=</code> WebSocket fallback and passkey sign-in,
+which reads the <code>Host</code> header, work as on the plain listener.</li>
+<li><strong>Rate limiting</strong> stays on when the TLS listener binds anything other than loopback, even
+with the plain listener on <code>127.0.0.1</code>.</li>
+<li><strong>Key management:</strong> a request that arrives over the TLS listener counts as private
+transport, so the key-management routes accept it whatever <code>VELD_HOST</code> is.</li>
+</ul>
+<p>The server's entry in the <a href="../architecture/instance-registry.html">instance registry</a> gains
+<code>tls_url</code> for the TLS listener, named by the machine's hostname when the listener binds a
+wildcard address. <code>base_url</code> stays the loopback HTTP URL, so the monitor and
+other local tools keep connecting over loopback.</p>
+<p>The certificate must name the host clients connect to in its subjectAltName. A leaf issued
+for <code>m5pro-2.local</code> is reached as <code>https://m5pro-2.local:&lt;port&gt;</code>; connecting by IP address
+fails verification unless the certificate lists that address.</p>
+<p>With mutual TLS, clients still send the API key; a client certificate does not replace
+it. The MCP server and the hooks do not present client certificates, so they cannot use a
+TLS listener that requires one. The replication follower can (see below).</p>
+<p>Pick this when clients are outside a tailnet, or on a LAN, and you can issue a certificate,
+for example from a private CA. It is the only option here that can require client
+certificates.</p>
+<h2 id="option-3-tls-terminating-reverse-proxy"><a class="header" href="#option-3-tls-terminating-reverse-proxy">Option 3: TLS-terminating reverse proxy</a></h2>
+<p>Caddy, nginx, a cloud load balancer or Cloudflare Tunnel terminate TLS and forward plain
+HTTP to Veld.</p>
+<ul>
+<li><strong>Proxy on the same machine:</strong> forward to <code>http://127.0.0.1:3030</code> and leave Veld on
+loopback.</li>
+<li><strong>Proxy on another machine or in another container:</strong> Veld has to bind an interface the
+proxy can reach (<code>VELD_HOST</code>), and the hop between the proxy and Veld is plain HTTP; keep
+it on a private network. Set <code>VELD_TLS_ACK=true</code> to state that TLS terminates in front of
+Veld. It silences the production-mode warning about a non-loopback bind and lets the
+key-management routes run on that bind.</li>
+<li>With a non-loopback bind, rate limiting counts requests by the peer address, which is the
+proxy's: every client behind it shares one budget.</li>
+</ul>
+<p>Pick this when a proxy already fronts your services, or you need certificates from a
+public CA (ACME) on a public name.</p>
+<h2 id="client-configuration"><a class="header" href="#client-configuration">Client configuration</a></h2>
+<h3 id="rust-clients-veld_ca_cert"><a class="header" href="#rust-clients-veld_ca_cert">Rust clients: <code>VELD_CA_CERT</code></a></h3>
+<p><code>VELD_CA_CERT</code> is the path to a PEM file holding one or more CA certificates. They are
+added to the roots compiled into the binary (the webpki list); they do not replace them,
+and the operating system's certificate store is not read. It is read by:</p>
+<ul>
+<li>the replication follower, when a follow starts (<code>VELD_REPLICATE_FROM</code> at boot, or
+<code>POST /api/admin/replication/follow</code>);</li>
+<li>status-core, used by the Veld GUI (monitor), the status TUI and the status widget. Its
+poller and its event-stream (SSE) client are built once, when <code>StatusClient::spawn</code>
+runs, and read it then; each one-shot call (users, dials, seeding, the security and
+data requests) reads it again. <code>restart_instance</code> keeps a plain client, without
+<code>VELD_CA_CERT</code>, for its <code>/health</code> probes of the server's <code>base_url</code>, which the registry
+keeps on loopback HTTP;</li>
+<li>the terminal dashboard (<code>veld-tui</code>), once at start. A bad bundle stops it before the
+screen opens. Its <code>statusline</code> mode, whose only output is the line Claude Code shows,
+falls back to the built-in roots instead, so its fire-and-forget report fails like any
+unreachable server.</li>
+</ul>
+<p>A file that cannot be read, holds no certificate or does not parse is an error naming the
+variable and the path; it is never skipped. The follower then does not follow: at boot the
+log shows <code>Replication: not following at boot: VELD_CA_CERT=…</code>, and the follow route
+answers <code>500 replication_failed</code> with the message in <code>detail</code>. status-core returns the
+error from <code>StatusClient::spawn</code> or from the one-shot call instead of connecting without
+the CA.</p>
+<p>Use absolute paths. The path is opened as given, and <code>~</code> is not expanded.</p>
+<h3 id="replication-follower-with-a-client-certificate"><a class="header" href="#replication-follower-with-a-client-certificate">Replication follower with a client certificate</a></h3>
+<div class="table-wrapper"><table><thead><tr><th>Variable</th><th>Meaning</th></tr></thead><tbody>
+<tr><td><code>VELD_REPLICATE_CLIENT_CERT</code></td><td>The follower's certificate chain, PEM, leaf first</td></tr>
+<tr><td><code>VELD_REPLICATE_CLIENT_KEY</code></td><td>Its private key, PEM: PKCS#8, PKCS#1 (RSA) or SEC1 (EC)</td></tr>
+</tbody></table>
+</div>
+<p>Set both or neither. One without the other is an error naming both variables, reported
+where the follow is reported, as above; so is a file that cannot be read or does not hold
+a certificate or a key. The files are read when a follow starts, so after replacing them,
+follow again or restart the server.</p>
+<p>A leader on another host must still be <code>https</code>. <code>VELD_REPLICATE_INSECURE_HTTP=1</code> accepts
+plain HTTP on a private link, and then no certificate is presented.</p>
+<p>The follow route refuses to follow this instance itself by any URL, its TLS URL included:
+the leader's status reports an instance id, new at every start, and a leader that reports
+this process's id is refused with <code>409 would_loop</code>. A follow started at boot with
+<code>VELD_REPLICATE_FROM</code> makes the same check on its first poll: it stops following, logs an
+error and leaves <code>&lt;source&gt; is this instance; following stopped</code> in the status route's
+<code>last_error</code>. A leader too old to report an id is followed. A leader that already follows this instance is refused by comparing URLs: it is
+caught when it follows this instance's loopback URL, not its TLS URL or a proxy URL. Do not
+point two instances at each other.</p>
+<h3 id="mcp-server-and-hooks"><a class="header" href="#mcp-server-and-hooks">MCP server and hooks</a></h3>
+<div class="table-wrapper"><table><thead><tr><th>Variable</th><th>Meaning</th></tr></thead><tbody>
+<tr><td><code>VELD_API_URL</code></td><td>Server URL, e.g. <code>https://m5pro-2.local:3443</code> (default <code>http://127.0.0.1:3030</code>)</td></tr>
+<tr><td><code>VELD_API_KEY</code></td><td>API key. The MCP server exits without one for a non-local URL; the hooks fall back to <code>api_key</code> in Veld's <code>config.toml</code></td></tr>
+<tr><td><code>NODE_EXTRA_CA_CERTS</code></td><td>PEM file of extra CA certificates, for a server certificate from a private CA</td></tr>
+</tbody></table>
+</div>
+<p>The MCP server warns on a non-local <code>http://</code> URL unless <code>VELD_ALLOW_HTTP=true</code>. Its
+streaming connection uses the same URL with the scheme changed, so <code>https://</code> becomes
+<code>wss://</code>.</p>
+<p>The hooks run under Bun (<code>bun run …/memory-hook.ts</code> in <code>hooks/claude-settings.json</code>). The
+repository's <code>.mcp.json</code> also starts the MCP server with Bun; the published <code>veld-mcp</code>
+entry point is built for Node. Both runtimes read <code>NODE_EXTRA_CA_CERTS</code> once, when the
+process starts (checked with Bun 1.3.14 and Node 26: <code>tls.getCACertificates("extra")</code>
+returns the file's certificates), so it has to be in the environment the process is
+started with: the <code>env</code> block of the MCP server's configuration, and the environment of
+the Claude Code process, which the hooks inherit. Bun also accepts <code>--use-system-ca</code> to
+trust the operating system's store.</p>
+<p>Do not set <code>NODE_TLS_REJECT_UNAUTHORIZED=0</code>; it turns verification off for every
+connection the process makes.</p>
+<h2 id="example-a-private-ca-in-substratetls"><a class="header" href="#example-a-private-ca-in-substratetls">Example: a private CA in <code>~/.substrate/tls</code></a></h2>
+<p>The CA certificate is <code>~/.substrate/tls/ca.pem</code>, and it signed <code>server.pem</code> (the leaf for
+<code>m5pro-2.local</code>, followed by any intermediates) with its key <code>server.key</code>. The port 3443
+and the home directory <code>/Users/you</code> are example values.</p>
+<p>On <code>m5pro-2</code>, in the server's environment:</p>
+<pre><code class="language-sh">VELD_TLS_CERT=/Users/you/.substrate/tls/server.pem
+VELD_TLS_KEY=/Users/you/.substrate/tls/server.key
+VELD_TLS_PORT=3443
+</code></pre>
+<p>On another machine, check the chain before configuring clients. The last line should read
+<code>Verify return code: 0 (ok)</code>:</p>
+<pre><code class="language-sh">openssl s_client -connect m5pro-2.local:3443 -servername m5pro-2.local \
+  -CAfile /Users/you/.substrate/tls/ca.pem &lt;/dev/null
+</code></pre>
+<p>MCP server and hooks:</p>
+<pre><code class="language-sh">VELD_API_URL=https://m5pro-2.local:3443
+VELD_API_KEY=&lt;api key&gt;
+NODE_EXTRA_CA_CERTS=/Users/you/.substrate/tls/ca.pem
+</code></pre>
+<p>A follower:</p>
+<pre><code class="language-sh">VELD_REPLICATE_FROM=https://m5pro-2.local:3443
+VELD_REPLICATE_ADMIN_KEY=&lt;leader's admin key&gt;
+VELD_REPLICATE_API_KEY=&lt;leader's api key&gt;
+VELD_CA_CERT=/Users/you/.substrate/tls/ca.pem
+</code></pre>
+<p>To require client certificates, add <code>VELD_TLS_CLIENT_CA=/Users/you/.substrate/tls/ca.pem</code>
+on the server, issue the follower a leaf from the same CA, and add to the follower:</p>
+<pre><code class="language-sh">VELD_REPLICATE_CLIENT_CERT=/Users/you/.substrate/tls/replica.pem
+VELD_REPLICATE_CLIENT_KEY=/Users/you/.substrate/tls/replica.key
+</code></pre>
+<p><code>openssl s_client</code> with <code>-cert</code> and <code>-key</code> added checks that pair the same way. The MCP
+server and hooks cannot connect to the TLS listener once it requires client certificates;
+point them at a Tailscale Serve URL or a proxy instead.</p>
+<h2 id="see-also"><a class="header" href="#see-also">See also</a></h2>
+<ul>
+<li><a href="deploying.html">Deploying</a></li>
+<li><a href="../architecture/replication.html">Live replication</a></li>
+<li><a href="../security.html">Security</a></li>
+</ul>
+
+                    </main>
+
+                    <nav class="nav-wrapper" aria-label="Page navigation">
+                        <!-- Mobile navigation buttons -->
+                            <a rel="prev" href="../guides/deploying.html" class="mobile-nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                                <i class="fa fa-angle-left"></i>
+                            </a>
+
+                            <a rel="next prefetch" href="../guides/relational-backends.html" class="mobile-nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                                <i class="fa fa-angle-right"></i>
+                            </a>
+
+                        <div style="clear: both"></div>
+                    </nav>
+                </div>
+            </div>
+
+            <nav class="nav-wide-wrapper" aria-label="Page navigation">
+                    <a rel="prev" href="../guides/deploying.html" class="nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                        <i class="fa fa-angle-left"></i>
+                    </a>
+
+                    <a rel="next prefetch" href="../guides/relational-backends.html" class="nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                        <i class="fa fa-angle-right"></i>
+                    </a>
+            </nav>
+
+        </div>
+
+
+
+
+        <script>
+            window.playground_copyable = true;
+        </script>
+
+
+        <script src="../elasticlunr.min.js"></script>
+        <script src="../mark.min.js"></script>
+        <script src="../searcher.js"></script>
+
+        <script src="../clipboard.min.js"></script>
+        <script src="../highlight.js"></script>
+        <script src="../book.js"></script>
+
+        <!-- Custom JS scripts -->
+        <script src="../mermaid.min.js"></script>
+        <script src="../mermaid-init.js"></script>
+
+
+
+    </div>
+    </body>
+</html>

@@ -1,0 +1,339 @@
+<!DOCTYPE HTML>
+<html lang="en" class="rust sidebar-visible" dir="ltr">
+    <head>
+        <!-- Book generated using mdBook -->
+        <meta charset="UTF-8">
+        <title>Consolidation - Veld — Agentic Memory</title>
+
+
+        <!-- Custom HTML head -->
+
+        <meta name="description" content="">
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <meta name="theme-color" content="#ffffff">
+
+        <link rel="icon" href="../favicon.svg">
+        <link rel="shortcut icon" href="../favicon.png">
+        <link rel="stylesheet" href="../css/variables.css">
+        <link rel="stylesheet" href="../css/general.css">
+        <link rel="stylesheet" href="../css/chrome.css">
+        <link rel="stylesheet" href="../css/print.css" media="print">
+
+        <!-- Fonts -->
+        <link rel="stylesheet" href="../FontAwesome/css/font-awesome.css">
+        <link rel="stylesheet" href="../fonts/fonts.css">
+
+        <!-- Highlight.js Stylesheets -->
+        <link rel="stylesheet" id="highlight-css" href="../highlight.css">
+        <link rel="stylesheet" id="tomorrow-night-css" href="../tomorrow-night.css">
+        <link rel="stylesheet" id="ayu-highlight-css" href="../ayu-highlight.css">
+
+        <!-- Custom theme stylesheets -->
+
+
+        <!-- Provide site root and default themes to javascript -->
+        <script>
+            const path_to_root = "../";
+            const default_light_theme = "rust";
+            const default_dark_theme = "navy";
+            window.path_to_searchindex_js = "../searchindex.js";
+        </script>
+        <!-- Start loading toc.js asap -->
+        <script src="../toc.js"></script>
+    </head>
+    <body>
+    <div id="mdbook-help-container">
+        <div id="mdbook-help-popup">
+            <h2 class="mdbook-help-title">Keyboard shortcuts</h2>
+            <div>
+                <p>Press <kbd>←</kbd> or <kbd>→</kbd> to navigate between chapters</p>
+                <p>Press <kbd>S</kbd> or <kbd>/</kbd> to search in the book</p>
+                <p>Press <kbd>?</kbd> to show this help</p>
+                <p>Press <kbd>Esc</kbd> to hide this help</p>
+            </div>
+        </div>
+    </div>
+    <div id="body-container">
+        <!-- Work around some values being stored in localStorage wrapped in quotes -->
+        <script>
+            try {
+                let theme = localStorage.getItem('mdbook-theme');
+                let sidebar = localStorage.getItem('mdbook-sidebar');
+
+                if (theme.startsWith('"') && theme.endsWith('"')) {
+                    localStorage.setItem('mdbook-theme', theme.slice(1, theme.length - 1));
+                }
+
+                if (sidebar.startsWith('"') && sidebar.endsWith('"')) {
+                    localStorage.setItem('mdbook-sidebar', sidebar.slice(1, sidebar.length - 1));
+                }
+            } catch (e) { }
+        </script>
+
+        <!-- Set the theme before any content is loaded, prevents flash -->
+        <script>
+            const default_theme = window.matchMedia("(prefers-color-scheme: dark)").matches ? default_dark_theme : default_light_theme;
+            let theme;
+            try { theme = localStorage.getItem('mdbook-theme'); } catch(e) { }
+            if (theme === null || theme === undefined) { theme = default_theme; }
+            const html = document.documentElement;
+            html.classList.remove('rust')
+            html.classList.add(theme);
+            html.classList.add("js");
+        </script>
+
+        <input type="checkbox" id="sidebar-toggle-anchor" class="hidden">
+
+        <!-- Hide / unhide sidebar before it is displayed -->
+        <script>
+            let sidebar = null;
+            const sidebar_toggle = document.getElementById("sidebar-toggle-anchor");
+            if (document.body.clientWidth >= 1080) {
+                try { sidebar = localStorage.getItem('mdbook-sidebar'); } catch(e) { }
+                sidebar = sidebar || 'visible';
+            } else {
+                sidebar = 'hidden';
+                sidebar_toggle.checked = false;
+            }
+            if (sidebar === 'visible') {
+                sidebar_toggle.checked = true;
+            } else {
+                html.classList.remove('sidebar-visible');
+            }
+        </script>
+
+        <nav id="sidebar" class="sidebar" aria-label="Table of contents">
+            <!-- populated by js -->
+            <mdbook-sidebar-scrollbox class="sidebar-scrollbox"></mdbook-sidebar-scrollbox>
+            <noscript>
+                <iframe class="sidebar-iframe-outer" src="../toc.html"></iframe>
+            </noscript>
+            <div id="sidebar-resize-handle" class="sidebar-resize-handle">
+                <div class="sidebar-resize-indicator"></div>
+            </div>
+        </nav>
+
+        <div id="page-wrapper" class="page-wrapper">
+
+            <div class="page">
+                <div id="menu-bar-hover-placeholder"></div>
+                <div id="menu-bar" class="menu-bar sticky">
+                    <div class="left-buttons">
+                        <label id="sidebar-toggle" class="icon-button" for="sidebar-toggle-anchor" title="Toggle Table of Contents" aria-label="Toggle Table of Contents" aria-controls="sidebar">
+                            <i class="fa fa-bars"></i>
+                        </label>
+                        <button id="theme-toggle" class="icon-button" type="button" title="Change theme" aria-label="Change theme" aria-haspopup="true" aria-expanded="false" aria-controls="theme-list">
+                            <i class="fa fa-paint-brush"></i>
+                        </button>
+                        <ul id="theme-list" class="theme-popup" aria-label="Themes" role="menu">
+                            <li role="none"><button role="menuitem" class="theme" id="default_theme">Auto</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="light">Light</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="rust">Rust</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="coal">Coal</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="navy">Navy</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="ayu">Ayu</button></li>
+                        </ul>
+                        <button id="search-toggle" class="icon-button" type="button" title="Search (`/`)" aria-label="Toggle Searchbar" aria-expanded="false" aria-keyshortcuts="/ s" aria-controls="searchbar">
+                            <i class="fa fa-search"></i>
+                        </button>
+                    </div>
+
+                    <h1 class="menu-title">Veld — Agentic Memory</h1>
+
+                    <div class="right-buttons">
+                        <a href="../print.html" title="Print this book" aria-label="Print this book">
+                            <i id="print-button" class="fa fa-print"></i>
+                        </a>
+                        <a href="https://github.com/Portll/veld" title="Git repository" aria-label="Git repository">
+                            <i id="git-repository-button" class="fa fa-github"></i>
+                        </a>
+                        <a href="https://github.com/Portll/veld/edit/main/docs/src/architecture/consolidation.md" title="Suggest an edit" aria-label="Suggest an edit" rel="edit">
+                            <i id="git-edit-button" class="fa fa-edit"></i>
+                        </a>
+
+                    </div>
+                </div>
+
+                <div id="search-wrapper" class="hidden">
+                    <form id="searchbar-outer" class="searchbar-outer">
+                        <div class="search-wrapper">
+                            <input type="search" id="searchbar" name="searchbar" placeholder="Search this book ..." aria-controls="searchresults-outer" aria-describedby="searchresults-header">
+                            <div class="spinner-wrapper">
+                                <i class="fa fa-spinner fa-spin"></i>
+                            </div>
+                        </div>
+                    </form>
+                    <div id="searchresults-outer" class="searchresults-outer hidden">
+                        <div id="searchresults-header" class="searchresults-header"></div>
+                        <ul id="searchresults">
+                        </ul>
+                    </div>
+                </div>
+
+                <!-- Apply ARIA attributes after the sidebar and the sidebar toggle button are added to the DOM -->
+                <script>
+                    document.getElementById('sidebar-toggle').setAttribute('aria-expanded', sidebar === 'visible');
+                    document.getElementById('sidebar').setAttribute('aria-hidden', sidebar !== 'visible');
+                    Array.from(document.querySelectorAll('#sidebar a')).forEach(function(link) {
+                        link.setAttribute('tabIndex', sidebar === 'visible' ? 0 : -1);
+                    });
+                </script>
+
+                <div id="content" class="content">
+                    <main>
+                        <h1 id="consolidation"><a class="header" href="#consolidation">Consolidation</a></h1>
+<p>Consolidation is veld's background maintenance pipeline. It runs as a detached
+<code>tokio::task</code> (so it survives the 60s HTTP timeout) and does three things:</p>
+<ol>
+<li><strong>Fact extraction</strong> — distill raw memories into structured semantic facts.</li>
+<li><strong>Maintenance</strong> — replay important memories, consolidate tiers, apply decay.</li>
+<li><strong>Graph strengthening</strong> — apply Hebbian edge boosts from co-retrieval.</li>
+</ol>
+<pre class="mermaid">flowchart TB
+    T[&quot;Trigger:&lt;br/&gt;POST /api/consolidate&lt;br/&gt;or sleep-phase&quot;] --&gt; LK{&quot;Acquire&lt;br/&gt;per-user lock&quot;}
+    LK --&gt;|busy| SKIP[&quot;Skip - already running&quot;]
+    LK --&gt;|got it| S1[&quot;Stage 1:&lt;br/&gt;Fact extraction&quot;]
+    S1 --&gt; S2[&quot;Stage 2: Maintenance&lt;br/&gt;- decay&lt;br/&gt;- tier promotion&lt;br/&gt;- replay&lt;br/&gt;- pattern detection&quot;]
+    S2 --&gt; S3[&quot;Stage 3: Graph strengthening&lt;br/&gt;- edge boosts&lt;br/&gt;- promotion propagation&quot;]
+    S3 --&gt; REL[&quot;Release lock&quot;]
+    REL --&gt; RPT[&quot;Available via&lt;br/&gt;/api/consolidation/report&quot;]
+</pre>
+<p>Implementation: <a href="https://github.com/Portll/veld/blob/main/src/handlers/consolidation.rs">src/handlers/consolidation.rs</a></p>
+<ul>
+<li><code>run_maintenance</code> on <code>MemorySystem</code> (in <a href="https://github.com/Portll/veld/blob/main/src/memory/mod.rs">src/memory/mod.rs</a>;
+the standalone <code>src/memory/maintenance.rs</code> file was removed when the FIX-R1
+labile-window expiry logic was ported inline into <code>run_maintenance</code> — see
+commit <code>2adb909d</code>)</li>
+<li><a href="https://github.com/Portll/veld/blob/main/src/memory/replay.rs">src/memory/replay.rs</a>.</li>
+</ul>
+<h2 id="per-user-locking"><a class="header" href="#per-user-locking">Per-user locking</a></h2>
+<pre><pre class="playground"><code class="language-rust"><span class="boring">#![allow(unused)]
+</span><span class="boring">fn main() {
+</span>static CONSOLIDATION_LOCKS: LazyLock&lt;DashMap&lt;String, Arc&lt;Mutex&lt;()&gt;&gt;&gt;&gt;
+    = LazyLock::new(DashMap::new);
+<span class="boring">}</span></code></pre></pre>
+<p>Concurrent consolidation runs for the same user would double-strengthen
+edges and waste work. The per-user <code>try_lock()</code> returns immediately if a
+consolidation is already in progress, and the duplicate request silently
+skips.</p>
+<p>This pattern is the canonical "per-user serialization" model in veld. New
+write paths that mutate shared per-user state should use the same pattern.</p>
+<h2 id="triggers"><a class="header" href="#triggers">Triggers</a></h2>
+<ul>
+<li><strong>Manual</strong> — <code>POST /api/consolidate</code> kicks off the pipeline.</li>
+<li><strong>Sleep phase</strong> — <code>POST /api/consolidation/sleep</code> runs a deeper replay
+pass for long-term memory formation. Inspired by hippocampal-cortical
+consolidation during sleep.</li>
+<li><strong>Automatic (planned)</strong> — N-ingest-trigger cadence will fire mini-lint
+passes and consolidation runs after every N memories ingested (see
+<a href="https://github.com/Portll/veld/blob/main/CLAUDE.md">LLM-Wiki Phase 4</a>).</li>
+</ul>
+<h2 id="stage-1--fact-extraction"><a class="header" href="#stage-1--fact-extraction">Stage 1 — Fact extraction</a></h2>
+<p><code>SemanticConsolidator::distill_facts()</code> walks recent memories and emits
+structured <code>SemanticFact</code> records (<code>subject</code>, <code>predicate</code>, <code>object</code>, plus
+provenance). Fact extraction uses LLM prompting where the <code>llm-parser</code>
+feature flag is enabled; otherwise it uses rule-based pattern matching.</p>
+<p>Extracted facts are stored separately from raw memories in <code>SemanticFactStore</code>
+and queryable via <code>/api/facts/*</code> endpoints.</p>
+<h2 id="stage-2--maintenance"><a class="header" href="#stage-2--maintenance">Stage 2 — Maintenance</a></h2>
+<p><code>run_maintenance(decay_factor, user_id, apply_promotions)</code> performs:</p>
+<ul>
+<li><strong>Decay</strong> — applies the multi-time-scale decay function from
+<a href="https://github.com/Portll/veld/blob/main/src/decay.rs">src/decay.rs</a>. Anchored memories are exempt.</li>
+<li><strong>Tier promotion</strong> — checks each memory against <code>TIER_PROMOTION_*</code> constants
+and moves it up a tier when criteria are met.</li>
+<li><strong>Replay</strong> — re-evaluates Hebbian edge candidates among memories that were
+retrieved together since the last consolidation. Returns an <code>edge_boosts</code>
+list.</li>
+<li><strong>Pattern detection</strong> — scans for repeated patterns and writes new
+episode-level summaries.</li>
+</ul>
+<h2 id="stage-3--graph-strengthening"><a class="header" href="#stage-3--graph-strengthening">Stage 3 — Graph strengthening</a></h2>
+<p>The <code>edge_boosts</code> from replay are applied to the graph:</p>
+<pre><pre class="playground"><code class="language-rust"><span class="boring">#![allow(unused)]
+</span><span class="boring">fn main() {
+</span>graph.strengthen_memory_edges(&amp;edge_boosts)
+    -&gt; (edges_strengthened: usize, promotion_boosts: Vec&lt;...&gt;)
+<span class="boring">}</span></code></pre></pre>
+<p><code>promotion_boosts</code> are propagated back to the memories — when an edge crosses
+a strength threshold, both endpoint memories receive an importance bonus
+(<code>apply_edge_promotion_boosts</code>).</p>
+<h2 id="consolidation-report"><a class="header" href="#consolidation-report">Consolidation report</a></h2>
+<p><code>POST /api/consolidation/report</code> returns:</p>
+<ul>
+<li>Number of facts extracted in the last run</li>
+<li>Edges strengthened</li>
+<li>Memories promoted between tiers</li>
+<li>Decay deltas</li>
+<li>Duration</li>
+</ul>
+<p>This is the closest existing primitive to a "lint" pass. The LLM-Wiki plan
+extends it (Phase 4) with orphan detection, contradiction surfacing, stale-
+derived-page detection, and file-cite-missing checks.</p>
+<h2 id="gap-topology--whats-missing"><a class="header" href="#gap-topology--whats-missing">Gap topology — what's missing</a></h2>
+<p><a href="https://github.com/Portll/veld/tree/main/src/memory/gap_topology"><code>src/memory/gap_topology/</code></a>
+runs alongside consolidation. It uses Voronoi decomposition over the graph
+to identify <em>gaps</em> — entity neighbourhoods with sparse coverage. Gap
+findings can surface to the agent as "you should ask the user about X"
+hints, or simply rank future ingest priorities.</p>
+<h2 id="see-also"><a class="header" href="#see-also">See also</a></h2>
+<ul>
+<li><a href="memory-tiers.html">Memory tiers</a> — what the tier promotion writes</li>
+<li><a href="knowledge-graph.html">Knowledge graph</a> — what edge strengthening touches</li>
+<li><a href="intent-log.html">Intent log</a> — consolidation events are also journalled</li>
+</ul>
+
+                    </main>
+
+                    <nav class="nav-wrapper" aria-label="Page navigation">
+                        <!-- Mobile navigation buttons -->
+                            <a rel="prev" href="../architecture/memory-tiers.html" class="mobile-nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                                <i class="fa fa-angle-left"></i>
+                            </a>
+
+                            <a rel="next prefetch" href="../architecture/ingest.html" class="mobile-nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                                <i class="fa fa-angle-right"></i>
+                            </a>
+
+                        <div style="clear: both"></div>
+                    </nav>
+                </div>
+            </div>
+
+            <nav class="nav-wide-wrapper" aria-label="Page navigation">
+                    <a rel="prev" href="../architecture/memory-tiers.html" class="nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                        <i class="fa fa-angle-left"></i>
+                    </a>
+
+                    <a rel="next prefetch" href="../architecture/ingest.html" class="nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                        <i class="fa fa-angle-right"></i>
+                    </a>
+            </nav>
+
+        </div>
+
+
+
+
+        <script>
+            window.playground_copyable = true;
+        </script>
+
+
+        <script src="../elasticlunr.min.js"></script>
+        <script src="../mark.min.js"></script>
+        <script src="../searcher.js"></script>
+
+        <script src="../clipboard.min.js"></script>
+        <script src="../highlight.js"></script>
+        <script src="../book.js"></script>
+
+        <!-- Custom JS scripts -->
+        <script src="../mermaid.min.js"></script>
+        <script src="../mermaid-init.js"></script>
+
+
+
+    </div>
+    </body>
+</html>

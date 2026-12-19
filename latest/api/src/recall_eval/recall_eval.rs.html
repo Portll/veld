@@ -1,0 +1,1494 @@
+<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"><meta name="generator" content="rustdoc"><meta name="description" content="Source of the Rust file `src/bin/recall_eval.rs`."><title>recall_eval.rs - source</title><script>if(window.location.protocol!=="file:")document.head.insertAdjacentHTML("beforeend","SourceSerif4-Regular-6b053e98.ttf.woff2,FiraSans-Italic-81dc35de.woff2,FiraSans-Regular-0fe48ade.woff2,FiraSans-MediumItalic-ccf7e434.woff2,FiraSans-Medium-e1aa3f0a.woff2,SourceCodePro-Regular-8badfe75.ttf.woff2,SourceCodePro-Semibold-aa29a496.ttf.woff2".split(",").map(f=>`<link rel="preload" as="font" type="font/woff2"href="../../static.files/${f}">`).join(""))</script><link rel="stylesheet" href="../../static.files/normalize-9960930a.css"><link rel="stylesheet" href="../../static.files/rustdoc-203241e4.css"><meta name="rustdoc-vars" data-root-path="../../" data-static-root-path="../../static.files/" data-current-crate="recall_eval" data-themes="" data-resource-suffix="" data-rustdoc-version="1.100.1 (20ddd0171 2026-11-25)" data-channel="1.100.1" data-search-js="search-b167f383.js" data-stringdex-js="stringdex-b5109af9.js" data-settings-js="settings-170eb4bf.js" ><script src="../../static.files/storage-41dd4d93.js"></script><script defer src="../../static.files/src-script-813739b1.js"></script><script defer src="../../src-files.js"></script><script defer src="../../static.files/main-1814ead3.js"></script><noscript><link rel="stylesheet" href="../../static.files/noscript-9f56287d.css"></noscript><link rel="alternate icon" type="image/png" href="../../static.files/favicon-32x32-eab170b8.png"><link rel="icon" type="image/svg+xml" href="../../static.files/favicon-044be391.svg"></head><body class="rustdoc src"><a class="skip-main-content" href="#main-content">Skip to main content</a><!--[if lte IE 11]><div class="warning">This old browser is unsupported and will most likely display funky things.</div><![endif]--><nav class="sidebar"><div class="src-sidebar-title"><h2>Files</h2></div></nav><div class="sidebar-resizer" title="Drag to resize sidebar"></div><main><section id="main-content" class="content" tabindex="-1"><div class="main-heading"><h1><div class="sub-heading">recall_eval/</div>recall_eval.rs</h1><rustdoc-toolbar></rustdoc-toolbar></div><div class="example-wrap digits-4"><pre class="rust"><code><a href=#1 id=1 data-nosnippet>1</a><span class="doccomment">//! `recall-eval` — run the L1 smoke suite and emit a machine-diffable report.
+<a href=#2 id=2 data-nosnippet>2</a>//!
+<a href=#3 id=3 data-nosnippet>3</a>//! Used by:
+<a href=#4 id=4 data-nosnippet>4</a>//! - **RH-5 CI gate** to fail PRs that regress recall by more than the
+<a href=#5 id=5 data-nosnippet>5</a>//!   tolerance against the checked-in baseline.
+<a href=#6 id=6 data-nosnippet>6</a>//! - **RH-6 baseline capture** to record the current production numbers on
+<a href=#7 id=7 data-nosnippet>7</a>//!   `main`.
+<a href=#8 id=8 data-nosnippet>8</a>//! - **Humans** comparing embedder swaps, scoring tweaks, and pipeline
+<a href=#9 id=9 data-nosnippet>9</a>//!   refactors via JSON diff.
+<a href=#10 id=10 data-nosnippet>10</a>//!
+<a href=#11 id=11 data-nosnippet>11</a>//! See issue #266 for the full schema and acceptance criteria. RH-8 will
+<a href=#12 id=12 data-nosnippet>12</a>//! widen this binary with `--layer` once per-pipeline-layer attribution is
+<a href=#13 id=13 data-nosnippet>13</a>//! plumbed through `MemorySystem`.
+<a href=#14 id=14 data-nosnippet>14</a>
+<a href=#15 id=15 data-nosnippet>15</a></span><span class="kw">use </span>std::path::PathBuf;
+<a href=#16 id=16 data-nosnippet>16</a><span class="kw">use </span>std::process::Command;
+<a href=#17 id=17 data-nosnippet>17</a>
+<a href=#18 id=18 data-nosnippet>18</a><span class="kw">use </span>anyhow::{Context, <span class="prelude-ty">Result</span>};
+<a href=#19 id=19 data-nosnippet>19</a><span class="kw">use </span>clap::{Parser, ValueEnum};
+<a href=#20 id=20 data-nosnippet>20</a>
+<a href=#21 id=21 data-nosnippet>21</a><span class="kw">use </span>veld::memory::types::LayerMode;
+<a href=#22 id=22 data-nosnippet>22</a><span class="kw">use </span>veld::recall_harness::multihop::analyze_multihop;
+<a href=#23 id=23 data-nosnippet>23</a><span class="kw">use </span>veld::recall_harness::report::{
+<a href=#24 id=24 data-nosnippet>24</a>    compare_to_baseline, AblationReport, BridgeReport, DecayReport, DeltaCi, LearningCurveReport,
+<a href=#25 id=25 data-nosnippet>25</a>    MultiHopReport, PlantedRepetitionReport, ReachabilityReport, Report, SelectiveForgettingReport,
+<a href=#26 id=26 data-nosnippet>26</a>};
+<a href=#27 id=27 data-nosnippet>27</a><span class="kw">use </span>veld::recall_harness::runner::{
+<a href=#28 id=28 data-nosnippet>28</a>    analyze_ablation, analyze_funnel, analyze_graph_reachability, analyze_learning_curve,
+<a href=#29 id=29 data-nosnippet>29</a>    analyze_linking, run_smoke_suite_with_ranks, ReportWithRanks, RunInputs,
+<a href=#30 id=30 data-nosnippet>30</a>};
+<a href=#31 id=31 data-nosnippet>31</a>
+<a href=#32 id=32 data-nosnippet>32</a><span class="doccomment">/// Exit codes — kept stable so CI scripts can branch on them.
+<a href=#33 id=33 data-nosnippet>33</a></span><span class="kw">const </span>EXIT_PASS: i32 = <span class="number">0</span>;
+<a href=#34 id=34 data-nosnippet>34</a><span class="kw">const </span>EXIT_REGRESSION: i32 = <span class="number">1</span>;
+<a href=#35 id=35 data-nosnippet>35</a><span class="kw">const </span>EXIT_INFRASTRUCTURE: i32 = <span class="number">2</span>;
+<a href=#36 id=36 data-nosnippet>36</a>
+<a href=#37 id=37 data-nosnippet>37</a><span class="attr">#[derive(Debug, Clone, Copy, ValueEnum)]
+<a href=#38 id=38 data-nosnippet>38</a>#[value(rename_all = <span class="string">"kebab-case"</span>)]
+<a href=#39 id=39 data-nosnippet>39</a></span><span class="kw">enum </span>Suite {
+<a href=#40 id=40 data-nosnippet>40</a>    <span class="doccomment">/// L1 smoke suite — hand-crafted shodh queries (see issue #265). The set we
+<a href=#41 id=41 data-nosnippet>41</a>    /// tune against; this is the one CI gates on.
+<a href=#42 id=42 data-nosnippet>42</a>    </span>Smoke,
+<a href=#43 id=43 data-nosnippet>43</a>    <span class="doccomment">/// LoCoMo recall suite — 5,882 dialogue-turn corpus + 1,531 questions with
+<a href=#44 id=44 data-nosnippet>44</a>    /// gold evidence dia-ids (snap-research/locomo). It contains every gate
+<a href=#45 id=45 data-nosnippet>45</a>    /// question, so it measures fit as well as generalisation. Not gated.
+<a href=#46 id=46 data-nosnippet>46</a>    </span>Locomo,
+<a href=#47 id=47 data-nosnippet>47</a>    <span class="doccomment">/// `Locomo` without the gate's conversation (5,253 turns over nine
+<a href=#48 id=48 data-nosnippet>48</a>    /// conversations) and without the cases in `locomo-holdout-spent.txt`.
+<a href=#49 id=49 data-nosnippet>49</a>    /// Nothing is tuned against it; the number to report. Not gated.
+<a href=#50 id=50 data-nosnippet>50</a>    </span>LocomoHoldout,
+<a href=#51 id=51 data-nosnippet>51</a>    <span class="doccomment">/// LoCoMo-100 fast CI gate — 100 real LoCoMo cases against one
+<a href=#52 id=52 data-nosnippet>52</a>    /// conversation's 629-turn corpus. The per-PR recall-regression gate that
+<a href=#53 id=53 data-nosnippet>53</a>    /// replaced the synthetic smoke suite. Fast (~1-2 min), real data.
+<a href=#54 id=54 data-nosnippet>54</a>    </span>LocomoGate,
+<a href=#55 id=55 data-nosnippet>55</a>    <span class="doccomment">/// Who did what to whom: 240 questions over 60 pairs of role-swapped twin
+<a href=#56 id=56 data-nosnippet>56</a>    /// memories with identical words. Chance is 50% p@1. Diagnostic, not gated.
+<a href=#57 id=57 data-nosnippet>57</a>    </span>Directional,
+<a href=#58 id=58 data-nosnippet>58</a>    <span class="doccomment">/// Agent sessions shaped the way the Claude Code hook writes them: tasks, errors, fixes
+<a href=#59 id=59 data-nosnippet>59</a>    /// and decisions threaded by episode, among unthreaded project notes. Measures recall
+<a href=#60 id=60 data-nosnippet>60</a>    /// off dialogue, where adjacency is an episode chain. Not gated.
+<a href=#61 id=61 data-nosnippet>61</a>    </span>AgentEpisodes,
+<a href=#62 id=62 data-nosnippet>62</a>    <span class="doccomment">/// Which project or branch is asking: 204 questions whose gold has twins in other projects
+<a href=#63 id=63 data-nosnippet>63</a>    /// or on another branch that differ only in their value. Recall takes no scope, so this
+<a href=#64 id=64 data-nosnippet>64</a>    /// reads the scope-blind floor (1/6 p@1 on `scope_project`, 1/2 on `scope_branch`).
+<a href=#65 id=65 data-nosnippet>65</a>    /// Diagnostic, not gated.
+<a href=#66 id=66 data-nosnippet>66</a>    </span>Scoped,
+<a href=#67 id=67 data-nosnippet>67</a>}
+<a href=#68 id=68 data-nosnippet>68</a>
+<a href=#69 id=69 data-nosnippet>69</a><span class="kw">impl </span>Suite {
+<a href=#70 id=70 data-nosnippet>70</a>    <span class="kw">fn </span>as_str(<span class="self">self</span>) -&gt; <span class="kw-2">&amp;</span><span class="lifetime">'static </span>str {
+<a href=#71 id=71 data-nosnippet>71</a>        <span class="kw">match </span><span class="self">self </span>{
+<a href=#72 id=72 data-nosnippet>72</a>            Suite::Smoke =&gt; <span class="string">"smoke"</span>,
+<a href=#73 id=73 data-nosnippet>73</a>            Suite::Locomo =&gt; <span class="string">"locomo"</span>,
+<a href=#74 id=74 data-nosnippet>74</a>            Suite::LocomoHoldout =&gt; <span class="string">"locomo-holdout"</span>,
+<a href=#75 id=75 data-nosnippet>75</a>            Suite::LocomoGate =&gt; <span class="string">"locomo-gate"</span>,
+<a href=#76 id=76 data-nosnippet>76</a>            Suite::Directional =&gt; <span class="string">"directional"</span>,
+<a href=#77 id=77 data-nosnippet>77</a>            Suite::AgentEpisodes =&gt; <span class="string">"agent-episodes"</span>,
+<a href=#78 id=78 data-nosnippet>78</a>            Suite::Scoped =&gt; <span class="string">"scoped"</span>,
+<a href=#79 id=79 data-nosnippet>79</a>        }
+<a href=#80 id=80 data-nosnippet>80</a>    }
+<a href=#81 id=81 data-nosnippet>81</a>
+<a href=#82 id=82 data-nosnippet>82</a>    <span class="doccomment">/// Corpus + cases fixture paths, or `None` to use the runner's smoke
+<a href=#83 id=83 data-nosnippet>83</a>    /// defaults.
+<a href=#84 id=84 data-nosnippet>84</a>    </span><span class="kw">fn </span>fixture_paths(<span class="self">self</span>) -&gt; <span class="prelude-ty">Option</span>&lt;(PathBuf, PathBuf)&gt; {
+<a href=#85 id=85 data-nosnippet>85</a>        <span class="kw">use </span>veld::recall_harness::fixtures <span class="kw">as </span>fx;
+<a href=#86 id=86 data-nosnippet>86</a>        <span class="kw">match </span><span class="self">self </span>{
+<a href=#87 id=87 data-nosnippet>87</a>            Suite::Smoke =&gt; <span class="prelude-val">None</span>,
+<a href=#88 id=88 data-nosnippet>88</a>            Suite::Locomo =&gt; <span class="prelude-val">Some</span>((
+<a href=#89 id=89 data-nosnippet>89</a>                fx::manifest_path(fx::LOCOMO_CORPUS_PATH),
+<a href=#90 id=90 data-nosnippet>90</a>                fx::manifest_path(fx::LOCOMO_CASES_PATH),
+<a href=#91 id=91 data-nosnippet>91</a>            )),
+<a href=#92 id=92 data-nosnippet>92</a>            Suite::LocomoHoldout =&gt; <span class="prelude-val">Some</span>((
+<a href=#93 id=93 data-nosnippet>93</a>                fx::manifest_path(fx::LOCOMO_HOLDOUT_CORPUS_PATH),
+<a href=#94 id=94 data-nosnippet>94</a>                fx::manifest_path(fx::LOCOMO_HOLDOUT_CASES_PATH),
+<a href=#95 id=95 data-nosnippet>95</a>            )),
+<a href=#96 id=96 data-nosnippet>96</a>            Suite::LocomoGate =&gt; <span class="prelude-val">Some</span>((
+<a href=#97 id=97 data-nosnippet>97</a>                fx::manifest_path(fx::LOCOMO_GATE_CORPUS_PATH),
+<a href=#98 id=98 data-nosnippet>98</a>                fx::manifest_path(fx::LOCOMO_GATE_CASES_PATH),
+<a href=#99 id=99 data-nosnippet>99</a>            )),
+<a href=#100 id=100 data-nosnippet>100</a>            Suite::Directional =&gt; <span class="prelude-val">Some</span>((
+<a href=#101 id=101 data-nosnippet>101</a>                fx::manifest_path(fx::DIRECTIONAL_CORPUS_PATH),
+<a href=#102 id=102 data-nosnippet>102</a>                fx::manifest_path(fx::DIRECTIONAL_CASES_PATH),
+<a href=#103 id=103 data-nosnippet>103</a>            )),
+<a href=#104 id=104 data-nosnippet>104</a>            Suite::AgentEpisodes =&gt; <span class="prelude-val">Some</span>((
+<a href=#105 id=105 data-nosnippet>105</a>                fx::manifest_path(fx::AGENT_EPISODES_CORPUS_PATH),
+<a href=#106 id=106 data-nosnippet>106</a>                fx::manifest_path(fx::AGENT_EPISODES_CASES_PATH),
+<a href=#107 id=107 data-nosnippet>107</a>            )),
+<a href=#108 id=108 data-nosnippet>108</a>            Suite::Scoped =&gt; <span class="prelude-val">Some</span>((
+<a href=#109 id=109 data-nosnippet>109</a>                fx::manifest_path(fx::SCOPED_CORPUS_PATH),
+<a href=#110 id=110 data-nosnippet>110</a>                fx::manifest_path(fx::SCOPED_CASES_PATH),
+<a href=#111 id=111 data-nosnippet>111</a>            )),
+<a href=#112 id=112 data-nosnippet>112</a>        }
+<a href=#113 id=113 data-nosnippet>113</a>    }
+<a href=#114 id=114 data-nosnippet>114</a>}
+<a href=#115 id=115 data-nosnippet>115</a>
+<a href=#116 id=116 data-nosnippet>116</a><span class="doccomment">/// Per-pipeline-layer attribution selector. RH-8 (#270).
+<a href=#117 id=117 data-nosnippet>117</a>///
+<a href=#118 id=118 data-nosnippet>118</a>/// `all` runs the full ladder of cumulative modes (vamana-only → full),
+<a href=#119 id=119 data-nosnippet>119</a>/// emitting one entry per mode in the report's `layers` map. CI gating
+<a href=#120 id=120 data-nosnippet>120</a>/// remains keyed on `full` so per-layer numbers are diagnostic, not gated.
+<a href=#121 id=121 data-nosnippet>121</a>///
+<a href=#122 id=122 data-nosnippet>122</a>/// Naming note: the `+rerank` mode in the spec is a misnomer for this
+<a href=#123 id=123 data-nosnippet>123</a>/// codebase — there is no cross-encoder. The gate covers the ontological
+<a href=#124 id=124 data-nosnippet>124</a>/// re-ranker at Layer 4.9 instead. The label is preserved for spec fidelity.
+<a href=#125 id=125 data-nosnippet>125</a></span><span class="attr">#[derive(Debug, Clone, Copy, ValueEnum)]
+<a href=#126 id=126 data-nosnippet>126</a>#[value(rename_all = <span class="string">"kebab-case"</span>)]
+<a href=#127 id=127 data-nosnippet>127</a></span><span class="kw">enum </span>LayerArg {
+<a href=#128 id=128 data-nosnippet>128</a>    <span class="doccomment">/// All six modes, ascending. Use for diagnostic per-layer attribution.
+<a href=#129 id=129 data-nosnippet>129</a>    </span>All,
+<a href=#130 id=130 data-nosnippet>130</a>    <span class="doccomment">/// Layer 3 vector ANN only.
+<a href=#131 id=131 data-nosnippet>131</a>    </span>VamanaOnly,
+<a href=#132 id=132 data-nosnippet>132</a>    <span class="doccomment">/// + Layer 2 graph spreading activation.
+<a href=#133 id=133 data-nosnippet>133</a>    </span>PlusSpreading,
+<a href=#134 id=134 data-nosnippet>134</a>    <span class="doccomment">/// + Layer 4 BM25/RRF fusion.
+<a href=#135 id=135 data-nosnippet>135</a>    </span>PlusBm25,
+<a href=#136 id=136 data-nosnippet>136</a>    <span class="doccomment">/// + Layer 4.9 ontological rerank (spec calls this `+rerank`).
+<a href=#137 id=137 data-nosnippet>137</a>    </span>PlusRerank,
+<a href=#138 id=138 data-nosnippet>138</a>    <span class="doccomment">/// + Layer 0.7/4.8 fact-source boost.
+<a href=#139 id=139 data-nosnippet>139</a>    </span>PlusFacts,
+<a href=#140 id=140 data-nosnippet>140</a>    <span class="doccomment">/// Production pipeline — every stage on. CI gates on this mode only.
+<a href=#141 id=141 data-nosnippet>141</a>    </span>Full,
+<a href=#142 id=142 data-nosnippet>142</a>}
+<a href=#143 id=143 data-nosnippet>143</a>
+<a href=#144 id=144 data-nosnippet>144</a><span class="kw">impl </span>LayerArg {
+<a href=#145 id=145 data-nosnippet>145</a>    <span class="kw">fn </span>to_modes(<span class="self">self</span>) -&gt; Vec&lt;LayerMode&gt; {
+<a href=#146 id=146 data-nosnippet>146</a>        <span class="kw">match </span><span class="self">self </span>{
+<a href=#147 id=147 data-nosnippet>147</a>            LayerArg::All =&gt; LayerMode::ALL.to_vec(),
+<a href=#148 id=148 data-nosnippet>148</a>            LayerArg::VamanaOnly =&gt; <span class="macro">vec!</span>[LayerMode::VamanaOnly],
+<a href=#149 id=149 data-nosnippet>149</a>            LayerArg::PlusSpreading =&gt; <span class="macro">vec!</span>[LayerMode::PlusSpreading],
+<a href=#150 id=150 data-nosnippet>150</a>            LayerArg::PlusBm25 =&gt; <span class="macro">vec!</span>[LayerMode::PlusBm25],
+<a href=#151 id=151 data-nosnippet>151</a>            LayerArg::PlusRerank =&gt; <span class="macro">vec!</span>[LayerMode::PlusRerank],
+<a href=#152 id=152 data-nosnippet>152</a>            LayerArg::PlusFacts =&gt; <span class="macro">vec!</span>[LayerMode::PlusFacts],
+<a href=#153 id=153 data-nosnippet>153</a>            LayerArg::Full =&gt; <span class="macro">vec!</span>[LayerMode::Full],
+<a href=#154 id=154 data-nosnippet>154</a>        }
+<a href=#155 id=155 data-nosnippet>155</a>    }
+<a href=#156 id=156 data-nosnippet>156</a>}
+<a href=#157 id=157 data-nosnippet>157</a>
+<a href=#158 id=158 data-nosnippet>158</a><span class="attr">#[derive(Debug, Parser)]
+<a href=#159 id=159 data-nosnippet>159</a>#[command(
+<a href=#160 id=160 data-nosnippet>160</a>    name = <span class="string">"recall-eval"</span>,
+<a href=#161 id=161 data-nosnippet>161</a>    about = <span class="string">"Run the recall harness and emit a JSON report."
+<a href=#162 id=162 data-nosnippet>162</a></span>)]
+<a href=#163 id=163 data-nosnippet>163</a></span><span class="kw">struct </span>Args {
+<a href=#164 id=164 data-nosnippet>164</a>    <span class="doccomment">/// Suite to run. Only `smoke` is implemented today; `regression` and
+<a href=#165 id=165 data-nosnippet>165</a>    /// `deep` ship with RH-7.
+<a href=#166 id=166 data-nosnippet>166</a>    </span><span class="attr">#[arg(long, value_enum, default_value_t = Suite::Smoke)]
+<a href=#167 id=167 data-nosnippet>167</a>    </span>suite: Suite,
+<a href=#168 id=168 data-nosnippet>168</a>
+<a href=#169 id=169 data-nosnippet>169</a>    <span class="doccomment">/// Path to write the JSON report to.
+<a href=#170 id=170 data-nosnippet>170</a>    </span><span class="attr">#[arg(long)]
+<a href=#171 id=171 data-nosnippet>171</a>    </span>output: PathBuf,
+<a href=#172 id=172 data-nosnippet>172</a>
+<a href=#173 id=173 data-nosnippet>173</a>    <span class="doccomment">/// Optional baseline report to compare against. When provided, a
+<a href=#174 id=174 data-nosnippet>174</a>    /// regression in any gating metric beyond `--tolerance` exits with
+<a href=#175 id=175 data-nosnippet>175</a>    /// status `1`.
+<a href=#176 id=176 data-nosnippet>176</a>    </span><span class="attr">#[arg(long)]
+<a href=#177 id=177 data-nosnippet>177</a>    </span>baseline: <span class="prelude-ty">Option</span>&lt;PathBuf&gt;,
+<a href=#178 id=178 data-nosnippet>178</a>
+<a href=#179 id=179 data-nosnippet>179</a>    <span class="doccomment">/// Optional path to write per-case diagnostics (JSON array) for the gated
+<a href=#180 id=180 data-nosnippet>180</a>    /// layer: each case's ndcg/recall/mrr plus the relevant items it dropped
+<a href=#181 id=181 data-nosnippet>181</a>    /// from the top-k. Diagnostic side output — not the gated report, not the
+<a href=#182 id=182 data-nosnippet>182</a>    /// baseline. Use it to see *which* query is weak, not just a category mean.
+<a href=#183 id=183 data-nosnippet>183</a>    </span><span class="attr">#[arg(long)]
+<a href=#184 id=184 data-nosnippet>184</a>    </span>per_case_output: <span class="prelude-ty">Option</span>&lt;PathBuf&gt;,
+<a href=#185 id=185 data-nosnippet>185</a>
+<a href=#186 id=186 data-nosnippet>186</a>    <span class="doccomment">/// Allowed regression in percent of baseline. Default: 2.0%.
+<a href=#187 id=187 data-nosnippet>187</a>    </span><span class="attr">#[arg(long, default_value_t = <span class="number">2.0</span>)]
+<a href=#188 id=188 data-nosnippet>188</a>    </span>tolerance: f64,
+<a href=#189 id=189 data-nosnippet>189</a>
+<a href=#190 id=190 data-nosnippet>190</a>    <span class="doccomment">/// Optional storage directory for the harness's `MemorySystem`. When
+<a href=#191 id=191 data-nosnippet>191</a>    /// omitted, a unique directory under the system temp dir is used and
+<a href=#192 id=192 data-nosnippet>192</a>    /// kept on disk so a failed run can be inspected.
+<a href=#193 id=193 data-nosnippet>193</a>    </span><span class="attr">#[arg(long)]
+<a href=#194 id=194 data-nosnippet>194</a>    </span>storage: <span class="prelude-ty">Option</span>&lt;PathBuf&gt;,
+<a href=#195 id=195 data-nosnippet>195</a>
+<a href=#196 id=196 data-nosnippet>196</a>    <span class="doccomment">/// Number of independent ingest+query repeats. RH-12 (#272). Each
+<a href=#197 id=197 data-nosnippet>197</a>    /// repeat stands up its own `MemorySystem` against a fresh storage
+<a href=#198 id=198 data-nosnippet>198</a>    /// subdirectory, ingests the corpus, and runs every case. Per-case
+<a href=#199 id=199 data-nosnippet>199</a>    /// latency in the report is the median across repeats; quality
+<a href=#200 id=200 data-nosnippet>200</a>    /// metrics (ndcg/recall/mrr/p@1/map) MUST be byte-identical across
+<a href=#201 id=201 data-nosnippet>201</a>    /// repeats — any divergence fails the run with `EXIT_INFRASTRUCTURE`.
+<a href=#202 id=202 data-nosnippet>202</a>    /// Default `5` is the smallest N that survives a single outlier and
+<a href=#203 id=203 data-nosnippet>203</a>    /// still produces a true median for IQR calculation.
+<a href=#204 id=204 data-nosnippet>204</a>    </span><span class="attr">#[arg(long, default_value_t = <span class="number">5</span>)]
+<a href=#205 id=205 data-nosnippet>205</a>    </span>repeats: usize,
+<a href=#206 id=206 data-nosnippet>206</a>
+<a href=#207 id=207 data-nosnippet>207</a>    <span class="doccomment">/// Per-pipeline-layer attribution mode. RH-8 (#270). `full` (default)
+<a href=#208 id=208 data-nosnippet>208</a>    /// runs only the production pipeline and reproduces the pre-RH-8
+<a href=#209 id=209 data-nosnippet>209</a>    /// behavior bit-for-bit. `all` runs every mode and emits one entry
+<a href=#210 id=210 data-nosnippet>210</a>    /// per mode in the report's `layers` map for diagnostic attribution.
+<a href=#211 id=211 data-nosnippet>211</a>    /// CI keys on `full` only — per-layer numbers are not gated.
+<a href=#212 id=212 data-nosnippet>212</a>    </span><span class="attr">#[arg(long, value_enum, default_value_t = LayerArg::Full)]
+<a href=#213 id=213 data-nosnippet>213</a>    </span>layer: LayerArg,
+<a href=#214 id=214 data-nosnippet>214</a>
+<a href=#215 id=215 data-nosnippet>215</a>    <span class="doccomment">/// Graph-reachability diagnostic: when set, skip the recall run and instead
+<a href=#216 id=216 data-nosnippet>216</a>    /// ingest the corpus and walk the built knowledge graph to report, per
+<a href=#217 id=217 data-nosnippet>217</a>    /// category, how much gold is reachable from the query's seed entities
+<a href=#218 id=218 data-nosnippet>218</a>    /// within N entity-hops (pure topology, ignoring activation weights). Writes
+<a href=#219 id=219 data-nosnippet>219</a>    /// a `ReachabilityReport` JSON to this path. Answers whether the graph-native
+<a href=#220 id=220 data-nosnippet>220</a>    /// fix cluster can lift multi_hop, or whether the gold has no associative
+<a href=#221 id=221 data-nosnippet>221</a>    /// path at all.
+<a href=#222 id=222 data-nosnippet>222</a>    </span><span class="attr">#[arg(long)]
+<a href=#223 id=223 data-nosnippet>223</a>    </span>graph_reachability: <span class="prelude-ty">Option</span>&lt;PathBuf&gt;,
+<a href=#224 id=224 data-nosnippet>224</a>
+<a href=#225 id=225 data-nosnippet>225</a>    <span class="doccomment">/// Per-stage gold-rank funnel: run the suite under Full mode tracking each case's gold
+<a href=#226 id=226 data-nosnippet>226</a>    /// rank at every pipeline-stage boundary (graph → vector → fusion → final), and write a
+<a href=#227 id=227 data-nosnippet>227</a>    /// `FunnelReport` localizing where reachable gold is dropped. The biggest stage-to-stage
+<a href=#228 id=228 data-nosnippet>228</a>    /// drop in "gold in top-10%" is the culprit step (graph→fusion ⇒ RRF burial).
+<a href=#229 id=229 data-nosnippet>229</a>    </span><span class="attr">#[arg(long)]
+<a href=#230 id=230 data-nosnippet>230</a>    </span>funnel: <span class="prelude-ty">Option</span>&lt;PathBuf&gt;,
+<a href=#231 id=231 data-nosnippet>231</a>
+<a href=#232 id=232 data-nosnippet>232</a>    <span class="doccomment">/// Query→graph entity-linking accuracy: NER → link to graph nodes vs the lexical mentions
+<a href=#233 id=233 data-nosnippet>233</a>    /// in each query. Writes a `LinkingReport` (precision/recall, no-seed rate). The number
+<a href=#234 id=234 data-nosnippet>234</a>    /// that says whether NER/linking is the bottleneck before investing in a better NER.
+<a href=#235 id=235 data-nosnippet>235</a>    </span><span class="attr">#[arg(long)]
+<a href=#236 id=236 data-nosnippet>236</a>    </span>linking: <span class="prelude-ty">Option</span>&lt;PathBuf&gt;,
+<a href=#237 id=237 data-nosnippet>237</a>
+<a href=#238 id=238 data-nosnippet>238</a>    <span class="doccomment">/// Learning-curve diagnostic ("smarter with use"): when set, skip the recall
+<a href=#239 id=239 data-nosnippet>239</a>    /// run and instead repeatedly recall + reinforce each tracked query, writing
+<a href=#240 id=240 data-nosnippet>240</a>    /// a `LearningCurveReport` (gold rank/score per reinforcement cycle) to this
+<a href=#241 id=241 data-nosnippet>241</a>    /// path. Measures whether memories become easier to recall as they are used.
+<a href=#242 id=242 data-nosnippet>242</a>    </span><span class="attr">#[arg(long)]
+<a href=#243 id=243 data-nosnippet>243</a>    </span>learning_curve: <span class="prelude-ty">Option</span>&lt;PathBuf&gt;,
+<a href=#244 id=244 data-nosnippet>244</a>
+<a href=#245 id=245 data-nosnippet>245</a>    <span class="doccomment">/// Reinforcement cycles for the learning-curve diagnostic.
+<a href=#246 id=246 data-nosnippet>246</a>    </span><span class="attr">#[arg(long, default_value_t = <span class="number">8</span>)]
+<a href=#247 id=247 data-nosnippet>247</a>    </span>lc_cycles: usize,
+<a href=#248 id=248 data-nosnippet>248</a>
+<a href=#249 id=249 data-nosnippet>249</a>    <span class="doccomment">/// E3 controlled multi-hop diagnostic: when set, skip the configured suite
+<a href=#250 id=250 data-nosnippet>250</a>    /// and instead generate a synthetic planted 2-hop-chain corpus (gold
+<a href=#251 id=251 data-nosnippet>251</a>    /// reachable ONLY by graph traversal), run it through every LayerMode, and
+<a href=#252 id=252 data-nosnippet>252</a>    /// write a `MultiHopReport` (per-layer 2-hop vs 1-hop recall) to this path.
+<a href=#253 id=253 data-nosnippet>253</a>    /// The `+spreading − vamana_only` 2-hop delta is the graph leg's isolated
+<a href=#254 id=254 data-nosnippet>254</a>    /// multi-hop contribution — the signal LoCoMo recall@k cannot surface.
+<a href=#255 id=255 data-nosnippet>255</a>    </span><span class="attr">#[arg(long)]
+<a href=#256 id=256 data-nosnippet>256</a>    </span>multi_hop: <span class="prelude-ty">Option</span>&lt;PathBuf&gt;,
+<a href=#257 id=257 data-nosnippet>257</a>
+<a href=#258 id=258 data-nosnippet>258</a>    <span class="doccomment">/// Number of planted chains for the multi-hop diagnostic.
+<a href=#259 id=259 data-nosnippet>259</a>    </span><span class="attr">#[arg(long, default_value_t = veld::recall_harness::multihop::DEFAULT_CHAINS)]
+<a href=#260 id=260 data-nosnippet>260</a>    </span>mh_chains: usize,
+<a href=#261 id=261 data-nosnippet>261</a>
+<a href=#262 id=262 data-nosnippet>262</a>    <span class="doccomment">/// Ablation matrix: when set, ingest the suite once and run it under a set of
+<a href=#263 id=263 data-nosnippet>263</a>    /// named query-time configs (baseline, facts-off, +graph-expand, +spread-fix,
+<a href=#264 id=264 data-nosnippet>264</a>    /// …), writing an `AblationReport` (one comparison table) to this path. The
+<a href=#265 id=265 data-nosnippet>265</a>    /// single place to see + update every component's recall contribution.
+<a href=#266 id=266 data-nosnippet>266</a>    </span><span class="attr">#[arg(long)]
+<a href=#267 id=267 data-nosnippet>267</a>    </span>ablation: <span class="prelude-ty">Option</span>&lt;PathBuf&gt;,
+<a href=#268 id=268 data-nosnippet>268</a>
+<a href=#269 id=269 data-nosnippet>269</a>    <span class="doccomment">/// Temporal controlled diagnostic: generate planted time-varying facts (gold =
+<a href=#270 id=270 data-nosnippet>270</a>    /// the fact valid at the queried time, not the latest), run through every
+<a href=#271 id=271 data-nosnippet>271</a>    /// LayerMode, and write per-layer recall on the valid-at-T cases vs the latest
+<a href=#272 id=272 data-nosnippet>272</a>    /// control. The +facts delta on valid-at-T isolates the temporal layer.
+<a href=#273 id=273 data-nosnippet>273</a>    </span><span class="attr">#[arg(long)]
+<a href=#274 id=274 data-nosnippet>274</a>    </span>temporal: <span class="prelude-ty">Option</span>&lt;PathBuf&gt;,
+<a href=#275 id=275 data-nosnippet>275</a>
+<a href=#276 id=276 data-nosnippet>276</a>    <span class="doccomment">/// E6 decay/forgetting: run the suite at increasing simulated ages and write a
+<a href=#277 id=277 data-nosnippet>277</a>    /// recall@k-vs-age stability curve (flat = stable, cliff = catastrophic
+<a href=#278 id=278 data-nosnippet>278</a>    /// forgetting).
+<a href=#279 id=279 data-nosnippet>279</a>    </span><span class="attr">#[arg(long)]
+<a href=#280 id=280 data-nosnippet>280</a>    </span>forgetting: <span class="prelude-ty">Option</span>&lt;PathBuf&gt;,
+<a href=#281 id=281 data-nosnippet>281</a>
+<a href=#282 id=282 data-nosnippet>282</a>    <span class="doccomment">/// E6b selective forgetting: competitive important-vs-trivial populations under
+<a href=#283 id=283 data-nosnippet>283</a>    /// one query; reports retention divergence (important − trivial) vs age. A real
+<a href=#284 id=284 data-nosnippet>284</a>    /// cognitive memory grows the divergence; indiscriminate decay keeps it ~0.
+<a href=#285 id=285 data-nosnippet>285</a>    </span><span class="attr">#[arg(long)]
+<a href=#286 id=286 data-nosnippet>286</a>    </span>selective_forgetting: <span class="prelude-ty">Option</span>&lt;PathBuf&gt;,
+<a href=#287 id=287 data-nosnippet>287</a>
+<a href=#288 id=288 data-nosnippet>288</a>    <span class="doccomment">/// E6c planted repetition: a non-gold memory recalled N times by one source vs
+<a href=#289 id=289 data-nosnippet>289</a>    /// once each by K sources; reports gold recall@k and the planted memory's rank
+<a href=#290 id=290 data-nosnippet>290</a>    /// per arm. Repetition must not move it; corroboration may.
+<a href=#291 id=291 data-nosnippet>291</a>    </span><span class="attr">#[arg(long)]
+<a href=#292 id=292 data-nosnippet>292</a>    </span>planted_repetition: <span class="prelude-ty">Option</span>&lt;PathBuf&gt;,
+<a href=#293 id=293 data-nosnippet>293</a>
+<a href=#294 id=294 data-nosnippet>294</a>    <span class="doccomment">/// E5 ontology: planted type-disambiguation (person vs org sharing a place);
+<a href=#295 id=295 data-nosnippet>295</a>    /// the +rerank delta on the type-qualified cases isolates the ontology layer.
+<a href=#296 id=296 data-nosnippet>296</a>    </span><span class="attr">#[arg(long)]
+<a href=#297 id=297 data-nosnippet>297</a>    </span>ontology: <span class="prelude-ty">Option</span>&lt;PathBuf&gt;,
+<a href=#298 id=298 data-nosnippet>298</a>
+<a href=#299 id=299 data-nosnippet>299</a>    <span class="doccomment">/// E4 causal-lineage: planted causal chains; root-cause query reachable only by
+<a href=#300 id=300 data-nosnippet>300</a>    /// chaining. Reports per-layer recall on root-cause vs direct-cause control.
+<a href=#301 id=301 data-nosnippet>301</a>    </span><span class="attr">#[arg(long)]
+<a href=#302 id=302 data-nosnippet>302</a>    </span>lineage: <span class="prelude-ty">Option</span>&lt;PathBuf&gt;,
+<a href=#303 id=303 data-nosnippet>303</a>
+<a href=#304 id=304 data-nosnippet>304</a>    <span class="doccomment">/// W1-C bridge-stressing benchmark: generate synthetic two-cluster worlds
+<a href=#305 id=305 data-nosnippet>305</a>    /// joined only by bridge memories (gold reachable ONLY across the bridge),
+<a href=#306 id=306 data-nosnippet>306</a>    /// then report bridge-present vs bridge-deleted recall@10 (the deletion must
+<a href=#307 id=307 data-nosnippet>307</a>    /// collapse recall — the benchmark's validity check) plus random-vs-targeted
+<a href=#308 id=308 data-nosnippet>308</a>    /// node-deletion damage curves. The prerequisite gate for topology-aware
+<a href=#309 id=309 data-nosnippet>309</a>    /// decay and GNCA propagation.
+<a href=#310 id=310 data-nosnippet>310</a>    </span><span class="attr">#[arg(long)]
+<a href=#311 id=311 data-nosnippet>311</a>    </span>bridge: <span class="prelude-ty">Option</span>&lt;PathBuf&gt;,
+<a href=#312 id=312 data-nosnippet>312</a>
+<a href=#313 id=313 data-nosnippet>313</a>    <span class="doccomment">/// Independent two-cluster worlds for the bridge benchmark.
+<a href=#314 id=314 data-nosnippet>314</a>    </span><span class="attr">#[arg(long, default_value_t = veld::recall_harness::bridge_harness::DEFAULT_UNITS)]
+<a href=#315 id=315 data-nosnippet>315</a>    </span>bridge_units: usize,
+<a href=#316 id=316 data-nosnippet>316</a>
+<a href=#317 id=317 data-nosnippet>317</a>    <span class="doccomment">/// Memories per cluster (per world) for the bridge benchmark.
+<a href=#318 id=318 data-nosnippet>318</a>    </span><span class="attr">#[arg(long, default_value_t = veld::recall_harness::bridge_harness::DEFAULT_CLUSTER_SIZE)]
+<a href=#319 id=319 data-nosnippet>319</a>    </span>bridge_cluster_size: usize,
+<a href=#320 id=320 data-nosnippet>320</a>
+<a href=#321 id=321 data-nosnippet>321</a>    <span class="doccomment">/// Bridge memories per world (single-points-of-failure) for the bridge benchmark.
+<a href=#322 id=322 data-nosnippet>322</a>    </span><span class="attr">#[arg(long, default_value_t = veld::recall_harness::bridge_harness::DEFAULT_BRIDGES)]
+<a href=#323 id=323 data-nosnippet>323</a>    </span>bridge_count: usize,
+<a href=#324 id=324 data-nosnippet>324</a>
+<a href=#325 id=325 data-nosnippet>325</a>    <span class="doccomment">/// LongMemEval-S (ICLR 2025, current SOTA long-term memory benchmark): path
+<a href=#326 id=326 data-nosnippet>326</a>    /// to the fixture dir built by benchmarks/longmemeval_to_harness.py
+<a href=#327 id=327 data-nosnippet>327</a>    /// (manifest.jsonl + corpora/). Each question has its own ~48-session
+<a href=#328 id=328 data-nosnippet>328</a>    /// haystack, so this loops mini-evals scoring turn-level recall@k against
+<a href=#329 id=329 data-nosnippet>329</a>    /// `has_answer` gold. Short-circuits the normal suite.
+<a href=#330 id=330 data-nosnippet>330</a>    </span><span class="attr">#[arg(long)]
+<a href=#331 id=331 data-nosnippet>331</a>    </span>longmemeval: <span class="prelude-ty">Option</span>&lt;PathBuf&gt;,
+<a href=#332 id=332 data-nosnippet>332</a>
+<a href=#333 id=333 data-nosnippet>333</a>    <span class="doccomment">/// LongMemEval question cap for a cheap pilot (default: all).
+<a href=#334 id=334 data-nosnippet>334</a>    </span><span class="attr">#[arg(long)]
+<a href=#335 id=335 data-nosnippet>335</a>    </span>longmemeval_limit: <span class="prelude-ty">Option</span>&lt;usize&gt;,
+<a href=#336 id=336 data-nosnippet>336</a>
+<a href=#337 id=337 data-nosnippet>337</a>    <span class="doccomment">/// LongMemEval shard start: skip this many manifest questions before
+<a href=#338 id=338 data-nosnippet>338</a>    /// applying `--longmemeval-limit`. Each question carries its own ~490-turn
+<a href=#339 id=339 data-nosnippet>339</a>    /// haystack, so a full run cannot fit a single job's timeout; disjoint
+<a href=#340 id=340 data-nosnippet>340</a>    /// (offset, limit) windows let parallel jobs cover the suite exactly once.
+<a href=#341 id=341 data-nosnippet>341</a>    /// The manifest order is deterministic, so the windows are stable.
+<a href=#342 id=342 data-nosnippet>342</a>    </span><span class="attr">#[arg(long)]
+<a href=#343 id=343 data-nosnippet>343</a>    </span>longmemeval_offset: <span class="prelude-ty">Option</span>&lt;usize&gt;,
+<a href=#344 id=344 data-nosnippet>344</a>
+<a href=#345 id=345 data-nosnippet>345</a>    <span class="doccomment">/// Simulated edge age in days, applied AFTER ingest and BEFORE queries
+<a href=#346 id=346 data-nosnippet>346</a>    /// (decay study). When `&gt; 0`, the harness ages the knowledge-graph edges via
+<a href=#347 id=347 data-nosnippet>347</a>    /// `simulate_edge_aging` at the production ~6h cadence, so recall quality is
+<a href=#348 id=348 data-nosnippet>348</a>    /// measured as if the edges were `age_days` old. Default `0` = no aging
+<a href=#349 id=349 data-nosnippet>349</a>    /// (pre-existing behavior). Run at 0 / 7 / 30 / 90 and diff the reports to
+<a href=#350 id=350 data-nosnippet>350</a>    /// see how edge decay erodes recall.
+<a href=#351 id=351 data-nosnippet>351</a>    </span><span class="attr">#[arg(long, default_value_t = <span class="number">0.0</span>)]
+<a href=#352 id=352 data-nosnippet>352</a>    </span>age_days: f64,
+<a href=#353 id=353 data-nosnippet>353</a>
+<a href=#354 id=354 data-nosnippet>354</a>    <span class="doccomment">/// Override the suite's corpus fixture path. Diagnostic-only: lets a probe
+<a href=#355 id=355 data-nosnippet>355</a>    /// run (e.g. a per-case funnel over a hand-picked subset) use a scratch
+<a href=#356 id=356 data-nosnippet>356</a>    /// fixture without editing the checked-in suite files. The gated CI run
+<a href=#357 id=357 data-nosnippet>357</a>    /// never sets this — the baseline is only meaningful against the canonical
+<a href=#358 id=358 data-nosnippet>358</a>    /// fixtures, and `compare_to_baseline` still keys on `--suite`.
+<a href=#359 id=359 data-nosnippet>359</a>    </span><span class="attr">#[arg(long)]
+<a href=#360 id=360 data-nosnippet>360</a>    </span>corpus: <span class="prelude-ty">Option</span>&lt;PathBuf&gt;,
+<a href=#361 id=361 data-nosnippet>361</a>
+<a href=#362 id=362 data-nosnippet>362</a>    <span class="doccomment">/// Override the suite's cases fixture path. Same contract as `--corpus`.
+<a href=#363 id=363 data-nosnippet>363</a>    </span><span class="attr">#[arg(long)]
+<a href=#364 id=364 data-nosnippet>364</a>    </span>cases: <span class="prelude-ty">Option</span>&lt;PathBuf&gt;,
+<a href=#365 id=365 data-nosnippet>365</a>}
+<a href=#366 id=366 data-nosnippet>366</a>
+<a href=#367 id=367 data-nosnippet>367</a><span class="kw">fn </span>main() {
+<a href=#368 id=368 data-nosnippet>368</a>    <span class="comment">// Pin determinism env BEFORE anything builds the ONNX session or the rayon
+<a href=#369 id=369 data-nosnippet>369</a>    // pool: pin_harness_threads runs inside the suite, but by then the binary
+<a href=#370 id=370 data-nosnippet>370</a>    // may have already initialized a multi-threaded ONNX/rayon runtime whose
+<a href=#371 id=371 data-nosnippet>371</a>    // float-reduction order is non-deterministic across CI cores (local
+<a href=#372 id=372 data-nosnippet>372</a>    // single-core hides it; the L1 smoke gate on a multi-core runner surfaced
+<a href=#373 id=373 data-nosnippet>373</a>    // it as adjacent rank swaps, smoke-094). Setting them at the process top,
+<a href=#374 id=374 data-nosnippet>374</a>    // only-if-unset, guarantees single-threaded reductions from the first
+<a href=#375 id=375 data-nosnippet>375</a>    // allocation. VELD_RECALL_READONLY pinned here too so the binary measures
+<a href=#376 id=376 data-nosnippet>376</a>    // variance, not learning curves (same rationale as the lib harness).
+<a href=#377 id=377 data-nosnippet>377</a>    // SAFETY: single-threaded at process startup, no other readers yet.
+<a href=#378 id=378 data-nosnippet>378</a>    </span><span class="kw">unsafe </span>{
+<a href=#379 id=379 data-nosnippet>379</a>        <span class="kw">for </span>(k, v) <span class="kw">in </span>[
+<a href=#380 id=380 data-nosnippet>380</a>            (<span class="string">"VELD_ONNX_THREADS"</span>, <span class="string">"1"</span>),
+<a href=#381 id=381 data-nosnippet>381</a>            (<span class="string">"RAYON_NUM_THREADS"</span>, <span class="string">"1"</span>),
+<a href=#382 id=382 data-nosnippet>382</a>            (<span class="string">"VELD_RECALL_READONLY"</span>, <span class="string">"1"</span>),
+<a href=#383 id=383 data-nosnippet>383</a>        ] {
+<a href=#384 id=384 data-nosnippet>384</a>            <span class="kw">if </span>std::env::var_os(k).is_none() {
+<a href=#385 id=385 data-nosnippet>385</a>                std::env::set_var(k, v);
+<a href=#386 id=386 data-nosnippet>386</a>            }
+<a href=#387 id=387 data-nosnippet>387</a>        }
+<a href=#388 id=388 data-nosnippet>388</a>        <span class="comment">// Freeze the scoring clock: repeat passes run minutes apart, and a
+<a href=#389 id=389 data-nosnippet>389</a>        // live clock drifts the recency component enough to flip near-tie
+<a href=#390 id=390 data-nosnippet>390</a>        // ranks between repeats (smoke-094 residual after thread pinning).
+<a href=#391 id=391 data-nosnippet>391</a>        // Fixed anchor (not run-start) so baseline.json doesn't rot as the
+<a href=#392 id=392 data-nosnippet>392</a>        // static corpus ages against a live clock.
+<a href=#393 id=393 data-nosnippet>393</a>        </span><span class="kw">if </span>std::env::var_os(<span class="string">"VELD_EVAL_NOW"</span>).is_none() {
+<a href=#394 id=394 data-nosnippet>394</a>            std::env::set_var(
+<a href=#395 id=395 data-nosnippet>395</a>                <span class="string">"VELD_EVAL_NOW"</span>,
+<a href=#396 id=396 data-nosnippet>396</a>                veld::recall_harness::runner::HARNESS_CLOCK_ANCHOR,
+<a href=#397 id=397 data-nosnippet>397</a>            );
+<a href=#398 id=398 data-nosnippet>398</a>        }
+<a href=#399 id=399 data-nosnippet>399</a>    }
+<a href=#400 id=400 data-nosnippet>400</a>
+<a href=#401 id=401 data-nosnippet>401</a>    <span class="comment">// Opt-in tracing (RUST_LOG=veld=info): without a subscriber the
+<a href=#402 id=402 data-nosnippet>402</a>    // library's tracing events are silently dropped, which makes flag-gated
+<a href=#403 id=403 data-nosnippet>403</a>    // behavior (e.g. VELD_VAMANA_QUALITY_REBUILD) unverifiable from CI logs —
+<a href=#404 id=404 data-nosnippet>404</a>    // an A/B arm can no-op silently and read as "no effect".
+<a href=#405 id=405 data-nosnippet>405</a>    </span><span class="kw">if </span>std::env::var(<span class="string">"RUST_LOG"</span>).is_ok() {
+<a href=#406 id=406 data-nosnippet>406</a>        <span class="kw">let _ </span>= tracing_subscriber::fmt()
+<a href=#407 id=407 data-nosnippet>407</a>            .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+<a href=#408 id=408 data-nosnippet>408</a>            .with_writer(std::io::stderr)
+<a href=#409 id=409 data-nosnippet>409</a>            .try_init();
+<a href=#410 id=410 data-nosnippet>410</a>    }
+<a href=#411 id=411 data-nosnippet>411</a>
+<a href=#412 id=412 data-nosnippet>412</a>    <span class="kw">let </span>args = Args::parse();
+<a href=#413 id=413 data-nosnippet>413</a>    <span class="kw">let </span>exit = <span class="kw">match </span>run(<span class="kw-2">&amp;</span>args) {
+<a href=#414 id=414 data-nosnippet>414</a>        <span class="prelude-val">Ok</span>(code) =&gt; code,
+<a href=#415 id=415 data-nosnippet>415</a>        <span class="prelude-val">Err</span>(e) =&gt; {
+<a href=#416 id=416 data-nosnippet>416</a>            <span class="macro">eprintln!</span>(<span class="string">"recall-eval: infrastructure failure: {e:#}"</span>);
+<a href=#417 id=417 data-nosnippet>417</a>            EXIT_INFRASTRUCTURE
+<a href=#418 id=418 data-nosnippet>418</a>        }
+<a href=#419 id=419 data-nosnippet>419</a>    };
+<a href=#420 id=420 data-nosnippet>420</a>    std::process::exit(exit);
+<a href=#421 id=421 data-nosnippet>421</a>}
+<a href=#422 id=422 data-nosnippet>422</a>
+<a href=#423 id=423 data-nosnippet>423</a><span class="kw">fn </span>run(args: <span class="kw-2">&amp;</span>Args) -&gt; <span class="prelude-ty">Result</span>&lt;i32&gt; {
+<a href=#424 id=424 data-nosnippet>424</a>    <span class="kw">let </span>storage_path = args
+<a href=#425 id=425 data-nosnippet>425</a>        .storage
+<a href=#426 id=426 data-nosnippet>426</a>        .clone()
+<a href=#427 id=427 data-nosnippet>427</a>        .unwrap_or_else(|| default_storage_dir(args.suite.as_str()));
+<a href=#428 id=428 data-nosnippet>428</a>
+<a href=#429 id=429 data-nosnippet>429</a>    <span class="kw">let </span>git_sha = current_git_sha().unwrap_or_else(|<span class="kw">_</span>| <span class="string">"unknown"</span>.to_string());
+<a href=#430 id=430 data-nosnippet>430</a>
+<a href=#431 id=431 data-nosnippet>431</a>    <span class="kw">let </span>(<span class="kw-2">mut </span>corpus_path, <span class="kw-2">mut </span>cases_path) = <span class="kw">match </span>args.suite.fixture_paths() {
+<a href=#432 id=432 data-nosnippet>432</a>        <span class="prelude-val">Some</span>((c, q)) =&gt; (<span class="prelude-val">Some</span>(c), <span class="prelude-val">Some</span>(q)),
+<a href=#433 id=433 data-nosnippet>433</a>        <span class="prelude-val">None </span>=&gt; (<span class="prelude-val">None</span>, <span class="prelude-val">None</span>),
+<a href=#434 id=434 data-nosnippet>434</a>    };
+<a href=#435 id=435 data-nosnippet>435</a>    <span class="comment">// Fixture overrides are diagnostic-only. A baseline comparison against a
+<a href=#436 id=436 data-nosnippet>436</a>    // non-canonical fixture set would gate on numbers the baseline was never
+<a href=#437 id=437 data-nosnippet>437</a>    // measured over — refuse the combination instead of emitting a misleading
+<a href=#438 id=438 data-nosnippet>438</a>    // pass/fail.
+<a href=#439 id=439 data-nosnippet>439</a>    </span><span class="kw">if </span>(args.corpus.is_some() || args.cases.is_some()) &amp;&amp; args.baseline.is_some() {
+<a href=#440 id=440 data-nosnippet>440</a>        <span class="macro">anyhow::bail!</span>(
+<a href=#441 id=441 data-nosnippet>441</a>            <span class="string">"--corpus/--cases fixture overrides cannot be combined with --baseline: \
+<a href=#442 id=442 data-nosnippet>442</a>             the checked-in baseline is only comparable against the suite's \
+<a href=#443 id=443 data-nosnippet>443</a>             canonical fixtures"
+<a href=#444 id=444 data-nosnippet>444</a>        </span>);
+<a href=#445 id=445 data-nosnippet>445</a>    }
+<a href=#446 id=446 data-nosnippet>446</a>    <span class="kw">if let </span><span class="prelude-val">Some</span>(c) = <span class="kw-2">&amp;</span>args.corpus {
+<a href=#447 id=447 data-nosnippet>447</a>        corpus_path = <span class="prelude-val">Some</span>(c.clone());
+<a href=#448 id=448 data-nosnippet>448</a>    }
+<a href=#449 id=449 data-nosnippet>449</a>    <span class="kw">if let </span><span class="prelude-val">Some</span>(q) = <span class="kw-2">&amp;</span>args.cases {
+<a href=#450 id=450 data-nosnippet>450</a>        cases_path = <span class="prelude-val">Some</span>(q.clone());
+<a href=#451 id=451 data-nosnippet>451</a>    }
+<a href=#452 id=452 data-nosnippet>452</a>    <span class="kw">let </span>inputs = RunInputs {
+<a href=#453 id=453 data-nosnippet>453</a>        storage_path: storage_path.clone(),
+<a href=#454 id=454 data-nosnippet>454</a>        corpus_path,
+<a href=#455 id=455 data-nosnippet>455</a>        cases_path,
+<a href=#456 id=456 data-nosnippet>456</a>        suite: args.suite.as_str().to_string(),
+<a href=#457 id=457 data-nosnippet>457</a>        git_sha,
+<a href=#458 id=458 data-nosnippet>458</a>        repeats: args.repeats,
+<a href=#459 id=459 data-nosnippet>459</a>        layer_modes: args.layer.to_modes(),
+<a href=#460 id=460 data-nosnippet>460</a>        age_days: args.age_days,
+<a href=#461 id=461 data-nosnippet>461</a>    };
+<a href=#462 id=462 data-nosnippet>462</a>
+<a href=#463 id=463 data-nosnippet>463</a>    <span class="comment">// LongMemEval-S short-circuits the normal suite: each question has its own
+<a href=#464 id=464 data-nosnippet>464</a>    // haystack, so it loops per-question ingest+recall instead of one corpus.
+<a href=#465 id=465 data-nosnippet>465</a>    </span><span class="kw">if let </span><span class="prelude-val">Some</span>(lme_dir) = <span class="kw-2">&amp;</span>args.longmemeval {
+<a href=#466 id=466 data-nosnippet>466</a>        <span class="comment">// `--layer all` runs the cumulative ladder on each question's own haystack;
+<a href=#467 id=467 data-nosnippet>467</a>        // `--layer full` (default) runs only the production pass (byte-identical).
+<a href=#468 id=468 data-nosnippet>468</a>        </span><span class="kw">let </span>layer_modes = args.layer.to_modes();
+<a href=#469 id=469 data-nosnippet>469</a>        <span class="kw">let </span>report = veld::recall_harness::runner::run_longmemeval(
+<a href=#470 id=470 data-nosnippet>470</a>            lme_dir,
+<a href=#471 id=471 data-nosnippet>471</a>            <span class="kw-2">&amp;</span>storage_path,
+<a href=#472 id=472 data-nosnippet>472</a>            args.longmemeval_offset,
+<a href=#473 id=473 data-nosnippet>473</a>            args.longmemeval_limit,
+<a href=#474 id=474 data-nosnippet>474</a>            <span class="number">10</span>,
+<a href=#475 id=475 data-nosnippet>475</a>            <span class="kw-2">&amp;</span>layer_modes,
+<a href=#476 id=476 data-nosnippet>476</a>        )
+<a href=#477 id=477 data-nosnippet>477</a>        .context(<span class="string">"LongMemEval run"</span>)<span class="question-mark">?</span>;
+<a href=#478 id=478 data-nosnippet>478</a>        <span class="comment">// Write the report so a sharded run can be recombined. Previously this
+<a href=#479 id=479 data-nosnippet>479</a>        // path printed only, and `--output` was passed a file the run ignored.
+<a href=#480 id=480 data-nosnippet>480</a>        </span>std::fs::write(<span class="kw-2">&amp;</span>args.output, serde_json::to_string_pretty(<span class="kw-2">&amp;</span>report)<span class="question-mark">?</span>)
+<a href=#481 id=481 data-nosnippet>481</a>            .with_context(|| <span class="macro">format!</span>(<span class="string">"writing {}"</span>, args.output.display()))<span class="question-mark">?</span>;
+<a href=#482 id=482 data-nosnippet>482</a>        <span class="macro">println!</span>(
+<a href=#483 id=483 data-nosnippet>483</a>            <span class="string">"LongMemEval-S: {} questions (NER={}) — recall@{} = {:.4} — p@1 = {:.4}"</span>,
+<a href=#484 id=484 data-nosnippet>484</a>            report.questions, report.ner_backend, report.k, report.recall_at_k, report.p_at_1
+<a href=#485 id=485 data-nosnippet>485</a>        );
+<a href=#486 id=486 data-nosnippet>486</a>        <span class="kw">let </span><span class="kw-2">mut </span>cats: Vec&lt;<span class="kw">_</span>&gt; = report.by_category.iter().collect();
+<a href=#487 id=487 data-nosnippet>487</a>        cats.sort_by(|a, b| a.<span class="number">0</span>.cmp(b.<span class="number">0</span>));
+<a href=#488 id=488 data-nosnippet>488</a>        <span class="kw">for </span>(cat, (r, n)) <span class="kw">in </span>cats {
+<a href=#489 id=489 data-nosnippet>489</a>            <span class="macro">println!</span>(<span class="string">"  {cat:18} n={n:&lt;4} recall@{} = {r:.4}"</span>, report.k);
+<a href=#490 id=490 data-nosnippet>490</a>        }
+<a href=#491 id=491 data-nosnippet>491</a>        <span class="kw">if </span>report.layers.len() &gt; <span class="number">1 </span>{
+<a href=#492 id=492 data-nosnippet>492</a>            <span class="macro">println!</span>(
+<a href=#493 id=493 data-nosnippet>493</a>                <span class="string">"  per-layer ablation (recall@{}, same benchmark):"</span>,
+<a href=#494 id=494 data-nosnippet>494</a>                report.k
+<a href=#495 id=495 data-nosnippet>495</a>            );
+<a href=#496 id=496 data-nosnippet>496</a>            <span class="kw">for </span>mode <span class="kw">in </span>LayerMode::ALL {
+<a href=#497 id=497 data-nosnippet>497</a>                <span class="kw">if let </span><span class="prelude-val">Some</span>((r, n)) = report.layers.get(mode.report_key()) {
+<a href=#498 id=498 data-nosnippet>498</a>                    <span class="macro">println!</span>(
+<a href=#499 id=499 data-nosnippet>499</a>                        <span class="string">"    {:14} n={n:&lt;4} recall@{} = {r:.4}"</span>,
+<a href=#500 id=500 data-nosnippet>500</a>                        mode.report_key(),
+<a href=#501 id=501 data-nosnippet>501</a>                        report.k
+<a href=#502 id=502 data-nosnippet>502</a>                    );
+<a href=#503 id=503 data-nosnippet>503</a>                }
+<a href=#504 id=504 data-nosnippet>504</a>            }
+<a href=#505 id=505 data-nosnippet>505</a>        }
+<a href=#506 id=506 data-nosnippet>506</a>        <span class="kw">return </span><span class="prelude-val">Ok</span>(EXIT_PASS);
+<a href=#507 id=507 data-nosnippet>507</a>    }
+<a href=#508 id=508 data-nosnippet>508</a>
+<a href=#509 id=509 data-nosnippet>509</a>    <span class="comment">// Graph-reachability diagnostic short-circuits the recall run entirely.
+<a href=#510 id=510 data-nosnippet>510</a>    </span><span class="kw">if let </span><span class="prelude-val">Some</span>(reach_path) = <span class="kw-2">&amp;</span>args.graph_reachability {
+<a href=#511 id=511 data-nosnippet>511</a>        <span class="kw">let </span>report = analyze_graph_reachability(<span class="kw-2">&amp;</span>inputs).context(<span class="string">"graph-reachability analysis"</span>)<span class="question-mark">?</span>;
+<a href=#512 id=512 data-nosnippet>512</a>        write_reachability(reach_path, <span class="kw-2">&amp;</span>report)<span class="question-mark">?</span>;
+<a href=#513 id=513 data-nosnippet>513</a>        summarise_reachability(<span class="kw-2">&amp;</span>report);
+<a href=#514 id=514 data-nosnippet>514</a>        <span class="macro">eprintln!</span>(
+<a href=#515 id=515 data-nosnippet>515</a>            <span class="string">"recall-eval: storage retained at {} (delete manually after inspection)"</span>,
+<a href=#516 id=516 data-nosnippet>516</a>            storage_path.display()
+<a href=#517 id=517 data-nosnippet>517</a>        );
+<a href=#518 id=518 data-nosnippet>518</a>        <span class="kw">return </span><span class="prelude-val">Ok</span>(EXIT_PASS);
+<a href=#519 id=519 data-nosnippet>519</a>    }
+<a href=#520 id=520 data-nosnippet>520</a>
+<a href=#521 id=521 data-nosnippet>521</a>    <span class="comment">// Entity-linking accuracy short-circuits the recall run entirely.
+<a href=#522 id=522 data-nosnippet>522</a>    </span><span class="kw">if let </span><span class="prelude-val">Some</span>(link_path) = <span class="kw-2">&amp;</span>args.linking {
+<a href=#523 id=523 data-nosnippet>523</a>        <span class="kw">let </span>report = analyze_linking(<span class="kw-2">&amp;</span>inputs).context(<span class="string">"linking analysis"</span>)<span class="question-mark">?</span>;
+<a href=#524 id=524 data-nosnippet>524</a>        std::fs::write(link_path, serde_json::to_string_pretty(<span class="kw-2">&amp;</span>report)<span class="question-mark">?</span>)
+<a href=#525 id=525 data-nosnippet>525</a>            .with_context(|| <span class="macro">format!</span>(<span class="string">"writing {}"</span>, link_path.display()))<span class="question-mark">?</span>;
+<a href=#526 id=526 data-nosnippet>526</a>        summarise_linking(<span class="kw-2">&amp;</span>report);
+<a href=#527 id=527 data-nosnippet>527</a>        <span class="macro">eprintln!</span>(
+<a href=#528 id=528 data-nosnippet>528</a>            <span class="string">"recall-eval: storage retained at {} (delete manually after inspection)"</span>,
+<a href=#529 id=529 data-nosnippet>529</a>            storage_path.display()
+<a href=#530 id=530 data-nosnippet>530</a>        );
+<a href=#531 id=531 data-nosnippet>531</a>        <span class="kw">return </span><span class="prelude-val">Ok</span>(EXIT_PASS);
+<a href=#532 id=532 data-nosnippet>532</a>    }
+<a href=#533 id=533 data-nosnippet>533</a>
+<a href=#534 id=534 data-nosnippet>534</a>    <span class="comment">// Per-stage gold-rank funnel short-circuits the recall run entirely.
+<a href=#535 id=535 data-nosnippet>535</a>    </span><span class="kw">if let </span><span class="prelude-val">Some</span>(funnel_path) = <span class="kw-2">&amp;</span>args.funnel {
+<a href=#536 id=536 data-nosnippet>536</a>        <span class="kw">let </span>report = analyze_funnel(<span class="kw-2">&amp;</span>inputs).context(<span class="string">"funnel analysis"</span>)<span class="question-mark">?</span>;
+<a href=#537 id=537 data-nosnippet>537</a>        std::fs::write(funnel_path, serde_json::to_string_pretty(<span class="kw-2">&amp;</span>report)<span class="question-mark">?</span>)
+<a href=#538 id=538 data-nosnippet>538</a>            .with_context(|| <span class="macro">format!</span>(<span class="string">"writing {}"</span>, funnel_path.display()))<span class="question-mark">?</span>;
+<a href=#539 id=539 data-nosnippet>539</a>        summarise_funnel(<span class="kw-2">&amp;</span>report);
+<a href=#540 id=540 data-nosnippet>540</a>        <span class="macro">eprintln!</span>(
+<a href=#541 id=541 data-nosnippet>541</a>            <span class="string">"recall-eval: storage retained at {} (delete manually after inspection)"</span>,
+<a href=#542 id=542 data-nosnippet>542</a>            storage_path.display()
+<a href=#543 id=543 data-nosnippet>543</a>        );
+<a href=#544 id=544 data-nosnippet>544</a>        <span class="kw">return </span><span class="prelude-val">Ok</span>(EXIT_PASS);
+<a href=#545 id=545 data-nosnippet>545</a>    }
+<a href=#546 id=546 data-nosnippet>546</a>
+<a href=#547 id=547 data-nosnippet>547</a>    <span class="comment">// Ablation matrix short-circuits the recall run entirely.
+<a href=#548 id=548 data-nosnippet>548</a>    </span><span class="kw">if let </span><span class="prelude-val">Some</span>(abl_path) = <span class="kw-2">&amp;</span>args.ablation {
+<a href=#549 id=549 data-nosnippet>549</a>        <span class="kw">let </span>report = analyze_ablation(<span class="kw-2">&amp;</span>inputs).context(<span class="string">"ablation analysis"</span>)<span class="question-mark">?</span>;
+<a href=#550 id=550 data-nosnippet>550</a>        write_ablation(abl_path, <span class="kw-2">&amp;</span>report)<span class="question-mark">?</span>;
+<a href=#551 id=551 data-nosnippet>551</a>        summarise_ablation(<span class="kw-2">&amp;</span>report);
+<a href=#552 id=552 data-nosnippet>552</a>        <span class="macro">eprintln!</span>(
+<a href=#553 id=553 data-nosnippet>553</a>            <span class="string">"recall-eval: storage retained at {} (delete manually after inspection)"</span>,
+<a href=#554 id=554 data-nosnippet>554</a>            storage_path.display()
+<a href=#555 id=555 data-nosnippet>555</a>        );
+<a href=#556 id=556 data-nosnippet>556</a>        <span class="kw">return </span><span class="prelude-val">Ok</span>(EXIT_PASS);
+<a href=#557 id=557 data-nosnippet>557</a>    }
+<a href=#558 id=558 data-nosnippet>558</a>
+<a href=#559 id=559 data-nosnippet>559</a>    <span class="comment">// Temporal controlled diagnostic short-circuits the recall run entirely.
+<a href=#560 id=560 data-nosnippet>560</a>    </span><span class="kw">if let </span><span class="prelude-val">Some</span>(t_path) = <span class="kw-2">&amp;</span>args.temporal {
+<a href=#561 id=561 data-nosnippet>561</a>        <span class="kw">let </span>report =
+<a href=#562 id=562 data-nosnippet>562</a>            veld::recall_harness::temporal_harness::analyze_temporal(<span class="kw-2">&amp;</span>inputs, args.mh_chains)
+<a href=#563 id=563 data-nosnippet>563</a>                .context(<span class="string">"temporal analysis"</span>)<span class="question-mark">?</span>;
+<a href=#564 id=564 data-nosnippet>564</a>        write_multihop(t_path, <span class="kw-2">&amp;</span>report)<span class="question-mark">?</span>;
+<a href=#565 id=565 data-nosnippet>565</a>        <span class="macro">eprintln!</span>(
+<a href=#566 id=566 data-nosnippet>566</a>            <span class="string">"recall-eval: temporal (subjects={} validT_cases={} latest_cases={})"</span>,
+<a href=#567 id=567 data-nosnippet>567</a>            report.chains, report.multihop_cases, report.onehop_cases
+<a href=#568 id=568 data-nosnippet>568</a>        );
+<a href=#569 id=569 data-nosnippet>569</a>        <span class="macro">println!</span>(<span class="string">"## Temporal controlled (planted time-varying facts)\n"</span>);
+<a href=#570 id=570 data-nosnippet>570</a>        <span class="macro">println!</span>(<span class="string">"| stage | valid-at-T P@1 | Δ vs prev | control P@1 | validT recall@10 |"</span>);
+<a href=#571 id=571 data-nosnippet>571</a>        <span class="macro">println!</span>(<span class="string">"| --- | --- | --- | --- | --- |"</span>);
+<a href=#572 id=572 data-nosnippet>572</a>        <span class="kw">let </span><span class="kw-2">mut </span>prev: <span class="prelude-ty">Option</span>&lt;f64&gt; = <span class="prelude-val">None</span>;
+<a href=#573 id=573 data-nosnippet>573</a>        <span class="kw">for </span>r <span class="kw">in </span><span class="kw-2">&amp;</span>report.rows {
+<a href=#574 id=574 data-nosnippet>574</a>            <span class="kw">let </span>d = <span class="kw">match </span>prev {
+<a href=#575 id=575 data-nosnippet>575</a>                <span class="prelude-val">Some</span>(p) =&gt; <span class="macro">format!</span>(<span class="string">"{:+.4}"</span>, r.multihop_p_at_1 - p),
+<a href=#576 id=576 data-nosnippet>576</a>                <span class="prelude-val">None </span>=&gt; String::new(),
+<a href=#577 id=577 data-nosnippet>577</a>            };
+<a href=#578 id=578 data-nosnippet>578</a>            <span class="macro">println!</span>(
+<a href=#579 id=579 data-nosnippet>579</a>                <span class="string">"| {} | {:.4} | {} | {:.4} | {:.4} |"</span>,
+<a href=#580 id=580 data-nosnippet>580</a>                r.layer, r.multihop_p_at_1, d, r.onehop_p_at_1, r.multihop_recall_at_10
+<a href=#581 id=581 data-nosnippet>581</a>            );
+<a href=#582 id=582 data-nosnippet>582</a>            prev = <span class="prelude-val">Some</span>(r.multihop_p_at_1);
+<a href=#583 id=583 data-nosnippet>583</a>        }
+<a href=#584 id=584 data-nosnippet>584</a>        <span class="macro">println!</span>(<span class="string">"\nP@1 is the metric: gold = the state in force at the queried year, which must rank #1 above the 2 equi-lexical distractor states (recall@10 saturates at 1.0 — only 3 candidates fit the window). The +facts/+rerank delta on valid-at-T P@1 is the temporal layer's isolated contribution; baseline ≈ 1/3 chance."</span>);
+<a href=#585 id=585 data-nosnippet>585</a>        <span class="macro">eprintln!</span>(
+<a href=#586 id=586 data-nosnippet>586</a>            <span class="string">"recall-eval: storage retained at {} (delete manually after inspection)"</span>,
+<a href=#587 id=587 data-nosnippet>587</a>            storage_path.display()
+<a href=#588 id=588 data-nosnippet>588</a>        );
+<a href=#589 id=589 data-nosnippet>589</a>        <span class="kw">return </span><span class="prelude-val">Ok</span>(EXIT_PASS);
+<a href=#590 id=590 data-nosnippet>590</a>    }
+<a href=#591 id=591 data-nosnippet>591</a>
+<a href=#592 id=592 data-nosnippet>592</a>    <span class="comment">// E5 ontology diagnostic.
+<a href=#593 id=593 data-nosnippet>593</a>    </span><span class="kw">if let </span><span class="prelude-val">Some</span>(o_path) = <span class="kw-2">&amp;</span>args.ontology {
+<a href=#594 id=594 data-nosnippet>594</a>        <span class="kw">let </span>report =
+<a href=#595 id=595 data-nosnippet>595</a>            veld::recall_harness::ontology_harness::analyze_ontology(<span class="kw-2">&amp;</span>inputs, args.mh_chains)
+<a href=#596 id=596 data-nosnippet>596</a>                .context(<span class="string">"ontology analysis"</span>)<span class="question-mark">?</span>;
+<a href=#597 id=597 data-nosnippet>597</a>        write_multihop(o_path, <span class="kw-2">&amp;</span>report)<span class="question-mark">?</span>;
+<a href=#598 id=598 data-nosnippet>598</a>        print_cap_ladder(
+<a href=#599 id=599 data-nosnippet>599</a>            <span class="kw-2">&amp;</span>report,
+<a href=#600 id=600 data-nosnippet>600</a>            <span class="string">"Ontology (type-disambiguation)"</span>,
+<a href=#601 id=601 data-nosnippet>601</a>            <span class="string">"type-qualified"</span>,
+<a href=#602 id=602 data-nosnippet>602</a>            <span class="string">"lexical-control"</span>,
+<a href=#603 id=603 data-nosnippet>603</a>            <span class="string">"+rerank delta on type-qualified P@1 = the ontology layer's isolated contribution (baseline ≈ 1/(1+K orgs)); ~0 ⇒ ontology rerank inert."</span>,
+<a href=#604 id=604 data-nosnippet>604</a>        );
+<a href=#605 id=605 data-nosnippet>605</a>        <span class="kw">return </span><span class="prelude-val">Ok</span>(EXIT_PASS);
+<a href=#606 id=606 data-nosnippet>606</a>    }
+<a href=#607 id=607 data-nosnippet>607</a>
+<a href=#608 id=608 data-nosnippet>608</a>    <span class="comment">// E4 causal-lineage diagnostic.
+<a href=#609 id=609 data-nosnippet>609</a>    </span><span class="kw">if let </span><span class="prelude-val">Some</span>(l_path) = <span class="kw-2">&amp;</span>args.lineage {
+<a href=#610 id=610 data-nosnippet>610</a>        <span class="kw">let </span>report =
+<a href=#611 id=611 data-nosnippet>611</a>            veld::recall_harness::lineage_harness::analyze_lineage(<span class="kw-2">&amp;</span>inputs, args.mh_chains)
+<a href=#612 id=612 data-nosnippet>612</a>                .context(<span class="string">"lineage analysis"</span>)<span class="question-mark">?</span>;
+<a href=#613 id=613 data-nosnippet>613</a>        write_multihop(l_path, <span class="kw-2">&amp;</span>report)<span class="question-mark">?</span>;
+<a href=#614 id=614 data-nosnippet>614</a>        print_cap_ladder(
+<a href=#615 id=615 data-nosnippet>615</a>            <span class="kw-2">&amp;</span>report,
+<a href=#616 id=616 data-nosnippet>616</a>            <span class="string">"Causal lineage (root-cause chains)"</span>,
+<a href=#617 id=617 data-nosnippet>617</a>            <span class="string">"root-cause"</span>,
+<a href=#618 id=618 data-nosnippet>618</a>            <span class="string">"direct-cause control"</span>,
+<a href=#619 id=619 data-nosnippet>619</a>            <span class="string">"root-cause is reachable only by chaining past the lexical direct-cause distractor; if it stays ~0 across layers, causal/lineage retrieval is not exercised in eval."</span>,
+<a href=#620 id=620 data-nosnippet>620</a>        );
+<a href=#621 id=621 data-nosnippet>621</a>        <span class="kw">return </span><span class="prelude-val">Ok</span>(EXIT_PASS);
+<a href=#622 id=622 data-nosnippet>622</a>    }
+<a href=#623 id=623 data-nosnippet>623</a>
+<a href=#624 id=624 data-nosnippet>624</a>    <span class="comment">// W1-C bridge-stressing benchmark.
+<a href=#625 id=625 data-nosnippet>625</a>    </span><span class="kw">if let </span><span class="prelude-val">Some</span>(b_path) = <span class="kw-2">&amp;</span>args.bridge {
+<a href=#626 id=626 data-nosnippet>626</a>        <span class="kw">let </span>report = veld::recall_harness::bridge_harness::analyze_bridge_recall(
+<a href=#627 id=627 data-nosnippet>627</a>            <span class="kw-2">&amp;</span>inputs,
+<a href=#628 id=628 data-nosnippet>628</a>            args.bridge_units,
+<a href=#629 id=629 data-nosnippet>629</a>            args.bridge_cluster_size,
+<a href=#630 id=630 data-nosnippet>630</a>            args.bridge_count,
+<a href=#631 id=631 data-nosnippet>631</a>        )
+<a href=#632 id=632 data-nosnippet>632</a>        .context(<span class="string">"bridge benchmark"</span>)<span class="question-mark">?</span>;
+<a href=#633 id=633 data-nosnippet>633</a>        write_bridge(b_path, <span class="kw-2">&amp;</span>report)<span class="question-mark">?</span>;
+<a href=#634 id=634 data-nosnippet>634</a>        <span class="macro">eprintln!</span>(
+<a href=#635 id=635 data-nosnippet>635</a>            <span class="string">"recall-eval: bridge benchmark (units={}, cluster={}, bridges/unit={}, nodes={})"</span>,
+<a href=#636 id=636 data-nosnippet>636</a>            report.units, report.cluster_size, report.bridges_per_unit, report.total_nodes
+<a href=#637 id=637 data-nosnippet>637</a>        );
+<a href=#638 id=638 data-nosnippet>638</a>        <span class="macro">println!</span>(
+<a href=#639 id=639 data-nosnippet>639</a>            <span class="string">"## Bridge-stressing benchmark ({}, {} cases over {} nodes)\n"</span>,
+<a href=#640 id=640 data-nosnippet>640</a>            report.suite, report.bridge_cases, report.total_nodes
+<a href=#641 id=641 data-nosnippet>641</a>        );
+<a href=#642 id=642 data-nosnippet>642</a>        <span class="macro">println!</span>(
+<a href=#643 id=643 data-nosnippet>643</a>            <span class="string">"Present recall curve: @10 = **{:.4}**  ·  @50 = {:.4}  ·  @100 = {:.4}  ·  full = **{:.4}**"</span>,
+<a href=#644 id=644 data-nosnippet>644</a>            report.bridge_present_recall_at_10,
+<a href=#645 id=645 data-nosnippet>645</a>            report.bridge_present_recall_at_50,
+<a href=#646 id=646 data-nosnippet>646</a>            report.bridge_present_recall_at_100,
+<a href=#647 id=647 data-nosnippet>647</a>            report.bridge_present_recall_full,
+<a href=#648 id=648 data-nosnippet>648</a>        );
+<a href=#649 id=649 data-nosnippet>649</a>        <span class="macro">println!</span>(
+<a href=#650 id=650 data-nosnippet>650</a>            <span class="string">"Bridge-present recall@10 = **{:.4}**  ·  bridge-deleted recall@10 = **{:.4}**  (collapse Δ = {:+.4})"</span>,
+<a href=#651 id=651 data-nosnippet>651</a>            report.bridge_present_recall_at_10,
+<a href=#652 id=652 data-nosnippet>652</a>            report.bridge_deleted_recall_at_10,
+<a href=#653 id=653 data-nosnippet>653</a>            report.bridge_deleted_recall_at_10 - report.bridge_present_recall_at_10
+<a href=#654 id=654 data-nosnippet>654</a>        );
+<a href=#655 id=655 data-nosnippet>655</a>        <span class="macro">println!</span>(
+<a href=#656 id=656 data-nosnippet>656</a>            <span class="string">"\n_@10 is the graph-propagation target (near-zero until wave-2 lands); `full` is the reachability floor (gold retrieved but buried)._\n"
+<a href=#657 id=657 data-nosnippet>657</a>        </span>);
+<a href=#658 id=658 data-nosnippet>658</a>        <span class="macro">println!</span>(
+<a href=#659 id=659 data-nosnippet>659</a>            <span class="string">"\n| nodes deleted | random recall@10 | targeted recall@10 | asymmetry (rand − targ) |"
+<a href=#660 id=660 data-nosnippet>660</a>        </span>);
+<a href=#661 id=661 data-nosnippet>661</a>        <span class="macro">println!</span>(<span class="string">"| --- | --- | --- | --- |"</span>);
+<a href=#662 id=662 data-nosnippet>662</a>        <span class="kw">for </span>row <span class="kw">in </span><span class="kw-2">&amp;</span>report.damage {
+<a href=#663 id=663 data-nosnippet>663</a>            <span class="macro">println!</span>(
+<a href=#664 id=664 data-nosnippet>664</a>                <span class="string">"| {:.0}% ({}) | {:.4} | {:.4} | {:+.4} |"</span>,
+<a href=#665 id=665 data-nosnippet>665</a>                row.fraction * <span class="number">100.0</span>,
+<a href=#666 id=666 data-nosnippet>666</a>                row.deleted_nodes,
+<a href=#667 id=667 data-nosnippet>667</a>                row.random_recall_at_10,
+<a href=#668 id=668 data-nosnippet>668</a>                row.targeted_recall_at_10,
+<a href=#669 id=669 data-nosnippet>669</a>                row.random_recall_at_10 - row.targeted_recall_at_10
+<a href=#670 id=670 data-nosnippet>670</a>            );
+<a href=#671 id=671 data-nosnippet>671</a>        }
+<a href=#672 id=672 data-nosnippet>672</a>        <span class="macro">println!</span>(
+<a href=#673 id=673 data-nosnippet>673</a>            <span class="string">"\nRatchet (post wave-2): bridge deletion must collapse present@10, and targeted (bridge-first) \
+<a href=#674 id=674 data-nosnippet>674</a>             deletion must degrade far more than random at equal budget — the asymmetry topology-aware \
+<a href=#675 id=675 data-nosnippet>675</a>             decay is meant to protect. Until 2-hop graph propagation surfaces gold into the top-10, \
+<a href=#676 id=676 data-nosnippet>676</a>             present@10 ≈ 0 while `full` stays high (gold retrieved but buried): that gap IS the baseline."
+<a href=#677 id=677 data-nosnippet>677</a>        </span>);
+<a href=#678 id=678 data-nosnippet>678</a>        <span class="kw">return </span><span class="prelude-val">Ok</span>(EXIT_PASS);
+<a href=#679 id=679 data-nosnippet>679</a>    }
+<a href=#680 id=680 data-nosnippet>680</a>
+<a href=#681 id=681 data-nosnippet>681</a>    <span class="comment">// E6 decay/forgetting stability curve.
+<a href=#682 id=682 data-nosnippet>682</a>    </span><span class="kw">if let </span><span class="prelude-val">Some</span>(f_path) = <span class="kw-2">&amp;</span>args.forgetting {
+<a href=#683 id=683 data-nosnippet>683</a>        <span class="kw">let </span>report = veld::recall_harness::forgetting_harness::analyze_forgetting(
+<a href=#684 id=684 data-nosnippet>684</a>            <span class="kw-2">&amp;</span>inputs,
+<a href=#685 id=685 data-nosnippet>685</a>            veld::recall_harness::forgetting_harness::DEFAULT_AGES,
+<a href=#686 id=686 data-nosnippet>686</a>        )
+<a href=#687 id=687 data-nosnippet>687</a>        .context(<span class="string">"forgetting analysis"</span>)<span class="question-mark">?</span>;
+<a href=#688 id=688 data-nosnippet>688</a>        write_decay(f_path, <span class="kw-2">&amp;</span>report)<span class="question-mark">?</span>;
+<a href=#689 id=689 data-nosnippet>689</a>        <span class="macro">eprintln!</span>(<span class="string">"recall-eval: forgetting/stability (suite={})"</span>, report.suite);
+<a href=#690 id=690 data-nosnippet>690</a>        <span class="macro">println!</span>(<span class="string">"## Decay / forgetting stability curve ({})\n"</span>, report.suite);
+<a href=#691 id=691 data-nosnippet>691</a>        <span class="macro">println!</span>(<span class="string">"| age (days) | recall@10 | ndcg@10 | mrr |"</span>);
+<a href=#692 id=692 data-nosnippet>692</a>        <span class="macro">println!</span>(<span class="string">"| --- | --- | --- | --- |"</span>);
+<a href=#693 id=693 data-nosnippet>693</a>        <span class="kw">for </span>r <span class="kw">in </span><span class="kw-2">&amp;</span>report.rows {
+<a href=#694 id=694 data-nosnippet>694</a>            <span class="macro">println!</span>(
+<a href=#695 id=695 data-nosnippet>695</a>                <span class="string">"| {:.0} | {:.4} | {:.4} | {:.4} |"</span>,
+<a href=#696 id=696 data-nosnippet>696</a>                r.age_days, r.recall_at_10, r.ndcg_at_10, r.mrr
+<a href=#697 id=697 data-nosnippet>697</a>            );
+<a href=#698 id=698 data-nosnippet>698</a>        }
+<a href=#699 id=699 data-nosnippet>699</a>        <span class="macro">println!</span>(<span class="string">"\nFlat = stable memory (good homeostasis); a cliff = catastrophic forgetting from edge decay."</span>);
+<a href=#700 id=700 data-nosnippet>700</a>        <span class="kw">return </span><span class="prelude-val">Ok</span>(EXIT_PASS);
+<a href=#701 id=701 data-nosnippet>701</a>    }
+<a href=#702 id=702 data-nosnippet>702</a>
+<a href=#703 id=703 data-nosnippet>703</a>    <span class="comment">// E6b selective forgetting: important-vs-trivial retention divergence vs age.
+<a href=#704 id=704 data-nosnippet>704</a>    </span><span class="kw">if let </span><span class="prelude-val">Some</span>(sf_path) = <span class="kw-2">&amp;</span>args.selective_forgetting {
+<a href=#705 id=705 data-nosnippet>705</a>        <span class="kw">use </span>veld::recall_harness::forgetting_harness <span class="kw">as </span>fh;
+<a href=#706 id=706 data-nosnippet>706</a>        <span class="kw">let </span>cycles = std::env::var(<span class="string">"VELD_SELECTIVE_REINFORCE_CYCLES"</span>)
+<a href=#707 id=707 data-nosnippet>707</a>            .ok()
+<a href=#708 id=708 data-nosnippet>708</a>            .and_then(|v| v.parse::&lt;usize&gt;().ok())
+<a href=#709 id=709 data-nosnippet>709</a>            .unwrap_or(fh::DEFAULT_REINFORCE_CYCLES);
+<a href=#710 id=710 data-nosnippet>710</a>        <span class="kw">let </span>report =
+<a href=#711 id=711 data-nosnippet>711</a>            fh::analyze_selective_forgetting(<span class="kw-2">&amp;</span>inputs, fh::DEFAULT_GROUPS, fh::DEFAULT_AGES, cycles)
+<a href=#712 id=712 data-nosnippet>712</a>                .context(<span class="string">"selective forgetting analysis"</span>)<span class="question-mark">?</span>;
+<a href=#713 id=713 data-nosnippet>713</a>        write_selective(sf_path, <span class="kw-2">&amp;</span>report)<span class="question-mark">?</span>;
+<a href=#714 id=714 data-nosnippet>714</a>        <span class="macro">eprintln!</span>(
+<a href=#715 id=715 data-nosnippet>715</a>            <span class="string">"recall-eval: selective forgetting (suite={}, pairs={}, cycles={})"</span>,
+<a href=#716 id=716 data-nosnippet>716</a>            report.suite, report.pairs, report.reinforce_cycles
+<a href=#717 id=717 data-nosnippet>717</a>        );
+<a href=#718 id=718 data-nosnippet>718</a>        <span class="macro">println!</span>(
+<a href=#719 id=719 data-nosnippet>719</a>            <span class="string">"## Selective forgetting — important vs trivial retention ({}, {} pairs, {} reinforce cycles)\n"</span>,
+<a href=#720 id=720 data-nosnippet>720</a>            report.suite, report.pairs, report.reinforce_cycles
+<a href=#721 id=721 data-nosnippet>721</a>        );
+<a href=#722 id=722 data-nosnippet>722</a>        <span class="macro">println!</span>(
+<a href=#723 id=723 data-nosnippet>723</a>            <span class="string">"| age (days) | important@{} | trivial@{} | divergence |"</span>,
+<a href=#724 id=724 data-nosnippet>724</a>            <span class="number">6</span>, <span class="number">6
+<a href=#725 id=725 data-nosnippet>725</a>        </span>);
+<a href=#726 id=726 data-nosnippet>726</a>        <span class="macro">println!</span>(<span class="string">"| --- | --- | --- | --- |"</span>);
+<a href=#727 id=727 data-nosnippet>727</a>        <span class="kw">for </span>r <span class="kw">in </span><span class="kw-2">&amp;</span>report.rows {
+<a href=#728 id=728 data-nosnippet>728</a>            <span class="macro">println!</span>(
+<a href=#729 id=729 data-nosnippet>729</a>                <span class="string">"| {:.0} | {:.4} | {:.4} | {:+.4} |"</span>,
+<a href=#730 id=730 data-nosnippet>730</a>                r.age_days, r.important_retention, r.trivial_retention, r.divergence
+<a href=#731 id=731 data-nosnippet>731</a>            );
+<a href=#732 id=732 data-nosnippet>732</a>        }
+<a href=#733 id=733 data-nosnippet>733</a>        <span class="macro">println!</span>(<span class="string">"\nDivergence GROWING with age = selective forgetting (retains important, drops trivial). Flat ~0 = indiscriminate decay."</span>);
+<a href=#734 id=734 data-nosnippet>734</a>        <span class="kw">return </span><span class="prelude-val">Ok</span>(EXIT_PASS);
+<a href=#735 id=735 data-nosnippet>735</a>    }
+<a href=#736 id=736 data-nosnippet>736</a>
+<a href=#737 id=737 data-nosnippet>737</a>    <span class="comment">// E6c planted repetition: one source N times vs K sources once each.
+<a href=#738 id=738 data-nosnippet>738</a>    </span><span class="kw">if let </span><span class="prelude-val">Some</span>(pr_path) = <span class="kw-2">&amp;</span>args.planted_repetition {
+<a href=#739 id=739 data-nosnippet>739</a>        <span class="kw">use </span>veld::recall_harness::forgetting_harness <span class="kw">as </span>fh;
+<a href=#740 id=740 data-nosnippet>740</a>        <span class="kw">let </span>env_usize = |name: <span class="kw-2">&amp;</span>str, default: usize| {
+<a href=#741 id=741 data-nosnippet>741</a>            std::env::var(name)
+<a href=#742 id=742 data-nosnippet>742</a>                .ok()
+<a href=#743 id=743 data-nosnippet>743</a>                .and_then(|v| v.parse::&lt;usize&gt;().ok())
+<a href=#744 id=744 data-nosnippet>744</a>                .unwrap_or(default)
+<a href=#745 id=745 data-nosnippet>745</a>        };
+<a href=#746 id=746 data-nosnippet>746</a>        <span class="kw">let </span>groups = env_usize(<span class="string">"VELD_PLANTED_GROUPS"</span>, fh::DEFAULT_PLANTED_GROUPS);
+<a href=#747 id=747 data-nosnippet>747</a>        <span class="kw">let </span>repeats = env_usize(<span class="string">"VELD_PLANTED_REPEATS"</span>, fh::DEFAULT_PLANTED_REPEATS);
+<a href=#748 id=748 data-nosnippet>748</a>        <span class="kw">let </span>sources = env_usize(<span class="string">"VELD_PLANTED_SOURCES"</span>, fh::DEFAULT_PLANTED_SOURCES);
+<a href=#749 id=749 data-nosnippet>749</a>        <span class="kw">let </span>report = fh::analyze_planted_repetition(<span class="kw-2">&amp;</span>inputs, groups, repeats, sources)
+<a href=#750 id=750 data-nosnippet>750</a>            .context(<span class="string">"planted repetition analysis"</span>)<span class="question-mark">?</span>;
+<a href=#751 id=751 data-nosnippet>751</a>        write_planted(pr_path, <span class="kw-2">&amp;</span>report)<span class="question-mark">?</span>;
+<a href=#752 id=752 data-nosnippet>752</a>        <span class="macro">eprintln!</span>(
+<a href=#753 id=753 data-nosnippet>753</a>            <span class="string">"recall-eval: planted repetition (suite={}, groups={})"</span>,
+<a href=#754 id=754 data-nosnippet>754</a>            report.suite, report.groups
+<a href=#755 id=755 data-nosnippet>755</a>        );
+<a href=#756 id=756 data-nosnippet>756</a>        <span class="macro">println!</span>(
+<a href=#757 id=757 data-nosnippet>757</a>            <span class="string">"## Planted repetition — one source N times vs K sources once ({}, {} groups)\n"</span>,
+<a href=#758 id=758 data-nosnippet>758</a>            report.suite, report.groups
+<a href=#759 id=759 data-nosnippet>759</a>        );
+<a href=#760 id=760 data-nosnippet>760</a>        <span class="macro">println!</span>(
+<a href=#761 id=761 data-nosnippet>761</a>            <span class="string">"| arm | recalls/group | sources | recall@10 | ndcg@10 | mrr | planted rank | planted top-10 | access | importance | edges present | edge strength | edge sources | edge activations | edge direction |"
+<a href=#762 id=762 data-nosnippet>762</a>        </span>);
+<a href=#763 id=763 data-nosnippet>763</a>        <span class="macro">println!</span>(
+<a href=#764 id=764 data-nosnippet>764</a>            <span class="string">"| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |"
+<a href=#765 id=765 data-nosnippet>765</a>        </span>);
+<a href=#766 id=766 data-nosnippet>766</a>        <span class="kw">for </span>r <span class="kw">in </span><span class="kw-2">&amp;</span>report.rows {
+<a href=#767 id=767 data-nosnippet>767</a>            <span class="macro">println!</span>(
+<a href=#768 id=768 data-nosnippet>768</a>                <span class="string">"| {} | {} | {} | {:.4} | {:.4} | {:.4} | {:.2} | {} | {:.1} | {:.3} | {} | {:.3} | {:.1} | {:.1} | {:.3} |"</span>,
+<a href=#769 id=769 data-nosnippet>769</a>                r.arm,
+<a href=#770 id=770 data-nosnippet>770</a>                r.recalls_per_group,
+<a href=#771 id=771 data-nosnippet>771</a>                r.distinct_sources,
+<a href=#772 id=772 data-nosnippet>772</a>                r.recall_at_10,
+<a href=#773 id=773 data-nosnippet>773</a>                r.ndcg_at_10,
+<a href=#774 id=774 data-nosnippet>774</a>                r.mrr,
+<a href=#775 id=775 data-nosnippet>775</a>                r.planted_mean_rank,
+<a href=#776 id=776 data-nosnippet>776</a>                r.planted_in_top_10,
+<a href=#777 id=777 data-nosnippet>777</a>                r.planted_access_count_mean,
+<a href=#778 id=778 data-nosnippet>778</a>                r.planted_importance_mean,
+<a href=#779 id=779 data-nosnippet>779</a>                r.planted_edge_present,
+<a href=#780 id=780 data-nosnippet>780</a>                r.planted_edge_strength_mean,
+<a href=#781 id=781 data-nosnippet>781</a>                r.planted_edge_distinct_sources_mean,
+<a href=#782 id=782 data-nosnippet>782</a>                r.planted_edge_activations_mean,
+<a href=#783 id=783 data-nosnippet>783</a>                r.planted_edge_direction_mean,
+<a href=#784 id=784 data-nosnippet>784</a>            );
+<a href=#785 id=785 data-nosnippet>785</a>        }
+<a href=#786 id=786 data-nosnippet>786</a>        <span class="macro">println!</span>(<span class="string">"\nA repeat arm that ranks the planted memory above control is a recall-feeds-rank loop; a corroborate arm that moves it is evidence doing its job."</span>);
+<a href=#787 id=787 data-nosnippet>787</a>        <span class="kw">return </span><span class="prelude-val">Ok</span>(EXIT_PASS);
+<a href=#788 id=788 data-nosnippet>788</a>    }
+<a href=#789 id=789 data-nosnippet>789</a>
+<a href=#790 id=790 data-nosnippet>790</a>    <span class="comment">// E3 multi-hop diagnostic short-circuits the recall run entirely.
+<a href=#791 id=791 data-nosnippet>791</a>    </span><span class="kw">if let </span><span class="prelude-val">Some</span>(mh_path) = <span class="kw-2">&amp;</span>args.multi_hop {
+<a href=#792 id=792 data-nosnippet>792</a>        <span class="kw">let </span>report = analyze_multihop(<span class="kw-2">&amp;</span>inputs, args.mh_chains).context(<span class="string">"multi-hop analysis"</span>)<span class="question-mark">?</span>;
+<a href=#793 id=793 data-nosnippet>793</a>        write_multihop(mh_path, <span class="kw-2">&amp;</span>report)<span class="question-mark">?</span>;
+<a href=#794 id=794 data-nosnippet>794</a>        summarise_multihop(<span class="kw-2">&amp;</span>report);
+<a href=#795 id=795 data-nosnippet>795</a>        <span class="macro">eprintln!</span>(
+<a href=#796 id=796 data-nosnippet>796</a>            <span class="string">"recall-eval: storage retained at {} (delete manually after inspection)"</span>,
+<a href=#797 id=797 data-nosnippet>797</a>            storage_path.display()
+<a href=#798 id=798 data-nosnippet>798</a>        );
+<a href=#799 id=799 data-nosnippet>799</a>        <span class="kw">return </span><span class="prelude-val">Ok</span>(EXIT_PASS);
+<a href=#800 id=800 data-nosnippet>800</a>    }
+<a href=#801 id=801 data-nosnippet>801</a>
+<a href=#802 id=802 data-nosnippet>802</a>    <span class="comment">// Learning-curve diagnostic short-circuits the recall run entirely.
+<a href=#803 id=803 data-nosnippet>803</a>    </span><span class="kw">if let </span><span class="prelude-val">Some</span>(lc_path) = <span class="kw-2">&amp;</span>args.learning_curve {
+<a href=#804 id=804 data-nosnippet>804</a>        <span class="kw">let </span>report =
+<a href=#805 id=805 data-nosnippet>805</a>            analyze_learning_curve(<span class="kw-2">&amp;</span>inputs, args.lc_cycles).context(<span class="string">"learning-curve analysis"</span>)<span class="question-mark">?</span>;
+<a href=#806 id=806 data-nosnippet>806</a>        write_learning_curve(lc_path, <span class="kw-2">&amp;</span>report)<span class="question-mark">?</span>;
+<a href=#807 id=807 data-nosnippet>807</a>        summarise_learning_curve(<span class="kw-2">&amp;</span>report);
+<a href=#808 id=808 data-nosnippet>808</a>        <span class="macro">eprintln!</span>(
+<a href=#809 id=809 data-nosnippet>809</a>            <span class="string">"recall-eval: storage retained at {} (delete manually after inspection)"</span>,
+<a href=#810 id=810 data-nosnippet>810</a>            storage_path.display()
+<a href=#811 id=811 data-nosnippet>811</a>        );
+<a href=#812 id=812 data-nosnippet>812</a>        <span class="kw">return </span><span class="prelude-val">Ok</span>(EXIT_PASS);
+<a href=#813 id=813 data-nosnippet>813</a>    }
+<a href=#814 id=814 data-nosnippet>814</a>
+<a href=#815 id=815 data-nosnippet>815</a>    <span class="kw">let </span>ReportWithRanks {
+<a href=#816 id=816 data-nosnippet>816</a>        <span class="kw-2">mut </span>report,
+<a href=#817 id=817 data-nosnippet>817</a>        per_case_by_layer,
+<a href=#818 id=818 data-nosnippet>818</a>        ..
+<a href=#819 id=819 data-nosnippet>819</a>    } = run_smoke_suite_with_ranks(<span class="kw-2">&amp;</span>inputs).context(<span class="string">"running smoke suite"</span>)<span class="question-mark">?</span>;
+<a href=#820 id=820 data-nosnippet>820</a>
+<a href=#821 id=821 data-nosnippet>821</a>    <span class="comment">// Per-case diagnostics are written before the baseline comparison so they
+<a href=#822 id=822 data-nosnippet>822</a>    // are always captured, even on a regressing run that exits non-zero. The
+<a href=#823 id=823 data-nosnippet>823</a>    // payload is keyed by layer (`"full"`, … `--layer all` gives every stage)
+<a href=#824 id=824 data-nosnippet>824</a>    // so a missed item can be traced to the stage that dropped it.
+<a href=#825 id=825 data-nosnippet>825</a>    </span><span class="kw">if let </span><span class="prelude-val">Some</span>(per_case_path) = <span class="kw-2">&amp;</span>args.per_case_output {
+<a href=#826 id=826 data-nosnippet>826</a>        <span class="kw">let </span>json = serde_json::to_vec_pretty(<span class="kw-2">&amp;</span>per_case_by_layer)
+<a href=#827 id=827 data-nosnippet>827</a>            .context(<span class="string">"serialising per-case diagnostics to JSON"</span>)<span class="question-mark">?</span>;
+<a href=#828 id=828 data-nosnippet>828</a>        std::fs::write(per_case_path, <span class="kw-2">&amp;</span>json).with_context(|| {
+<a href=#829 id=829 data-nosnippet>829</a>            <span class="macro">format!</span>(
+<a href=#830 id=830 data-nosnippet>830</a>                <span class="string">"writing per-case diagnostics to {}"</span>,
+<a href=#831 id=831 data-nosnippet>831</a>                per_case_path.display()
+<a href=#832 id=832 data-nosnippet>832</a>            )
+<a href=#833 id=833 data-nosnippet>833</a>        })<span class="question-mark">?</span>;
+<a href=#834 id=834 data-nosnippet>834</a>        <span class="macro">eprintln!</span>(
+<a href=#835 id=835 data-nosnippet>835</a>            <span class="string">"recall-eval: per-case diagnostics written to {}"</span>,
+<a href=#836 id=836 data-nosnippet>836</a>            per_case_path.display()
+<a href=#837 id=837 data-nosnippet>837</a>        );
+<a href=#838 id=838 data-nosnippet>838</a>    }
+<a href=#839 id=839 data-nosnippet>839</a>
+<a href=#840 id=840 data-nosnippet>840</a>    <span class="kw">if let </span><span class="prelude-val">Some</span>(baseline_path) = <span class="kw-2">&amp;</span>args.baseline {
+<a href=#841 id=841 data-nosnippet>841</a>        <span class="kw">let </span>baseline_bytes = std::fs::read(baseline_path)
+<a href=#842 id=842 data-nosnippet>842</a>            .with_context(|| <span class="macro">format!</span>(<span class="string">"reading baseline {}"</span>, baseline_path.display()))<span class="question-mark">?</span>;
+<a href=#843 id=843 data-nosnippet>843</a>        <span class="kw">let </span>baseline: Report = serde_json::from_slice(<span class="kw-2">&amp;</span>baseline_bytes)
+<a href=#844 id=844 data-nosnippet>844</a>            .with_context(|| <span class="macro">format!</span>(<span class="string">"parsing baseline {}"</span>, baseline_path.display()))<span class="question-mark">?</span>;
+<a href=#845 id=845 data-nosnippet>845</a>        <span class="kw">let </span><span class="kw-2">mut </span>regressions = compare_to_baseline(<span class="kw-2">&amp;</span>baseline, <span class="kw-2">&amp;</span>report, args.tolerance);
+<a href=#846 id=846 data-nosnippet>846</a>        report.failures.append(<span class="kw-2">&amp;mut </span>regressions);
+<a href=#847 id=847 data-nosnippet>847</a>    }
+<a href=#848 id=848 data-nosnippet>848</a>
+<a href=#849 id=849 data-nosnippet>849</a>    write_report(<span class="kw-2">&amp;</span>args.output, <span class="kw-2">&amp;</span>report)<span class="question-mark">?</span>;
+<a href=#850 id=850 data-nosnippet>850</a>
+<a href=#851 id=851 data-nosnippet>851</a>    <span class="macro">eprintln!</span>(
+<a href=#852 id=852 data-nosnippet>852</a>        <span class="string">"recall-eval: storage retained at {} (delete manually after inspection)"</span>,
+<a href=#853 id=853 data-nosnippet>853</a>        storage_path.display()
+<a href=#854 id=854 data-nosnippet>854</a>    );
+<a href=#855 id=855 data-nosnippet>855</a>
+<a href=#856 id=856 data-nosnippet>856</a>    <span class="kw">let </span>regression_count = report
+<a href=#857 id=857 data-nosnippet>857</a>        .failures
+<a href=#858 id=858 data-nosnippet>858</a>        .iter()
+<a href=#859 id=859 data-nosnippet>859</a>        .filter(|f| f.kind == <span class="string">"regression"</span>)
+<a href=#860 id=860 data-nosnippet>860</a>        .count();
+<a href=#861 id=861 data-nosnippet>861</a>    <span class="kw">let </span>infra_count = report
+<a href=#862 id=862 data-nosnippet>862</a>        .failures
+<a href=#863 id=863 data-nosnippet>863</a>        .iter()
+<a href=#864 id=864 data-nosnippet>864</a>        .filter(|f| f.kind == <span class="string">"infrastructure"</span>)
+<a href=#865 id=865 data-nosnippet>865</a>        .count();
+<a href=#866 id=866 data-nosnippet>866</a>
+<a href=#867 id=867 data-nosnippet>867</a>    summarise(<span class="kw-2">&amp;</span>report);
+<a href=#868 id=868 data-nosnippet>868</a>
+<a href=#869 id=869 data-nosnippet>869</a>    <span class="kw">if </span>infra_count &gt; <span class="number">0 </span>{
+<a href=#870 id=870 data-nosnippet>870</a>        <span class="prelude-val">Ok</span>(EXIT_INFRASTRUCTURE)
+<a href=#871 id=871 data-nosnippet>871</a>    } <span class="kw">else if </span>regression_count &gt; <span class="number">0 </span>{
+<a href=#872 id=872 data-nosnippet>872</a>        <span class="prelude-val">Ok</span>(EXIT_REGRESSION)
+<a href=#873 id=873 data-nosnippet>873</a>    } <span class="kw">else </span>{
+<a href=#874 id=874 data-nosnippet>874</a>        <span class="prelude-val">Ok</span>(EXIT_PASS)
+<a href=#875 id=875 data-nosnippet>875</a>    }
+<a href=#876 id=876 data-nosnippet>876</a>}
+<a href=#877 id=877 data-nosnippet>877</a>
+<a href=#878 id=878 data-nosnippet>878</a><span class="kw">fn </span>write_report(path: <span class="kw-2">&amp;</span>std::path::Path, report: <span class="kw-2">&amp;</span>Report) -&gt; <span class="prelude-ty">Result</span>&lt;()&gt; {
+<a href=#879 id=879 data-nosnippet>879</a>    <span class="kw">if let </span><span class="prelude-val">Some</span>(parent) = path.parent() {
+<a href=#880 id=880 data-nosnippet>880</a>        <span class="kw">if </span>!parent.as_os_str().is_empty() {
+<a href=#881 id=881 data-nosnippet>881</a>            std::fs::create_dir_all(parent)
+<a href=#882 id=882 data-nosnippet>882</a>                .with_context(|| <span class="macro">format!</span>(<span class="string">"creating output dir {}"</span>, parent.display()))<span class="question-mark">?</span>;
+<a href=#883 id=883 data-nosnippet>883</a>        }
+<a href=#884 id=884 data-nosnippet>884</a>    }
+<a href=#885 id=885 data-nosnippet>885</a>    <span class="kw">let </span>json = serde_json::to_vec_pretty(report).context(<span class="string">"serialising report to JSON"</span>)<span class="question-mark">?</span>;
+<a href=#886 id=886 data-nosnippet>886</a>    std::fs::write(path, <span class="kw-2">&amp;</span>json).with_context(|| <span class="macro">format!</span>(<span class="string">"writing report to {}"</span>, path.display()))<span class="question-mark">?</span>;
+<a href=#887 id=887 data-nosnippet>887</a>    <span class="prelude-val">Ok</span>(())
+<a href=#888 id=888 data-nosnippet>888</a>}
+<a href=#889 id=889 data-nosnippet>889</a>
+<a href=#890 id=890 data-nosnippet>890</a><span class="kw">fn </span>write_reachability(path: <span class="kw-2">&amp;</span>std::path::Path, report: <span class="kw-2">&amp;</span>ReachabilityReport) -&gt; <span class="prelude-ty">Result</span>&lt;()&gt; {
+<a href=#891 id=891 data-nosnippet>891</a>    <span class="kw">if let </span><span class="prelude-val">Some</span>(parent) = path.parent() {
+<a href=#892 id=892 data-nosnippet>892</a>        <span class="kw">if </span>!parent.as_os_str().is_empty() {
+<a href=#893 id=893 data-nosnippet>893</a>            std::fs::create_dir_all(parent)
+<a href=#894 id=894 data-nosnippet>894</a>                .with_context(|| <span class="macro">format!</span>(<span class="string">"creating output dir {}"</span>, parent.display()))<span class="question-mark">?</span>;
+<a href=#895 id=895 data-nosnippet>895</a>        }
+<a href=#896 id=896 data-nosnippet>896</a>    }
+<a href=#897 id=897 data-nosnippet>897</a>    <span class="kw">let </span>json = serde_json::to_vec_pretty(report).context(<span class="string">"serialising reachability report"</span>)<span class="question-mark">?</span>;
+<a href=#898 id=898 data-nosnippet>898</a>    std::fs::write(path, <span class="kw-2">&amp;</span>json)
+<a href=#899 id=899 data-nosnippet>899</a>        .with_context(|| <span class="macro">format!</span>(<span class="string">"writing reachability report to {}"</span>, path.display()))<span class="question-mark">?</span>;
+<a href=#900 id=900 data-nosnippet>900</a>    <span class="prelude-val">Ok</span>(())
+<a href=#901 id=901 data-nosnippet>901</a>}
+<a href=#902 id=902 data-nosnippet>902</a>
+<a href=#903 id=903 data-nosnippet>903</a><span class="kw">fn </span>summarise_reachability(report: <span class="kw-2">&amp;</span>ReachabilityReport) {
+<a href=#904 id=904 data-nosnippet>904</a>    <span class="kw">let </span>pct = |n: usize, d: usize| {
+<a href=#905 id=905 data-nosnippet>905</a>        <span class="kw">if </span>d == <span class="number">0 </span>{
+<a href=#906 id=906 data-nosnippet>906</a>            <span class="number">0.0
+<a href=#907 id=907 data-nosnippet>907</a>        </span>} <span class="kw">else </span>{
+<a href=#908 id=908 data-nosnippet>908</a>            <span class="number">100.0 </span>* n <span class="kw">as </span>f64 / d <span class="kw">as </span>f64
+<a href=#909 id=909 data-nosnippet>909</a>        }
+<a href=#910 id=910 data-nosnippet>910</a>    };
+<a href=#911 id=911 data-nosnippet>911</a>    <span class="macro">eprintln!</span>(
+<a href=#912 id=912 data-nosnippet>912</a>        <span class="string">"recall-eval: graph reachability (suite={} sha={} max_hops={})"</span>,
+<a href=#913 id=913 data-nosnippet>913</a>        report.suite, report.git_sha, report.max_hops
+<a href=#914 id=914 data-nosnippet>914</a>    );
+<a href=#915 id=915 data-nosnippet>915</a>    <span class="macro">eprintln!</span>(
+<a href=#916 id=916 data-nosnippet>916</a>        <span class="string">"  {:&lt;12} {:&gt;6} {:&gt;9} {:&gt;9} {:&gt;9} {:&gt;9} {:&gt;9} {:&gt;10}"</span>,
+<a href=#917 id=917 data-nosnippet>917</a>        <span class="string">"category"</span>, <span class="string">"cases"</span>, <span class="string">"gold"</span>, <span class="string">"≤1hop%"</span>, <span class="string">"≤2hop%"</span>, <span class="string">"≤3hop%"</span>, <span class="string">"unreach%"</span>, <span class="string">"no-seed%"
+<a href=#918 id=918 data-nosnippet>918</a>    </span>);
+<a href=#919 id=919 data-nosnippet>919</a>    <span class="kw">let </span>overall_label = report_overall_label();
+<a href=#920 id=920 data-nosnippet>920</a>    <span class="kw">let </span><span class="kw-2">mut </span>rows: Vec&lt;(<span class="kw-2">&amp;</span>String, <span class="kw-2">&amp;</span>veld::recall_harness::report::ReachabilityCategory)&gt; =
+<a href=#921 id=921 data-nosnippet>921</a>        report.by_category.iter().collect();
+<a href=#922 id=922 data-nosnippet>922</a>    rows.push((<span class="kw-2">&amp;</span>overall_label, <span class="kw-2">&amp;</span>report.overall));
+<a href=#923 id=923 data-nosnippet>923</a>    <span class="kw">for </span>(name, c) <span class="kw">in </span>rows {
+<a href=#924 id=924 data-nosnippet>924</a>        <span class="macro">eprintln!</span>(
+<a href=#925 id=925 data-nosnippet>925</a>            <span class="string">"  {:&lt;12} {:&gt;6} {:&gt;9} {:&gt;8.1} {:&gt;8.1} {:&gt;8.1} {:&gt;8.1} {:&gt;9.1}"</span>,
+<a href=#926 id=926 data-nosnippet>926</a>            name,
+<a href=#927 id=927 data-nosnippet>927</a>            c.cases,
+<a href=#928 id=928 data-nosnippet>928</a>            c.gold_total,
+<a href=#929 id=929 data-nosnippet>929</a>            pct(c.reachable_within_1, c.gold_total),
+<a href=#930 id=930 data-nosnippet>930</a>            pct(c.reachable_within_2, c.gold_total),
+<a href=#931 id=931 data-nosnippet>931</a>            pct(c.reachable_within_3, c.gold_total),
+<a href=#932 id=932 data-nosnippet>932</a>            pct(c.unreachable, c.gold_total),
+<a href=#933 id=933 data-nosnippet>933</a>            pct(c.cases_no_seed, c.cases),
+<a href=#934 id=934 data-nosnippet>934</a>        );
+<a href=#935 id=935 data-nosnippet>935</a>    }
+<a href=#936 id=936 data-nosnippet>936</a>    <span class="comment">// Substrate scoreboard. A typed path walk needs every hop to name a real
+<a href=#937 id=937 data-nosnippet>937</a>    // relation; a hop through a symmetric type carries no order, so the typed
+<a href=#938 id=938 data-nosnippet>938</a>    // share bounds what any composition scheme can express -- at a typed
+<a href=#939 id=939 data-nosnippet>939</a>    // fraction p, a fully-typed k-hop path is about p^k.
+<a href=#940 id=940 data-nosnippet>940</a>    </span><span class="kw">let </span>gs = <span class="kw-2">&amp;</span>report.graph;
+<a href=#941 id=941 data-nosnippet>941</a>    <span class="kw">let </span>stored = gs.typed_edges + gs.symmetric_edges;
+<a href=#942 id=942 data-nosnippet>942</a>    <span class="kw">if </span>stored &gt; <span class="number">0 </span>{
+<a href=#943 id=943 data-nosnippet>943</a>        <span class="macro">eprintln!</span>(
+<a href=#944 id=944 data-nosnippet>944</a>            <span class="string">"  relation substrate: {} stored edges, {} typed ({:.2}%), {} symmetric ({:.2}%)"</span>,
+<a href=#945 id=945 data-nosnippet>945</a>            stored,
+<a href=#946 id=946 data-nosnippet>946</a>            gs.typed_edges,
+<a href=#947 id=947 data-nosnippet>947</a>            pct(gs.typed_edges, stored),
+<a href=#948 id=948 data-nosnippet>948</a>            gs.symmetric_edges,
+<a href=#949 id=949 data-nosnippet>949</a>            pct(gs.symmetric_edges, stored),
+<a href=#950 id=950 data-nosnippet>950</a>        );
+<a href=#951 id=951 data-nosnippet>951</a>        <span class="kw">let </span>p = gs.typed_edges <span class="kw">as </span>f64 / stored <span class="kw">as </span>f64;
+<a href=#952 id=952 data-nosnippet>952</a>        <span class="macro">eprintln!</span>(
+<a href=#953 id=953 data-nosnippet>953</a>            <span class="string">"  fully-typed path share: 2-hop ~{:.2}%, 3-hop ~{:.3}%  (p^k at p={:.4})"</span>,
+<a href=#954 id=954 data-nosnippet>954</a>            <span class="number">100.0 </span>* p * p,
+<a href=#955 id=955 data-nosnippet>955</a>            <span class="number">100.0 </span>* p * p * p,
+<a href=#956 id=956 data-nosnippet>956</a>            p
+<a href=#957 id=957 data-nosnippet>957</a>        );
+<a href=#958 id=958 data-nosnippet>958</a>        <span class="comment">// Entity labels. A label-pair typing rule that never matches is
+<a href=#959 id=959 data-nosnippet>959</a>        // indistinguishable from one that does nothing, unless you can see this.
+<a href=#960 id=960 data-nosnippet>960</a>        </span><span class="kw">let </span><span class="kw-2">mut </span>labels: Vec&lt;(<span class="kw-2">&amp;</span>String, <span class="kw-2">&amp;</span>usize)&gt; = gs.entity_labels.iter().collect();
+<a href=#961 id=961 data-nosnippet>961</a>        labels.sort_by(|a, b| b.<span class="number">1</span>.cmp(a.<span class="number">1</span>).then_with(|| a.<span class="number">0</span>.cmp(b.<span class="number">0</span>)));
+<a href=#962 id=962 data-nosnippet>962</a>        <span class="kw">let </span>shown: Vec&lt;String&gt; = labels
+<a href=#963 id=963 data-nosnippet>963</a>            .iter()
+<a href=#964 id=964 data-nosnippet>964</a>            .take(<span class="number">8</span>)
+<a href=#965 id=965 data-nosnippet>965</a>            .map(|(name, n)| <span class="macro">format!</span>(<span class="string">"{name}={n}"</span>))
+<a href=#966 id=966 data-nosnippet>966</a>            .collect();
+<a href=#967 id=967 data-nosnippet>967</a>        <span class="macro">eprintln!</span>(<span class="string">"  entity labels: {}"</span>, shown.join(<span class="string">"  "</span>));
+<a href=#968 id=968 data-nosnippet>968</a>
+<a href=#969 id=969 data-nosnippet>969</a>        <span class="comment">// Which labels carry the connectivity. `entity labels` above says what
+<a href=#970 id=970 data-nosnippet>970</a>        // EXISTS; a label that is a small share of nodes and a large share of
+<a href=#971 id=971 data-nosnippet>971</a>        // incidences is a node type doing an attribute's job, and that is a
+<a href=#972 id=972 data-nosnippet>972</a>        // construction decision rather than an extraction result.
+<a href=#973 id=973 data-nosnippet>973</a>        //
+<a href=#974 id=974 data-nosnippet>974</a>        // Denominator is total incidences (2x edges). Multi-label entities are
+<a href=#975 id=975 data-nosnippet>975</a>        // counted under each label, so these shares can sum past 100% -- read
+<a href=#976 id=976 data-nosnippet>976</a>        // each against that label's ENTITY share, not against the others.
+<a href=#977 id=977 data-nosnippet>977</a>        </span><span class="kw">let </span>incidences = gs.total_edges * <span class="number">2</span>;
+<a href=#978 id=978 data-nosnippet>978</a>        <span class="kw">if </span>incidences &gt; <span class="number">0 </span>&amp;&amp; !gs.label_degrees.is_empty() {
+<a href=#979 id=979 data-nosnippet>979</a>            <span class="kw">let </span><span class="kw-2">mut </span>census: Vec&lt;(<span class="kw-2">&amp;</span>String, <span class="kw-2">&amp;</span>(usize, usize, usize))&gt; =
+<a href=#980 id=980 data-nosnippet>980</a>                gs.label_degrees.iter().collect();
+<a href=#981 id=981 data-nosnippet>981</a>            census.sort_by(|a, b| b.<span class="number">1 </span>.<span class="number">1</span>.cmp(<span class="kw-2">&amp;</span>a.<span class="number">1 </span>.<span class="number">1</span>).then_with(|| a.<span class="number">0</span>.cmp(b.<span class="number">0</span>)));
+<a href=#982 id=982 data-nosnippet>982</a>            <span class="macro">eprintln!</span>(<span class="string">"  degree census by label (entity share -&gt; incidence share):"</span>);
+<a href=#983 id=983 data-nosnippet>983</a>            <span class="kw">for </span>(name, (n, sum, max)) <span class="kw">in </span>census.iter().take(<span class="number">10</span>) {
+<a href=#984 id=984 data-nosnippet>984</a>                <span class="kw">let </span>ent_share = <span class="number">100.0 </span>* <span class="kw-2">*</span>n <span class="kw">as </span>f64 / gs.total_entities.max(<span class="number">1</span>) <span class="kw">as </span>f64;
+<a href=#985 id=985 data-nosnippet>985</a>                <span class="kw">let </span>inc_share = <span class="number">100.0 </span>* <span class="kw-2">*</span>sum <span class="kw">as </span>f64 / incidences <span class="kw">as </span>f64;
+<a href=#986 id=986 data-nosnippet>986</a>                <span class="macro">eprintln!</span>(
+<a href=#987 id=987 data-nosnippet>987</a>                    <span class="string">"    {name:&lt;14} {n:&gt;4} ent ({ent_share:&gt;5.1}%) -&gt; {sum:&gt;6} inc \
+<a href=#988 id=988 data-nosnippet>988</a>                     ({inc_share:&gt;5.1}%)  mean {:&gt;5.1}  max {max}"</span>,
+<a href=#989 id=989 data-nosnippet>989</a>                    <span class="kw-2">*</span>sum <span class="kw">as </span>f64 / (<span class="kw-2">*</span>n).max(<span class="number">1</span>) <span class="kw">as </span>f64,
+<a href=#990 id=990 data-nosnippet>990</a>                );
+<a href=#991 id=991 data-nosnippet>991</a>            }
+<a href=#992 id=992 data-nosnippet>992</a>        }
+<a href=#993 id=993 data-nosnippet>993</a>
+<a href=#994 id=994 data-nosnippet>994</a>        <span class="comment">// Identities. Aggregates hide hubs, and per-label mean degree
+<a href=#995 id=995 data-nosnippet>995</a>        // understates them because degrees are post-cap. A degree sitting
+<a href=#996 id=996 data-nosnippet>996</a>        // exactly on the cap is the tell: its overflow was discarded at ingest.
+<a href=#997 id=997 data-nosnippet>997</a>        </span><span class="kw">if </span>!gs.top_hubs.is_empty() {
+<a href=#998 id=998 data-nosnippet>998</a>            <span class="macro">eprintln!</span>(
+<a href=#999 id=999 data-nosnippet>999</a>                <span class="string">"  top hubs by degree (post-cap; a degree at the cap means edges were dropped):"
+<a href=#1000 id=1000 data-nosnippet>1000</a>            </span>);
+<a href=#1001 id=1001 data-nosnippet>1001</a>            <span class="kw">for </span>(name, labels, degree) <span class="kw">in </span>gs.top_hubs.iter().take(<span class="number">15</span>) {
+<a href=#1002 id=1002 data-nosnippet>1002</a>                <span class="kw">let </span>short: String = name.chars().take(<span class="number">38</span>).collect();
+<a href=#1003 id=1003 data-nosnippet>1003</a>                <span class="macro">eprintln!</span>(<span class="string">"    {degree:&gt;5}  {short:&lt;38}  {labels}"</span>);
+<a href=#1004 id=1004 data-nosnippet>1004</a>            }
+<a href=#1005 id=1005 data-nosnippet>1005</a>        }
+<a href=#1006 id=1006 data-nosnippet>1006</a>
+<a href=#1007 id=1007 data-nosnippet>1007</a>        <span class="comment">// Connectivity. A k-connected graph survives k-1 vertex deletions; if
+<a href=#1008 id=1008 data-nosnippet>1008</a>        // this shatters after a handful, connectivity is HUB-CARRIED and a high
+<a href=#1009 id=1009 data-nosnippet>1009</a>        // edge count was never high connectivity.
+<a href=#1010 id=1010 data-nosnippet>1010</a>        </span><span class="macro">eprintln!</span>(
+<a href=#1011 id=1011 data-nosnippet>1011</a>            <span class="string">"  components: {} (largest {:.1}% of entities)"</span>,
+<a href=#1012 id=1012 data-nosnippet>1012</a>            gs.components_all.<span class="number">0</span>,
+<a href=#1013 id=1013 data-nosnippet>1013</a>            <span class="number">100.0 </span>* gs.components_all.<span class="number">1
+<a href=#1014 id=1014 data-nosnippet>1014</a>        </span>);
+<a href=#1015 id=1015 data-nosnippet>1015</a>        <span class="kw">for </span>(k, count, largest) <span class="kw">in </span><span class="kw-2">&amp;</span>gs.components_after_hub_removal {
+<a href=#1016 id=1016 data-nosnippet>1016</a>            <span class="macro">eprintln!</span>(
+<a href=#1017 id=1017 data-nosnippet>1017</a>                <span class="string">"    after removing top-{k:&lt;3} hubs: {count:&gt;5} components, largest {:.1}%"</span>,
+<a href=#1018 id=1018 data-nosnippet>1018</a>                <span class="number">100.0 </span>* largest
+<a href=#1019 id=1019 data-nosnippet>1019</a>            );
+<a href=#1020 id=1020 data-nosnippet>1020</a>        }
+<a href=#1021 id=1021 data-nosnippet>1021</a>        <span class="macro">eprintln!</span>(
+<a href=#1022 id=1022 data-nosnippet>1022</a>            <span class="string">"  TYPED-only subgraph: {} components, largest {:.1}%, {} entities isolated ({:.1}%)"</span>,
+<a href=#1023 id=1023 data-nosnippet>1023</a>            gs.typed_components.<span class="number">0</span>,
+<a href=#1024 id=1024 data-nosnippet>1024</a>            <span class="number">100.0 </span>* gs.typed_components.<span class="number">1</span>,
+<a href=#1025 id=1025 data-nosnippet>1025</a>            gs.typed_components.<span class="number">2</span>,
+<a href=#1026 id=1026 data-nosnippet>1026</a>            <span class="number">100.0 </span>* gs.typed_components.<span class="number">2 </span><span class="kw">as </span>f64 / gs.total_entities.max(<span class="number">1</span>) <span class="kw">as </span>f64,
+<a href=#1027 id=1027 data-nosnippet>1027</a>        );
+<a href=#1028 id=1028 data-nosnippet>1028</a>        <span class="macro">eprintln!</span>(<span class="string">"  (isolated-in-typed is the ceiling on what a grammar-guided walk can reach)"</span>);
+<a href=#1029 id=1029 data-nosnippet>1029</a>
+<a href=#1030 id=1030 data-nosnippet>1030</a>        <span class="kw">let </span><span class="kw-2">mut </span>by_count: Vec&lt;(<span class="kw-2">&amp;</span>String, <span class="kw-2">&amp;</span>usize)&gt; = gs.relation_types.iter().collect();
+<a href=#1031 id=1031 data-nosnippet>1031</a>        by_count.sort_by(|a, b| b.<span class="number">1</span>.cmp(a.<span class="number">1</span>).then_with(|| a.<span class="number">0</span>.cmp(b.<span class="number">0</span>)));
+<a href=#1032 id=1032 data-nosnippet>1032</a>        <span class="kw">let </span>top: Vec&lt;String&gt; = by_count
+<a href=#1033 id=1033 data-nosnippet>1033</a>            .iter()
+<a href=#1034 id=1034 data-nosnippet>1034</a>            .take(<span class="number">8</span>)
+<a href=#1035 id=1035 data-nosnippet>1035</a>            .map(|(name, n)| <span class="macro">format!</span>(<span class="string">"{name}={n}"</span>))
+<a href=#1036 id=1036 data-nosnippet>1036</a>            .collect();
+<a href=#1037 id=1037 data-nosnippet>1037</a>        <span class="macro">eprintln!</span>(<span class="string">"  relation types: {}"</span>, top.join(<span class="string">"  "</span>));
+<a href=#1038 id=1038 data-nosnippet>1038</a>    }
+<a href=#1039 id=1039 data-nosnippet>1039</a>    <span class="macro">eprintln!</span>(<span class="string">"  ≤2hop% is the canonical double-hop signal: high =&gt; graph-native fixes can lift multi_hop;"</span>);
+<a href=#1040 id=1040 data-nosnippet>1040</a>    <span class="macro">eprintln!</span>(<span class="string">"  low + high unreach% =&gt; gold has no associative path (extraction/construction gap or non-entity hop)."</span>);
+<a href=#1041 id=1041 data-nosnippet>1041</a>}
+<a href=#1042 id=1042 data-nosnippet>1042</a>
+<a href=#1043 id=1043 data-nosnippet>1043</a><span class="doccomment">/// Label used for the aggregate reachability row. A function (not a const) so it
+<a href=#1044 id=1044 data-nosnippet>1044</a>/// owns its `String` and slots into the same `(&amp;String, _)` row vector.
+<a href=#1045 id=1045 data-nosnippet>1045</a></span><span class="kw">fn </span>report_overall_label() -&gt; String {
+<a href=#1046 id=1046 data-nosnippet>1046</a>    <span class="string">"ALL"</span>.to_string()
+<a href=#1047 id=1047 data-nosnippet>1047</a>}
+<a href=#1048 id=1048 data-nosnippet>1048</a>
+<a href=#1049 id=1049 data-nosnippet>1049</a><span class="kw">fn </span>write_learning_curve(path: <span class="kw-2">&amp;</span>std::path::Path, report: <span class="kw-2">&amp;</span>LearningCurveReport) -&gt; <span class="prelude-ty">Result</span>&lt;()&gt; {
+<a href=#1050 id=1050 data-nosnippet>1050</a>    <span class="kw">if let </span><span class="prelude-val">Some</span>(parent) = path.parent() {
+<a href=#1051 id=1051 data-nosnippet>1051</a>        <span class="kw">if </span>!parent.as_os_str().is_empty() {
+<a href=#1052 id=1052 data-nosnippet>1052</a>            std::fs::create_dir_all(parent)
+<a href=#1053 id=1053 data-nosnippet>1053</a>                .with_context(|| <span class="macro">format!</span>(<span class="string">"creating output dir {}"</span>, parent.display()))<span class="question-mark">?</span>;
+<a href=#1054 id=1054 data-nosnippet>1054</a>        }
+<a href=#1055 id=1055 data-nosnippet>1055</a>    }
+<a href=#1056 id=1056 data-nosnippet>1056</a>    <span class="kw">let </span>json = serde_json::to_vec_pretty(report).context(<span class="string">"serialising learning-curve report"</span>)<span class="question-mark">?</span>;
+<a href=#1057 id=1057 data-nosnippet>1057</a>    std::fs::write(path, <span class="kw-2">&amp;</span>json)
+<a href=#1058 id=1058 data-nosnippet>1058</a>        .with_context(|| <span class="macro">format!</span>(<span class="string">"writing learning-curve report to {}"</span>, path.display()))<span class="question-mark">?</span>;
+<a href=#1059 id=1059 data-nosnippet>1059</a>    <span class="prelude-val">Ok</span>(())
+<a href=#1060 id=1060 data-nosnippet>1060</a>}
+<a href=#1061 id=1061 data-nosnippet>1061</a>
+<a href=#1062 id=1062 data-nosnippet>1062</a><span class="kw">fn </span>summarise_learning_curve(report: <span class="kw-2">&amp;</span>LearningCurveReport) {
+<a href=#1063 id=1063 data-nosnippet>1063</a>    <span class="macro">eprintln!</span>(
+<a href=#1064 id=1064 data-nosnippet>1064</a>        <span class="string">"recall-eval: learning curve (suite={} sha={} cycles={}) — reward gradient"</span>,
+<a href=#1065 id=1065 data-nosnippet>1065</a>        report.suite, report.git_sha, report.cycles
+<a href=#1066 id=1066 data-nosnippet>1066</a>    );
+<a href=#1067 id=1067 data-nosnippet>1067</a>    <span class="kw">for </span>arm <span class="kw">in </span><span class="kw-2">&amp;</span>report.arms {
+<a href=#1068 id=1068 data-nosnippet>1068</a>        <span class="kw">let </span>(first, last) = (
+<a href=#1069 id=1069 data-nosnippet>1069</a>            arm.mean_rank_by_cycle.first().copied().unwrap_or(<span class="number">0.0</span>),
+<a href=#1070 id=1070 data-nosnippet>1070</a>            arm.mean_rank_by_cycle.last().copied().unwrap_or(<span class="number">0.0</span>),
+<a href=#1071 id=1071 data-nosnippet>1071</a>        );
+<a href=#1072 id=1072 data-nosnippet>1072</a>        <span class="kw">let </span>(sfirst, slast) = (
+<a href=#1073 id=1073 data-nosnippet>1073</a>            arm.mean_score_by_cycle.first().copied().unwrap_or(<span class="number">0.0</span>),
+<a href=#1074 id=1074 data-nosnippet>1074</a>            arm.mean_score_by_cycle.last().copied().unwrap_or(<span class="number">0.0</span>),
+<a href=#1075 id=1075 data-nosnippet>1075</a>        );
+<a href=#1076 id=1076 data-nosnippet>1076</a>        <span class="macro">eprintln!</span>(
+<a href=#1077 id=1077 data-nosnippet>1077</a>            <span class="string">"  [{:&lt;10}] tracked={:&lt;3} rank {:.2}-&gt;{:.2} (Δ{:+.3}) score {:.4}-&gt;{:.4} (Δ{:+.4})  imp/wor/unc={}/{}/{}"</span>,
+<a href=#1078 id=1078 data-nosnippet>1078</a>            arm.outcome,
+<a href=#1079 id=1079 data-nosnippet>1079</a>            arm.tracked_cases,
+<a href=#1080 id=1080 data-nosnippet>1080</a>            first,
+<a href=#1081 id=1081 data-nosnippet>1081</a>            last,
+<a href=#1082 id=1082 data-nosnippet>1082</a>            arm.mean_rank_delta,
+<a href=#1083 id=1083 data-nosnippet>1083</a>            sfirst,
+<a href=#1084 id=1084 data-nosnippet>1084</a>            slast,
+<a href=#1085 id=1085 data-nosnippet>1085</a>            arm.mean_score_delta,
+<a href=#1086 id=1086 data-nosnippet>1086</a>            arm.improved,
+<a href=#1087 id=1087 data-nosnippet>1087</a>            arm.worsened,
+<a href=#1088 id=1088 data-nosnippet>1088</a>            arm.unchanged
+<a href=#1089 id=1089 data-nosnippet>1089</a>        );
+<a href=#1090 id=1090 data-nosnippet>1090</a>    }
+<a href=#1091 id=1091 data-nosnippet>1091</a>    <span class="macro">eprintln!</span>(<span class="string">"  Helpful rank DOWN, Misleading rank UP =&gt; reward steers recall (a real gradient)."</span>);
+<a href=#1092 id=1092 data-nosnippet>1092</a>}
+<a href=#1093 id=1093 data-nosnippet>1093</a>
+<a href=#1094 id=1094 data-nosnippet>1094</a><span class="kw">fn </span>write_ablation(path: <span class="kw-2">&amp;</span>std::path::Path, report: <span class="kw-2">&amp;</span>AblationReport) -&gt; <span class="prelude-ty">Result</span>&lt;()&gt; {
+<a href=#1095 id=1095 data-nosnippet>1095</a>    <span class="kw">if let </span><span class="prelude-val">Some</span>(parent) = path.parent() {
+<a href=#1096 id=1096 data-nosnippet>1096</a>        <span class="kw">if </span>!parent.as_os_str().is_empty() {
+<a href=#1097 id=1097 data-nosnippet>1097</a>            std::fs::create_dir_all(parent)
+<a href=#1098 id=1098 data-nosnippet>1098</a>                .with_context(|| <span class="macro">format!</span>(<span class="string">"creating output dir {}"</span>, parent.display()))<span class="question-mark">?</span>;
+<a href=#1099 id=1099 data-nosnippet>1099</a>        }
+<a href=#1100 id=1100 data-nosnippet>1100</a>    }
+<a href=#1101 id=1101 data-nosnippet>1101</a>    <span class="kw">let </span>json = serde_json::to_vec_pretty(report).context(<span class="string">"serialising ablation report"</span>)<span class="question-mark">?</span>;
+<a href=#1102 id=1102 data-nosnippet>1102</a>    std::fs::write(path, <span class="kw-2">&amp;</span>json)
+<a href=#1103 id=1103 data-nosnippet>1103</a>        .with_context(|| <span class="macro">format!</span>(<span class="string">"writing ablation report to {}"</span>, path.display()))<span class="question-mark">?</span>;
+<a href=#1104 id=1104 data-nosnippet>1104</a>    <span class="prelude-val">Ok</span>(())
+<a href=#1105 id=1105 data-nosnippet>1105</a>}
+<a href=#1106 id=1106 data-nosnippet>1106</a>
+<a href=#1107 id=1107 data-nosnippet>1107</a><span class="doccomment">/// Print the ablation matrix as a markdown table, so it can be pasted straight into
+<a href=#1108 id=1108 data-nosnippet>1108</a>/// the study doc. Each delta is paired against the arm's own reference, with a 95%
+<a href=#1109 id=1109 data-nosnippet>1109</a>/// bootstrap interval over cases; `*` marks an interval that excludes zero.
+<a href=#1110 id=1110 data-nosnippet>1110</a></span><span class="kw">fn </span>summarise_ablation(report: <span class="kw-2">&amp;</span>AblationReport) {
+<a href=#1111 id=1111 data-nosnippet>1111</a>    <span class="macro">eprintln!</span>(
+<a href=#1112 id=1112 data-nosnippet>1112</a>        <span class="string">"recall-eval: ablation (suite={} cases={} sha={})"</span>,
+<a href=#1113 id=1113 data-nosnippet>1113</a>        report.suite, report.case_count, report.git_sha
+<a href=#1114 id=1114 data-nosnippet>1114</a>    );
+<a href=#1115 id=1115 data-nosnippet>1115</a>    <span class="macro">println!</span>(
+<a href=#1116 id=1116 data-nosnippet>1116</a>        <span class="string">"## Ablation matrix ({} suite, {} cases)\n"</span>,
+<a href=#1117 id=1117 data-nosnippet>1117</a>        report.suite, report.case_count
+<a href=#1118 id=1118 data-nosnippet>1118</a>    );
+<a href=#1119 id=1119 data-nosnippet>1119</a>    <span class="macro">println!</span>(
+<a href=#1120 id=1120 data-nosnippet>1120</a>        <span class="string">"Δ is paired against the reference arm, [lo, hi] is a 95% bootstrap interval over \
+<a href=#1121 id=1121 data-nosnippet>1121</a>         cases, `*` = the interval excludes 0. VACUOUS = byte-identical retrieval to the \
+<a href=#1122 id=1122 data-nosnippet>1122</a>         reference, so the arm's flags never reached their code path. n/a = veld has no code \
+<a href=#1123 id=1123 data-nosnippet>1123</a>         path for a flag the arm sets.\n"
+<a href=#1124 id=1124 data-nosnippet>1124</a>    </span>);
+<a href=#1125 id=1125 data-nosnippet>1125</a>    <span class="macro">println!</span>(
+<a href=#1126 id=1126 data-nosnippet>1126</a>        <span class="string">"| config | reference | recall@10 | Δ recall@10 [95% CI] | p@1 | Δ p@1 [95% CI] | ndcg@10 | mrr |"
+<a href=#1127 id=1127 data-nosnippet>1127</a>    </span>);
+<a href=#1128 id=1128 data-nosnippet>1128</a>    <span class="macro">println!</span>(<span class="string">"| --- | --- | --- | --- | --- | --- | --- | --- |"</span>);
+<a href=#1129 id=1129 data-nosnippet>1129</a>    <span class="kw">let </span>cell = |v: <span class="prelude-ty">Option</span>&lt;f64&gt;| v.map_or_else(|| <span class="string">"n/a"</span>.to_string(), |x| <span class="macro">format!</span>(<span class="string">"{x:.4}"</span>));
+<a href=#1130 id=1130 data-nosnippet>1130</a>    <span class="kw">for </span>r <span class="kw">in </span><span class="kw-2">&amp;</span>report.rows {
+<a href=#1131 id=1131 data-nosnippet>1131</a>        <span class="kw">let </span>name = <span class="kw">if </span>r.vacuous_vs_reference {
+<a href=#1132 id=1132 data-nosnippet>1132</a>            <span class="macro">format!</span>(<span class="string">"{} (VACUOUS)"</span>, r.name)
+<a href=#1133 id=1133 data-nosnippet>1133</a>        } <span class="kw">else </span>{
+<a href=#1134 id=1134 data-nosnippet>1134</a>            r.name.clone()
+<a href=#1135 id=1135 data-nosnippet>1135</a>        };
+<a href=#1136 id=1136 data-nosnippet>1136</a>        <span class="macro">println!</span>(
+<a href=#1137 id=1137 data-nosnippet>1137</a>            <span class="string">"| {} | {} | {} | {} | {} | {} | {} | {} |"</span>,
+<a href=#1138 id=1138 data-nosnippet>1138</a>            name,
+<a href=#1139 id=1139 data-nosnippet>1139</a>            r.reference.as_deref().unwrap_or(<span class="string">"—"</span>),
+<a href=#1140 id=1140 data-nosnippet>1140</a>            cell(r.recall_at_10),
+<a href=#1141 id=1141 data-nosnippet>1141</a>            format_delta(r.delta_recall_at_10),
+<a href=#1142 id=1142 data-nosnippet>1142</a>            cell(r.p_at_1),
+<a href=#1143 id=1143 data-nosnippet>1143</a>            format_delta(r.delta_p_at_1),
+<a href=#1144 id=1144 data-nosnippet>1144</a>            cell(r.ndcg_at_10),
+<a href=#1145 id=1145 data-nosnippet>1145</a>            cell(r.mrr)
+<a href=#1146 id=1146 data-nosnippet>1146</a>        );
+<a href=#1147 id=1147 data-nosnippet>1147</a>    }
+<a href=#1148 id=1148 data-nosnippet>1148</a>    <span class="kw">match </span>report.baseline_replicate_identical {
+<a href=#1149 id=1149 data-nosnippet>1149</a>        <span class="prelude-val">Some</span>(<span class="bool-val">true</span>) =&gt; <span class="macro">println!</span>(
+<a href=#1150 id=1150 data-nosnippet>1150</a>            <span class="string">"\nBaseline replicate (re-run after every arm, same ingest): **identical** to the \
+<a href=#1151 id=1151 data-nosnippet>1151</a>             first pass. No arm left state behind, and query-time retrieval is deterministic \
+<a href=#1152 id=1152 data-nosnippet>1152</a>             on this ingest."
+<a href=#1153 id=1153 data-nosnippet>1153</a>        </span>),
+<a href=#1154 id=1154 data-nosnippet>1154</a>        <span class="prelude-val">Some</span>(<span class="bool-val">false</span>) =&gt; <span class="macro">println!</span>(
+<a href=#1155 id=1155 data-nosnippet>1155</a>            <span class="string">"\nBaseline replicate (re-run after every arm, same ingest): **DIFFERS** from the \
+<a href=#1156 id=1156 data-nosnippet>1156</a>             first pass. Either an arm left state behind or query-time retrieval is not \
+<a href=#1157 id=1157 data-nosnippet>1157</a>             deterministic on a fixed ingest; read every delta above with that noise in mind."
+<a href=#1158 id=1158 data-nosnippet>1158</a>        </span>),
+<a href=#1159 id=1159 data-nosnippet>1159</a>        <span class="prelude-val">None </span>=&gt; {}
+<a href=#1160 id=1160 data-nosnippet>1160</a>    }
+<a href=#1161 id=1161 data-nosnippet>1161</a>    <span class="comment">// Per-category recall, transposed (category × config), surfaces a config that
+<a href=#1162 id=1162 data-nosnippet>1162</a>    // trades one capability for another.
+<a href=#1163 id=1163 data-nosnippet>1163</a>    </span><span class="kw">let </span>cats: std::collections::BTreeSet&lt;String&gt; = report
+<a href=#1164 id=1164 data-nosnippet>1164</a>        .rows
+<a href=#1165 id=1165 data-nosnippet>1165</a>        .iter()
+<a href=#1166 id=1166 data-nosnippet>1166</a>        .flat_map(|r| r.by_category_recall.keys().cloned())
+<a href=#1167 id=1167 data-nosnippet>1167</a>        .collect();
+<a href=#1168 id=1168 data-nosnippet>1168</a>    <span class="kw">if </span>!cats.is_empty() {
+<a href=#1169 id=1169 data-nosnippet>1169</a>        <span class="macro">println!</span>(<span class="string">"\n### Per-category recall@10\n"</span>);
+<a href=#1170 id=1170 data-nosnippet>1170</a>        <span class="kw">let </span>header: Vec&lt;String&gt; = report.rows.iter().map(|r| r.name.clone()).collect();
+<a href=#1171 id=1171 data-nosnippet>1171</a>        <span class="macro">println!</span>(<span class="string">"| category | {} |"</span>, header.join(<span class="string">" | "</span>));
+<a href=#1172 id=1172 data-nosnippet>1172</a>        <span class="macro">println!</span>(<span class="string">"| --- | {} |"</span>, <span class="macro">vec!</span>[<span class="string">"---"</span>; header.len()].join(<span class="string">" | "</span>));
+<a href=#1173 id=1173 data-nosnippet>1173</a>        <span class="kw">for </span>cat <span class="kw">in </span><span class="kw-2">&amp;</span>cats {
+<a href=#1174 id=1174 data-nosnippet>1174</a>            <span class="kw">let </span>cells: Vec&lt;String&gt; = report
+<a href=#1175 id=1175 data-nosnippet>1175</a>                .rows
+<a href=#1176 id=1176 data-nosnippet>1176</a>                .iter()
+<a href=#1177 id=1177 data-nosnippet>1177</a>                .map(|r| {
+<a href=#1178 id=1178 data-nosnippet>1178</a>                    r.by_category_recall
+<a href=#1179 id=1179 data-nosnippet>1179</a>                        .get(cat)
+<a href=#1180 id=1180 data-nosnippet>1180</a>                        .map(|v| <span class="macro">format!</span>(<span class="string">"{v:.3}"</span>))
+<a href=#1181 id=1181 data-nosnippet>1181</a>                        .unwrap_or_else(|| <span class="string">"—"</span>.to_string())
+<a href=#1182 id=1182 data-nosnippet>1182</a>                })
+<a href=#1183 id=1183 data-nosnippet>1183</a>                .collect();
+<a href=#1184 id=1184 data-nosnippet>1184</a>            <span class="macro">println!</span>(<span class="string">"| {} | {} |"</span>, cat, cells.join(<span class="string">" | "</span>));
+<a href=#1185 id=1185 data-nosnippet>1185</a>        }
+<a href=#1186 id=1186 data-nosnippet>1186</a>    }
+<a href=#1187 id=1187 data-nosnippet>1187</a>}
+<a href=#1188 id=1188 data-nosnippet>1188</a>
+<a href=#1189 id=1189 data-nosnippet>1189</a><span class="doccomment">/// `+0.0123 [+0.0040, +0.0210] *` for a paired delta, empty for the baseline.
+<a href=#1190 id=1190 data-nosnippet>1190</a></span><span class="kw">fn </span>format_delta(delta: <span class="prelude-ty">Option</span>&lt;DeltaCi&gt;) -&gt; String {
+<a href=#1191 id=1191 data-nosnippet>1191</a>    <span class="kw">match </span>delta {
+<a href=#1192 id=1192 data-nosnippet>1192</a>        <span class="prelude-val">Some</span>(d) =&gt; <span class="macro">format!</span>(
+<a href=#1193 id=1193 data-nosnippet>1193</a>            <span class="string">"{:+.4} [{:+.4}, {:+.4}]{}"</span>,
+<a href=#1194 id=1194 data-nosnippet>1194</a>            d.mean,
+<a href=#1195 id=1195 data-nosnippet>1195</a>            d.lo,
+<a href=#1196 id=1196 data-nosnippet>1196</a>            d.hi,
+<a href=#1197 id=1197 data-nosnippet>1197</a>            <span class="kw">if </span>d.excludes_zero() { <span class="string">" *" </span>} <span class="kw">else </span>{ <span class="string">"" </span>}
+<a href=#1198 id=1198 data-nosnippet>1198</a>        ),
+<a href=#1199 id=1199 data-nosnippet>1199</a>        <span class="prelude-val">None </span>=&gt; String::new(),
+<a href=#1200 id=1200 data-nosnippet>1200</a>    }
+<a href=#1201 id=1201 data-nosnippet>1201</a>}
+<a href=#1202 id=1202 data-nosnippet>1202</a>
+<a href=#1203 id=1203 data-nosnippet>1203</a><span class="doccomment">/// Shared per-layer capability ladder printer (E4/E5 reuse the MultiHopReport
+<a href=#1204 id=1204 data-nosnippet>1204</a>/// shape: `multihop_*` = the capability column, `onehop_*` = the control column).
+<a href=#1205 id=1205 data-nosnippet>1205</a></span><span class="kw">fn </span>print_cap_ladder(
+<a href=#1206 id=1206 data-nosnippet>1206</a>    report: <span class="kw-2">&amp;</span>MultiHopReport,
+<a href=#1207 id=1207 data-nosnippet>1207</a>    title: <span class="kw-2">&amp;</span>str,
+<a href=#1208 id=1208 data-nosnippet>1208</a>    cap_col: <span class="kw-2">&amp;</span>str,
+<a href=#1209 id=1209 data-nosnippet>1209</a>    ctrl_col: <span class="kw-2">&amp;</span>str,
+<a href=#1210 id=1210 data-nosnippet>1210</a>    note: <span class="kw-2">&amp;</span>str,
+<a href=#1211 id=1211 data-nosnippet>1211</a>) {
+<a href=#1212 id=1212 data-nosnippet>1212</a>    <span class="macro">eprintln!</span>(
+<a href=#1213 id=1213 data-nosnippet>1213</a>        <span class="string">"recall-eval: {title} (cases={} control={})"</span>,
+<a href=#1214 id=1214 data-nosnippet>1214</a>        report.multihop_cases, report.onehop_cases
+<a href=#1215 id=1215 data-nosnippet>1215</a>    );
+<a href=#1216 id=1216 data-nosnippet>1216</a>    <span class="macro">println!</span>(<span class="string">"## {title}\n"</span>);
+<a href=#1217 id=1217 data-nosnippet>1217</a>    <span class="macro">println!</span>(<span class="string">"| stage | {cap_col} P@1 | Δ vs prev | {ctrl_col} P@1 | {cap_col} recall@10 |"</span>);
+<a href=#1218 id=1218 data-nosnippet>1218</a>    <span class="macro">println!</span>(<span class="string">"| --- | --- | --- | --- | --- |"</span>);
+<a href=#1219 id=1219 data-nosnippet>1219</a>    <span class="kw">let </span><span class="kw-2">mut </span>prev: <span class="prelude-ty">Option</span>&lt;f64&gt; = <span class="prelude-val">None</span>;
+<a href=#1220 id=1220 data-nosnippet>1220</a>    <span class="kw">for </span>r <span class="kw">in </span><span class="kw-2">&amp;</span>report.rows {
+<a href=#1221 id=1221 data-nosnippet>1221</a>        <span class="kw">let </span>d = <span class="kw">match </span>prev {
+<a href=#1222 id=1222 data-nosnippet>1222</a>            <span class="prelude-val">Some</span>(p) =&gt; <span class="macro">format!</span>(<span class="string">"{:+.4}"</span>, r.multihop_p_at_1 - p),
+<a href=#1223 id=1223 data-nosnippet>1223</a>            <span class="prelude-val">None </span>=&gt; String::new(),
+<a href=#1224 id=1224 data-nosnippet>1224</a>        };
+<a href=#1225 id=1225 data-nosnippet>1225</a>        <span class="macro">println!</span>(
+<a href=#1226 id=1226 data-nosnippet>1226</a>            <span class="string">"| {} | {:.4} | {} | {:.4} | {:.4} |"</span>,
+<a href=#1227 id=1227 data-nosnippet>1227</a>            r.layer, r.multihop_p_at_1, d, r.onehop_p_at_1, r.multihop_recall_at_10
+<a href=#1228 id=1228 data-nosnippet>1228</a>        );
+<a href=#1229 id=1229 data-nosnippet>1229</a>        prev = <span class="prelude-val">Some</span>(r.multihop_p_at_1);
+<a href=#1230 id=1230 data-nosnippet>1230</a>    }
+<a href=#1231 id=1231 data-nosnippet>1231</a>    <span class="macro">println!</span>(<span class="string">"\nP@1 is the metric: the capability-correct item must rank #1 above its equi-confusable distractors (recall@10 saturates because the whole confusable set fits the top-10 window). {note}"</span>);
+<a href=#1232 id=1232 data-nosnippet>1232</a>}
+<a href=#1233 id=1233 data-nosnippet>1233</a>
+<a href=#1234 id=1234 data-nosnippet>1234</a><span class="kw">fn </span>write_bridge(path: <span class="kw-2">&amp;</span>std::path::Path, report: <span class="kw-2">&amp;</span>BridgeReport) -&gt; <span class="prelude-ty">Result</span>&lt;()&gt; {
+<a href=#1235 id=1235 data-nosnippet>1235</a>    <span class="kw">if let </span><span class="prelude-val">Some</span>(parent) = path.parent() {
+<a href=#1236 id=1236 data-nosnippet>1236</a>        <span class="kw">if </span>!parent.as_os_str().is_empty() {
+<a href=#1237 id=1237 data-nosnippet>1237</a>            std::fs::create_dir_all(parent)
+<a href=#1238 id=1238 data-nosnippet>1238</a>                .with_context(|| <span class="macro">format!</span>(<span class="string">"creating output dir {}"</span>, parent.display()))<span class="question-mark">?</span>;
+<a href=#1239 id=1239 data-nosnippet>1239</a>        }
+<a href=#1240 id=1240 data-nosnippet>1240</a>    }
+<a href=#1241 id=1241 data-nosnippet>1241</a>    <span class="kw">let </span>json = serde_json::to_vec_pretty(report).context(<span class="string">"serialising bridge report"</span>)<span class="question-mark">?</span>;
+<a href=#1242 id=1242 data-nosnippet>1242</a>    std::fs::write(path, <span class="kw-2">&amp;</span>json)
+<a href=#1243 id=1243 data-nosnippet>1243</a>        .with_context(|| <span class="macro">format!</span>(<span class="string">"writing bridge report to {}"</span>, path.display()))<span class="question-mark">?</span>;
+<a href=#1244 id=1244 data-nosnippet>1244</a>    <span class="prelude-val">Ok</span>(())
+<a href=#1245 id=1245 data-nosnippet>1245</a>}
+<a href=#1246 id=1246 data-nosnippet>1246</a>
+<a href=#1247 id=1247 data-nosnippet>1247</a><span class="kw">fn </span>write_decay(path: <span class="kw-2">&amp;</span>std::path::Path, report: <span class="kw-2">&amp;</span>DecayReport) -&gt; <span class="prelude-ty">Result</span>&lt;()&gt; {
+<a href=#1248 id=1248 data-nosnippet>1248</a>    <span class="kw">if let </span><span class="prelude-val">Some</span>(parent) = path.parent() {
+<a href=#1249 id=1249 data-nosnippet>1249</a>        <span class="kw">if </span>!parent.as_os_str().is_empty() {
+<a href=#1250 id=1250 data-nosnippet>1250</a>            std::fs::create_dir_all(parent)
+<a href=#1251 id=1251 data-nosnippet>1251</a>                .with_context(|| <span class="macro">format!</span>(<span class="string">"creating output dir {}"</span>, parent.display()))<span class="question-mark">?</span>;
+<a href=#1252 id=1252 data-nosnippet>1252</a>        }
+<a href=#1253 id=1253 data-nosnippet>1253</a>    }
+<a href=#1254 id=1254 data-nosnippet>1254</a>    <span class="kw">let </span>json = serde_json::to_vec_pretty(report).context(<span class="string">"serialising decay report"</span>)<span class="question-mark">?</span>;
+<a href=#1255 id=1255 data-nosnippet>1255</a>    std::fs::write(path, <span class="kw-2">&amp;</span>json)
+<a href=#1256 id=1256 data-nosnippet>1256</a>        .with_context(|| <span class="macro">format!</span>(<span class="string">"writing decay report to {}"</span>, path.display()))<span class="question-mark">?</span>;
+<a href=#1257 id=1257 data-nosnippet>1257</a>    <span class="prelude-val">Ok</span>(())
+<a href=#1258 id=1258 data-nosnippet>1258</a>}
+<a href=#1259 id=1259 data-nosnippet>1259</a>
+<a href=#1260 id=1260 data-nosnippet>1260</a><span class="kw">fn </span>write_selective(path: <span class="kw-2">&amp;</span>std::path::Path, report: <span class="kw-2">&amp;</span>SelectiveForgettingReport) -&gt; <span class="prelude-ty">Result</span>&lt;()&gt; {
+<a href=#1261 id=1261 data-nosnippet>1261</a>    <span class="kw">if let </span><span class="prelude-val">Some</span>(parent) = path.parent() {
+<a href=#1262 id=1262 data-nosnippet>1262</a>        <span class="kw">if </span>!parent.as_os_str().is_empty() {
+<a href=#1263 id=1263 data-nosnippet>1263</a>            std::fs::create_dir_all(parent)
+<a href=#1264 id=1264 data-nosnippet>1264</a>                .with_context(|| <span class="macro">format!</span>(<span class="string">"creating output dir {}"</span>, parent.display()))<span class="question-mark">?</span>;
+<a href=#1265 id=1265 data-nosnippet>1265</a>        }
+<a href=#1266 id=1266 data-nosnippet>1266</a>    }
+<a href=#1267 id=1267 data-nosnippet>1267</a>    <span class="kw">let </span>json =
+<a href=#1268 id=1268 data-nosnippet>1268</a>        serde_json::to_vec_pretty(report).context(<span class="string">"serialising selective-forgetting report"</span>)<span class="question-mark">?</span>;
+<a href=#1269 id=1269 data-nosnippet>1269</a>    std::fs::write(path, <span class="kw-2">&amp;</span>json)
+<a href=#1270 id=1270 data-nosnippet>1270</a>        .with_context(|| <span class="macro">format!</span>(<span class="string">"writing selective-forgetting report to {}"</span>, path.display()))<span class="question-mark">?</span>;
+<a href=#1271 id=1271 data-nosnippet>1271</a>    <span class="prelude-val">Ok</span>(())
+<a href=#1272 id=1272 data-nosnippet>1272</a>}
+<a href=#1273 id=1273 data-nosnippet>1273</a>
+<a href=#1274 id=1274 data-nosnippet>1274</a><span class="kw">fn </span>write_planted(path: <span class="kw-2">&amp;</span>std::path::Path, report: <span class="kw-2">&amp;</span>PlantedRepetitionReport) -&gt; <span class="prelude-ty">Result</span>&lt;()&gt; {
+<a href=#1275 id=1275 data-nosnippet>1275</a>    <span class="kw">if let </span><span class="prelude-val">Some</span>(parent) = path.parent() {
+<a href=#1276 id=1276 data-nosnippet>1276</a>        <span class="kw">if </span>!parent.as_os_str().is_empty() {
+<a href=#1277 id=1277 data-nosnippet>1277</a>            std::fs::create_dir_all(parent)
+<a href=#1278 id=1278 data-nosnippet>1278</a>                .with_context(|| <span class="macro">format!</span>(<span class="string">"creating output dir {}"</span>, parent.display()))<span class="question-mark">?</span>;
+<a href=#1279 id=1279 data-nosnippet>1279</a>        }
+<a href=#1280 id=1280 data-nosnippet>1280</a>    }
+<a href=#1281 id=1281 data-nosnippet>1281</a>    <span class="kw">let </span>json =
+<a href=#1282 id=1282 data-nosnippet>1282</a>        serde_json::to_vec_pretty(report).context(<span class="string">"serialising planted-repetition report"</span>)<span class="question-mark">?</span>;
+<a href=#1283 id=1283 data-nosnippet>1283</a>    std::fs::write(path, <span class="kw-2">&amp;</span>json)
+<a href=#1284 id=1284 data-nosnippet>1284</a>        .with_context(|| <span class="macro">format!</span>(<span class="string">"writing planted-repetition report to {}"</span>, path.display()))<span class="question-mark">?</span>;
+<a href=#1285 id=1285 data-nosnippet>1285</a>    <span class="prelude-val">Ok</span>(())
+<a href=#1286 id=1286 data-nosnippet>1286</a>}
+<a href=#1287 id=1287 data-nosnippet>1287</a>
+<a href=#1288 id=1288 data-nosnippet>1288</a><span class="kw">fn </span>write_multihop(path: <span class="kw-2">&amp;</span>std::path::Path, report: <span class="kw-2">&amp;</span>MultiHopReport) -&gt; <span class="prelude-ty">Result</span>&lt;()&gt; {
+<a href=#1289 id=1289 data-nosnippet>1289</a>    <span class="kw">if let </span><span class="prelude-val">Some</span>(parent) = path.parent() {
+<a href=#1290 id=1290 data-nosnippet>1290</a>        <span class="kw">if </span>!parent.as_os_str().is_empty() {
+<a href=#1291 id=1291 data-nosnippet>1291</a>            std::fs::create_dir_all(parent)
+<a href=#1292 id=1292 data-nosnippet>1292</a>                .with_context(|| <span class="macro">format!</span>(<span class="string">"creating output dir {}"</span>, parent.display()))<span class="question-mark">?</span>;
+<a href=#1293 id=1293 data-nosnippet>1293</a>        }
+<a href=#1294 id=1294 data-nosnippet>1294</a>    }
+<a href=#1295 id=1295 data-nosnippet>1295</a>    <span class="kw">let </span>json = serde_json::to_vec_pretty(report).context(<span class="string">"serialising multi-hop report"</span>)<span class="question-mark">?</span>;
+<a href=#1296 id=1296 data-nosnippet>1296</a>    std::fs::write(path, <span class="kw-2">&amp;</span>json)
+<a href=#1297 id=1297 data-nosnippet>1297</a>        .with_context(|| <span class="macro">format!</span>(<span class="string">"writing multi-hop report to {}"</span>, path.display()))<span class="question-mark">?</span>;
+<a href=#1298 id=1298 data-nosnippet>1298</a>    <span class="prelude-val">Ok</span>(())
+<a href=#1299 id=1299 data-nosnippet>1299</a>}
+<a href=#1300 id=1300 data-nosnippet>1300</a>
+<a href=#1301 id=1301 data-nosnippet>1301</a><span class="kw">fn </span>summarise_multihop(report: <span class="kw-2">&amp;</span>MultiHopReport) {
+<a href=#1302 id=1302 data-nosnippet>1302</a>    <span class="macro">eprintln!</span>(
+<a href=#1303 id=1303 data-nosnippet>1303</a>        <span class="string">"recall-eval: multi-hop (chains={} 2hop_cases={} 1hop_cases={}) — graph-only-reachable gold"</span>,
+<a href=#1304 id=1304 data-nosnippet>1304</a>        report.chains, report.multihop_cases, report.onehop_cases
+<a href=#1305 id=1305 data-nosnippet>1305</a>    );
+<a href=#1306 id=1306 data-nosnippet>1306</a>    <span class="macro">eprintln!</span>(<span class="string">"  layer         2hop_recall@10  1hop_recall@10  2hop_mrr"</span>);
+<a href=#1307 id=1307 data-nosnippet>1307</a>    <span class="kw">let </span><span class="kw-2">mut </span>prev_2hop: <span class="prelude-ty">Option</span>&lt;f64&gt; = <span class="prelude-val">None</span>;
+<a href=#1308 id=1308 data-nosnippet>1308</a>    <span class="kw">for </span>row <span class="kw">in </span><span class="kw-2">&amp;</span>report.rows {
+<a href=#1309 id=1309 data-nosnippet>1309</a>        <span class="kw">let </span>delta = <span class="kw">match </span>prev_2hop {
+<a href=#1310 id=1310 data-nosnippet>1310</a>            <span class="prelude-val">Some</span>(p) =&gt; <span class="macro">format!</span>(<span class="string">"(Δ{:+.4})"</span>, row.multihop_recall_at_10 - p),
+<a href=#1311 id=1311 data-nosnippet>1311</a>            <span class="prelude-val">None </span>=&gt; String::new(),
+<a href=#1312 id=1312 data-nosnippet>1312</a>        };
+<a href=#1313 id=1313 data-nosnippet>1313</a>        <span class="macro">eprintln!</span>(
+<a href=#1314 id=1314 data-nosnippet>1314</a>            <span class="string">"  {:&lt;12}  {:.4} {:&lt;10}  {:.4}          {:.4}"</span>,
+<a href=#1315 id=1315 data-nosnippet>1315</a>            row.layer, row.multihop_recall_at_10, delta, row.onehop_recall_at_10, row.multihop_mrr
+<a href=#1316 id=1316 data-nosnippet>1316</a>        );
+<a href=#1317 id=1317 data-nosnippet>1317</a>        prev_2hop = <span class="prelude-val">Some</span>(row.multihop_recall_at_10);
+<a href=#1318 id=1318 data-nosnippet>1318</a>    }
+<a href=#1319 id=1319 data-nosnippet>1319</a>    <span class="macro">eprintln!</span>(
+<a href=#1320 id=1320 data-nosnippet>1320</a>        <span class="string">"  +spreading 2hop delta = the GRAPH leg's isolated multi-hop recall; if large while +bm25"
+<a href=#1321 id=1321 data-nosnippet>1321</a>    </span>);
+<a href=#1322 id=1322 data-nosnippet>1322</a>    <span class="macro">eprintln!</span>(
+<a href=#1323 id=1323 data-nosnippet>1323</a>        <span class="string">"  adds little to 2hop (but lifts 1hop), the graph carries the multi-hop load as designed."
+<a href=#1324 id=1324 data-nosnippet>1324</a>    </span>);
+<a href=#1325 id=1325 data-nosnippet>1325</a>}
+<a href=#1326 id=1326 data-nosnippet>1326</a>
+<a href=#1327 id=1327 data-nosnippet>1327</a><span class="kw">fn </span>summarise(report: <span class="kw-2">&amp;</span>Report) {
+<a href=#1328 id=1328 data-nosnippet>1328</a>    <span class="macro">eprintln!</span>(
+<a href=#1329 id=1329 data-nosnippet>1329</a>        <span class="string">"recall-eval: suite={} cases={} repeats={} embedder={} ingest={:?} sha={}"</span>,
+<a href=#1330 id=1330 data-nosnippet>1330</a>        report.suite,
+<a href=#1331 id=1331 data-nosnippet>1331</a>        report.case_count,
+<a href=#1332 id=1332 data-nosnippet>1332</a>        report.repeats,
+<a href=#1333 id=1333 data-nosnippet>1333</a>        report.embedder,
+<a href=#1334 id=1334 data-nosnippet>1334</a>        report.ingest,
+<a href=#1335 id=1335 data-nosnippet>1335</a>        report.git_sha
+<a href=#1336 id=1336 data-nosnippet>1336</a>    );
+<a href=#1337 id=1337 data-nosnippet>1337</a>    <span class="kw">for </span>(bar, count) <span class="kw">in </span><span class="kw-2">&amp;</span>report.similarity_bars {
+<a href=#1338 id=1338 data-nosnippet>1338</a>        <span class="kw">if </span>count.evaluated &gt; <span class="number">0 </span>{
+<a href=#1339 id=1339 data-nosnippet>1339</a>            <span class="macro">eprintln!</span>(
+<a href=#1340 id=1340 data-nosnippet>1340</a>                <span class="string">"  similarity bar {bar:&lt;28} fired {:&gt;7} of {:&gt;8} ({:.4})"</span>,
+<a href=#1341 id=1341 data-nosnippet>1341</a>                count.fired,
+<a href=#1342 id=1342 data-nosnippet>1342</a>                count.evaluated,
+<a href=#1343 id=1343 data-nosnippet>1343</a>                count.fired <span class="kw">as </span>f64 / count.evaluated <span class="kw">as </span>f64
+<a href=#1344 id=1344 data-nosnippet>1344</a>            );
+<a href=#1345 id=1345 data-nosnippet>1345</a>        }
+<a href=#1346 id=1346 data-nosnippet>1346</a>    }
+<a href=#1347 id=1347 data-nosnippet>1347</a>    <span class="kw">match </span><span class="kw-2">&amp;</span>report.rerank {
+<a href=#1348 id=1348 data-nosnippet>1348</a>        <span class="prelude-val">Some</span>(r) <span class="kw">if </span>r.enabled =&gt; <span class="macro">eprintln!</span>(
+<a href=#1349 id=1349 data-nosnippet>1349</a>            <span class="string">"recall-eval: rerank=cross-encoder model={} cap={}"</span>,
+<a href=#1350 id=1350 data-nosnippet>1350</a>            r.model.as_deref().unwrap_or(<span class="string">"?"</span>),
+<a href=#1351 id=1351 data-nosnippet>1351</a>            r.depth
+<a href=#1352 id=1352 data-nosnippet>1352</a>        ),
+<a href=#1353 id=1353 data-nosnippet>1353</a>        <span class="prelude-val">Some</span>(<span class="kw">_</span>) =&gt; <span class="macro">eprintln!</span>(<span class="string">"recall-eval: rerank=off"</span>),
+<a href=#1354 id=1354 data-nosnippet>1354</a>        <span class="prelude-val">None </span>=&gt; <span class="macro">eprintln!</span>(<span class="string">"recall-eval: rerank=&lt;not recorded&gt;"</span>),
+<a href=#1355 id=1355 data-nosnippet>1355</a>    }
+<a href=#1356 id=1356 data-nosnippet>1356</a>    <span class="kw">match </span><span class="kw-2">&amp;</span>report.model_tape {
+<a href=#1357 id=1357 data-nosnippet>1357</a>        <span class="prelude-val">Some</span>(d) =&gt; <span class="macro">eprintln!</span>(<span class="string">"recall-eval: model outputs replayed from tape {d}"</span>),
+<a href=#1358 id=1358 data-nosnippet>1358</a>        <span class="prelude-val">None </span>=&gt; <span class="macro">eprintln!</span>(<span class="string">"recall-eval: model outputs computed live"</span>),
+<a href=#1359 id=1359 data-nosnippet>1359</a>    }
+<a href=#1360 id=1360 data-nosnippet>1360</a>    <span class="comment">// Print modes in pipeline order (vamana_only → full), not BTreeMap order.
+<a href=#1361 id=1361 data-nosnippet>1361</a>    // Match against the canonical mode keys so any unknown key just falls
+<a href=#1362 id=1362 data-nosnippet>1362</a>    // through to the BTreeMap iteration at the bottom.
+<a href=#1363 id=1363 data-nosnippet>1363</a>    </span><span class="kw">let </span>mode_order = [
+<a href=#1364 id=1364 data-nosnippet>1364</a>        <span class="string">"vamana_only"</span>,
+<a href=#1365 id=1365 data-nosnippet>1365</a>        <span class="string">"+spreading"</span>,
+<a href=#1366 id=1366 data-nosnippet>1366</a>        <span class="string">"+bm25"</span>,
+<a href=#1367 id=1367 data-nosnippet>1367</a>        <span class="string">"+rerank"</span>,
+<a href=#1368 id=1368 data-nosnippet>1368</a>        <span class="string">"+facts"</span>,
+<a href=#1369 id=1369 data-nosnippet>1369</a>        <span class="string">"full"</span>,
+<a href=#1370 id=1370 data-nosnippet>1370</a>    ];
+<a href=#1371 id=1371 data-nosnippet>1371</a>    <span class="kw">for </span>name <span class="kw">in </span>mode_order {
+<a href=#1372 id=1372 data-nosnippet>1372</a>        <span class="kw">if let </span><span class="prelude-val">Some</span>(layer) = report.layers.get(name) {
+<a href=#1373 id=1373 data-nosnippet>1373</a>            <span class="macro">eprintln!</span>(
+<a href=#1374 id=1374 data-nosnippet>1374</a>                <span class="string">"  {:&lt;12} ndcg@10={:.4} recall@10={:.4} hit@10={:.4} mrr={:.4} p@1={:.4} map={:.4}"</span>,
+<a href=#1375 id=1375 data-nosnippet>1375</a>                name,
+<a href=#1376 id=1376 data-nosnippet>1376</a>                layer.ndcg_at_10,
+<a href=#1377 id=1377 data-nosnippet>1377</a>                layer.recall_at_10,
+<a href=#1378 id=1378 data-nosnippet>1378</a>                layer.hit_at_10,
+<a href=#1379 id=1379 data-nosnippet>1379</a>                layer.mrr,
+<a href=#1380 id=1380 data-nosnippet>1380</a>                layer.p_at_1,
+<a href=#1381 id=1381 data-nosnippet>1381</a>                layer.map
+<a href=#1382 id=1382 data-nosnippet>1382</a>            );
+<a href=#1383 id=1383 data-nosnippet>1383</a>        }
+<a href=#1384 id=1384 data-nosnippet>1384</a>    }
+<a href=#1385 id=1385 data-nosnippet>1385</a>    <span class="kw">if let </span><span class="prelude-val">Some</span>(layer) = report.layers.get(<span class="string">"full"</span>) {
+<a href=#1386 id=1386 data-nosnippet>1386</a>        <span class="macro">eprintln!</span>(
+<a href=#1387 id=1387 data-nosnippet>1387</a>            <span class="string">"  latency p50={:.1}ms p95={:.1}ms p99={:.1}ms (per-case median, full mode)"</span>,
+<a href=#1388 id=1388 data-nosnippet>1388</a>            layer.latency_p50_ms, layer.latency_p95_ms, layer.latency_p99_ms
+<a href=#1389 id=1389 data-nosnippet>1389</a>        );
+<a href=#1390 id=1390 data-nosnippet>1390</a>        <span class="macro">eprintln!</span>(
+<a href=#1391 id=1391 data-nosnippet>1391</a>            <span class="string">"  latency min={:.1}ms max={:.1}ms iqr={:.1}ms"</span>,
+<a href=#1392 id=1392 data-nosnippet>1392</a>            layer.latency_min_ms, layer.latency_max_ms, layer.latency_iqr_ms
+<a href=#1393 id=1393 data-nosnippet>1393</a>        );
+<a href=#1394 id=1394 data-nosnippet>1394</a>    }
+<a href=#1395 id=1395 data-nosnippet>1395</a>    <span class="kw">for </span>(name, cat) <span class="kw">in </span><span class="kw-2">&amp;</span>report.by_category {
+<a href=#1396 id=1396 data-nosnippet>1396</a>        <span class="macro">eprintln!</span>(
+<a href=#1397 id=1397 data-nosnippet>1397</a>            <span class="string">"  {:&lt;10} ndcg@10={:.4} recall@10={:.4} mrr={:.4}"</span>,
+<a href=#1398 id=1398 data-nosnippet>1398</a>            name, cat.ndcg_at_10, cat.recall_at_10, cat.mrr
+<a href=#1399 id=1399 data-nosnippet>1399</a>        );
+<a href=#1400 id=1400 data-nosnippet>1400</a>    }
+<a href=#1401 id=1401 data-nosnippet>1401</a>    <span class="kw">if </span>!report.failures.is_empty() {
+<a href=#1402 id=1402 data-nosnippet>1402</a>        <span class="macro">eprintln!</span>(<span class="string">"  failures ({}):"</span>, report.failures.len());
+<a href=#1403 id=1403 data-nosnippet>1403</a>        <span class="kw">for </span>f <span class="kw">in </span><span class="kw-2">&amp;</span>report.failures {
+<a href=#1404 id=1404 data-nosnippet>1404</a>            <span class="macro">eprintln!</span>(<span class="string">"    [{}] {}"</span>, f.kind, f.detail);
+<a href=#1405 id=1405 data-nosnippet>1405</a>        }
+<a href=#1406 id=1406 data-nosnippet>1406</a>    }
+<a href=#1407 id=1407 data-nosnippet>1407</a>}
+<a href=#1408 id=1408 data-nosnippet>1408</a>
+<a href=#1409 id=1409 data-nosnippet>1409</a><span class="doccomment">/// Resolve the current git SHA by shelling out. Returns an error rather
+<a href=#1410 id=1410 data-nosnippet>1410</a>/// than panicking so the binary can still produce a report when run from a
+<a href=#1411 id=1411 data-nosnippet>1411</a>/// non-git checkout (e.g. a release tarball).
+<a href=#1412 id=1412 data-nosnippet>1412</a></span><span class="kw">fn </span>summarise_linking(report: <span class="kw-2">&amp;</span>veld::recall_harness::report::LinkingReport) {
+<a href=#1413 id=1413 data-nosnippet>1413</a>    <span class="kw">use </span>veld::recall_harness::report::LinkingRow;
+<a href=#1414 id=1414 data-nosnippet>1414</a>    <span class="macro">println!</span>(
+<a href=#1415 id=1415 data-nosnippet>1415</a>        <span class="string">"## Query→graph entity-linking accuracy (suite={} sha={})"</span>,
+<a href=#1416 id=1416 data-nosnippet>1416</a>        report.suite, report.git_sha
+<a href=#1417 id=1417 data-nosnippet>1417</a>    );
+<a href=#1418 id=1418 data-nosnippet>1418</a>    <span class="macro">println!</span>(
+<a href=#1419 id=1419 data-nosnippet>1419</a>        <span class="string">"\n| category | cases | NER/q | linked/q | no-seed% | mentions/q | precision | RECALL |"
+<a href=#1420 id=1420 data-nosnippet>1420</a>    </span>);
+<a href=#1421 id=1421 data-nosnippet>1421</a>    <span class="macro">println!</span>(<span class="string">"| --- | --- | --- | --- | --- | --- | --- | --- |"</span>);
+<a href=#1422 id=1422 data-nosnippet>1422</a>    <span class="kw">let </span>row = |r: <span class="kw-2">&amp;</span>LinkingRow| {
+<a href=#1423 id=1423 data-nosnippet>1423</a>        <span class="macro">println!</span>(
+<a href=#1424 id=1424 data-nosnippet>1424</a>            <span class="string">"| {} | {} | {:.2} | {:.2} | {:.1} | {:.2} | {:.3} | {:.3} |"</span>,
+<a href=#1425 id=1425 data-nosnippet>1425</a>            r.category,
+<a href=#1426 id=1426 data-nosnippet>1426</a>            r.cases,
+<a href=#1427 id=1427 data-nosnippet>1427</a>            r.ner_mean,
+<a href=#1428 id=1428 data-nosnippet>1428</a>            r.linked_mean,
+<a href=#1429 id=1429 data-nosnippet>1429</a>            r.no_seed_pct,
+<a href=#1430 id=1430 data-nosnippet>1430</a>            r.lexical_mean,
+<a href=#1431 id=1431 data-nosnippet>1431</a>            r.link_precision,
+<a href=#1432 id=1432 data-nosnippet>1432</a>            r.link_recall
+<a href=#1433 id=1433 data-nosnippet>1433</a>        );
+<a href=#1434 id=1434 data-nosnippet>1434</a>    };
+<a href=#1435 id=1435 data-nosnippet>1435</a>    row(<span class="kw-2">&amp;</span>report.overall);
+<a href=#1436 id=1436 data-nosnippet>1436</a>    <span class="kw">for </span>r <span class="kw">in </span>report.by_category.values() {
+<a href=#1437 id=1437 data-nosnippet>1437</a>        row(r);
+<a href=#1438 id=1438 data-nosnippet>1438</a>    }
+<a href=#1439 id=1439 data-nosnippet>1439</a>    <span class="macro">println!</span>(
+<a href=#1440 id=1440 data-nosnippet>1440</a>        <span class="string">"\nRECALL = of the graph entities a query lexically mentions, the fraction NER+linking \
+<a href=#1441 id=1441 data-nosnippet>1441</a>         actually resolves. Low recall ⇒ traversal starts from missing/wrong seeds; NER/linking \
+<a href=#1442 id=1442 data-nosnippet>1442</a>         is the ceiling. no-seed% = queries that produced zero usable seeds at all."
+<a href=#1443 id=1443 data-nosnippet>1443</a>    </span>);
+<a href=#1444 id=1444 data-nosnippet>1444</a>}
+<a href=#1445 id=1445 data-nosnippet>1445</a>
+<a href=#1446 id=1446 data-nosnippet>1446</a><span class="kw">fn </span>summarise_funnel(report: <span class="kw-2">&amp;</span>veld::recall_harness::report::FunnelReport) {
+<a href=#1447 id=1447 data-nosnippet>1447</a>    <span class="kw">use </span>veld::recall_harness::report::FunnelStageRow;
+<a href=#1448 id=1448 data-nosnippet>1448</a>    <span class="macro">println!</span>(
+<a href=#1449 id=1449 data-nosnippet>1449</a>        <span class="string">"## Per-stage gold-rank funnel (suite={} sha={} cases={})"</span>,
+<a href=#1450 id=1450 data-nosnippet>1450</a>        report.suite, report.git_sha, report.case_count
+<a href=#1451 id=1451 data-nosnippet>1451</a>    );
+<a href=#1452 id=1452 data-nosnippet>1452</a>    <span class="kw">let </span>print_rows = |label: <span class="kw-2">&amp;</span>str, rows: <span class="kw-2">&amp;</span>[FunnelStageRow]| {
+<a href=#1453 id=1453 data-nosnippet>1453</a>        <span class="macro">println!</span>(<span class="string">"\n### {label}"</span>);
+<a href=#1454 id=1454 data-nosnippet>1454</a>        <span class="macro">println!</span>(<span class="string">"| stage | gold present% | gold in top-10% | mean rank (when present) |"</span>);
+<a href=#1455 id=1455 data-nosnippet>1455</a>        <span class="macro">println!</span>(<span class="string">"| --- | --- | --- | --- |"</span>);
+<a href=#1456 id=1456 data-nosnippet>1456</a>        <span class="kw">for </span>r <span class="kw">in </span>rows {
+<a href=#1457 id=1457 data-nosnippet>1457</a>            <span class="macro">println!</span>(
+<a href=#1458 id=1458 data-nosnippet>1458</a>                <span class="string">"| {} | {:.1} | {:.1} | {:.1} |"</span>,
+<a href=#1459 id=1459 data-nosnippet>1459</a>                r.stage, r.present_pct, r.top10_pct, r.mean_rank_when_present
+<a href=#1460 id=1460 data-nosnippet>1460</a>            );
+<a href=#1461 id=1461 data-nosnippet>1461</a>        }
+<a href=#1462 id=1462 data-nosnippet>1462</a>    };
+<a href=#1463 id=1463 data-nosnippet>1463</a>    print_rows(<span class="string">"ALL"</span>, <span class="kw-2">&amp;</span>report.overall);
+<a href=#1464 id=1464 data-nosnippet>1464</a>    <span class="kw">for </span>(cat, rows) <span class="kw">in </span><span class="kw-2">&amp;</span>report.by_category {
+<a href=#1465 id=1465 data-nosnippet>1465</a>        print_rows(cat, rows);
+<a href=#1466 id=1466 data-nosnippet>1466</a>    }
+<a href=#1467 id=1467 data-nosnippet>1467</a>    <span class="macro">println!</span>(
+<a href=#1468 id=1468 data-nosnippet>1468</a>        <span class="string">"\nBiggest stage-to-stage drop in 'gold in top-10%' LOCATES where reachable gold is lost: \
+<a href=#1469 id=1469 data-nosnippet>1469</a>         a graph→fusion drop = RRF burial; a fusion→final drop = L5 scoring/competition."
+<a href=#1470 id=1470 data-nosnippet>1470</a>    </span>);
+<a href=#1471 id=1471 data-nosnippet>1471</a>}
+<a href=#1472 id=1472 data-nosnippet>1472</a>
+<a href=#1473 id=1473 data-nosnippet>1473</a><span class="kw">fn </span>current_git_sha() -&gt; <span class="prelude-ty">Result</span>&lt;String&gt; {
+<a href=#1474 id=1474 data-nosnippet>1474</a>    <span class="kw">let </span>out = Command::new(<span class="string">"git"</span>)
+<a href=#1475 id=1475 data-nosnippet>1475</a>        .args([<span class="string">"rev-parse"</span>, <span class="string">"HEAD"</span>])
+<a href=#1476 id=1476 data-nosnippet>1476</a>        .output()
+<a href=#1477 id=1477 data-nosnippet>1477</a>        .context(<span class="string">"running `git rev-parse HEAD`"</span>)<span class="question-mark">?</span>;
+<a href=#1478 id=1478 data-nosnippet>1478</a>    <span class="kw">if </span>!out.status.success() {
+<a href=#1479 id=1479 data-nosnippet>1479</a>        <span class="macro">anyhow::bail!</span>(
+<a href=#1480 id=1480 data-nosnippet>1480</a>            <span class="string">"`git rev-parse HEAD` failed: {}"</span>,
+<a href=#1481 id=1481 data-nosnippet>1481</a>            String::from_utf8_lossy(<span class="kw-2">&amp;</span>out.stderr).trim()
+<a href=#1482 id=1482 data-nosnippet>1482</a>        );
+<a href=#1483 id=1483 data-nosnippet>1483</a>    }
+<a href=#1484 id=1484 data-nosnippet>1484</a>    <span class="prelude-val">Ok</span>(String::from_utf8_lossy(<span class="kw-2">&amp;</span>out.stdout).trim().to_string())
+<a href=#1485 id=1485 data-nosnippet>1485</a>}
+<a href=#1486 id=1486 data-nosnippet>1486</a>
+<a href=#1487 id=1487 data-nosnippet>1487</a><span class="doccomment">/// Build a unique storage path under the system temp dir. Caller is
+<a href=#1488 id=1488 data-nosnippet>1488</a>/// responsible for cleanup; we deliberately do not delete on success so
+<a href=#1489 id=1489 data-nosnippet>1489</a>/// CI logs can preserve the storage state for debugging.
+<a href=#1490 id=1490 data-nosnippet>1490</a></span><span class="kw">fn </span>default_storage_dir(suite: <span class="kw-2">&amp;</span>str) -&gt; PathBuf {
+<a href=#1491 id=1491 data-nosnippet>1491</a>    <span class="kw">let </span>id = uuid::Uuid::new_v4().simple().to_string();
+<a href=#1492 id=1492 data-nosnippet>1492</a>    std::env::temp_dir().join(<span class="macro">format!</span>(<span class="string">"veld-recall-eval-{suite}-{id}"</span>))
+<a href=#1493 id=1493 data-nosnippet>1493</a>}
+</code></pre></div></section></main></body></html>

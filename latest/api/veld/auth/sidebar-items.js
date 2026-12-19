@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["KEY_USER_BINDINGS_PATH_ENV"],"enum":["AuthError"],"fn":["auth_middleware","is_production_mode","log_security_status","validate_api_key"],"struct":["ApiKeyVerified","AuthenticatedUser"]};

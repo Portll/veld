@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["FeedbackSignal"],"struct":["InjectionCandidate","InjectionConfig","InjectionEngine","InjectionRecord","InjectionTracker","RelevanceWeights","UserInjectionProfile"]};

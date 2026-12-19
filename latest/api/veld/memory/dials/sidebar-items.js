@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["COGNITIVE_DIALS_KEY","RECALL_SLIDER_SPECS"],"enum":["FusionMode"],"struct":["CognitiveDials","RecallSliderSpec","ReconsolidationStats"]};

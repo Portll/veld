@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["default_max_tokens","default_task_prefixes"],"struct":["HttpEmbedder","HttpEmbedderConfig"]};

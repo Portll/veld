@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["auto_chunk_text","chunk_text","estimate_tokens","is_dialogue_format","semantic_chunk_text"],"struct":["ChunkConfig","ChunkResult","SemanticChunkConfig"]};

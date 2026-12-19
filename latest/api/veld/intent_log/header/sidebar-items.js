@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["CURRENT_FORMAT_VERSION","FLAG_SPARSE","HEADER_BYTES","MAGIC"],"enum":["HeaderError"],"struct":["IntentLogHeader"]};

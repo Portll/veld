@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["HEARTBEAT_INTERVAL","REGISTRY_SCHEMA_VERSION","STALE_TTL"],"fn":["instances_dir","read_all","reap_stale","register"],"struct":["FilesystemDiscovery","InstanceInfo","LaunchRecipe","RegistryGuard"],"trait":["InstanceDiscovery"]};

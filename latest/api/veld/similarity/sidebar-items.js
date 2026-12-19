@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["cosine_similarity","dot_normalized","top_k_similar"],"mod":["bars","scale"]};

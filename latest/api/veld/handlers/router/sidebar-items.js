@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["METRICS_PATH_IF_PUBLIC","PROBE_PATHS","PUBLIC_PATHS"],"fn":["build_probe_routes","build_protected_routes","build_public_routes","build_router"],"type":["AppState"]};

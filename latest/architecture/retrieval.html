@@ -1,0 +1,387 @@
+<!DOCTYPE HTML>
+<html lang="en" class="rust sidebar-visible" dir="ltr">
+    <head>
+        <!-- Book generated using mdBook -->
+        <meta charset="UTF-8">
+        <title>Retrieval pipeline - Veld — Agentic Memory</title>
+
+
+        <!-- Custom HTML head -->
+
+        <meta name="description" content="">
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <meta name="theme-color" content="#ffffff">
+
+        <link rel="icon" href="../favicon.svg">
+        <link rel="shortcut icon" href="../favicon.png">
+        <link rel="stylesheet" href="../css/variables.css">
+        <link rel="stylesheet" href="../css/general.css">
+        <link rel="stylesheet" href="../css/chrome.css">
+        <link rel="stylesheet" href="../css/print.css" media="print">
+
+        <!-- Fonts -->
+        <link rel="stylesheet" href="../FontAwesome/css/font-awesome.css">
+        <link rel="stylesheet" href="../fonts/fonts.css">
+
+        <!-- Highlight.js Stylesheets -->
+        <link rel="stylesheet" id="highlight-css" href="../highlight.css">
+        <link rel="stylesheet" id="tomorrow-night-css" href="../tomorrow-night.css">
+        <link rel="stylesheet" id="ayu-highlight-css" href="../ayu-highlight.css">
+
+        <!-- Custom theme stylesheets -->
+
+
+        <!-- Provide site root and default themes to javascript -->
+        <script>
+            const path_to_root = "../";
+            const default_light_theme = "rust";
+            const default_dark_theme = "navy";
+            window.path_to_searchindex_js = "../searchindex.js";
+        </script>
+        <!-- Start loading toc.js asap -->
+        <script src="../toc.js"></script>
+    </head>
+    <body>
+    <div id="mdbook-help-container">
+        <div id="mdbook-help-popup">
+            <h2 class="mdbook-help-title">Keyboard shortcuts</h2>
+            <div>
+                <p>Press <kbd>←</kbd> or <kbd>→</kbd> to navigate between chapters</p>
+                <p>Press <kbd>S</kbd> or <kbd>/</kbd> to search in the book</p>
+                <p>Press <kbd>?</kbd> to show this help</p>
+                <p>Press <kbd>Esc</kbd> to hide this help</p>
+            </div>
+        </div>
+    </div>
+    <div id="body-container">
+        <!-- Work around some values being stored in localStorage wrapped in quotes -->
+        <script>
+            try {
+                let theme = localStorage.getItem('mdbook-theme');
+                let sidebar = localStorage.getItem('mdbook-sidebar');
+
+                if (theme.startsWith('"') && theme.endsWith('"')) {
+                    localStorage.setItem('mdbook-theme', theme.slice(1, theme.length - 1));
+                }
+
+                if (sidebar.startsWith('"') && sidebar.endsWith('"')) {
+                    localStorage.setItem('mdbook-sidebar', sidebar.slice(1, sidebar.length - 1));
+                }
+            } catch (e) { }
+        </script>
+
+        <!-- Set the theme before any content is loaded, prevents flash -->
+        <script>
+            const default_theme = window.matchMedia("(prefers-color-scheme: dark)").matches ? default_dark_theme : default_light_theme;
+            let theme;
+            try { theme = localStorage.getItem('mdbook-theme'); } catch(e) { }
+            if (theme === null || theme === undefined) { theme = default_theme; }
+            const html = document.documentElement;
+            html.classList.remove('rust')
+            html.classList.add(theme);
+            html.classList.add("js");
+        </script>
+
+        <input type="checkbox" id="sidebar-toggle-anchor" class="hidden">
+
+        <!-- Hide / unhide sidebar before it is displayed -->
+        <script>
+            let sidebar = null;
+            const sidebar_toggle = document.getElementById("sidebar-toggle-anchor");
+            if (document.body.clientWidth >= 1080) {
+                try { sidebar = localStorage.getItem('mdbook-sidebar'); } catch(e) { }
+                sidebar = sidebar || 'visible';
+            } else {
+                sidebar = 'hidden';
+                sidebar_toggle.checked = false;
+            }
+            if (sidebar === 'visible') {
+                sidebar_toggle.checked = true;
+            } else {
+                html.classList.remove('sidebar-visible');
+            }
+        </script>
+
+        <nav id="sidebar" class="sidebar" aria-label="Table of contents">
+            <!-- populated by js -->
+            <mdbook-sidebar-scrollbox class="sidebar-scrollbox"></mdbook-sidebar-scrollbox>
+            <noscript>
+                <iframe class="sidebar-iframe-outer" src="../toc.html"></iframe>
+            </noscript>
+            <div id="sidebar-resize-handle" class="sidebar-resize-handle">
+                <div class="sidebar-resize-indicator"></div>
+            </div>
+        </nav>
+
+        <div id="page-wrapper" class="page-wrapper">
+
+            <div class="page">
+                <div id="menu-bar-hover-placeholder"></div>
+                <div id="menu-bar" class="menu-bar sticky">
+                    <div class="left-buttons">
+                        <label id="sidebar-toggle" class="icon-button" for="sidebar-toggle-anchor" title="Toggle Table of Contents" aria-label="Toggle Table of Contents" aria-controls="sidebar">
+                            <i class="fa fa-bars"></i>
+                        </label>
+                        <button id="theme-toggle" class="icon-button" type="button" title="Change theme" aria-label="Change theme" aria-haspopup="true" aria-expanded="false" aria-controls="theme-list">
+                            <i class="fa fa-paint-brush"></i>
+                        </button>
+                        <ul id="theme-list" class="theme-popup" aria-label="Themes" role="menu">
+                            <li role="none"><button role="menuitem" class="theme" id="default_theme">Auto</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="light">Light</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="rust">Rust</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="coal">Coal</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="navy">Navy</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="ayu">Ayu</button></li>
+                        </ul>
+                        <button id="search-toggle" class="icon-button" type="button" title="Search (`/`)" aria-label="Toggle Searchbar" aria-expanded="false" aria-keyshortcuts="/ s" aria-controls="searchbar">
+                            <i class="fa fa-search"></i>
+                        </button>
+                    </div>
+
+                    <h1 class="menu-title">Veld — Agentic Memory</h1>
+
+                    <div class="right-buttons">
+                        <a href="../print.html" title="Print this book" aria-label="Print this book">
+                            <i id="print-button" class="fa fa-print"></i>
+                        </a>
+                        <a href="https://github.com/Portll/veld" title="Git repository" aria-label="Git repository">
+                            <i id="git-repository-button" class="fa fa-github"></i>
+                        </a>
+                        <a href="https://github.com/Portll/veld/edit/main/docs/src/architecture/retrieval.md" title="Suggest an edit" aria-label="Suggest an edit" rel="edit">
+                            <i id="git-edit-button" class="fa fa-edit"></i>
+                        </a>
+
+                    </div>
+                </div>
+
+                <div id="search-wrapper" class="hidden">
+                    <form id="searchbar-outer" class="searchbar-outer">
+                        <div class="search-wrapper">
+                            <input type="search" id="searchbar" name="searchbar" placeholder="Search this book ..." aria-controls="searchresults-outer" aria-describedby="searchresults-header">
+                            <div class="spinner-wrapper">
+                                <i class="fa fa-spinner fa-spin"></i>
+                            </div>
+                        </div>
+                    </form>
+                    <div id="searchresults-outer" class="searchresults-outer hidden">
+                        <div id="searchresults-header" class="searchresults-header"></div>
+                        <ul id="searchresults">
+                        </ul>
+                    </div>
+                </div>
+
+                <!-- Apply ARIA attributes after the sidebar and the sidebar toggle button are added to the DOM -->
+                <script>
+                    document.getElementById('sidebar-toggle').setAttribute('aria-expanded', sidebar === 'visible');
+                    document.getElementById('sidebar').setAttribute('aria-hidden', sidebar !== 'visible');
+                    Array.from(document.querySelectorAll('#sidebar a')).forEach(function(link) {
+                        link.setAttribute('tabIndex', sidebar === 'visible' ? 0 : -1);
+                    });
+                </script>
+
+                <div id="content" class="content">
+                    <main>
+                        <h1 id="retrieval-pipeline"><a class="header" href="#retrieval-pipeline">Retrieval pipeline</a></h1>
+<p>Retrieval in veld is multi-layer hybrid search. No single algorithm dominates;
+the pipeline composes BM25 keyword matching, dual-embedder vector similarity,
+Hebbian graph spreading activation, and cross-encoder reranking into a single
+20-signal composite score.</p>
+<pre class="mermaid">flowchart TB
+    Q[Query] --&gt; WS{Working/Session&lt;br/&gt;tier scan}
+    Q --&gt; LT[LongTerm&lt;br/&gt;HNSW vector]
+    Q --&gt; BM[BM25 / Tantivy]
+    Q --&gt; GR[Graph spreading&lt;br/&gt;activation]
+    WS --&gt; RRF[RRF fusion]
+    LT --&gt; RRF
+    BM --&gt; RRF
+    GR --&gt; RRF
+    RRF --&gt; S20[20-signal&lt;br/&gt;composite score]
+    S20 --&gt; CE[Cross-encoder rerank, opt-in&lt;br/&gt;top-30 of 50, 50% blend]
+    CE --&gt; OUT[Ranked results +&lt;br/&gt;SignalAttribution]
+</pre>
+<h2 id="the-layers"><a class="header" href="#the-layers">The layers</a></h2>
+<p>The pipeline is implemented in <code>src/memory/recall.rs</code>, <code>src/memory/retrieval.rs</code>,
+and <code>src/memory/hybrid_search.rs</code>. Layer numbers are non-integer in places
+(4.527, 4.92, 5.85) because layers were inserted between earlier ones during
+development — the labels survive in the code as anchors for the
+<a href="https://github.com/Portll/veld/blob/main/PROGRESS.md">PROGRESS.md</a> history.</p>
+<div class="table-wrapper"><table><thead><tr><th>Layer</th><th>Mechanism</th><th>Purpose</th></tr></thead><tbody>
+<tr><td>3.5</td><td>Working + Session tier brute-force cosine scan</td><td>Root cause fix for temporal MRR — recent memories were missed by HNSW</td></tr>
+<tr><td>3.5</td><td>Dual-embedder max-score merge (MiniLM + Nomic)</td><td>Best of two embedders per memory</td></tr>
+<tr><td>4</td><td>BM25 full-text via Tantivy</td><td>Keyword-match component</td></tr>
+<tr><td>4.527</td><td>BM25 specificity discount</td><td>High-BM25 + zero-entity-overlap → 5% penalty</td></tr>
+<tr><td>4.92</td><td>Interference detection</td><td>Pairwise semantic opposition; demote older of two contradictory memories</td></tr>
+<tr><td>5</td><td>20-signal composite score</td><td>Final ranking</td></tr>
+<tr><td>5.3</td><td>Cross-encoder reranker</td><td>Off by default; opted in, a 50% blend, top-30 budget from a 50-candidate pool</td></tr>
+<tr><td>5.85</td><td>Linguistic boost (moved before ordinal pins)</td><td>Reorder for query-intent fit</td></tr>
+<tr><td>5.87</td><td>Calendar-aware temporal range demotion</td><td>"Last week" sweet spot — demote memories too far inside or outside the window</td></tr>
+<tr><td>5.9</td><td>Focal-entity recency scan (Strategy E)</td><td>Fallback when explicit entity queries are starved</td></tr>
+</tbody></table>
+</div>
+<h2 id="the-20-scoring-signals"><a class="header" href="#the-20-scoring-signals">The 20 scoring signals</a></h2>
+<p>The composite score in Layer 5 is built from 20 signals per memory. They live
+in <code>ScoringSignals</code> (<a href="https://github.com/Portll/veld/blob/main/src/memory/types.rs">src/memory/types.rs</a>).
+Each signal is described below — what it measures, how it's computed, why it
+matters. Weight percentages, where listed, are the blend coefficient in the
+final composite. Signals without an explicit weight participate through the
+RRF fusion or scoring layer.</p>
+<h3 id="base-vector-similarity"><a class="header" href="#base-vector-similarity">Base vector similarity</a></h3>
+<p><strong>Function:</strong> Cosine similarity between the query embedding and the memory embedding, fused via <a href="https://en.wikipedia.org/wiki/Reciprocal_rank_fusion">Reciprocal Rank Fusion</a> across the dual embedders (MiniLM 384d + Nomic 768d).
+<strong>Benefit:</strong> Foundation ranking signal — every other signal modulates or refines this base. Without it, semantically-related memories can't surface at all; with it alone, the ranking is just "closest meaning wins".</p>
+<h3 id="recency-exponential-decay"><a class="header" href="#recency-exponential-decay">Recency (exponential decay)</a></h3>
+<p><strong>Function:</strong> <code>exp(-0.01 × hours_old)</code> applied to the memory's <code>created_at</code>. Half-life roughly 70 hours.
+<strong>Benefit:</strong> Bias retrieval toward what just happened. Counteracted by anchoring and Hebbian reinforcement so important old memories aren't lost — but on a tie, the more recent memory wins.</p>
+<h3 id="arousal--emotional-intensity"><a class="header" href="#arousal--emotional-intensity">Arousal / emotional intensity</a></h3>
+<p><strong>Function:</strong> Pulled from <code>WhereFacet.source.emotional.arousal</code> (0.0–1.0). Set at ingest by the agent or inferred from content tone.
+<strong>Benefit:</strong> Mimics human memory's bias toward emotionally charged events. Urgent, surprising, or significant moments rank higher than neutral routine.</p>
+<h3 id="source-credibility"><a class="header" href="#source-credibility">Source credibility</a></h3>
+<p><strong>Function:</strong> Continuous score (0.0–1.0) from <code>WhereFacet.source.credibility</code> — how trustworthy this memory's origin is.
+<strong>Benefit:</strong> A user-direct statement should outrank a speculative agent inference even when both match the query semantically. This signal carries that trust ordering.</p>
+<h3 id="temporal-match-query-time-vs-memory-timestamp"><a class="header" href="#temporal-match-query-time-vs-memory-timestamp">Temporal match (query time vs. memory timestamp)</a></h3>
+<p><strong>Function:</strong> When the query has an explicit time reference ("last week", "yesterday", a date), scores how well the memory's <code>created_at</code> falls inside the implied window. Max contribution 0.25.
+<strong>Benefit:</strong> Time-scoped queries actually return time-scoped results. Without this, a perfect-match memory from two years ago can beat a relevant one from last Tuesday.</p>
+<h3 id="session-boost-same-session-memories-rank-higher"><a class="header" href="#session-boost-same-session-memories-rank-higher">Session boost (same-session memories rank higher)</a></h3>
+<p><strong>Function:</strong> Fixed <code>+0.03</code> boost when the memory's <code>created_at</code> is within the last 2 hours of query time.
+<strong>Benefit:</strong> Cheap "currently-thinking-about-this" prior. Prevents an old similar memory from dominating context fresh from this session.</p>
+<h3 id="access-count-log-scaled-7"><a class="header" href="#access-count-log-scaled-7">Access count (log-scaled, 7%)</a></h3>
+<p><strong>Function:</strong> <code>ln(1 + access_count) / 5.0</code>, capped at 1.0. The implicit-feedback channel — every successful recall increments the counter.
+<strong>Benefit:</strong> Memories the agent actually uses rise to the top. The log dampens the effect so a memory recalled once doesn't lose much to one recalled fifty times — popularity doesn't crush relevance.</p>
+<h3 id="graph-edge-strength-hebbian-8"><a class="header" href="#graph-edge-strength-hebbian-8">Graph edge strength (Hebbian, 8%)</a></h3>
+<p><strong>Function:</strong> Strongest Hebbian edge weight from this memory to any memory currently in the result set (or to the entities the query mentions). Edges strengthen during <a href="consolidation.html">consolidation</a> when memories are co-retrieved.
+<strong>Benefit:</strong> "Neurons that fire together, wire together." Memories that have historically surfaced together do so again — surfaces conceptual clusters that pure vector similarity misses. See <a href="https://github.com/Portll/veld/blob/main/src/memory/graph_retrieval.rs">src/memory/graph_retrieval.rs</a>.</p>
+<h3 id="calibrated-confidence-bayesian-αβ-gate-at-08510"><a class="header" href="#calibrated-confidence-bayesian-αβ-gate-at-08510">Calibrated confidence (Bayesian α/β gate at 0.85–1.0)</a></h3>
+<p><strong>Function:</strong> Each memory tracks a Beta-distribution α/β pair representing "confirmed vs. contradicted" observations. The gate filters out memories below 0.85; memories above 1.0 get a top-of-band boost.
+<strong>Benefit:</strong> Hallucinations and low-evidence guesses don't pollute factual recall, but high-evidence facts get amplified. The α/β model gracefully updates as feedback arrives.</p>
+<h3 id="confidence-observations"><a class="header" href="#confidence-observations">Confidence observations</a></h3>
+<p><strong>Function:</strong> Total count of α + β — how many feedback events have shaped this memory's calibration.
+<strong>Benefit:</strong> Loosens the gate for memories with very few observations (their calibration is unreliable, so give them benefit of the doubt). Tightens it for mature, well-observed memories. Without this, a fresh memory with zero observations would always look maximally uncertain.</p>
+<h3 id="feedback-momentum-ema-from-user-reinforcement"><a class="header" href="#feedback-momentum-ema-from-user-reinforcement">Feedback momentum (EMA from user reinforcement)</a></h3>
+<p><strong>Function:</strong> Exponential moving average over <code>POST /api/reinforce</code> signals (or implicit clicks / dismissals). Range -1.0 to 1.0. EMA half-life roughly one week.
+<strong>Benefit:</strong> Tracks <em>direction of trust over time</em>. A memory the user consistently endorses accumulates positive momentum; consistently rejected ones decay faster. The EMA smooths noise so a single off-day doesn't bury good memories.</p>
+<h3 id="cross-encoder-score-50-blend"><a class="header" href="#cross-encoder-score-50-blend">Cross-encoder score (50% blend)</a></h3>
+<p><strong>Function:</strong> Bi-directional attention model that scores query-memory pairs <em>jointly</em> (not independently). Off by default (<code>RERANK_ENABLED_DEFAULT</code>); <code>VELD_DIALS_USE_RERANKING=true</code> opts in. Reranks the top 30 of the 50 candidates the cheap layers keep; blended at 50% (0 for identifier queries).
+<strong>Benefit:</strong> Cheap layers (vector + BM25) score independently and miss subtle relevance. Cross-encoder catches what bi-encoders can't — but is slow, so blends into the final score rather than dominating it. See <a href="https://github.com/Portll/veld/blob/main/src/embeddings/cross_encoder.rs">src/embeddings/cross_encoder.rs</a>.</p>
+<h3 id="importance-agent-set-or-inferred"><a class="header" href="#importance-agent-set-or-inferred">Importance (agent-set or inferred)</a></h3>
+<p><strong>Function:</strong> Agent's explicit importance value (<code>remember(importance=0.8)</code>) or inferred from facets (high arousal + high credibility → high importance). Anchored memories carry the maximum.
+<strong>Benefit:</strong> Most influential agent-controllable lever. Tells the system "this matters more than its cosine score suggests" — invariants, preferences, decisions ride this signal.</p>
+<h3 id="entity-match"><a class="header" href="#entity-match">Entity match</a></h3>
+<p><strong>Function:</strong> Cosine-like overlap between entities the query mentions and entities attached to this memory (<code>WhoFacet</code>, <code>WhereFacet.place</code>, etc.). Surfaced through the entity-resolution pipeline (<code>/api/entity/resolve</code>).
+<strong>Benefit:</strong> A query naming "Alice and Project Atlas" boosts memories about both, even if their embeddings aren't a tight match. Catches entity-pinned relevance that semantic-only retrieval misses.</p>
+<h3 id="tag-match"><a class="header" href="#tag-match">Tag match</a></h3>
+<p><strong>Function:</strong> Overlap between active context's tags and the memory's tags. Tags are the cheap "what kind of thing" signal — <code>auth</code>, <code>bug</code>, <code>decision</code>, <code>preference</code>.
+<strong>Benefit:</strong> Lower-precision than entity match but cheaper and broader. When the agent is in "thinking about auth" mode, all auth-tagged memories get a small lift. The kitchen-sink lower-bound for relevance.</p>
+<h3 id="episode-coherence-8"><a class="header" href="#episode-coherence-8">Episode coherence (8%)</a></h3>
+<p><strong>Function:</strong> Memories encoded in the same session or sharing an <code>EngramBinding</code> facet get a coherence boost when retrieved together.
+<strong>Benefit:</strong> Preserves episodic structure. If you ask about a specific debugging session, all memories from that session surface together rather than getting scattered by independent ranking. Mirrors how humans recall events as bundles.</p>
+<h3 id="source-type-multiplier"><a class="header" href="#source-type-multiplier">Source-type multiplier</a></h3>
+<p><strong>Function:</strong> Categorical multiplier on credibility (signal 4) by source-type tag: <code>User</code> (×1.0), <code>Agent</code> (×0.8), <code>Document</code> (×0.7), <code>Unknown</code> (×0.5).
+<strong>Benefit:</strong> Two memories with the same raw credibility score are treated differently based on origin. A "user said" 0.7 outranks a "document said" 0.7 because human direct input is generally more authoritative than scraped material.</p>
+<h3 id="emotional-valence-intensity-2"><a class="header" href="#emotional-valence-intensity-2">Emotional valence intensity (2%)</a></h3>
+<p><strong>Function:</strong> Beyond arousal (signal 3), measures <em>direction-aware</em> emotional weight — a strongly positive or strongly negative memory ranks higher than a neutral one of equal arousal.
+<strong>Benefit:</strong> Surfaces breakthroughs and failures over forgettable routine. The agent reaching back to "what went well last time" or "what went wrong" finds those memories preferentially.</p>
+<h3 id="sequence-proximity-2"><a class="header" href="#sequence-proximity-2">Sequence proximity (2%)</a></h3>
+<p><strong>Function:</strong> Boosts memories stored in close temporal sequence to others surfacing for the same query. If memory A was stored at 14:23 and memory B at 14:24, and both are relevant, the pair surfaces together.
+<strong>Benefit:</strong> Catches conversational / causal chains that aren't bound to the same session window. Two memories about consecutive events lift each other even when individual scores are mid-range.</p>
+<h3 id="external-spine-dimension-aggregate"><a class="header" href="#external-spine-dimension-aggregate">External Spine dimension aggregate</a></h3>
+<p><strong>Function:</strong> Five topological-health scores pushed by Spine via <code>POST /api/spine/dimensions</code> (<code>/api/sleight/dimensions</code> is a retained alias): <strong>density</strong> (entity density), <strong>coherence</strong> (semantic coherence of neighbours), <strong>closure</strong> (fraction of triangles closed), <strong>confidence</strong> (average edge confidence), <strong>isotropy</strong> (directional balance). Geometric mean modulates rank when scores are fresh (&lt; 1 hour old).
+<strong>Benefit:</strong> Memories from well-mapped, high-confidence regions of the knowledge graph outrank memories from sparse, incoherent regions. Lets an external evaluator (Spine) exert fine-grained influence on retrieval without veld having to compute topology itself.</p>
+<hr />
+<p>Each retrieval records <a href="https://github.com/Portll/veld/blob/main/src/memory/types.rs"><code>SignalAttribution</code></a>
+per result — which signals fired, by how much. This feeds adaptive weight
+learning over time: if a signal consistently predicts user-confirmed
+relevance, its weight can be increased; if it consistently misleads, it
+can be discounted.</p>
+<h2 id="dual-embedder-competition"><a class="header" href="#dual-embedder-competition">Dual-embedder competition</a></h2>
+<p>Veld runs two embedders concurrently:</p>
+<ul>
+<li><strong>MiniLM-L6-v2</strong> (384d, primary) — via ONNX or HTTP endpoint</li>
+<li><strong>Nomic Embed Text v1.5</strong> (768d, secondary) — via LM Studio / Ollama / vLLM
+HTTP endpoint</li>
+</ul>
+<p>The <code>CompetitiveEmbedder</code> (<a href="https://github.com/Portll/veld/tree/main/src/embeddings">src/embeddings/</a>)
+wraps both as <code>Arc&lt;dyn Embedder&gt;</code>. Vector similarity is the max of the two
+similarities per memory — every memory wins on its best embedder.</p>
+<p>Cross-embedder alignment (<a href="alignment.html">Procrustes + Ridge</a>) maps the two
+spaces into a comparable frame before max-merging; without alignment the
+scores would be incomparable.</p>
+<h2 id="cross-encoder-reranking"><a class="header" href="#cross-encoder-reranking">Cross-encoder reranking</a></h2>
+<p>The cross-encoder (<a href="https://github.com/Portll/veld/blob/main/src/embeddings/cross_encoder.rs">src/embeddings/cross_encoder.rs</a>)
+is a more expensive bi-directional model that scores (query, memory) pairs
+jointly. Bi-encoders (the standard vector search) score query and memory
+independently — fast but less accurate. Cross-encoders score them together —
+slow but accurate. Layer 4 keeps 50 fused candidates (<code>RERANK_POOL_DEFAULT</code>), the
+cross-encoder scores the top 30 (<code>RERANK_COUNT_DEFAULT</code>), and its score takes half of the blend
+for every query shape but identifiers (<code>constants::CE_BLEND_*</code>). On the LoCoMo hold-out these
+settings beat the earlier 20-candidate, 18% blend on every metric in every conversation; the
+constants' doc comment has the numbers.</p>
+<p>The layer is off by default (<code>RERANK_ENABLED_DEFAULT</code>): its 30 forward passes per recall are
+the dominant cost on a loaded host. Set the <code>use_reranking</code> dial, or
+<code>VELD_DIALS_USE_RERANKING=true</code>, to opt in.</p>
+<h2 id="graph-spreading-activation"><a class="header" href="#graph-spreading-activation">Graph spreading activation</a></h2>
+<p>Hebbian edges between memories (<a href="https://github.com/Portll/veld/blob/main/src/memory/graph_retrieval.rs">src/memory/graph_retrieval.rs</a>)
+strengthen when memories are recalled together. During retrieval, a
+high-scoring memory propagates activation along its edges; neighbours of
+high-scoring memories get a graph-strength boost (signal 8 above).</p>
+<h2 id="see-also"><a class="header" href="#see-also">See also</a></h2>
+<ul>
+<li><a href="storage.html">Storage</a> — what's behind the retrieval engine</li>
+<li><a href="memory-tiers.html">Memory tiers</a> — which memories live in Working vs Session
+vs LongTerm vs Archive</li>
+<li><a href="consolidation.html">Consolidation</a> — how Hebbian edges actually strengthen</li>
+<li><a href="alignment.html">Alignment</a> — Procrustes + Ridge for the dual-embedder space</li>
+</ul>
+
+                    </main>
+
+                    <nav class="nav-wrapper" aria-label="Page navigation">
+                        <!-- Mobile navigation buttons -->
+                            <a rel="prev" href="../architecture/overview.html" class="mobile-nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                                <i class="fa fa-angle-left"></i>
+                            </a>
+
+                            <a rel="next prefetch" href="../architecture/storage.html" class="mobile-nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                                <i class="fa fa-angle-right"></i>
+                            </a>
+
+                        <div style="clear: both"></div>
+                    </nav>
+                </div>
+            </div>
+
+            <nav class="nav-wide-wrapper" aria-label="Page navigation">
+                    <a rel="prev" href="../architecture/overview.html" class="nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                        <i class="fa fa-angle-left"></i>
+                    </a>
+
+                    <a rel="next prefetch" href="../architecture/storage.html" class="nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                        <i class="fa fa-angle-right"></i>
+                    </a>
+            </nav>
+
+        </div>
+
+
+
+
+        <script>
+            window.playground_copyable = true;
+        </script>
+
+
+        <script src="../elasticlunr.min.js"></script>
+        <script src="../mark.min.js"></script>
+        <script src="../searcher.js"></script>
+
+        <script src="../clipboard.min.js"></script>
+        <script src="../highlight.js"></script>
+        <script src="../book.js"></script>
+
+        <!-- Custom JS scripts -->
+        <script src="../mermaid.min.js"></script>
+        <script src="../mermaid-init.js"></script>
+
+
+
+    </div>
+    </body>
+</html>

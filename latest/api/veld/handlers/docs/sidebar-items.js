@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["DOCS_URL_PATH"],"fn":["docs_dir","routes"]};

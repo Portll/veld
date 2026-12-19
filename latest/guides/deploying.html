@@ -1,0 +1,459 @@
+<!DOCTYPE HTML>
+<html lang="en" class="rust sidebar-visible" dir="ltr">
+    <head>
+        <!-- Book generated using mdBook -->
+        <meta charset="UTF-8">
+        <title>Deploying - Veld — Agentic Memory</title>
+
+
+        <!-- Custom HTML head -->
+
+        <meta name="description" content="">
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <meta name="theme-color" content="#ffffff">
+
+        <link rel="icon" href="../favicon.svg">
+        <link rel="shortcut icon" href="../favicon.png">
+        <link rel="stylesheet" href="../css/variables.css">
+        <link rel="stylesheet" href="../css/general.css">
+        <link rel="stylesheet" href="../css/chrome.css">
+        <link rel="stylesheet" href="../css/print.css" media="print">
+
+        <!-- Fonts -->
+        <link rel="stylesheet" href="../FontAwesome/css/font-awesome.css">
+        <link rel="stylesheet" href="../fonts/fonts.css">
+
+        <!-- Highlight.js Stylesheets -->
+        <link rel="stylesheet" id="highlight-css" href="../highlight.css">
+        <link rel="stylesheet" id="tomorrow-night-css" href="../tomorrow-night.css">
+        <link rel="stylesheet" id="ayu-highlight-css" href="../ayu-highlight.css">
+
+        <!-- Custom theme stylesheets -->
+
+
+        <!-- Provide site root and default themes to javascript -->
+        <script>
+            const path_to_root = "../";
+            const default_light_theme = "rust";
+            const default_dark_theme = "navy";
+            window.path_to_searchindex_js = "../searchindex.js";
+        </script>
+        <!-- Start loading toc.js asap -->
+        <script src="../toc.js"></script>
+    </head>
+    <body>
+    <div id="mdbook-help-container">
+        <div id="mdbook-help-popup">
+            <h2 class="mdbook-help-title">Keyboard shortcuts</h2>
+            <div>
+                <p>Press <kbd>←</kbd> or <kbd>→</kbd> to navigate between chapters</p>
+                <p>Press <kbd>S</kbd> or <kbd>/</kbd> to search in the book</p>
+                <p>Press <kbd>?</kbd> to show this help</p>
+                <p>Press <kbd>Esc</kbd> to hide this help</p>
+            </div>
+        </div>
+    </div>
+    <div id="body-container">
+        <!-- Work around some values being stored in localStorage wrapped in quotes -->
+        <script>
+            try {
+                let theme = localStorage.getItem('mdbook-theme');
+                let sidebar = localStorage.getItem('mdbook-sidebar');
+
+                if (theme.startsWith('"') && theme.endsWith('"')) {
+                    localStorage.setItem('mdbook-theme', theme.slice(1, theme.length - 1));
+                }
+
+                if (sidebar.startsWith('"') && sidebar.endsWith('"')) {
+                    localStorage.setItem('mdbook-sidebar', sidebar.slice(1, sidebar.length - 1));
+                }
+            } catch (e) { }
+        </script>
+
+        <!-- Set the theme before any content is loaded, prevents flash -->
+        <script>
+            const default_theme = window.matchMedia("(prefers-color-scheme: dark)").matches ? default_dark_theme : default_light_theme;
+            let theme;
+            try { theme = localStorage.getItem('mdbook-theme'); } catch(e) { }
+            if (theme === null || theme === undefined) { theme = default_theme; }
+            const html = document.documentElement;
+            html.classList.remove('rust')
+            html.classList.add(theme);
+            html.classList.add("js");
+        </script>
+
+        <input type="checkbox" id="sidebar-toggle-anchor" class="hidden">
+
+        <!-- Hide / unhide sidebar before it is displayed -->
+        <script>
+            let sidebar = null;
+            const sidebar_toggle = document.getElementById("sidebar-toggle-anchor");
+            if (document.body.clientWidth >= 1080) {
+                try { sidebar = localStorage.getItem('mdbook-sidebar'); } catch(e) { }
+                sidebar = sidebar || 'visible';
+            } else {
+                sidebar = 'hidden';
+                sidebar_toggle.checked = false;
+            }
+            if (sidebar === 'visible') {
+                sidebar_toggle.checked = true;
+            } else {
+                html.classList.remove('sidebar-visible');
+            }
+        </script>
+
+        <nav id="sidebar" class="sidebar" aria-label="Table of contents">
+            <!-- populated by js -->
+            <mdbook-sidebar-scrollbox class="sidebar-scrollbox"></mdbook-sidebar-scrollbox>
+            <noscript>
+                <iframe class="sidebar-iframe-outer" src="../toc.html"></iframe>
+            </noscript>
+            <div id="sidebar-resize-handle" class="sidebar-resize-handle">
+                <div class="sidebar-resize-indicator"></div>
+            </div>
+        </nav>
+
+        <div id="page-wrapper" class="page-wrapper">
+
+            <div class="page">
+                <div id="menu-bar-hover-placeholder"></div>
+                <div id="menu-bar" class="menu-bar sticky">
+                    <div class="left-buttons">
+                        <label id="sidebar-toggle" class="icon-button" for="sidebar-toggle-anchor" title="Toggle Table of Contents" aria-label="Toggle Table of Contents" aria-controls="sidebar">
+                            <i class="fa fa-bars"></i>
+                        </label>
+                        <button id="theme-toggle" class="icon-button" type="button" title="Change theme" aria-label="Change theme" aria-haspopup="true" aria-expanded="false" aria-controls="theme-list">
+                            <i class="fa fa-paint-brush"></i>
+                        </button>
+                        <ul id="theme-list" class="theme-popup" aria-label="Themes" role="menu">
+                            <li role="none"><button role="menuitem" class="theme" id="default_theme">Auto</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="light">Light</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="rust">Rust</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="coal">Coal</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="navy">Navy</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="ayu">Ayu</button></li>
+                        </ul>
+                        <button id="search-toggle" class="icon-button" type="button" title="Search (`/`)" aria-label="Toggle Searchbar" aria-expanded="false" aria-keyshortcuts="/ s" aria-controls="searchbar">
+                            <i class="fa fa-search"></i>
+                        </button>
+                    </div>
+
+                    <h1 class="menu-title">Veld — Agentic Memory</h1>
+
+                    <div class="right-buttons">
+                        <a href="../print.html" title="Print this book" aria-label="Print this book">
+                            <i id="print-button" class="fa fa-print"></i>
+                        </a>
+                        <a href="https://github.com/Portll/veld" title="Git repository" aria-label="Git repository">
+                            <i id="git-repository-button" class="fa fa-github"></i>
+                        </a>
+                        <a href="https://github.com/Portll/veld/edit/main/docs/src/guides/deploying.md" title="Suggest an edit" aria-label="Suggest an edit" rel="edit">
+                            <i id="git-edit-button" class="fa fa-edit"></i>
+                        </a>
+
+                    </div>
+                </div>
+
+                <div id="search-wrapper" class="hidden">
+                    <form id="searchbar-outer" class="searchbar-outer">
+                        <div class="search-wrapper">
+                            <input type="search" id="searchbar" name="searchbar" placeholder="Search this book ..." aria-controls="searchresults-outer" aria-describedby="searchresults-header">
+                            <div class="spinner-wrapper">
+                                <i class="fa fa-spinner fa-spin"></i>
+                            </div>
+                        </div>
+                    </form>
+                    <div id="searchresults-outer" class="searchresults-outer hidden">
+                        <div id="searchresults-header" class="searchresults-header"></div>
+                        <ul id="searchresults">
+                        </ul>
+                    </div>
+                </div>
+
+                <!-- Apply ARIA attributes after the sidebar and the sidebar toggle button are added to the DOM -->
+                <script>
+                    document.getElementById('sidebar-toggle').setAttribute('aria-expanded', sidebar === 'visible');
+                    document.getElementById('sidebar').setAttribute('aria-hidden', sidebar !== 'visible');
+                    Array.from(document.querySelectorAll('#sidebar a')).forEach(function(link) {
+                        link.setAttribute('tabIndex', sidebar === 'visible' ? 0 : -1);
+                    });
+                </script>
+
+                <div id="content" class="content">
+                    <main>
+                        <h1 id="deploying-veld"><a class="header" href="#deploying-veld">Deploying veld</a></h1>
+<p>Veld is a single binary. Deployment is "put the binary somewhere and run it
+as a service."</p>
+<blockquote>
+<p><strong>⚠️ Production readiness</strong></p>
+<p><code>v0.7.6-unstable</code> is not yet production-hardened. For desktop/developer use
+the current branch works well; for production multi-tenant deployment, wait
+for the v0.9 release. See <a href="https://github.com/Portll/veld/blob/main/PROGRESS.md">PROGRESS.md</a>
+for status.</p>
+</blockquote>
+<h2 id="local-desktop"><a class="header" href="#local-desktop">Local desktop</a></h2>
+<p>The simplest deployment: a launchd/systemd/service unit that runs
+<code>veld server</code> (the HTTP daemon) in the background. Note: <code>veld serve</code> is
+the MCP stdio transport — different command.</p>
+<div class="table-wrapper"><table><thead><tr><th>Platform</th><th>Approach</th></tr></thead><tbody>
+<tr><td>Linux</td><td>Systemd user unit (see <code>packaging/linux/veld.service</code>)</td></tr>
+<tr><td>macOS</td><td>launchd agent (see <code>packaging/macos/net.portll.veld.plist</code>)</td></tr>
+<tr><td>Windows</td><td>NSSM-managed service (<code>packaging/windows/install-service.ps1</code>)</td></tr>
+</tbody></table>
+</div>
+<p>Each platform's packaging directory has the artifact and an install script.</p>
+<h2 id="docker"><a class="header" href="#docker">Docker</a></h2>
+<p>Pre-built image:</p>
+<pre><code class="language-sh">docker run -d \
+  --name veld \
+  -p 3030:3030 \
+  -v veld_data:/data \
+  ghcr.io/portll/veld
+</code></pre>
+<p>Data persists in the named volume. Config via env vars (<code>VELD_*</code> —
+see <a href="../reference/config.html">Configuration reference</a>).</p>
+<h2 id="cloud--multi-node"><a class="header" href="#cloud--multi-node">Cloud / multi-node</a></h2>
+<p>For multi-node deployments (rare for veld since it's edge-first), enable the
+<code>telemetry</code> feature for distributed tracing:</p>
+<pre><code class="language-sh">cargo build --release --features telemetry
+</code></pre>
+<p>This pulls in OpenTelemetry exporters (~200 additional crates). Configure
+via <code>OTEL_*</code> env vars.</p>
+<p>For multi-tenant collective learning, enable <code>multi-tenant</code>:</p>
+<pre><code class="language-sh">cargo build --release --features multi-tenant
+</code></pre>
+<p>See <a href="multi-tenant.html">Multi-tenant</a> for the operational model.</p>
+<h2 id="embedding-backend"><a class="header" href="#embedding-backend">Embedding backend</a></h2>
+<p>Veld picks its PRIMARY embedder at startup, in this order, and reports the choice on
+<code>GET /health</code> as <code>embedder</code> (<code>id</code>, <code>model</code>, <code>dimension</code>, <code>kind</code>, <code>reason</code>):</p>
+<ol>
+<li><code>VELD_EMBEDDER</code>, when set: <code>nomic</code> (local ONNX), <code>minilm</code> (local ONNX),
+<code>arctic-embed-xs</code> (local ONNX), <code>http</code> (the endpoint below), or an
+<code>http(s)://host:port[#model]</code> URL. An explicit choice that cannot be honoured fails
+startup with the endpoint named; it never falls back. <code>arctic-embed-xs</code> is reached only
+this way, never by the automatic steps below.</li>
+<li>Nomic-embed-text-v1.5 ONNX (768d) when its model files are present
+(<code>VELD_AUTO_DOWNLOAD_MODELS=true</code> fetches them).</li>
+<li>The OpenAI-compatible HTTP endpoint, when it answers a probe for the configured
+model. This is the same nomic model served by a process that already holds it.</li>
+<li>MiniLM-L6 ONNX (384d). With no model files at all veld refuses to start rather than
+run on hash vectors (<code>VELD_ALLOW_SIMPLIFIED_EMBEDDINGS=1</code> overrides, for tests only).</li>
+</ol>
+<p>The local ONNX embedders are downloaded from Hugging Face by <code>model-fetch --minilm</code>,
+<code>--arctic-xs</code> or <code>--nomic</code>, or on first use with <code>VELD_AUTO_DOWNLOAD_MODELS=true</code>.
+MiniLM and arctic-embed-xs are fetched at a pinned commit and checked against a SHA-256
+per file; Nomic still follows the repository's <code>main</code> branch without checksums.</p>
+<div class="table-wrapper"><table><thead><tr><th><code>VELD_EMBEDDER</code></th><th>Model</th><th>Licence</th><th>Dim</th><th>Window</th><th>Pooling</th><th>Query prefix</th></tr></thead><tbody>
+<tr><td><code>minilm</code></td><td><code>sentence-transformers/all-MiniLM-L6-v2</code> @ <code>c9745ed1</code></td><td>Apache-2.0</td><td>384</td><td>256</td><td>mean</td><td>none</td></tr>
+<tr><td><code>arctic-embed-xs</code></td><td><code>Snowflake/snowflake-arctic-embed-xs</code> @ <code>d8c86521</code></td><td>Apache-2.0</td><td>384</td><td>512</td><td><code>[CLS]</code></td><td><code>Represent this sentence for searching relevant passages: </code></td></tr>
+<tr><td><code>nomic</code></td><td><code>nomic-ai/nomic-embed-text-v1.5</code> @ <code>main</code></td><td>Apache-2.0</td><td>768</td><td>512</td><td>mean</td><td><code>search_query: </code> (documents <code>search_document: </code>)</td></tr>
+</tbody></table>
+</div>
+<p><code>arctic-embed-xs</code> is MiniLM-L6's architecture (6 layers, 384 wide, the same vocabulary)
+trained for retrieval, so it costs about what MiniLM does per token. It runs the int8
+export by default, the precision MiniLM runs at; <code>VELD_ARCTIC_USE_QUANTIZED=false</code> loads
+the fp32 one, and <code>VELD_ARCTIC_MODEL_PATH</code> points at a directory holding the files. Its
+licence is stated in the model card's License section; the card has no <code>license:</code> tag,
+so the Hub's licence filter does not show it. Switching the embedder of an existing store
+re-embeds every memory on the next start, because the corpus marker records which model
+wrote the vectors and a match on dimension alone is not accepted.</p>
+<p>The HTTP endpoint is any server speaking <code>/v1/models</code> and <code>/v1/embeddings</code>. Give the
+BASE URL, without <code>/v1</code>; the client appends the path:</p>
+<div class="table-wrapper"><table><thead><tr><th>Backend</th><th>Start it</th><th><code>VELD_EMBEDDING_API_URL</code></th></tr></thead><tbody>
+<tr><td>LM Studio</td><td>load <code>text-embedding-nomic-embed-text-v1.5</code> (bundled)</td><td><code>http://127.0.0.1:1234</code> (default)</td></tr>
+<tr><td>llama.cpp</td><td><code>scripts/embedder-server.sh</code>, as a LaunchAgent from <code>packaging/macos/net.portll.veld-embedder.plist</code> (below)</td><td><code>http://127.0.0.1:8095</code></td></tr>
+<tr><td>vLLM / LocalAI / llamafile</td><td>serve the model under the same name</td><td>its base URL</td></tr>
+</tbody></table>
+</div>
+<p><code>VELD_EMBEDDING_API_MODEL</code> (default <code>text-embedding-nomic-embed-text-v1.5</code>) must match an
+id the server lists under <code>/v1/models</code>; the probe refuses otherwise and prints what the
+server does list. <code>--alias</code> is how llama-server is given that name. Nomic needs its task
+prefixes (<code>search_document: </code> / <code>search_query: </code>); they are applied automatically when the
+model name contains <code>nomic</code>, and <code>VELD_EMBEDDING_API_TASK_PREFIXES=0|1</code> forces either way.
+<code>VELD_EMBEDDING_API_TIMEOUT_MS</code> (default 30000) covers a cold model load, which is the
+slow case, not the embed. Ollama is not supported: its native API is not OpenAI-shaped and
+was removed on 2026-08-27.</p>
+<p><strong>A text longer than the model's window is embedded in pieces.</strong> <code>VELD_EMBEDDING_API_MAX_TOKENS</code>
+is the window (default 2048 for nomic, 8192 for bge-m3, no limit for other models; 0 turns it
+off). A longer text is cut on <code>chunk_text</code>'s boundaries, each piece is embedded, and the text gets
+the normalised mean of the pieces. A server keeps only the opening of an over-long input, and LM
+Studio does so without an error. Serving nomic past its trained 2048 tokens does not help: on 22
+long documents, plain 8192 context halved recall@1 (0.34 to 0.14), and YaRN ×4 reached 0.39,
+against 0.52 for the mean of pieces. Where the server answers <code>POST /tokenize</code> (llama-server),
+veld counts exactly; elsewhere it assumes 2 bytes per token, the densest this store's text runs.
+Only a text with more bytes than the window is counted at all.</p>
+<h3 id="the-embedder-on-its-own-llama-server"><a class="header" href="#the-embedder-on-its-own-llama-server">The embedder on its own llama-server</a></h3>
+<p>LM Studio serves embeddings from the same queue as any chat model it holds, so a busy LLM delays
+every remember and recall. <code>scripts/embedder-server.sh</code> runs the embedding model on its own
+llama-server, configured by <code>~/.config/veld/embedder.env</code>:</p>
+<pre><code class="language-sh">EMBEDDER_MODEL_PATH=/path/to/nomic-embed-text-v1.5.Q4_K_M.gguf
+EMBEDDER_ALIAS=text-embedding-nomic-embed-text-v1.5   # = VELD_EMBEDDING_API_MODEL
+EMBEDDER_WINDOW=2048     # the model's trained window; 8192 for bge-m3
+EMBEDDER_POOLING=mean    # cls for bge-m3
+</code></pre>
+<p>The script sizes llama-server for embedding: <code>-c</code> is the window times the slots, because
+llama-server divides <code>-c</code> among its slots, and <code>-b</code>/<code>-ub</code> are the window, because an embedding
+input must fit in one micro-batch. With llama-server's defaults any input over 512 tokens is
+refused. <code>packaging/macos/net.portll.veld-embedder.plist</code> runs it under launchd; then set
+<code>VELD_EMBEDDING_API_URL=http://127.0.0.1:8095</code>.</p>
+<p><strong>Switching embedders re-embeds the store, in the background.</strong> The embedder id and
+dimension are recorded in <code>.veld_embedder</code> / <code>.veld_embedding_dim</code> beside each tenant's storage,
+and every stored vector records its own <a href="../architecture/embedding-spaces.html">embedding space</a>.
+When the markers differ from the active embedder, the tenant opens at once and the backlog drain
+re-embeds every memory whose vector is in another space, a batch per tick. The cursor is saved
+after every batch, so a restart resumes where it stopped. Progress is on <code>/health</code> under
+<code>space_migrations</code>, in <code>veld spaces list</code>, and on the monitor's Data › Backend view. Until a
+memory is re-embedded it is found by keyword and graph search, and through a map back into the
+old space once the drain has fitted one. Once a corpus marker names an HTTP endpoint, later
+boots use that endpoint or refuse, so an endpoint that happens to be down cannot silently swap
+the store back to a local model and trigger a second full re-embed. A 2.5 GB tenant takes
+minutes to tens of minutes against a local server; the server answers throughout.</p>
+<p><strong>A second space costs a fraction of the first.</strong> Every space but the primary keeps its index
+as product-quantized codes, a 32nd of the vectors' size, and reranks each search's best
+candidates against the full vectors in the records. <code>VELD_SPACE_CODEC=f32</code> keeps full vectors in
+a graph instead; changing it rebuilds those indexes from the records at the next start. See
+<a href="../architecture/embedding-spaces.html#codecs">codecs</a>.</p>
+<h2 id="reverse-proxy"><a class="header" href="#reverse-proxy">Reverse proxy</a></h2>
+<p>If you expose veld beyond localhost, put it behind a reverse proxy with TLS:</p>
+<ul>
+<li><strong>Caddy</strong> — automatic HTTPS via Let's Encrypt</li>
+<li><strong>nginx</strong> — manual cert management</li>
+<li><strong>Cloudflare Tunnel</strong> — no public port</li>
+</ul>
+<p>Veld checks the bind host via <code>is_local_bind_host()</code>; binding to
+<code>0.0.0.0</code> is a deliberate choice that disables some safety defaults.</p>
+<h2 id="readiness-while-a-tenant-opens"><a class="header" href="#readiness-while-a-tenant-opens">Readiness while a tenant opens</a></h2>
+<p>A tenant's stores open on its first request, not at boot, and a large one takes a
+while: 11.7 s for the live server's largest tenant on 2026-10-19, and 10 min for the
+same tenant on a redb replica that had to rebuild its Vamana index. Requests for that
+tenant wait for the open. The remember, recall, upsert, list and memory CRUD routes
+and the streaming websockets wait on the blocking pool, so <code>/health</code>, <code>/health/live</code>
+and requests for other tenants keep answering while it runs.</p>
+<p><code>GET /health/ready</code> stays <code>200 ready</code> during an open and reports how many requests are
+waiting on one in <code>tenant_open_waiters</code>. Readiness is about the process: an open delays
+only its own tenant, and a 503 would make a load balancer pull every tenant off the
+instance on each reopen after an idle eviction. Readiness fails for conditions that
+affect every tenant: shared stores that did not open, and a hard write latch (below).</p>
+<h2 id="disk-full-the-write-latch"><a class="header" href="#disk-full-the-write-latch">Disk full: the write latch</a></h2>
+<p>RocksDB stops accepting writes after a background IO error. For "no space left on
+device" it never clears that by itself, so writes keep failing after the volume has
+space back. Measured 2026-10-11: 11,088 consecutive failed writes against a 221 MB
+store on a volume with 253 GiB free, cleared only by restarting the process, while
+<code>/health</code> reported <code>healthy</code> the whole time.</p>
+<p>Veld now notices and says so:</p>
+<div class="table-wrapper"><table><thead><tr><th>Surface</th><th>Latched (soft)</th><th>Latched (hard)</th></tr></thead><tbody>
+<tr><td><code>GET /health</code></td><td><code>status: "degraded"</code> plus a <code>write_latch</code> array, one entry per latched store (<code>store</code>, <code>condition</code>, <code>since</code>, <code>failed_writes</code>, <code>recovery_attempts</code>, <code>hard</code>)</td><td>same, with <code>"hard": true</code></td></tr>
+<tr><td><code>GET /health/ready</code></td><td><code>200 ready</code> — recovery is still in progress</td><td><code>503 not_ready</code>, <code>reason: "storage_write_latched"</code>, <code>hard_latched_stores: &lt;n&gt;</code></td></tr>
+<tr><td><code>GET /health/live</code></td><td><code>200 alive</code></td><td><code>200 alive</code> — the process is alive either way</td></tr>
+<tr><td>Write API calls</td><td>—</td><td><code>503 STORAGE_WRITE_LATCHED</code> instead of <code>500 INTERNAL_ERROR</code></td></tr>
+</tbody></table>
+</div>
+<p><strong>The latch is per store, not per process.</strong> RocksDB's own latch is per database,
+and veld runs several: each tenant's memory store and graph under <code>base/&lt;user_id&gt;</code>,
+and one shared store (<code>base/shared</code>) holding todos, reminders, files, feedback,
+context blocks and the audit log. Every write to any of them goes through the
+latch, keyed by that database's directory, so a write landing on one store says
+nothing about another. One latched store out of twelve is <code>degraded</code>, and the
+array names which.</p>
+<p><strong><code>/health</code> and <code>/health/ready</code> are unauthenticated</strong> (<code>PROBE_PATHS</code>), so they
+carry no store paths. Each entry names its store by <code>store</code> — the first 16 hex
+characters of the path's SHA-256, stable across responses and restarts so you can
+tell two latched stores apart and line them up with the log. The path itself is a
+per-user directory and would disclose both your filesystem layout and a tenant id;
+the RocksDB message would additionally disclose the failing file and the memory's
+UUID. Both go to the WARN line raised when a store latches and the ERROR line
+raised when it goes hard — <code>~/Library/Logs/veld/server.log</code> on macOS.</p>
+<p>On a latched write veld checks free space on that store's filesystem. If space is
+back it flushes and retries the write once; some RocksDB write errors are soft and
+clear on a successful retry, and that retry is the unlatch. If the retry also fails
+the latch is <strong>hard</strong> for that store, logged once at ERROR with the remedy, and
+reported as above. Attempts and cooldowns are counted per store.</p>
+<p><strong>A hard latch needs a process restart, and veld cannot fix it in-process.</strong>
+RocksDB's error handler bypasses its retryable-IO auto-resume path for the NoSpace
+subcode (<code>db/error_handler.cc:446</code>), leaving <code>SstFileManager::StartErrorRecovery()</code>
+as the only route to auto-recovery — and that requires an <code>SstFileManager</code> attached
+to the options, for which the C API has no setter (<code>db/error_handler.cc:541</code>).
+<code>DB::Resume()</code> is not exposed by rust-rocksdb 0.24. Reopening the database in the
+same process cannot work either: RocksDB holds a directory lock and live handles are
+still outstanding.</p>
+<p><strong>On redb a NoSpace write latches hard at once.</strong> redb poisons a database handle on
+its first I/O error: from then on every write, and every read its page cache cannot
+answer, fails with <code>PreviousIo</code> until the file is closed and reopened (redb 2.6.3,
+<code>tree_store/page_store/cached_file.rs:129-180</code>). There is nothing to retry, so the
+failing write latches its <code>.redb</code> file hard, and later writes to that file answer
+<code>503 STORAGE_WRITE_LATCHED</code>. Veld does not reopen the file in place: every store over
+it holds the same handle, and redb's file lock refuses a second open while any of them
+does. With <code>VELD_WRITE_LATCH_RESTART=1</code> the process exits for a restart once space is
+back, as it does for RocksDB. A tenant's files are also reopened when the tenant is
+evicted from the cache and used again, and the first commit on the new handle clears
+the latch.</p>
+<div class="table-wrapper"><table><thead><tr><th>Variable</th><th>Default</th><th>Effect</th></tr></thead><tbody>
+<tr><td><code>VELD_WRITE_LATCH_MIN_FREE_BYTES</code></td><td><code>268435456</code> (256 MiB)</td><td>Below this, the disk is treated as genuinely full and the write is not retried</td></tr>
+<tr><td><code>VELD_WRITE_LATCH_MAX_ATTEMPTS</code></td><td><code>3</code></td><td>Flush+retry attempts per latch</td></tr>
+<tr><td><code>VELD_WRITE_LATCH_COOLDOWN_SECS</code></td><td><code>30</code></td><td>Minimum gap between recovery probes, so a latched store under load does not spend every request on a doomed flush</td></tr>
+<tr><td><code>VELD_WRITE_LATCH_RESTART</code></td><td>off</td><td><code>1</code> makes a hard latch with space back exit <code>75</code> (<code>EX_TEMPFAIL</code>) so a supervisor restarts into a reopened store. Off by default — exiting is the operator's choice</td></tr>
+</tbody></table>
+</div>
+<p>Set <code>VELD_WRITE_LATCH_RESTART=1</code> only where something restarts the process: a
+launchd <code>KeepAlive</code>, a systemd <code>Restart=on-failure</code>, or a container orchestrator.</p>
+<h2 id="see-also"><a class="header" href="#see-also">See also</a></h2>
+<ul>
+<li><a href="../reference/config.html">Configuration reference</a> — env vars</li>
+<li><a href="multi-tenant.html">Multi-tenant</a> — when one veld serves many users</li>
+<li><a href="zenoh-robotics.html">Zenoh / robotics</a> — multi-node edge deployments</li>
+</ul>
+
+                    </main>
+
+                    <nav class="nav-wrapper" aria-label="Page navigation">
+                        <!-- Mobile navigation buttons -->
+                            <a rel="prev" href="../guides/cursor-integration.html" class="mobile-nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                                <i class="fa fa-angle-left"></i>
+                            </a>
+
+                            <a rel="next prefetch" href="../guides/network-access.html" class="mobile-nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                                <i class="fa fa-angle-right"></i>
+                            </a>
+
+                        <div style="clear: both"></div>
+                    </nav>
+                </div>
+            </div>
+
+            <nav class="nav-wide-wrapper" aria-label="Page navigation">
+                    <a rel="prev" href="../guides/cursor-integration.html" class="nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                        <i class="fa fa-angle-left"></i>
+                    </a>
+
+                    <a rel="next prefetch" href="../guides/network-access.html" class="nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                        <i class="fa fa-angle-right"></i>
+                    </a>
+            </nav>
+
+        </div>
+
+
+
+
+        <script>
+            window.playground_copyable = true;
+        </script>
+
+
+        <script src="../elasticlunr.min.js"></script>
+        <script src="../mark.min.js"></script>
+        <script src="../searcher.js"></script>
+
+        <script src="../clipboard.min.js"></script>
+        <script src="../highlight.js"></script>
+        <script src="../book.js"></script>
+
+        <!-- Custom JS scripts -->
+        <script src="../mermaid.min.js"></script>
+        <script src="../mermaid-init.js"></script>
+
+
+
+    </div>
+    </body>
+</html>

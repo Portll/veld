@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["begin","is_armed","record","record_by_score","take"],"struct":["FunnelStage"]};

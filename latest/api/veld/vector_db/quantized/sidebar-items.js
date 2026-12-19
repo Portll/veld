@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["DELETION_RATIO_THRESHOLD","RETRAIN_GROWTH","TRAIN_AT","TRAIN_SAMPLE"],"fn":["config_for"],"struct":["QuantizedIndex"]};

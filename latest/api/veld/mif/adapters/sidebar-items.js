@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"mod":["generic","markdown","mem0","veld"],"struct":["AdapterRegistry"],"trait":["MifAdapter"]};

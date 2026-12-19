@@ -1,0 +1,357 @@
+<!DOCTYPE HTML>
+<html lang="en" class="rust sidebar-visible" dir="ltr">
+    <head>
+        <!-- Book generated using mdBook -->
+        <meta charset="UTF-8">
+        <title>0005 — Facts purge and narratives - Veld — Agentic Memory</title>
+
+
+        <!-- Custom HTML head -->
+
+        <meta name="description" content="">
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <meta name="theme-color" content="#ffffff">
+
+        <link rel="icon" href="../favicon.svg">
+        <link rel="shortcut icon" href="../favicon.png">
+        <link rel="stylesheet" href="../css/variables.css">
+        <link rel="stylesheet" href="../css/general.css">
+        <link rel="stylesheet" href="../css/chrome.css">
+        <link rel="stylesheet" href="../css/print.css" media="print">
+
+        <!-- Fonts -->
+        <link rel="stylesheet" href="../FontAwesome/css/font-awesome.css">
+        <link rel="stylesheet" href="../fonts/fonts.css">
+
+        <!-- Highlight.js Stylesheets -->
+        <link rel="stylesheet" id="highlight-css" href="../highlight.css">
+        <link rel="stylesheet" id="tomorrow-night-css" href="../tomorrow-night.css">
+        <link rel="stylesheet" id="ayu-highlight-css" href="../ayu-highlight.css">
+
+        <!-- Custom theme stylesheets -->
+
+
+        <!-- Provide site root and default themes to javascript -->
+        <script>
+            const path_to_root = "../";
+            const default_light_theme = "rust";
+            const default_dark_theme = "navy";
+            window.path_to_searchindex_js = "../searchindex.js";
+        </script>
+        <!-- Start loading toc.js asap -->
+        <script src="../toc.js"></script>
+    </head>
+    <body>
+    <div id="mdbook-help-container">
+        <div id="mdbook-help-popup">
+            <h2 class="mdbook-help-title">Keyboard shortcuts</h2>
+            <div>
+                <p>Press <kbd>←</kbd> or <kbd>→</kbd> to navigate between chapters</p>
+                <p>Press <kbd>S</kbd> or <kbd>/</kbd> to search in the book</p>
+                <p>Press <kbd>?</kbd> to show this help</p>
+                <p>Press <kbd>Esc</kbd> to hide this help</p>
+            </div>
+        </div>
+    </div>
+    <div id="body-container">
+        <!-- Work around some values being stored in localStorage wrapped in quotes -->
+        <script>
+            try {
+                let theme = localStorage.getItem('mdbook-theme');
+                let sidebar = localStorage.getItem('mdbook-sidebar');
+
+                if (theme.startsWith('"') && theme.endsWith('"')) {
+                    localStorage.setItem('mdbook-theme', theme.slice(1, theme.length - 1));
+                }
+
+                if (sidebar.startsWith('"') && sidebar.endsWith('"')) {
+                    localStorage.setItem('mdbook-sidebar', sidebar.slice(1, sidebar.length - 1));
+                }
+            } catch (e) { }
+        </script>
+
+        <!-- Set the theme before any content is loaded, prevents flash -->
+        <script>
+            const default_theme = window.matchMedia("(prefers-color-scheme: dark)").matches ? default_dark_theme : default_light_theme;
+            let theme;
+            try { theme = localStorage.getItem('mdbook-theme'); } catch(e) { }
+            if (theme === null || theme === undefined) { theme = default_theme; }
+            const html = document.documentElement;
+            html.classList.remove('rust')
+            html.classList.add(theme);
+            html.classList.add("js");
+        </script>
+
+        <input type="checkbox" id="sidebar-toggle-anchor" class="hidden">
+
+        <!-- Hide / unhide sidebar before it is displayed -->
+        <script>
+            let sidebar = null;
+            const sidebar_toggle = document.getElementById("sidebar-toggle-anchor");
+            if (document.body.clientWidth >= 1080) {
+                try { sidebar = localStorage.getItem('mdbook-sidebar'); } catch(e) { }
+                sidebar = sidebar || 'visible';
+            } else {
+                sidebar = 'hidden';
+                sidebar_toggle.checked = false;
+            }
+            if (sidebar === 'visible') {
+                sidebar_toggle.checked = true;
+            } else {
+                html.classList.remove('sidebar-visible');
+            }
+        </script>
+
+        <nav id="sidebar" class="sidebar" aria-label="Table of contents">
+            <!-- populated by js -->
+            <mdbook-sidebar-scrollbox class="sidebar-scrollbox"></mdbook-sidebar-scrollbox>
+            <noscript>
+                <iframe class="sidebar-iframe-outer" src="../toc.html"></iframe>
+            </noscript>
+            <div id="sidebar-resize-handle" class="sidebar-resize-handle">
+                <div class="sidebar-resize-indicator"></div>
+            </div>
+        </nav>
+
+        <div id="page-wrapper" class="page-wrapper">
+
+            <div class="page">
+                <div id="menu-bar-hover-placeholder"></div>
+                <div id="menu-bar" class="menu-bar sticky">
+                    <div class="left-buttons">
+                        <label id="sidebar-toggle" class="icon-button" for="sidebar-toggle-anchor" title="Toggle Table of Contents" aria-label="Toggle Table of Contents" aria-controls="sidebar">
+                            <i class="fa fa-bars"></i>
+                        </label>
+                        <button id="theme-toggle" class="icon-button" type="button" title="Change theme" aria-label="Change theme" aria-haspopup="true" aria-expanded="false" aria-controls="theme-list">
+                            <i class="fa fa-paint-brush"></i>
+                        </button>
+                        <ul id="theme-list" class="theme-popup" aria-label="Themes" role="menu">
+                            <li role="none"><button role="menuitem" class="theme" id="default_theme">Auto</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="light">Light</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="rust">Rust</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="coal">Coal</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="navy">Navy</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="ayu">Ayu</button></li>
+                        </ul>
+                        <button id="search-toggle" class="icon-button" type="button" title="Search (`/`)" aria-label="Toggle Searchbar" aria-expanded="false" aria-keyshortcuts="/ s" aria-controls="searchbar">
+                            <i class="fa fa-search"></i>
+                        </button>
+                    </div>
+
+                    <h1 class="menu-title">Veld — Agentic Memory</h1>
+
+                    <div class="right-buttons">
+                        <a href="../print.html" title="Print this book" aria-label="Print this book">
+                            <i id="print-button" class="fa fa-print"></i>
+                        </a>
+                        <a href="https://github.com/Portll/veld" title="Git repository" aria-label="Git repository">
+                            <i id="git-repository-button" class="fa fa-github"></i>
+                        </a>
+                        <a href="https://github.com/Portll/veld/edit/main/docs/src/decisions/0005-facts-purge-and-narratives.md" title="Suggest an edit" aria-label="Suggest an edit" rel="edit">
+                            <i id="git-edit-button" class="fa fa-edit"></i>
+                        </a>
+
+                    </div>
+                </div>
+
+                <div id="search-wrapper" class="hidden">
+                    <form id="searchbar-outer" class="searchbar-outer">
+                        <div class="search-wrapper">
+                            <input type="search" id="searchbar" name="searchbar" placeholder="Search this book ..." aria-controls="searchresults-outer" aria-describedby="searchresults-header">
+                            <div class="spinner-wrapper">
+                                <i class="fa fa-spinner fa-spin"></i>
+                            </div>
+                        </div>
+                    </form>
+                    <div id="searchresults-outer" class="searchresults-outer hidden">
+                        <div id="searchresults-header" class="searchresults-header"></div>
+                        <ul id="searchresults">
+                        </ul>
+                    </div>
+                </div>
+
+                <!-- Apply ARIA attributes after the sidebar and the sidebar toggle button are added to the DOM -->
+                <script>
+                    document.getElementById('sidebar-toggle').setAttribute('aria-expanded', sidebar === 'visible');
+                    document.getElementById('sidebar').setAttribute('aria-hidden', sidebar !== 'visible');
+                    Array.from(document.querySelectorAll('#sidebar a')).forEach(function(link) {
+                        link.setAttribute('tabIndex', sidebar === 'visible' ? 0 : -1);
+                    });
+                </script>
+
+                <div id="content" class="content">
+                    <main>
+                        <hr />
+<h2>id: 0005
+title: Facts purge, narratives, and the purged_at field
+status: accepted
+date: 2026-05-29</h2>
+<h1 id="0005--facts-purge-narratives-and-the-purged_at-field"><a class="header" href="#0005--facts-purge-narratives-and-the-purged_at-field">0005 — Facts purge, narratives, and the <code>purged_at</code> field</a></h1>
+<h2 id="context"><a class="header" href="#context">Context</a></h2>
+<p><code>veld</code> ports two MCP tools from the <code>shodh-memory</code> ancestor:</p>
+<ul>
+<li><strong><code>fact_narratives</code></strong> — read-only clustered view of the semantic-fact corpus.</li>
+<li><strong><code>facts_preview_purge</code></strong> + <strong><code>facts_purge</code></strong> — bucketed preview and
+destructive substring purge.</li>
+</ul>
+<p>The destructive surface raised five distinct correctness questions that the
+eval chain (bifocal+, foureyes, overloop ×2, breakers ×2) interrogated before
+any code landed:</p>
+<ol>
+<li><strong>Field overloading.</strong> Should purge reuse the existing <code>valid_until</code>
+bi-temporal field, or introduce a separate <code>purged_at</code>?</li>
+<li><strong>Filter enforcement.</strong> Where is the "exclude purged facts" check applied?</li>
+<li><strong>Information leakage.</strong> Does the preview surface become an oracle for
+fact existence?</li>
+<li><strong>Cross-coupling.</strong> Does purge interact with alignment-fit, sleep-time
+rewriter, Hosaka collective, or context blocks in ways that require
+coordinated cleanup?</li>
+<li><strong>Retention.</strong> How long do soft-purged records survive before hard delete?</li>
+</ol>
+<h2 id="decision"><a class="header" href="#decision">Decision</a></h2>
+<h3 id="1-purged_at-is-orthogonal-to-valid_until"><a class="header" href="#1-purged_at-is-orthogonal-to-valid_until">1. <code>purged_at</code> is orthogonal to <code>valid_until</code></a></h3>
+<p>A purged fact carries <code>purged_at: Some(now())</code> AND <code>purge_reason: Some(...)</code>
+on the existing <code>SemanticFact</code> record. <code>valid_until</code> continues to track
+<em>world-truth invalidation</em> (set by <code>detect_and_resolve_contradictions</code>).
+The two semantics are kept separate to avoid a maintainer asking "did this
+record become false in the world, or was it administratively removed?".</p>
+<p><code>PurgeReason</code> is a closed enum — <code>UserRequest | AdminCleanup | PatternMatch{pattern_hash} | ConfidenceFloor{threshold}</code> — with NO <code>Other</code>
+variant. Free-form operator notes belong in the audit log keyed by purge
+event id, not on the fact record (which is replicated through MIF / backups).</p>
+<h3 id="2-filter-at-the-semanticfactstore-impl-layer"><a class="header" href="#2-filter-at-the-semanticfactstore-impl-layer">2. Filter at the <code>SemanticFactStore</code> impl layer</a></h3>
+<p>Every public reader method on <code>SemanticFactStore</code> routes through the
+<code>is_active(fact, now)</code> predicate, which returns <code>false</code> for either
+<code>valid_until &lt;= now</code> or <code>purged_at IS NOT NULL</code>. The <code>include_inactive</code>
+parameter on <code>*_filtered</code> methods opts in to the full set for forensic and
+MIF-export paths.</p>
+<p><code>as_of(at)</code> ALWAYS strips <code>purged_at IS NOT NULL</code> regardless of the <code>at</code>
+argument. Time-travel queries cannot become an oracle for purged content.</p>
+<p>The enumeration test <code>tests/fact_narratives_tests.rs:: reader_methods_exclude_purged_facts</code> asserts that every reader method honors
+the filter. New reader methods that bypass <code>is_active</code> fail this test.</p>
+<h3 id="3-two-surfaces-two-threat-models"><a class="header" href="#3-two-surfaces-two-threat-models">3. Two surfaces, two threat models</a></h3>
+<div class="table-wrapper"><table><thead><tr><th>Route</th><th>Counts</th><th>Audit</th><th>Destructive</th></tr></thead><tbody>
+<tr><td><code>POST /api/facts/preview-purge</code></td><td>bucketed</td><td>yes</td><td>no</td></tr>
+<tr><td><code>POST /api/facts/purge</code></td><td>exact</td><td>yes</td><td>yes (soft)</td></tr>
+</tbody></table>
+</div>
+<p>The preview returns bucketed counts (<code>None | Few | Some | Many</code>) to defeat
+the existence-oracle: a probing agent cannot enumerate the user's fact
+corpus by varying the pattern and reading the count.</p>
+<p>The destructive route returns exact counts because it is the explicit
+operator path — the bucketing trade-off (operator UX vs preview oracle) is
+already paid at the preview boundary.</p>
+<p>Both reject unknown JSON fields via <code>#[serde(deny_unknown_fields)]</code>. A client
+sending <code>{"dry_run": false}</code> to <code>preview-purge</code> receives a 400 — the
+TIER-CREEP guard from breakers (renaming or hot-patching the constraint
+requires explicit code review).</p>
+<h3 id="4-cross-coupling--what-is-needed-what-is-not"><a class="header" href="#4-cross-coupling--what-is-needed-what-is-not">4. Cross-coupling — what is needed, what is not</a></h3>
+<div class="table-wrapper"><table><thead><tr><th>Coupling</th><th>Action taken</th></tr></thead><tbody>
+<tr><td>Contradiction-detector</td><td>No-op; already reads via <code>is_active</code> filter</td></tr>
+<tr><td>Sleep-time rewriter</td><td>Out of scope (V1 scaffold only); DIRTY events emitted to audit log for V2 to consume</td></tr>
+<tr><td>Alignment-fit</td><td>No-op; alignment is fit on a curated <code>pairs.jsonl</code>, not the fact corpus</td></tr>
+<tr><td>Hosaka collective</td><td><strong>No-op</strong> — collective_store aggregates retrieval weights, not individual facts. Purging in user A does NOT propagate to user B's collective view.</td></tr>
+<tr><td>Context blocks</td><td>UUID-regex scan; matching candidate ids emit <code>context_block.dirty</code> audit events</td></tr>
+<tr><td>MIF export / backup</td><td>Tombstoned records survive in <code>include_inactive=true</code> paths; restore from a pre-purge backup will re-introduce purged facts. Documented in <code>SECURITY.md</code>.</td></tr>
+</tbody></table>
+</div>
+<h3 id="5-retention"><a class="header" href="#5-retention">5. Retention</a></h3>
+<p>Two windows, governed by env vars (default 30 / 90 days):</p>
+<ul>
+<li><code>VELD_PURGE_RETENTION_DAYS</code> — soft-purged record lifetime before reaper
+hard-deletes. Set to a negative value to disable reaping (keep audit
+trail forever).</li>
+<li><code>VELD_CONTRADICTION_RETENTION_DAYS</code> — bi-temporal <code>valid_until</code> lifetime
+(existing behavior, unchanged).</li>
+</ul>
+<p>Precedence: when both <code>purged_at</code> AND <code>valid_until</code> are set, the reaper
+uses the <code>purged_at</code> window (administrative removal supersedes
+contradiction history).</p>
+<p>The reaper hooks into the existing heavy-cycle maintenance loop
+alongside <code>decay_facts_for_all_users</code> — no separate scheduler.</p>
+<h2 id="consequences"><a class="header" href="#consequences">Consequences</a></h2>
+<p><strong>Positive:</strong></p>
+<ul>
+<li>Field separation is unambiguous; maintainer never has to ask which write
+path set <code>valid_until</code>.</li>
+<li>Single <code>is_active</code> enforcement point; enumeration test catches drift.</li>
+<li>Preview surface is information-stingy by design.</li>
+<li>Hosaka work avoided (~150 LOC) once the actual structure of
+<code>collective_store</code> was inspected — the cross-user replication concern
+was based on a wrong model.</li>
+</ul>
+<p><strong>Negative / deferred:</strong></p>
+<ul>
+<li>Sleep-time V2 must consume the <code>context_block.dirty</code> audit events
+emitted by destructive purges — until it does, dirty blocks accumulate
+without active repair. Acceptable because sleep-time is V1 scaffold.</li>
+<li><code>ActiveFact</code> newtype enforcement (compile-time guarantee that callers
+cannot receive purged records) is deferred — would require ~30
+callsite refactors and is a quality improvement, not a correctness one.</li>
+<li>Restore from a pre-purge backup re-introduces purged facts. Backup-
+intent preservation is a separate PR (audit-log replay during restore).</li>
+</ul>
+<h2 id="references"><a class="header" href="#references">References</a></h2>
+<ul>
+<li>Eval artifacts: <code>evaluations/bifocal-revised-plan-p2-2026-05-29.json</code>,
+<code>evaluations/breakers-revised-plan-p1-2026-05-29.json</code>,
+<code>evaluations/breakers-revised-plan-p2-final-2026-05-29.json</code>,
+<code>evaluations/overloop-revised-plan-p1-2026-05-29.json</code>,
+<code>evaluations/overloop-revised-plan-p2-2026-05-29.json</code>.</li>
+<li>Implementation: commits <code>23b44ce</code> (Phase A), <code>2565507</code> (Phase B),
+<code>4a9b308</code> (Phase C).</li>
+</ul>
+
+                    </main>
+
+                    <nav class="nav-wrapper" aria-label="Page navigation">
+                        <!-- Mobile navigation buttons -->
+                            <a rel="prev" href="../decisions/0004-docs-sidecar-stack.html" class="mobile-nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                                <i class="fa fa-angle-left"></i>
+                            </a>
+
+                            <a rel="next prefetch" href="../decisions/0006-backend-parity-and-on-demand-migration.html" class="mobile-nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                                <i class="fa fa-angle-right"></i>
+                            </a>
+
+                        <div style="clear: both"></div>
+                    </nav>
+                </div>
+            </div>
+
+            <nav class="nav-wide-wrapper" aria-label="Page navigation">
+                    <a rel="prev" href="../decisions/0004-docs-sidecar-stack.html" class="nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                        <i class="fa fa-angle-left"></i>
+                    </a>
+
+                    <a rel="next prefetch" href="../decisions/0006-backend-parity-and-on-demand-migration.html" class="nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                        <i class="fa fa-angle-right"></i>
+                    </a>
+            </nav>
+
+        </div>
+
+
+
+
+        <script>
+            window.playground_copyable = true;
+        </script>
+
+
+        <script src="../elasticlunr.min.js"></script>
+        <script src="../mark.min.js"></script>
+        <script src="../searcher.js"></script>
+
+        <script src="../clipboard.min.js"></script>
+        <script src="../highlight.js"></script>
+        <script src="../book.js"></script>
+
+        <!-- Custom JS scripts -->
+        <script src="../mermaid.min.js"></script>
+        <script src="../mermaid-init.js"></script>
+
+
+
+    </div>
+    </body>
+</html>

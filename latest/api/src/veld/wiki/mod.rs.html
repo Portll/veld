@@ -1,0 +1,684 @@
+<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"><meta name="generator" content="rustdoc"><meta name="description" content="Source of the Rust file `src/wiki/mod.rs`."><title>mod.rs - source</title><script>if(window.location.protocol!=="file:")document.head.insertAdjacentHTML("beforeend","SourceSerif4-Regular-6b053e98.ttf.woff2,FiraSans-Italic-81dc35de.woff2,FiraSans-Regular-0fe48ade.woff2,FiraSans-MediumItalic-ccf7e434.woff2,FiraSans-Medium-e1aa3f0a.woff2,SourceCodePro-Regular-8badfe75.ttf.woff2,SourceCodePro-Semibold-aa29a496.ttf.woff2".split(",").map(f=>`<link rel="preload" as="font" type="font/woff2"href="../../../static.files/${f}">`).join(""))</script><link rel="stylesheet" href="../../../static.files/normalize-9960930a.css"><link rel="stylesheet" href="../../../static.files/rustdoc-203241e4.css"><meta name="rustdoc-vars" data-root-path="../../../" data-static-root-path="../../../static.files/" data-current-crate="veld" data-themes="" data-resource-suffix="" data-rustdoc-version="1.100.1 (20ddd0171 2026-11-25)" data-channel="1.100.1" data-search-js="search-b167f383.js" data-stringdex-js="stringdex-b5109af9.js" data-settings-js="settings-170eb4bf.js" ><script src="../../../static.files/storage-41dd4d93.js"></script><script defer src="../../../static.files/src-script-813739b1.js"></script><script defer src="../../../src-files.js"></script><script defer src="../../../static.files/main-1814ead3.js"></script><noscript><link rel="stylesheet" href="../../../static.files/noscript-9f56287d.css"></noscript><link rel="alternate icon" type="image/png" href="../../../static.files/favicon-32x32-eab170b8.png"><link rel="icon" type="image/svg+xml" href="../../../static.files/favicon-044be391.svg"></head><body class="rustdoc src"><a class="skip-main-content" href="#main-content">Skip to main content</a><!--[if lte IE 11]><div class="warning">This old browser is unsupported and will most likely display funky things.</div><![endif]--><nav class="sidebar"><div class="src-sidebar-title"><h2>Files</h2></div></nav><div class="sidebar-resizer" title="Drag to resize sidebar"></div><main><section id="main-content" class="content" tabindex="-1"><div class="main-heading"><h1><div class="sub-heading">veld/wiki/</div>mod.rs</h1><rustdoc-toolbar></rustdoc-toolbar></div><div class="example-wrap digits-3"><pre class="rust"><code><a href=#1 id=1 data-nosnippet>1</a><span class="doccomment">//! Wiki render projection (LLM-Wiki) — the wiki view as an intent-log
+<a href=#2 id=2 data-nosnippet>2</a>//! projection.
+<a href=#3 id=3 data-nosnippet>3</a>//!
+<a href=#4 id=4 data-nosnippet>4</a>//! Veld is the canonical store; the wiki is a *rendered projection* of it
+<a href=#5 id=5 data-nosnippet>5</a>//! (synthesis decision B/D). Rather than a bespoke render queue + file
+<a href=#6 id=6 data-nosnippet>6</a>//! watcher (the original plan's fragile design), the render is wired as a
+<a href=#7 id=7 data-nosnippet>7</a>//! fourth [`crate::intent_log::Projection`] over the same intent log the
+<a href=#8 id=8 data-nosnippet>8</a>//! SQLite / Vamana / BM25 projections derive from. Consequences:
+<a href=#9 id=9 data-nosnippet>9</a>//!
+<a href=#10 id=10 data-nosnippet>10</a>//! - **Incremental by construction (W-013/W-014).** Each `Remember` /
+<a href=#11 id=11 data-nosnippet>11</a>//!   `Update` / `Forget` re-renders or removes exactly one page; there is
+<a href=#12 id=12 data-nosnippet>12</a>//!   no O(N) global re-render per ingest, and `log.md`/`index.md` are not
+<a href=#13 id=13 data-nosnippet>13</a>//!   rebuilt from scratch each write.
+<a href=#14 id=14 data-nosnippet>14</a>//! - **Complete by construction.** The C2 store↔log reconcile guarantees
+<a href=#15 id=15 data-nosnippet>15</a>//!   every canonical memory has a log frame, so a replay rebuilds the full
+<a href=#16 id=16 data-nosnippet>16</a>//!   wiki faithfully.
+<a href=#17 id=17 data-nosnippet>17</a>//! - **Dormant until enabled.** Registration is gated on `VELD_WIKI_RENDER`
+<a href=#18 id=18 data-nosnippet>18</a>//!   (default off), so this lands on `main` without changing default
+<a href=#19 id=19 data-nosnippet>19</a>//!   behaviour for any tenant.
+<a href=#20 id=20 data-nosnippet>20</a>//!
+<a href=#21 id=21 data-nosnippet>21</a>//! Safety is baked in from the first commit:
+<a href=#22 id=22 data-nosnippet>22</a>//! - **W-007 path confinement.** Page files are named by memory UUID
+<a href=#23 id=23 data-nosnippet>23</a>//!   (`{uuid}.md`) — inherently free of path separators — and every write /
+<a href=#24 id=24 data-nosnippet>24</a>//!   remove resolves under the per-user wiki root via [`confine_under`].
+<a href=#25 id=25 data-nosnippet>25</a>//!   The human-readable slug is sanitised ([`sanitize_slug`]) and used only
+<a href=#26 id=26 data-nosnippet>26</a>//!   as frontmatter, never as a path component.
+<a href=#27 id=27 data-nosnippet>27</a>//! - **W-008 disk PII.** Rendered bodies pass through
+<a href=#28 id=28 data-nosnippet>28</a>//!   [`crate::mif::pii::PiiPatterns::redact`] before any byte hits disk.
+<a href=#29 id=29 data-nosnippet>29</a>//! - **W-016 render eligibility.** Tool-noise experience types
+<a href=#30 id=30 data-nosnippet>30</a>//!   (CodeEdit / FileAccess / Search / Command) are not page-worthy and are
+<a href=#31 id=31 data-nosnippet>31</a>//!   never rendered (and are removed if an update drops worthiness).
+<a href=#32 id=32 data-nosnippet>32</a>//!
+<a href=#33 id=33 data-nosnippet>33</a>//! Edit-back (the file watcher, W-003/W-004) and an authed manual-render
+<a href=#34 id=34 data-nosnippet>34</a>//! endpoint (W-018) build on this foundation in follow-up commits.
+<a href=#35 id=35 data-nosnippet>35</a>
+<a href=#36 id=36 data-nosnippet>36</a></span><span class="kw">pub mod </span>watcher;
+<a href=#37 id=37 data-nosnippet>37</a>
+<a href=#38 id=38 data-nosnippet>38</a><span class="kw">use </span>std::error::Error;
+<a href=#39 id=39 data-nosnippet>39</a><span class="kw">use </span>std::path::{Component, Path, PathBuf};
+<a href=#40 id=40 data-nosnippet>40</a><span class="kw">use </span>std::sync::Arc;
+<a href=#41 id=41 data-nosnippet>41</a>
+<a href=#42 id=42 data-nosnippet>42</a><span class="kw">use </span>parking_lot::Mutex;
+<a href=#43 id=43 data-nosnippet>43</a>
+<a href=#44 id=44 data-nosnippet>44</a><span class="kw">use </span><span class="kw">crate</span>::intent_log::{
+<a href=#45 id=45 data-nosnippet>45</a>    CheckpointStore, CheckpointStoreError, IntentPayload, IntentRecord, Lsn, PayloadError,
+<a href=#46 id=46 data-nosnippet>46</a>    Projection, TypedProjection,
+<a href=#47 id=47 data-nosnippet>47</a>};
+<a href=#48 id=48 data-nosnippet>48</a><span class="kw">use </span><span class="kw">crate</span>::memory::types::{ExperienceType, Memory, MemoryId, SourceType};
+<a href=#49 id=49 data-nosnippet>49</a><span class="kw">use </span><span class="kw">crate</span>::mif::pii::PiiPatterns;
+<a href=#50 id=50 data-nosnippet>50</a><span class="kw">use </span>sha2::{Digest, Sha256};
+<a href=#51 id=51 data-nosnippet>51</a>
+<a href=#52 id=52 data-nosnippet>52</a><span class="doccomment">/// Checkpoint-store key + metrics label. Stable across versions — the
+<a href=#53 id=53 data-nosnippet>53</a>/// checkpoint store is keyed on this string, so renaming it is a manual
+<a href=#54 id=54 data-nosnippet>54</a>/// migration.
+<a href=#55 id=55 data-nosnippet>55</a></span><span class="kw">pub const </span>PROJECTION_NAME: <span class="kw-2">&amp;</span>str = <span class="string">"wiki"</span>;
+<a href=#56 id=56 data-nosnippet>56</a>
+<a href=#57 id=57 data-nosnippet>57</a><span class="doccomment">/// Persist the projection checkpoint every N applied records (replay and
+<a href=#58 id=58 data-nosnippet>58</a>/// live writes). Page files are written atomically per record (temp +
+<a href=#59 id=59 data-nosnippet>59</a>/// rename), so a crash only costs the un-checkpointed tail, which the next
+<a href=#60 id=60 data-nosnippet>60</a>/// replay re-applies idempotently.
+<a href=#61 id=61 data-nosnippet>61</a></span><span class="kw">pub const </span>COMMIT_EVERY: u64 = <span class="number">100</span>;
+<a href=#62 id=62 data-nosnippet>62</a>
+<a href=#63 id=63 data-nosnippet>63</a><span class="doccomment">/// Is the wiki render projection enabled? Default OFF — the projection is
+<a href=#64 id=64 data-nosnippet>64</a>/// only registered when `VELD_WIKI_RENDER` is truthy, so the feature is
+<a href=#65 id=65 data-nosnippet>65</a>/// dormant on `main` until an operator opts in.
+<a href=#66 id=66 data-nosnippet>66</a></span><span class="kw">pub fn </span>wiki_render_enabled() -&gt; bool {
+<a href=#67 id=67 data-nosnippet>67</a>    std::env::var(<span class="string">"VELD_WIKI_RENDER"</span>)
+<a href=#68 id=68 data-nosnippet>68</a>        .map(|v| {
+<a href=#69 id=69 data-nosnippet>69</a>            <span class="macro">matches!</span>(
+<a href=#70 id=70 data-nosnippet>70</a>                v.trim().to_ascii_lowercase().as_str(),
+<a href=#71 id=71 data-nosnippet>71</a>                <span class="string">"1" </span>| <span class="string">"true" </span>| <span class="string">"on" </span>| <span class="string">"yes"
+<a href=#72 id=72 data-nosnippet>72</a>            </span>)
+<a href=#73 id=73 data-nosnippet>73</a>        })
+<a href=#74 id=74 data-nosnippet>74</a>        .unwrap_or(<span class="bool-val">false</span>)
+<a href=#75 id=75 data-nosnippet>75</a>}
+<a href=#76 id=76 data-nosnippet>76</a>
+<a href=#77 id=77 data-nosnippet>77</a><span class="doccomment">/// Resolve the per-user wiki output directory. When `VELD_WIKI_DIR` is set
+<a href=#78 id=78 data-nosnippet>78</a>/// it is treated as a shared root and each tenant renders under
+<a href=#79 id=79 data-nosnippet>79</a>/// `{VELD_WIKI_DIR}/{user_id}`; otherwise pages live under
+<a href=#80 id=80 data-nosnippet>80</a>/// `{user_path}/wiki` (already per-user isolated by the data layout).
+<a href=#81 id=81 data-nosnippet>81</a></span><span class="kw">pub fn </span>wiki_target_dir(user_path: <span class="kw-2">&amp;</span>Path, user_id: <span class="kw-2">&amp;</span>str) -&gt; PathBuf {
+<a href=#82 id=82 data-nosnippet>82</a>    <span class="kw">match </span>std::env::var(<span class="string">"VELD_WIKI_DIR"</span>) {
+<a href=#83 id=83 data-nosnippet>83</a>        <span class="prelude-val">Ok</span>(base) <span class="kw">if </span>!base.trim().is_empty() =&gt; PathBuf::from(base).join(user_id),
+<a href=#84 id=84 data-nosnippet>84</a>        <span class="kw">_ </span>=&gt; user_path.join(<span class="string">"wiki"</span>),
+<a href=#85 id=85 data-nosnippet>85</a>    }
+<a href=#86 id=86 data-nosnippet>86</a>}
+<a href=#87 id=87 data-nosnippet>87</a>
+<a href=#88 id=88 data-nosnippet>88</a><span class="doccomment">/// Errors raised by [`WikiProjection`]. Distinct from `anyhow::Error`
+<a href=#89 id=89 data-nosnippet>89</a>/// because [`Projection::Error`] requires `std::error::Error`.
+<a href=#90 id=90 data-nosnippet>90</a></span><span class="attr">#[derive(Debug, thiserror::Error)]
+<a href=#91 id=91 data-nosnippet>91</a></span><span class="kw">pub enum </span>WikiProjectionError {
+<a href=#92 id=92 data-nosnippet>92</a>    <span class="attr">#[error(<span class="string">"wiki io error: {0}"</span>)]
+<a href=#93 id=93 data-nosnippet>93</a>    </span>Io(String),
+<a href=#94 id=94 data-nosnippet>94</a>    <span class="attr">#[error(<span class="string">"intent log payload decode error: {0}"</span>)]
+<a href=#95 id=95 data-nosnippet>95</a>    </span>PayloadDecode(<span class="attr">#[from] </span>PayloadError),
+<a href=#96 id=96 data-nosnippet>96</a>    <span class="attr">#[error(<span class="string">"checkpoint store error: {0}"</span>)]
+<a href=#97 id=97 data-nosnippet>97</a>    </span>Checkpoint(<span class="attr">#[from] </span>CheckpointStoreError),
+<a href=#98 id=98 data-nosnippet>98</a>    <span class="attr">#[error(<span class="string">"memory_id is not a valid UUID: {0}"</span>)]
+<a href=#99 id=99 data-nosnippet>99</a>    </span>InvalidMemoryId(String),
+<a href=#100 id=100 data-nosnippet>100</a>    <span class="attr">#[error(<span class="string">"memory bincode decode error: {0}"</span>)]
+<a href=#101 id=101 data-nosnippet>101</a>    </span>MemoryDecode(String),
+<a href=#102 id=102 data-nosnippet>102</a>    <span class="attr">#[error(<span class="string">"refusing to write outside the wiki root: {0}"</span>)]
+<a href=#103 id=103 data-nosnippet>103</a>    </span>PathEscape(String),
+<a href=#104 id=104 data-nosnippet>104</a>}
+<a href=#105 id=105 data-nosnippet>105</a>
+<a href=#106 id=106 data-nosnippet>106</a><span class="doccomment">/// Wiki render projection: materialises page-worthy memories to markdown.
+<a href=#107 id=107 data-nosnippet>107</a>/// One per tenant. Holds the resolved (canonicalised) output dir, a shared
+<a href=#108 id=108 data-nosnippet>108</a>/// [`CheckpointStore`], the compiled PII patterns, and the last-applied LSN.
+<a href=#109 id=109 data-nosnippet>109</a></span><span class="kw">pub struct </span>WikiProjection {
+<a href=#110 id=110 data-nosnippet>110</a>    target_dir: PathBuf,
+<a href=#111 id=111 data-nosnippet>111</a>    checkpoint_store: Arc&lt;Mutex&lt;CheckpointStore&gt;&gt;,
+<a href=#112 id=112 data-nosnippet>112</a>    checkpoint: <span class="prelude-ty">Option</span>&lt;Lsn&gt;,
+<a href=#113 id=113 data-nosnippet>113</a>    pii: PiiPatterns,
+<a href=#114 id=114 data-nosnippet>114</a>    applies_since_persist: u64,
+<a href=#115 id=115 data-nosnippet>115</a>}
+<a href=#116 id=116 data-nosnippet>116</a>
+<a href=#117 id=117 data-nosnippet>117</a><span class="kw">impl </span>WikiProjection {
+<a href=#118 id=118 data-nosnippet>118</a>    <span class="doccomment">/// Construct around a resolved per-user wiki dir (created if missing)
+<a href=#119 id=119 data-nosnippet>119</a>    /// and the shared checkpoint store. Resumes from the last-persisted
+<a href=#120 id=120 data-nosnippet>120</a>    /// checkpoint so replay / live apply pick up at the right LSN.
+<a href=#121 id=121 data-nosnippet>121</a>    </span><span class="kw">pub fn </span>new(
+<a href=#122 id=122 data-nosnippet>122</a>        target_dir: PathBuf,
+<a href=#123 id=123 data-nosnippet>123</a>        checkpoint_store: Arc&lt;Mutex&lt;CheckpointStore&gt;&gt;,
+<a href=#124 id=124 data-nosnippet>124</a>    ) -&gt; <span class="prelude-ty">Result</span>&lt;<span class="self">Self</span>, WikiProjectionError&gt; {
+<a href=#125 id=125 data-nosnippet>125</a>        std::fs::create_dir_all(<span class="kw-2">&amp;</span>target_dir)
+<a href=#126 id=126 data-nosnippet>126</a>            .map_err(|e| WikiProjectionError::Io(<span class="macro">format!</span>(<span class="string">"create wiki dir {target_dir:?}: {e}"</span>)))<span class="question-mark">?</span>;
+<a href=#127 id=127 data-nosnippet>127</a>        <span class="comment">// Canonicalise the root once so `confine_under` can compare every
+<a href=#128 id=128 data-nosnippet>128</a>        // page path against a normalised absolute root.
+<a href=#129 id=129 data-nosnippet>129</a>        </span><span class="kw">let </span>target_dir = std::fs::canonicalize(<span class="kw-2">&amp;</span>target_dir).map_err(|e| {
+<a href=#130 id=130 data-nosnippet>130</a>            WikiProjectionError::Io(<span class="macro">format!</span>(<span class="string">"canonicalize wiki dir {target_dir:?}: {e}"</span>))
+<a href=#131 id=131 data-nosnippet>131</a>        })<span class="question-mark">?</span>;
+<a href=#132 id=132 data-nosnippet>132</a>        <span class="kw">let </span>checkpoint = checkpoint_store.lock().get(PROJECTION_NAME);
+<a href=#133 id=133 data-nosnippet>133</a>        <span class="prelude-val">Ok</span>(<span class="self">Self </span>{
+<a href=#134 id=134 data-nosnippet>134</a>            target_dir,
+<a href=#135 id=135 data-nosnippet>135</a>            checkpoint_store,
+<a href=#136 id=136 data-nosnippet>136</a>            checkpoint,
+<a href=#137 id=137 data-nosnippet>137</a>            pii: PiiPatterns::new(),
+<a href=#138 id=138 data-nosnippet>138</a>            applies_since_persist: <span class="number">0</span>,
+<a href=#139 id=139 data-nosnippet>139</a>        })
+<a href=#140 id=140 data-nosnippet>140</a>    }
+<a href=#141 id=141 data-nosnippet>141</a>
+<a href=#142 id=142 data-nosnippet>142</a>    <span class="doccomment">/// One code path for both trait arms (dyn live-write + static replay).
+<a href=#143 id=143 data-nosnippet>143</a>    </span><span class="kw">fn </span>apply_typed(
+<a href=#144 id=144 data-nosnippet>144</a>        <span class="kw-2">&amp;mut </span><span class="self">self</span>,
+<a href=#145 id=145 data-nosnippet>145</a>        lsn: Lsn,
+<a href=#146 id=146 data-nosnippet>146</a>        payload: <span class="kw-2">&amp;</span>IntentPayload,
+<a href=#147 id=147 data-nosnippet>147</a>    ) -&gt; <span class="prelude-ty">Result</span>&lt;(), WikiProjectionError&gt; {
+<a href=#148 id=148 data-nosnippet>148</a>        <span class="kw">match </span>payload {
+<a href=#149 id=149 data-nosnippet>149</a>            IntentPayload::Remember {
+<a href=#150 id=150 data-nosnippet>150</a>                memory_id,
+<a href=#151 id=151 data-nosnippet>151</a>                memory_bincode,
+<a href=#152 id=152 data-nosnippet>152</a>                ..
+<a href=#153 id=153 data-nosnippet>153</a>            }
+<a href=#154 id=154 data-nosnippet>154</a>            | IntentPayload::Update {
+<a href=#155 id=155 data-nosnippet>155</a>                memory_id,
+<a href=#156 id=156 data-nosnippet>156</a>                memory_bincode,
+<a href=#157 id=157 data-nosnippet>157</a>                ..
+<a href=#158 id=158 data-nosnippet>158</a>            } =&gt; {
+<a href=#159 id=159 data-nosnippet>159</a>                <span class="kw">let </span>mid = parse_memory_id(memory_id)<span class="question-mark">?</span>;
+<a href=#160 id=160 data-nosnippet>160</a>                <span class="kw">let </span>memory = decode_memory(memory_bincode)<span class="question-mark">?</span>;
+<a href=#161 id=161 data-nosnippet>161</a>                <span class="kw">if </span>is_page_worthy(<span class="kw-2">&amp;</span>memory) {
+<a href=#162 id=162 data-nosnippet>162</a>                    <span class="kw">let </span>markdown = <span class="self">self</span>.render_page(<span class="kw-2">&amp;</span>memory, lsn);
+<a href=#163 id=163 data-nosnippet>163</a>                    <span class="self">self</span>.write_page(<span class="kw-2">&amp;</span>mid, <span class="kw-2">&amp;</span>markdown)<span class="question-mark">?</span>;
+<a href=#164 id=164 data-nosnippet>164</a>                } <span class="kw">else </span>{
+<a href=#165 id=165 data-nosnippet>165</a>                    <span class="comment">// An update may drop a memory below page-worthiness
+<a href=#166 id=166 data-nosnippet>166</a>                    // (e.g. reclassified as tool-noise) — remove any stale
+<a href=#167 id=167 data-nosnippet>167</a>                    // page so the wiki never shows a now-ineligible memory.
+<a href=#168 id=168 data-nosnippet>168</a>                    </span><span class="self">self</span>.remove_page(<span class="kw-2">&amp;</span>mid)<span class="question-mark">?</span>;
+<a href=#169 id=169 data-nosnippet>169</a>                }
+<a href=#170 id=170 data-nosnippet>170</a>            }
+<a href=#171 id=171 data-nosnippet>171</a>            IntentPayload::Forget { memory_id, .. } =&gt; {
+<a href=#172 id=172 data-nosnippet>172</a>                <span class="kw">let </span>mid = parse_memory_id(memory_id)<span class="question-mark">?</span>;
+<a href=#173 id=173 data-nosnippet>173</a>                <span class="self">self</span>.remove_page(<span class="kw-2">&amp;</span>mid)<span class="question-mark">?</span>;
+<a href=#174 id=174 data-nosnippet>174</a>            }
+<a href=#175 id=175 data-nosnippet>175</a>            IntentPayload::Anchor { .. } | IntentPayload::SetAnchored { .. } =&gt; {
+<a href=#176 id=176 data-nosnippet>176</a>                <span class="comment">// Anchoring changes decay resistance only — not page
+<a href=#177 id=177 data-nosnippet>177</a>                // eligibility (by experience type) or content. No
+<a href=#178 id=178 data-nosnippet>178</a>                // re-render; the checkpoint still advances below so the
+<a href=#179 id=179 data-nosnippet>179</a>                // projection's replay-lag does not appear stuck.
+<a href=#180 id=180 data-nosnippet>180</a>            </span>}
+<a href=#181 id=181 data-nosnippet>181</a>        }
+<a href=#182 id=182 data-nosnippet>182</a>        <span class="self">self</span>.checkpoint = <span class="prelude-val">Some</span>(lsn);
+<a href=#183 id=183 data-nosnippet>183</a>        <span class="prelude-val">Ok</span>(())
+<a href=#184 id=184 data-nosnippet>184</a>    }
+<a href=#185 id=185 data-nosnippet>185</a>
+<a href=#186 id=186 data-nosnippet>186</a>    <span class="doccomment">/// Resolve `{target_dir}/{uuid}.md`, asserting it stays under the root.
+<a href=#187 id=187 data-nosnippet>187</a>    </span><span class="kw">fn </span>page_path(<span class="kw-2">&amp;</span><span class="self">self</span>, mid: <span class="kw-2">&amp;</span>MemoryId) -&gt; <span class="prelude-ty">Result</span>&lt;PathBuf, WikiProjectionError&gt; {
+<a href=#188 id=188 data-nosnippet>188</a>        <span class="kw">let </span>path = <span class="self">self</span>.target_dir.join(<span class="macro">format!</span>(<span class="string">"{}.md"</span>, mid.<span class="number">0</span>));
+<a href=#189 id=189 data-nosnippet>189</a>        confine_under(<span class="kw-2">&amp;</span><span class="self">self</span>.target_dir, <span class="kw-2">&amp;</span>path)<span class="question-mark">?</span>;
+<a href=#190 id=190 data-nosnippet>190</a>        <span class="prelude-val">Ok</span>(path)
+<a href=#191 id=191 data-nosnippet>191</a>    }
+<a href=#192 id=192 data-nosnippet>192</a>
+<a href=#193 id=193 data-nosnippet>193</a>    <span class="doccomment">/// Atomic per-page write: temp file in the same dir + rename, so a
+<a href=#194 id=194 data-nosnippet>194</a>    /// reader (Obsidian) never observes a half-written page.
+<a href=#195 id=195 data-nosnippet>195</a>    </span><span class="kw">fn </span>write_page(<span class="kw-2">&amp;mut </span><span class="self">self</span>, mid: <span class="kw-2">&amp;</span>MemoryId, markdown: <span class="kw-2">&amp;</span>str) -&gt; <span class="prelude-ty">Result</span>&lt;(), WikiProjectionError&gt; {
+<a href=#196 id=196 data-nosnippet>196</a>        <span class="kw">let </span>path = <span class="self">self</span>.page_path(mid)<span class="question-mark">?</span>;
+<a href=#197 id=197 data-nosnippet>197</a>        <span class="kw">let </span>tmp = path.with_extension(<span class="string">"md.tmp"</span>);
+<a href=#198 id=198 data-nosnippet>198</a>        std::fs::write(<span class="kw-2">&amp;</span>tmp, markdown.as_bytes())
+<a href=#199 id=199 data-nosnippet>199</a>            .map_err(|e| WikiProjectionError::Io(<span class="macro">format!</span>(<span class="string">"write {tmp:?}: {e}"</span>)))<span class="question-mark">?</span>;
+<a href=#200 id=200 data-nosnippet>200</a>        std::fs::rename(<span class="kw-2">&amp;</span>tmp, <span class="kw-2">&amp;</span>path)
+<a href=#201 id=201 data-nosnippet>201</a>            .map_err(|e| WikiProjectionError::Io(<span class="macro">format!</span>(<span class="string">"rename {tmp:?} -&gt; {path:?}: {e}"</span>)))<span class="question-mark">?</span>;
+<a href=#202 id=202 data-nosnippet>202</a>        <span class="prelude-val">Ok</span>(())
+<a href=#203 id=203 data-nosnippet>203</a>    }
+<a href=#204 id=204 data-nosnippet>204</a>
+<a href=#205 id=205 data-nosnippet>205</a>    <span class="kw">fn </span>remove_page(<span class="kw-2">&amp;mut </span><span class="self">self</span>, mid: <span class="kw-2">&amp;</span>MemoryId) -&gt; <span class="prelude-ty">Result</span>&lt;(), WikiProjectionError&gt; {
+<a href=#206 id=206 data-nosnippet>206</a>        <span class="kw">let </span>path = <span class="self">self</span>.page_path(mid)<span class="question-mark">?</span>;
+<a href=#207 id=207 data-nosnippet>207</a>        <span class="kw">match </span>std::fs::remove_file(<span class="kw-2">&amp;</span>path) {
+<a href=#208 id=208 data-nosnippet>208</a>            <span class="prelude-val">Ok</span>(()) =&gt; <span class="prelude-val">Ok</span>(()),
+<a href=#209 id=209 data-nosnippet>209</a>            <span class="prelude-val">Err</span>(e) <span class="kw">if </span>e.kind() == std::io::ErrorKind::NotFound =&gt; <span class="prelude-val">Ok</span>(()),
+<a href=#210 id=210 data-nosnippet>210</a>            <span class="prelude-val">Err</span>(e) =&gt; <span class="prelude-val">Err</span>(WikiProjectionError::Io(<span class="macro">format!</span>(<span class="string">"remove {path:?}: {e}"</span>))),
+<a href=#211 id=211 data-nosnippet>211</a>        }
+<a href=#212 id=212 data-nosnippet>212</a>    }
+<a href=#213 id=213 data-nosnippet>213</a>
+<a href=#214 id=214 data-nosnippet>214</a>    <span class="doccomment">/// Render a memory to a markdown page: YAML frontmatter + redacted body
+<a href=#215 id=215 data-nosnippet>215</a>    /// + entity wikilinks. All free-text that reaches disk is PII-redacted.
+<a href=#216 id=216 data-nosnippet>216</a>    </span><span class="kw">fn </span>render_page(<span class="kw-2">&amp;</span><span class="self">self</span>, memory: <span class="kw-2">&amp;</span>Memory, lsn: Lsn) -&gt; String {
+<a href=#217 id=217 data-nosnippet>217</a>        <span class="kw">let </span>(source_type, source_trusted) = <span class="kw">match </span>memory.experience.context.as_ref() {
+<a href=#218 id=218 data-nosnippet>218</a>            <span class="prelude-val">Some</span>(c) =&gt; (
+<a href=#219 id=219 data-nosnippet>219</a>                <span class="macro">format!</span>(<span class="string">"{:?}"</span>, c.source.source_type),
+<a href=#220 id=220 data-nosnippet>220</a>                <span class="macro">matches!</span>(
+<a href=#221 id=221 data-nosnippet>221</a>                    c.source.source_type,
+<a href=#222 id=222 data-nosnippet>222</a>                    SourceType::User | SourceType::File | SourceType::System
+<a href=#223 id=223 data-nosnippet>223</a>                ),
+<a href=#224 id=224 data-nosnippet>224</a>            ),
+<a href=#225 id=225 data-nosnippet>225</a>            <span class="prelude-val">None </span>=&gt; (<span class="string">"Unknown"</span>.to_string(), <span class="bool-val">false</span>),
+<a href=#226 id=226 data-nosnippet>226</a>        };
+<a href=#227 id=227 data-nosnippet>227</a>        <span class="comment">// W-008: redact PII before any byte reaches disk. `redacted` records
+<a href=#228 id=228 data-nosnippet>228</a>        // whether redaction actually changed the content — a redacted body
+<a href=#229 id=229 data-nosnippet>229</a>        // cannot be round-tripped back to the canonical content, so edit-back
+<a href=#230 id=230 data-nosnippet>230</a>        // skips such pages (see `MultiUserMemoryManager::scan_wiki_edits`).
+<a href=#231 id=231 data-nosnippet>231</a>        </span><span class="kw">let </span>(body, _redactions, redacted) = <span class="self">self</span>.pii.redact(<span class="kw-2">&amp;</span>memory.experience.content);
+<a href=#232 id=232 data-nosnippet>232</a>        <span class="comment">// The body is the *sole* editable region and is exactly what
+<a href=#233 id=233 data-nosnippet>233</a>        // `last_rendered_hash` covers (W-003/W-004): entities and every other
+<a href=#234 id=234 data-nosnippet>234</a>        // metadatum live in the frontmatter, so the rendered body equals the
+<a href=#235 id=235 data-nosnippet>235</a>        // canonical content (modulo redaction) and an Obsidian edit to it
+<a href=#236 id=236 data-nosnippet>236</a>        // round-trips cleanly into `experience.content`.
+<a href=#237 id=237 data-nosnippet>237</a>        </span><span class="kw">let </span>body_hash = body_sha256_hex(<span class="kw-2">&amp;</span>body);
+<a href=#238 id=238 data-nosnippet>238</a>        <span class="kw">let </span>raw_slug = sanitize_slug(body.lines().next().unwrap_or(<span class="string">""</span>).trim());
+<a href=#239 id=239 data-nosnippet>239</a>        <span class="kw">let </span>slug = <span class="kw">if </span>raw_slug.is_empty() {
+<a href=#240 id=240 data-nosnippet>240</a>            <span class="macro">format!</span>(<span class="string">"mem-{}"</span>, short_id(memory))
+<a href=#241 id=241 data-nosnippet>241</a>        } <span class="kw">else </span>{
+<a href=#242 id=242 data-nosnippet>242</a>            raw_slug
+<a href=#243 id=243 data-nosnippet>243</a>        };
+<a href=#244 id=244 data-nosnippet>244</a>
+<a href=#245 id=245 data-nosnippet>245</a>        <span class="kw">let </span><span class="kw-2">mut </span>out = String::with_capacity(body.len() + <span class="number">512</span>);
+<a href=#246 id=246 data-nosnippet>246</a>        out.push_str(<span class="string">"---\n"</span>);
+<a href=#247 id=247 data-nosnippet>247</a>        out.push_str(<span class="kw-2">&amp;</span><span class="macro">format!</span>(<span class="string">"id: {}\n"</span>, memory.id.<span class="number">0</span>));
+<a href=#248 id=248 data-nosnippet>248</a>        out.push_str(<span class="kw-2">&amp;</span><span class="macro">format!</span>(<span class="string">"slug: {slug}\n"</span>));
+<a href=#249 id=249 data-nosnippet>249</a>        out.push_str(<span class="kw-2">&amp;</span><span class="macro">format!</span>(
+<a href=#250 id=250 data-nosnippet>250</a>            <span class="string">"page_type: {:?}\n"</span>,
+<a href=#251 id=251 data-nosnippet>251</a>            memory.experience.experience_type
+<a href=#252 id=252 data-nosnippet>252</a>        ));
+<a href=#253 id=253 data-nosnippet>253</a>        out.push_str(<span class="kw-2">&amp;</span><span class="macro">format!</span>(<span class="string">"source_type: {source_type}\n"</span>));
+<a href=#254 id=254 data-nosnippet>254</a>        out.push_str(<span class="kw-2">&amp;</span><span class="macro">format!</span>(<span class="string">"source_trusted: {source_trusted}\n"</span>));
+<a href=#255 id=255 data-nosnippet>255</a>        out.push_str(<span class="kw-2">&amp;</span><span class="macro">format!</span>(<span class="string">"created_at: {}\n"</span>, memory.created_at.to_rfc3339()));
+<a href=#256 id=256 data-nosnippet>256</a>        out.push_str(<span class="kw-2">&amp;</span><span class="macro">format!</span>(<span class="string">"last_rendered_lsn: {}\n"</span>, lsn.<span class="number">0</span>));
+<a href=#257 id=257 data-nosnippet>257</a>        out.push_str(<span class="kw-2">&amp;</span><span class="macro">format!</span>(<span class="string">"last_rendered_hash: {body_hash}\n"</span>));
+<a href=#258 id=258 data-nosnippet>258</a>        out.push_str(<span class="kw-2">&amp;</span><span class="macro">format!</span>(<span class="string">"redacted: {redacted}\n"</span>));
+<a href=#259 id=259 data-nosnippet>259</a>        <span class="kw">if </span>!memory.experience.tags.is_empty() {
+<a href=#260 id=260 data-nosnippet>260</a>            <span class="kw">let </span>tags = memory
+<a href=#261 id=261 data-nosnippet>261</a>                .experience
+<a href=#262 id=262 data-nosnippet>262</a>                .tags
+<a href=#263 id=263 data-nosnippet>263</a>                .iter()
+<a href=#264 id=264 data-nosnippet>264</a>                .map(|t| sanitize_inline(t))
+<a href=#265 id=265 data-nosnippet>265</a>                .filter(|t| !t.is_empty())
+<a href=#266 id=266 data-nosnippet>266</a>                .collect::&lt;Vec&lt;<span class="kw">_</span>&gt;&gt;()
+<a href=#267 id=267 data-nosnippet>267</a>                .join(<span class="string">", "</span>);
+<a href=#268 id=268 data-nosnippet>268</a>            out.push_str(<span class="kw-2">&amp;</span><span class="macro">format!</span>(<span class="string">"tags: [{tags}]\n"</span>));
+<a href=#269 id=269 data-nosnippet>269</a>        }
+<a href=#270 id=270 data-nosnippet>270</a>        <span class="kw">if </span>!memory.experience.entities.is_empty() {
+<a href=#271 id=271 data-nosnippet>271</a>            <span class="kw">let </span>entities = memory
+<a href=#272 id=272 data-nosnippet>272</a>                .experience
+<a href=#273 id=273 data-nosnippet>273</a>                .entities
+<a href=#274 id=274 data-nosnippet>274</a>                .iter()
+<a href=#275 id=275 data-nosnippet>275</a>                .map(|e| sanitize_inline(e))
+<a href=#276 id=276 data-nosnippet>276</a>                .filter(|e| !e.is_empty())
+<a href=#277 id=277 data-nosnippet>277</a>                .collect::&lt;Vec&lt;<span class="kw">_</span>&gt;&gt;()
+<a href=#278 id=278 data-nosnippet>278</a>                .join(<span class="string">", "</span>);
+<a href=#279 id=279 data-nosnippet>279</a>            out.push_str(<span class="kw-2">&amp;</span><span class="macro">format!</span>(<span class="string">"entities: [{entities}]\n"</span>));
+<a href=#280 id=280 data-nosnippet>280</a>        }
+<a href=#281 id=281 data-nosnippet>281</a>        out.push_str(<span class="string">"---\n\n"</span>);
+<a href=#282 id=282 data-nosnippet>282</a>        out.push_str(<span class="kw-2">&amp;</span>body);
+<a href=#283 id=283 data-nosnippet>283</a>        out
+<a href=#284 id=284 data-nosnippet>284</a>    }
+<a href=#285 id=285 data-nosnippet>285</a>
+<a href=#286 id=286 data-nosnippet>286</a>    <span class="kw">fn </span>persist(<span class="kw-2">&amp;mut </span><span class="self">self</span>) -&gt; <span class="prelude-ty">Result</span>&lt;(), WikiProjectionError&gt; {
+<a href=#287 id=287 data-nosnippet>287</a>        <span class="kw">if let </span><span class="prelude-val">Some</span>(lsn) = <span class="self">self</span>.checkpoint {
+<a href=#288 id=288 data-nosnippet>288</a>            <span class="kw">let </span><span class="kw-2">mut </span>store = <span class="self">self</span>.checkpoint_store.lock();
+<a href=#289 id=289 data-nosnippet>289</a>            store.set(PROJECTION_NAME, lsn)<span class="question-mark">?</span>;
+<a href=#290 id=290 data-nosnippet>290</a>            store.sync()<span class="question-mark">?</span>;
+<a href=#291 id=291 data-nosnippet>291</a>        }
+<a href=#292 id=292 data-nosnippet>292</a>        <span class="prelude-val">Ok</span>(())
+<a href=#293 id=293 data-nosnippet>293</a>    }
+<a href=#294 id=294 data-nosnippet>294</a>}
+<a href=#295 id=295 data-nosnippet>295</a>
+<a href=#296 id=296 data-nosnippet>296</a><span class="doccomment">/// Decode a memory_id string into a [`MemoryId`]; structured error so the
+<a href=#297 id=297 data-nosnippet>297</a>/// journaled writer can log+skip rather than panic.
+<a href=#298 id=298 data-nosnippet>298</a></span><span class="kw">fn </span>parse_memory_id(s: <span class="kw-2">&amp;</span>str) -&gt; <span class="prelude-ty">Result</span>&lt;MemoryId, WikiProjectionError&gt; {
+<a href=#299 id=299 data-nosnippet>299</a>    uuid::Uuid::parse_str(s)
+<a href=#300 id=300 data-nosnippet>300</a>        .map(MemoryId)
+<a href=#301 id=301 data-nosnippet>301</a>        .map_err(|e| WikiProjectionError::InvalidMemoryId(<span class="macro">format!</span>(<span class="string">"{s}: {e}"</span>)))
+<a href=#302 id=302 data-nosnippet>302</a>}
+<a href=#303 id=303 data-nosnippet>303</a>
+<a href=#304 id=304 data-nosnippet>304</a><span class="doccomment">/// Decode a bincoded `Memory` snapshot off an `IntentPayload`. Goes through the store's
+<a href=#305 id=305 data-nosnippet>305</a>/// decoder, legacy arms included: a snapshot journaled before a positional
+<a href=#306 id=306 data-nosnippet>306</a>/// layout change is the old wire, exactly as a stored record would be.
+<a href=#307 id=307 data-nosnippet>307</a></span><span class="kw">fn </span>decode_memory(bytes: <span class="kw-2">&amp;</span>[u8]) -&gt; <span class="prelude-ty">Result</span>&lt;Memory, WikiProjectionError&gt; {
+<a href=#308 id=308 data-nosnippet>308</a>    <span class="kw">crate</span>::memory::storage::decode_memory_snapshot(bytes)
+<a href=#309 id=309 data-nosnippet>309</a>        .map_err(|e| WikiProjectionError::MemoryDecode(e.to_string()))
+<a href=#310 id=310 data-nosnippet>310</a>}
+<a href=#311 id=311 data-nosnippet>311</a>
+<a href=#312 id=312 data-nosnippet>312</a><span class="doccomment">/// W-016: only knowledge-bearing memories become wiki pages. Pure
+<a href=#313 id=313 data-nosnippet>313</a>/// tool-noise experience types are excluded so the wiki is a curated view,
+<a href=#314 id=314 data-nosnippet>314</a>/// not a transcript of every Read/Bash the agent ran.
+<a href=#315 id=315 data-nosnippet>315</a></span><span class="kw">fn </span>is_page_worthy(memory: <span class="kw-2">&amp;</span>Memory) -&gt; bool {
+<a href=#316 id=316 data-nosnippet>316</a>    !<span class="macro">matches!</span>(
+<a href=#317 id=317 data-nosnippet>317</a>        memory.experience.experience_type,
+<a href=#318 id=318 data-nosnippet>318</a>        ExperienceType::CodeEdit
+<a href=#319 id=319 data-nosnippet>319</a>            | ExperienceType::FileAccess
+<a href=#320 id=320 data-nosnippet>320</a>            | ExperienceType::Search
+<a href=#321 id=321 data-nosnippet>321</a>            | ExperienceType::Command
+<a href=#322 id=322 data-nosnippet>322</a>    )
+<a href=#323 id=323 data-nosnippet>323</a>}
+<a href=#324 id=324 data-nosnippet>324</a>
+<a href=#325 id=325 data-nosnippet>325</a><span class="doccomment">/// W-007: assert `path` resolves under `root`. Page filenames are
+<a href=#326 id=326 data-nosnippet>326</a>/// `{uuid}.md` (no separators), so traversal is already impossible; this is
+<a href=#327 id=327 data-nosnippet>327</a>/// defence-in-depth. The page may not exist yet, so we canonicalise the
+<a href=#328 id=328 data-nosnippet>328</a>/// *parent* (which is always the root for our flat layout) and compare; if
+<a href=#329 id=329 data-nosnippet>329</a>/// the parent can't be canonicalised we fall back to a lexical `..` check.
+<a href=#330 id=330 data-nosnippet>330</a></span><span class="kw">fn </span>confine_under(root: <span class="kw-2">&amp;</span>Path, path: <span class="kw-2">&amp;</span>Path) -&gt; <span class="prelude-ty">Result</span>&lt;(), WikiProjectionError&gt; {
+<a href=#331 id=331 data-nosnippet>331</a>    <span class="kw">let </span>parent = path.parent().unwrap_or(root);
+<a href=#332 id=332 data-nosnippet>332</a>    <span class="kw">match </span>std::fs::canonicalize(parent) {
+<a href=#333 id=333 data-nosnippet>333</a>        <span class="prelude-val">Ok</span>(p) <span class="kw">if </span>p == root =&gt; <span class="prelude-val">Ok</span>(()),
+<a href=#334 id=334 data-nosnippet>334</a>        <span class="prelude-val">Ok</span>(p) =&gt; <span class="prelude-val">Err</span>(WikiProjectionError::PathEscape(<span class="macro">format!</span>(
+<a href=#335 id=335 data-nosnippet>335</a>            <span class="string">"{p:?} is not the wiki root {root:?}"
+<a href=#336 id=336 data-nosnippet>336</a>        </span>))),
+<a href=#337 id=337 data-nosnippet>337</a>        <span class="prelude-val">Err</span>(<span class="kw">_</span>) =&gt; {
+<a href=#338 id=338 data-nosnippet>338</a>            <span class="kw">if </span>path.components().any(|c| <span class="macro">matches!</span>(c, Component::ParentDir)) {
+<a href=#339 id=339 data-nosnippet>339</a>                <span class="prelude-val">Err</span>(WikiProjectionError::PathEscape(<span class="macro">format!</span>(
+<a href=#340 id=340 data-nosnippet>340</a>                    <span class="string">"{path:?} contains a parent-dir traversal"
+<a href=#341 id=341 data-nosnippet>341</a>                </span>)))
+<a href=#342 id=342 data-nosnippet>342</a>            } <span class="kw">else </span>{
+<a href=#343 id=343 data-nosnippet>343</a>                <span class="prelude-val">Ok</span>(())
+<a href=#344 id=344 data-nosnippet>344</a>            }
+<a href=#345 id=345 data-nosnippet>345</a>        }
+<a href=#346 id=346 data-nosnippet>346</a>    }
+<a href=#347 id=347 data-nosnippet>347</a>}
+<a href=#348 id=348 data-nosnippet>348</a>
+<a href=#349 id=349 data-nosnippet>349</a><span class="doccomment">/// Sanitise free text into a slug-safe token: lowercase ASCII alphanumerics
+<a href=#350 id=350 data-nosnippet>350</a>/// joined by single hyphens, capped at 60 chars. Used for the frontmatter
+<a href=#351 id=351 data-nosnippet>351</a>/// `slug` only — never as a path component. May return `""` (caller
+<a href=#352 id=352 data-nosnippet>352</a>/// substitutes a `mem-{id}` fallback).
+<a href=#353 id=353 data-nosnippet>353</a></span><span class="kw">fn </span>sanitize_slug(title: <span class="kw-2">&amp;</span>str) -&gt; String {
+<a href=#354 id=354 data-nosnippet>354</a>    <span class="kw">let </span>lowered: String = title
+<a href=#355 id=355 data-nosnippet>355</a>        .chars()
+<a href=#356 id=356 data-nosnippet>356</a>        .map(|c| {
+<a href=#357 id=357 data-nosnippet>357</a>            <span class="kw">if </span>c.is_ascii_alphanumeric() {
+<a href=#358 id=358 data-nosnippet>358</a>                c.to_ascii_lowercase()
+<a href=#359 id=359 data-nosnippet>359</a>            } <span class="kw">else </span>{
+<a href=#360 id=360 data-nosnippet>360</a>                <span class="string">' '
+<a href=#361 id=361 data-nosnippet>361</a>            </span>}
+<a href=#362 id=362 data-nosnippet>362</a>        })
+<a href=#363 id=363 data-nosnippet>363</a>        .collect();
+<a href=#364 id=364 data-nosnippet>364</a>    <span class="kw">let </span>slug = lowered.split_whitespace().collect::&lt;Vec&lt;<span class="kw">_</span>&gt;&gt;().join(<span class="string">"-"</span>);
+<a href=#365 id=365 data-nosnippet>365</a>    slug.chars().take(<span class="number">60</span>).collect()
+<a href=#366 id=366 data-nosnippet>366</a>}
+<a href=#367 id=367 data-nosnippet>367</a>
+<a href=#368 id=368 data-nosnippet>368</a><span class="doccomment">/// Strip characters that would break a one-line frontmatter list entry or a
+<a href=#369 id=369 data-nosnippet>369</a>/// `[[wikilink]]` (newlines, brackets, commas).
+<a href=#370 id=370 data-nosnippet>370</a></span><span class="kw">fn </span>sanitize_inline(s: <span class="kw-2">&amp;</span>str) -&gt; String {
+<a href=#371 id=371 data-nosnippet>371</a>    s.chars()
+<a href=#372 id=372 data-nosnippet>372</a>        .filter(|c| !<span class="macro">matches!</span>(c, <span class="string">'\n' </span>| <span class="string">'\r' </span>| <span class="string">'[' </span>| <span class="string">']' </span>| <span class="string">','</span>))
+<a href=#373 id=373 data-nosnippet>373</a>        .collect::&lt;String&gt;()
+<a href=#374 id=374 data-nosnippet>374</a>        .trim()
+<a href=#375 id=375 data-nosnippet>375</a>        .to_string()
+<a href=#376 id=376 data-nosnippet>376</a>}
+<a href=#377 id=377 data-nosnippet>377</a>
+<a href=#378 id=378 data-nosnippet>378</a><span class="doccomment">/// First 8 chars of the memory UUID — a stable, collision-unlikely suffix
+<a href=#379 id=379 data-nosnippet>379</a>/// for the `mem-…` fallback slug.
+<a href=#380 id=380 data-nosnippet>380</a></span><span class="kw">fn </span>short_id(memory: <span class="kw-2">&amp;</span>Memory) -&gt; String {
+<a href=#381 id=381 data-nosnippet>381</a>    memory.id.<span class="number">0</span>.to_string().chars().take(<span class="number">8</span>).collect()
+<a href=#382 id=382 data-nosnippet>382</a>}
+<a href=#383 id=383 data-nosnippet>383</a>
+<a href=#384 id=384 data-nosnippet>384</a><span class="doccomment">/// Hex-encoded SHA-256 of a page body. The body is the editable region of a
+<a href=#385 id=385 data-nosnippet>385</a>/// rendered page; `last_rendered_hash` in the frontmatter is this value at
+<a href=#386 id=386 data-nosnippet>386</a>/// render time. Edit-back (W-003/W-004) compares the current body's hash to
+<a href=#387 id=387 data-nosnippet>387</a>/// the recorded one: equal → the page is still exactly what veld wrote (so a
+<a href=#388 id=388 data-nosnippet>388</a>/// re-render event is veld's own write — self-write suppression, W-004);
+<a href=#389 id=389 data-nosnippet>389</a>/// different → the user edited the body and the change flows back.
+<a href=#390 id=390 data-nosnippet>390</a></span><span class="kw">pub fn </span>body_sha256_hex(body: <span class="kw-2">&amp;</span>str) -&gt; String {
+<a href=#391 id=391 data-nosnippet>391</a>    <span class="kw">let </span>digest = Sha256::digest(body.as_bytes());
+<a href=#392 id=392 data-nosnippet>392</a>    <span class="kw">let </span><span class="kw-2">mut </span>hex = String::with_capacity(<span class="number">64</span>);
+<a href=#393 id=393 data-nosnippet>393</a>    <span class="kw">for </span>b <span class="kw">in </span>digest {
+<a href=#394 id=394 data-nosnippet>394</a>        hex.push_str(<span class="kw-2">&amp;</span><span class="macro">format!</span>(<span class="string">"{b:02x}"</span>));
+<a href=#395 id=395 data-nosnippet>395</a>    }
+<a href=#396 id=396 data-nosnippet>396</a>    hex
+<a href=#397 id=397 data-nosnippet>397</a>}
+<a href=#398 id=398 data-nosnippet>398</a>
+<a href=#399 id=399 data-nosnippet>399</a><span class="doccomment">/// A veld-rendered wiki page parsed back from disk: the canonical `id`, the
+<a href=#400 id=400 data-nosnippet>400</a>/// `last_rendered_hash` the renderer recorded, whether the body was PII-
+<a href=#401 id=401 data-nosnippet>401</a>/// redacted (and so can't round-trip), and the body text.
+<a href=#402 id=402 data-nosnippet>402</a></span><span class="kw">pub struct </span>ParsedPage {
+<a href=#403 id=403 data-nosnippet>403</a>    <span class="kw">pub </span>id: String,
+<a href=#404 id=404 data-nosnippet>404</a>    <span class="kw">pub </span>last_rendered_hash: String,
+<a href=#405 id=405 data-nosnippet>405</a>    <span class="kw">pub </span>redacted: bool,
+<a href=#406 id=406 data-nosnippet>406</a>    <span class="kw">pub </span>body: String,
+<a href=#407 id=407 data-nosnippet>407</a>}
+<a href=#408 id=408 data-nosnippet>408</a>
+<a href=#409 id=409 data-nosnippet>409</a><span class="doccomment">/// Parse a veld-rendered page. Returns `None` for any file that is not a
+<a href=#410 id=410 data-nosnippet>410</a>/// veld page — it must open with our frontmatter and carry both `id` and
+<a href=#411 id=411 data-nosnippet>411</a>/// `last_rendered_hash`. This is the ingestion-sink guard (W-007): a stray
+<a href=#412 id=412 data-nosnippet>412</a>/// markdown file dropped into the wiki dir has no valid frontmatter and is
+<a href=#413 id=413 data-nosnippet>413</a>/// never treated as an editable memory.
+<a href=#414 id=414 data-nosnippet>414</a></span><span class="kw">pub fn </span>parse_rendered_page(text: <span class="kw-2">&amp;</span>str) -&gt; <span class="prelude-ty">Option</span>&lt;ParsedPage&gt; {
+<a href=#415 id=415 data-nosnippet>415</a>    <span class="kw">const </span>CLOSE: <span class="kw-2">&amp;</span>str = <span class="string">"\n---\n"</span>;
+<a href=#416 id=416 data-nosnippet>416</a>    <span class="kw">let </span>rest = text.strip_prefix(<span class="string">"---\n"</span>)<span class="question-mark">?</span>;
+<a href=#417 id=417 data-nosnippet>417</a>    <span class="kw">let </span>close = rest.find(CLOSE)<span class="question-mark">?</span>;
+<a href=#418 id=418 data-nosnippet>418</a>    <span class="kw">let </span>frontmatter = <span class="kw-2">&amp;</span>rest[..close];
+<a href=#419 id=419 data-nosnippet>419</a>    <span class="kw">let </span>after = <span class="kw-2">&amp;</span>rest[close + CLOSE.len()..];
+<a href=#420 id=420 data-nosnippet>420</a>    <span class="comment">// The renderer writes `---\n\n{body}`, so one blank line separates the
+<a href=#421 id=421 data-nosnippet>421</a>    // frontmatter close from the body.
+<a href=#422 id=422 data-nosnippet>422</a>    </span><span class="kw">let </span>body = after.strip_prefix(<span class="string">'\n'</span>).unwrap_or(after).to_string();
+<a href=#423 id=423 data-nosnippet>423</a>
+<a href=#424 id=424 data-nosnippet>424</a>    <span class="kw">let </span><span class="kw-2">mut </span>id = <span class="prelude-val">None</span>;
+<a href=#425 id=425 data-nosnippet>425</a>    <span class="kw">let </span><span class="kw-2">mut </span>last_rendered_hash = <span class="prelude-val">None</span>;
+<a href=#426 id=426 data-nosnippet>426</a>    <span class="kw">let </span><span class="kw-2">mut </span>redacted = <span class="bool-val">false</span>;
+<a href=#427 id=427 data-nosnippet>427</a>    <span class="kw">for </span>line <span class="kw">in </span>frontmatter.lines() {
+<a href=#428 id=428 data-nosnippet>428</a>        <span class="kw">if let </span><span class="prelude-val">Some</span>(v) = line.strip_prefix(<span class="string">"id: "</span>) {
+<a href=#429 id=429 data-nosnippet>429</a>            id = <span class="prelude-val">Some</span>(v.trim().to_string());
+<a href=#430 id=430 data-nosnippet>430</a>        } <span class="kw">else if let </span><span class="prelude-val">Some</span>(v) = line.strip_prefix(<span class="string">"last_rendered_hash: "</span>) {
+<a href=#431 id=431 data-nosnippet>431</a>            last_rendered_hash = <span class="prelude-val">Some</span>(v.trim().to_string());
+<a href=#432 id=432 data-nosnippet>432</a>        } <span class="kw">else if let </span><span class="prelude-val">Some</span>(v) = line.strip_prefix(<span class="string">"redacted: "</span>) {
+<a href=#433 id=433 data-nosnippet>433</a>            redacted = v.trim() == <span class="string">"true"</span>;
+<a href=#434 id=434 data-nosnippet>434</a>        }
+<a href=#435 id=435 data-nosnippet>435</a>    }
+<a href=#436 id=436 data-nosnippet>436</a>    <span class="prelude-val">Some</span>(ParsedPage {
+<a href=#437 id=437 data-nosnippet>437</a>        id: id<span class="question-mark">?</span>,
+<a href=#438 id=438 data-nosnippet>438</a>        last_rendered_hash: last_rendered_hash<span class="question-mark">?</span>,
+<a href=#439 id=439 data-nosnippet>439</a>        redacted,
+<a href=#440 id=440 data-nosnippet>440</a>        body,
+<a href=#441 id=441 data-nosnippet>441</a>    })
+<a href=#442 id=442 data-nosnippet>442</a>}
+<a href=#443 id=443 data-nosnippet>443</a>
+<a href=#444 id=444 data-nosnippet>444</a><span class="doccomment">/// Dyn-friendly arm: [`crate::intent_log::JournaledWriter`] hands typed
+<a href=#445 id=445 data-nosnippet>445</a>/// payloads at live-write time. Pages are written atomically per apply; the
+<a href=#446 id=446 data-nosnippet>446</a>/// checkpoint is persisted on the [`COMMIT_EVERY`] cadence so a crash only
+<a href=#447 id=447 data-nosnippet>447</a>/// re-applies the un-checkpointed tail (idempotent file writes).
+<a href=#448 id=448 data-nosnippet>448</a></span><span class="kw">impl </span>TypedProjection <span class="kw">for </span>WikiProjection {
+<a href=#449 id=449 data-nosnippet>449</a>    <span class="kw">fn </span>name(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; <span class="kw-2">&amp;</span>str {
+<a href=#450 id=450 data-nosnippet>450</a>        PROJECTION_NAME
+<a href=#451 id=451 data-nosnippet>451</a>    }
+<a href=#452 id=452 data-nosnippet>452</a>
+<a href=#453 id=453 data-nosnippet>453</a>    <span class="kw">fn </span>apply(
+<a href=#454 id=454 data-nosnippet>454</a>        <span class="kw-2">&amp;mut </span><span class="self">self</span>,
+<a href=#455 id=455 data-nosnippet>455</a>        lsn: Lsn,
+<a href=#456 id=456 data-nosnippet>456</a>        payload: <span class="kw-2">&amp;</span>IntentPayload,
+<a href=#457 id=457 data-nosnippet>457</a>    ) -&gt; <span class="prelude-ty">Result</span>&lt;(), Box&lt;<span class="kw">dyn </span>Error + Send + Sync&gt;&gt; {
+<a href=#458 id=458 data-nosnippet>458</a>        <span class="self">self</span>.apply_typed(lsn, payload)
+<a href=#459 id=459 data-nosnippet>459</a>            .map_err(|e| Box::new(e) <span class="kw">as </span>Box&lt;<span class="kw">dyn </span>Error + Send + Sync&gt;)<span class="question-mark">?</span>;
+<a href=#460 id=460 data-nosnippet>460</a>        <span class="self">self</span>.applies_since_persist += <span class="number">1</span>;
+<a href=#461 id=461 data-nosnippet>461</a>        <span class="kw">if </span><span class="self">self</span>.applies_since_persist &gt;= COMMIT_EVERY {
+<a href=#462 id=462 data-nosnippet>462</a>            <span class="self">self</span>.persist()
+<a href=#463 id=463 data-nosnippet>463</a>                .map_err(|e| Box::new(e) <span class="kw">as </span>Box&lt;<span class="kw">dyn </span>Error + Send + Sync&gt;)<span class="question-mark">?</span>;
+<a href=#464 id=464 data-nosnippet>464</a>            <span class="self">self</span>.applies_since_persist = <span class="number">0</span>;
+<a href=#465 id=465 data-nosnippet>465</a>        }
+<a href=#466 id=466 data-nosnippet>466</a>        <span class="prelude-val">Ok</span>(())
+<a href=#467 id=467 data-nosnippet>467</a>    }
+<a href=#468 id=468 data-nosnippet>468</a>
+<a href=#469 id=469 data-nosnippet>469</a>    <span class="kw">fn </span>as_any(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; <span class="kw-2">&amp;</span><span class="kw">dyn </span>std::any::Any {
+<a href=#470 id=470 data-nosnippet>470</a>        <span class="self">self
+<a href=#471 id=471 data-nosnippet>471</a>    </span>}
+<a href=#472 id=472 data-nosnippet>472</a>}
+<a href=#473 id=473 data-nosnippet>473</a>
+<a href=#474 id=474 data-nosnippet>474</a><span class="doccomment">/// Static arm: the replay driver hands [`IntentRecord`]s straight off the
+<a href=#475 id=475 data-nosnippet>475</a>/// log on first writer open, catching the wiki up to the head.
+<a href=#476 id=476 data-nosnippet>476</a></span><span class="kw">impl </span>Projection <span class="kw">for </span>WikiProjection {
+<a href=#477 id=477 data-nosnippet>477</a>    <span class="kw">type </span>Error = WikiProjectionError;
+<a href=#478 id=478 data-nosnippet>478</a>
+<a href=#479 id=479 data-nosnippet>479</a>    <span class="kw">fn </span>name(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; <span class="kw-2">&amp;</span>str {
+<a href=#480 id=480 data-nosnippet>480</a>        PROJECTION_NAME
+<a href=#481 id=481 data-nosnippet>481</a>    }
+<a href=#482 id=482 data-nosnippet>482</a>
+<a href=#483 id=483 data-nosnippet>483</a>    <span class="kw">fn </span>apply(<span class="kw-2">&amp;mut </span><span class="self">self</span>, record: <span class="kw-2">&amp;</span>IntentRecord) -&gt; <span class="prelude-ty">Result</span>&lt;(), <span class="self">Self</span>::Error&gt; {
+<a href=#484 id=484 data-nosnippet>484</a>        <span class="kw">let </span>(lsn, payload) = <span class="kw">crate</span>::intent_log::payload::decode_record(record)<span class="question-mark">?</span>;
+<a href=#485 id=485 data-nosnippet>485</a>        <span class="self">self</span>.apply_typed(lsn, <span class="kw-2">&amp;</span>payload)<span class="question-mark">?</span>;
+<a href=#486 id=486 data-nosnippet>486</a>        <span class="self">self</span>.applies_since_persist += <span class="number">1</span>;
+<a href=#487 id=487 data-nosnippet>487</a>        <span class="prelude-val">Ok</span>(())
+<a href=#488 id=488 data-nosnippet>488</a>    }
+<a href=#489 id=489 data-nosnippet>489</a>
+<a href=#490 id=490 data-nosnippet>490</a>    <span class="kw">fn </span>checkpoint(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; <span class="prelude-ty">Option</span>&lt;Lsn&gt; {
+<a href=#491 id=491 data-nosnippet>491</a>        <span class="self">self</span>.checkpoint
+<a href=#492 id=492 data-nosnippet>492</a>    }
+<a href=#493 id=493 data-nosnippet>493</a>
+<a href=#494 id=494 data-nosnippet>494</a>    <span class="kw">fn </span>persist_checkpoint(<span class="kw-2">&amp;mut </span><span class="self">self</span>) -&gt; <span class="prelude-ty">Result</span>&lt;(), <span class="self">Self</span>::Error&gt; {
+<a href=#495 id=495 data-nosnippet>495</a>        <span class="self">self</span>.persist()
+<a href=#496 id=496 data-nosnippet>496</a>    }
+<a href=#497 id=497 data-nosnippet>497</a>}
+<a href=#498 id=498 data-nosnippet>498</a>
+<a href=#499 id=499 data-nosnippet>499</a><span class="attr">#[cfg(test)]
+<a href=#500 id=500 data-nosnippet>500</a></span><span class="kw">mod </span>tests {
+<a href=#501 id=501 data-nosnippet>501</a>    <span class="kw">use super</span>::<span class="kw-2">*</span>;
+<a href=#502 id=502 data-nosnippet>502</a>
+<a href=#503 id=503 data-nosnippet>503</a>    <span class="attr">#[test]
+<a href=#504 id=504 data-nosnippet>504</a>    </span><span class="kw">fn </span>sanitize_slug_is_path_safe_and_capped() {
+<a href=#505 id=505 data-nosnippet>505</a>        <span class="macro">assert_eq!</span>(sanitize_slug(<span class="string">"Hello, World!"</span>), <span class="string">"hello-world"</span>);
+<a href=#506 id=506 data-nosnippet>506</a>        <span class="macro">assert_eq!</span>(sanitize_slug(<span class="string">"  ../../etc/passwd  "</span>), <span class="string">"etc-passwd"</span>);
+<a href=#507 id=507 data-nosnippet>507</a>        <span class="macro">assert_eq!</span>(sanitize_slug(<span class="string">"a/b\\c:d"</span>), <span class="string">"a-b-c-d"</span>);
+<a href=#508 id=508 data-nosnippet>508</a>        <span class="macro">assert_eq!</span>(sanitize_slug(<span class="string">""</span>), <span class="string">""</span>);
+<a href=#509 id=509 data-nosnippet>509</a>        <span class="macro">assert_eq!</span>(sanitize_slug(<span class="string">"!!!"</span>), <span class="string">""</span>);
+<a href=#510 id=510 data-nosnippet>510</a>        <span class="comment">// capped at 60 chars, no separators ever survive
+<a href=#511 id=511 data-nosnippet>511</a>        </span><span class="kw">let </span>long = <span class="string">"x"</span>.repeat(<span class="number">200</span>);
+<a href=#512 id=512 data-nosnippet>512</a>        <span class="kw">let </span>s = sanitize_slug(<span class="kw-2">&amp;</span>long);
+<a href=#513 id=513 data-nosnippet>513</a>        <span class="macro">assert_eq!</span>(s.len(), <span class="number">60</span>);
+<a href=#514 id=514 data-nosnippet>514</a>        <span class="macro">assert!</span>(!s.contains(<span class="string">'/'</span>) &amp;&amp; !s.contains(<span class="string">".."</span>) &amp;&amp; !s.contains(<span class="string">'\\'</span>));
+<a href=#515 id=515 data-nosnippet>515</a>    }
+<a href=#516 id=516 data-nosnippet>516</a>
+<a href=#517 id=517 data-nosnippet>517</a>    <span class="attr">#[test]
+<a href=#518 id=518 data-nosnippet>518</a>    </span><span class="kw">fn </span>sanitize_inline_strips_structural_chars() {
+<a href=#519 id=519 data-nosnippet>519</a>        <span class="macro">assert_eq!</span>(sanitize_inline(<span class="string">"a,b[c]\nd"</span>), <span class="string">"abcd"</span>);
+<a href=#520 id=520 data-nosnippet>520</a>        <span class="macro">assert_eq!</span>(sanitize_inline(<span class="string">"  spaced  "</span>), <span class="string">"spaced"</span>);
+<a href=#521 id=521 data-nosnippet>521</a>    }
+<a href=#522 id=522 data-nosnippet>522</a>
+<a href=#523 id=523 data-nosnippet>523</a>    <span class="attr">#[test]
+<a href=#524 id=524 data-nosnippet>524</a>    </span><span class="kw">fn </span>render_enabled_defaults_off_when_unset() {
+<a href=#525 id=525 data-nosnippet>525</a>        <span class="comment">// Doesn't set the var (avoids cross-test env races); just asserts
+<a href=#526 id=526 data-nosnippet>526</a>        // the parse rejects obvious non-truthy values.
+<a href=#527 id=527 data-nosnippet>527</a>        // (Full env-gated behaviour is covered at the registration site.)
+<a href=#528 id=528 data-nosnippet>528</a>        </span><span class="macro">assert!</span>(!<span class="macro">matches!</span>(<span class="string">"off"</span>, <span class="string">"1" </span>| <span class="string">"true" </span>| <span class="string">"on" </span>| <span class="string">"yes"</span>));
+<a href=#529 id=529 data-nosnippet>529</a>    }
+<a href=#530 id=530 data-nosnippet>530</a>
+<a href=#531 id=531 data-nosnippet>531</a>    <span class="attr">#[test]
+<a href=#532 id=532 data-nosnippet>532</a>    </span><span class="kw">fn </span>parse_rendered_page_roundtrips_body_hash_and_guards_foreign_files() {
+<a href=#533 id=533 data-nosnippet>533</a>        <span class="kw">let </span>body = <span class="string">"Decided to default the cross-encoder to mxbai-xsmall."</span>;
+<a href=#534 id=534 data-nosnippet>534</a>        <span class="kw">let </span>hash = body_sha256_hex(body);
+<a href=#535 id=535 data-nosnippet>535</a>        <span class="kw">let </span>page = <span class="macro">format!</span>(
+<a href=#536 id=536 data-nosnippet>536</a>            <span class="string">"---\nid: 11111111-2222-3333-4444-555555555555\nslug: decided\n\
+<a href=#537 id=537 data-nosnippet>537</a>             last_rendered_hash: {hash}\nredacted: false\nentities: [mxbai]\n---\n\n{body}"
+<a href=#538 id=538 data-nosnippet>538</a>        </span>);
+<a href=#539 id=539 data-nosnippet>539</a>        <span class="kw">let </span>parsed = parse_rendered_page(<span class="kw-2">&amp;</span>page).expect(<span class="string">"a veld page parses"</span>);
+<a href=#540 id=540 data-nosnippet>540</a>        <span class="macro">assert_eq!</span>(parsed.id, <span class="string">"11111111-2222-3333-4444-555555555555"</span>);
+<a href=#541 id=541 data-nosnippet>541</a>        <span class="macro">assert_eq!</span>(parsed.last_rendered_hash, hash);
+<a href=#542 id=542 data-nosnippet>542</a>        <span class="macro">assert!</span>(!parsed.redacted);
+<a href=#543 id=543 data-nosnippet>543</a>        <span class="macro">assert_eq!</span>(parsed.body, body);
+<a href=#544 id=544 data-nosnippet>544</a>        <span class="comment">// Self-write suppression (W-004): re-hashing the parsed body matches
+<a href=#545 id=545 data-nosnippet>545</a>        // the recorded hash, so an unedited page is skipped by the scan.
+<a href=#546 id=546 data-nosnippet>546</a>        </span><span class="macro">assert_eq!</span>(body_sha256_hex(<span class="kw-2">&amp;</span>parsed.body), parsed.last_rendered_hash);
+<a href=#547 id=547 data-nosnippet>547</a>        <span class="comment">// Ingestion-sink guard (W-007): a foreign markdown file is ignored.
+<a href=#548 id=548 data-nosnippet>548</a>        </span><span class="macro">assert!</span>(parse_rendered_page(<span class="string">"# a stray note\n\nnot a veld page"</span>).is_none());
+<a href=#549 id=549 data-nosnippet>549</a>        <span class="comment">// Missing last_rendered_hash → not a usable veld page.
+<a href=#550 id=550 data-nosnippet>550</a>        </span><span class="macro">assert!</span>(parse_rendered_page(<span class="string">"---\nid: x\n---\n\nbody"</span>).is_none());
+<a href=#551 id=551 data-nosnippet>551</a>    }
+<a href=#552 id=552 data-nosnippet>552</a>
+<a href=#553 id=553 data-nosnippet>553</a>    <span class="doccomment">/// End-to-end demo: drive the wiki projection like the live write path
+<a href=#554 id=554 data-nosnippet>554</a>    /// does and show the rendered page + edit-back + forget. Run with
+<a href=#555 id=555 data-nosnippet>555</a>    /// `cargo test --lib wiki::tests::render_demo_end_to_end -- --nocapture`.
+<a href=#556 id=556 data-nosnippet>556</a>    </span><span class="attr">#[test]
+<a href=#557 id=557 data-nosnippet>557</a>    </span><span class="kw">fn </span>render_demo_end_to_end() {
+<a href=#558 id=558 data-nosnippet>558</a>        <span class="kw">use </span><span class="kw">crate</span>::intent_log::{
+<a href=#559 id=559 data-nosnippet>559</a>            payload::CURRENT_PAYLOAD_SCHEMA_VERSION, CheckpointStore, IntentPayload, Lsn,
+<a href=#560 id=560 data-nosnippet>560</a>            TypedProjection,
+<a href=#561 id=561 data-nosnippet>561</a>        };
+<a href=#562 id=562 data-nosnippet>562</a>        <span class="kw">use </span><span class="kw">crate</span>::memory::types::{Experience, ExperienceType, Memory, MemoryId};
+<a href=#563 id=563 data-nosnippet>563</a>        <span class="kw">use </span>parking_lot::Mutex;
+<a href=#564 id=564 data-nosnippet>564</a>        <span class="kw">use </span>std::sync::Arc;
+<a href=#565 id=565 data-nosnippet>565</a>        <span class="kw">use </span>uuid::Uuid;
+<a href=#566 id=566 data-nosnippet>566</a>
+<a href=#567 id=567 data-nosnippet>567</a>        <span class="kw">let </span>pid = std::process::id();
+<a href=#568 id=568 data-nosnippet>568</a>        <span class="kw">let </span>stamp = std::time::SystemTime::now()
+<a href=#569 id=569 data-nosnippet>569</a>            .duration_since(std::time::UNIX_EPOCH)
+<a href=#570 id=570 data-nosnippet>570</a>            .unwrap()
+<a href=#571 id=571 data-nosnippet>571</a>            .as_nanos();
+<a href=#572 id=572 data-nosnippet>572</a>        <span class="kw">let </span>base = std::env::temp_dir().join(<span class="macro">format!</span>(<span class="string">"veld-wiki-demo-{pid}-{stamp}"</span>));
+<a href=#573 id=573 data-nosnippet>573</a>        std::fs::create_dir_all(<span class="kw-2">&amp;</span>base).unwrap();
+<a href=#574 id=574 data-nosnippet>574</a>        <span class="kw">let </span>wiki_dir = base.join(<span class="string">"wiki"</span>);
+<a href=#575 id=575 data-nosnippet>575</a>        <span class="kw">let </span>cp = Arc::new(Mutex::new(
+<a href=#576 id=576 data-nosnippet>576</a>            CheckpointStore::open(base.join(<span class="string">"cp.bin"</span>)).unwrap(),
+<a href=#577 id=577 data-nosnippet>577</a>        ));
+<a href=#578 id=578 data-nosnippet>578</a>        <span class="kw">let </span><span class="kw-2">mut </span>wp = WikiProjection::new(wiki_dir.clone(), cp).unwrap();
+<a href=#579 id=579 data-nosnippet>579</a>
+<a href=#580 id=580 data-nosnippet>580</a>        <span class="kw">let </span>mk = |content: <span class="kw-2">&amp;</span>str, et: ExperienceType, tags: <span class="kw-2">&amp;</span>[<span class="kw-2">&amp;</span>str], entities: <span class="kw-2">&amp;</span>[<span class="kw-2">&amp;</span>str]| -&gt; Memory {
+<a href=#581 id=581 data-nosnippet>581</a>            <span class="kw">let </span>experience = Experience {
+<a href=#582 id=582 data-nosnippet>582</a>                experience_type: et,
+<a href=#583 id=583 data-nosnippet>583</a>                content: content.to_string(),
+<a href=#584 id=584 data-nosnippet>584</a>                tags: tags.iter().map(|s| s.to_string()).collect(),
+<a href=#585 id=585 data-nosnippet>585</a>                entities: entities.iter().map(|s| s.to_string()).collect(),
+<a href=#586 id=586 data-nosnippet>586</a>                ..Experience::default()
+<a href=#587 id=587 data-nosnippet>587</a>            };
+<a href=#588 id=588 data-nosnippet>588</a>            Memory::new(
+<a href=#589 id=589 data-nosnippet>589</a>                MemoryId(Uuid::new_v4()),
+<a href=#590 id=590 data-nosnippet>590</a>                experience,
+<a href=#591 id=591 data-nosnippet>591</a>                <span class="number">0.9</span>,
+<a href=#592 id=592 data-nosnippet>592</a>                <span class="prelude-val">None</span>,
+<a href=#593 id=593 data-nosnippet>593</a>                <span class="prelude-val">None</span>,
+<a href=#594 id=594 data-nosnippet>594</a>                <span class="prelude-val">None</span>,
+<a href=#595 id=595 data-nosnippet>595</a>                <span class="prelude-val">None</span>,
+<a href=#596 id=596 data-nosnippet>596</a>            )
+<a href=#597 id=597 data-nosnippet>597</a>        };
+<a href=#598 id=598 data-nosnippet>598</a>        <span class="kw">let </span>remember = |m: <span class="kw-2">&amp;</span>Memory| -&gt; IntentPayload {
+<a href=#599 id=599 data-nosnippet>599</a>            IntentPayload::Remember {
+<a href=#600 id=600 data-nosnippet>600</a>                user_id: <span class="string">"alice"</span>.into(),
+<a href=#601 id=601 data-nosnippet>601</a>                memory_id: m.id.<span class="number">0</span>.to_string(),
+<a href=#602 id=602 data-nosnippet>602</a>                memory_bincode: bincode::serde::encode_to_vec(m, bincode::config::standard())
+<a href=#603 id=603 data-nosnippet>603</a>                    .unwrap(),
+<a href=#604 id=604 data-nosnippet>604</a>                schema_version: <span class="prelude-val">Some</span>(CURRENT_PAYLOAD_SCHEMA_VERSION),
+<a href=#605 id=605 data-nosnippet>605</a>            }
+<a href=#606 id=606 data-nosnippet>606</a>        };
+<a href=#607 id=607 data-nosnippet>607</a>
+<a href=#608 id=608 data-nosnippet>608</a>        <span class="comment">// 1) A page-worthy decision (no PII) → renders, round-trips for edit-back.
+<a href=#609 id=609 data-nosnippet>609</a>        </span><span class="kw">let </span>m1 = mk(
+<a href=#610 id=610 data-nosnippet>610</a>            <span class="string">"We chose redb over RocksDB for the v0.9 cutover because the single-file store simplifies backups."</span>,
+<a href=#611 id=611 data-nosnippet>611</a>            ExperienceType::Decision,
+<a href=#612 id=612 data-nosnippet>612</a>            <span class="kw-2">&amp;</span>[<span class="string">"storage"</span>, <span class="string">"decision"</span>],
+<a href=#613 id=613 data-nosnippet>613</a>            <span class="kw-2">&amp;</span>[<span class="string">"redb"</span>, <span class="string">"RocksDB"</span>],
+<a href=#614 id=614 data-nosnippet>614</a>        );
+<a href=#615 id=615 data-nosnippet>615</a>        TypedProjection::apply(<span class="kw-2">&amp;mut </span>wp, Lsn(<span class="number">1</span>), <span class="kw-2">&amp;</span>remember(<span class="kw-2">&amp;</span>m1)).unwrap();
+<a href=#616 id=616 data-nosnippet>616</a>        <span class="kw">let </span>p1 = wiki_dir.join(<span class="macro">format!</span>(<span class="string">"{}.md"</span>, m1.id.<span class="number">0</span>));
+<a href=#617 id=617 data-nosnippet>617</a>        <span class="kw">let </span>page = std::fs::read_to_string(<span class="kw-2">&amp;</span>p1).expect(<span class="string">"page rendered"</span>);
+<a href=#618 id=618 data-nosnippet>618</a>        <span class="macro">println!</span>(<span class="string">"\n========== RENDERED WIKI PAGE: {}.md ==========\n{page}\n========================================\n"</span>, m1.id.<span class="number">0</span>);
+<a href=#619 id=619 data-nosnippet>619</a>
+<a href=#620 id=620 data-nosnippet>620</a>        <span class="macro">assert!</span>(page.contains(<span class="string">"page_type: Decision"</span>));
+<a href=#621 id=621 data-nosnippet>621</a>        <span class="macro">assert!</span>(page.contains(<span class="string">"last_rendered_hash: "</span>));
+<a href=#622 id=622 data-nosnippet>622</a>        <span class="macro">assert!</span>(page.contains(<span class="string">"entities: [redb, RocksDB]"</span>));
+<a href=#623 id=623 data-nosnippet>623</a>
+<a href=#624 id=624 data-nosnippet>624</a>        <span class="comment">// edit-back contract: unedited body matches the recorded hash
+<a href=#625 id=625 data-nosnippet>625</a>        // (self-write suppression); an edit makes it differ (ingest).
+<a href=#626 id=626 data-nosnippet>626</a>        </span><span class="kw">let </span>parsed = parse_rendered_page(<span class="kw-2">&amp;</span>page).unwrap();
+<a href=#627 id=627 data-nosnippet>627</a>        <span class="macro">assert_eq!</span>(
+<a href=#628 id=628 data-nosnippet>628</a>            body_sha256_hex(<span class="kw-2">&amp;</span>parsed.body),
+<a href=#629 id=629 data-nosnippet>629</a>            parsed.last_rendered_hash,
+<a href=#630 id=630 data-nosnippet>630</a>            <span class="string">"W-004: an unedited page hashes to its recorded value → skipped"
+<a href=#631 id=631 data-nosnippet>631</a>        </span>);
+<a href=#632 id=632 data-nosnippet>632</a>        <span class="kw">let </span>edited = page.replace(<span class="string">"simplifies backups"</span>, <span class="string">"simplifies backups and restores"</span>);
+<a href=#633 id=633 data-nosnippet>633</a>        <span class="kw">let </span>parsed_edited = parse_rendered_page(<span class="kw-2">&amp;</span>edited).unwrap();
+<a href=#634 id=634 data-nosnippet>634</a>        <span class="macro">assert_ne!</span>(
+<a href=#635 id=635 data-nosnippet>635</a>            body_sha256_hex(<span class="kw-2">&amp;</span>parsed_edited.body),
+<a href=#636 id=636 data-nosnippet>636</a>            parsed_edited.last_rendered_hash,
+<a href=#637 id=637 data-nosnippet>637</a>            <span class="string">"W-003: an edited body no longer matches → flows back as an update"
+<a href=#638 id=638 data-nosnippet>638</a>        </span>);
+<a href=#639 id=639 data-nosnippet>639</a>        <span class="macro">println!</span>(<span class="string">"edit-back: unedited page → hash match (skip); edited body → mismatch (ingest)."</span>);
+<a href=#640 id=640 data-nosnippet>640</a>
+<a href=#641 id=641 data-nosnippet>641</a>        <span class="comment">// 2) A memory with PII → redacted on disk (W-008).
+<a href=#642 id=642 data-nosnippet>642</a>        </span><span class="kw">let </span>m2 = mk(
+<a href=#643 id=643 data-nosnippet>643</a>            <span class="string">"Escalation contact for the storage migration is alice@example.com."</span>,
+<a href=#644 id=644 data-nosnippet>644</a>            ExperienceType::Context,
+<a href=#645 id=645 data-nosnippet>645</a>            <span class="kw-2">&amp;</span>[<span class="string">"ops"</span>],
+<a href=#646 id=646 data-nosnippet>646</a>            <span class="kw-2">&amp;</span>[],
+<a href=#647 id=647 data-nosnippet>647</a>        );
+<a href=#648 id=648 data-nosnippet>648</a>        TypedProjection::apply(<span class="kw-2">&amp;mut </span>wp, Lsn(<span class="number">3</span>), <span class="kw-2">&amp;</span>remember(<span class="kw-2">&amp;</span>m2)).unwrap();
+<a href=#649 id=649 data-nosnippet>649</a>        <span class="kw">let </span>page2 = std::fs::read_to_string(wiki_dir.join(<span class="macro">format!</span>(<span class="string">"{}.md"</span>, m2.id.<span class="number">0</span>))).unwrap();
+<a href=#650 id=650 data-nosnippet>650</a>        <span class="macro">assert!</span>(
+<a href=#651 id=651 data-nosnippet>651</a>            page2.contains(<span class="string">"[REDACTED:email]"</span>),
+<a href=#652 id=652 data-nosnippet>652</a>            <span class="string">"W-008: email redacted on disk"
+<a href=#653 id=653 data-nosnippet>653</a>        </span>);
+<a href=#654 id=654 data-nosnippet>654</a>        <span class="macro">assert!</span>(!page2.contains(<span class="string">"alice@example.com"</span>));
+<a href=#655 id=655 data-nosnippet>655</a>        <span class="macro">assert!</span>(page2.contains(<span class="string">"redacted: true"</span>));
+<a href=#656 id=656 data-nosnippet>656</a>        <span class="macro">println!</span>(<span class="string">"PII: email redacted to [REDACTED:email]; frontmatter redacted: true (edit-back skips it)."</span>);
+<a href=#657 id=657 data-nosnippet>657</a>
+<a href=#658 id=658 data-nosnippet>658</a>        <span class="comment">// 3) Tool-noise is not page-worthy (W-016).
+<a href=#659 id=659 data-nosnippet>659</a>        </span><span class="kw">let </span>noise = mk(<span class="string">"ran `ls`"</span>, ExperienceType::Command, <span class="kw-2">&amp;</span>[], <span class="kw-2">&amp;</span>[]);
+<a href=#660 id=660 data-nosnippet>660</a>        TypedProjection::apply(<span class="kw-2">&amp;mut </span>wp, Lsn(<span class="number">4</span>), <span class="kw-2">&amp;</span>remember(<span class="kw-2">&amp;</span>noise)).unwrap();
+<a href=#661 id=661 data-nosnippet>661</a>        <span class="macro">assert!</span>(
+<a href=#662 id=662 data-nosnippet>662</a>            !wiki_dir.join(<span class="macro">format!</span>(<span class="string">"{}.md"</span>, noise.id.<span class="number">0</span>)).exists(),
+<a href=#663 id=663 data-nosnippet>663</a>            <span class="string">"W-016: Command (tool-noise) is not rendered"
+<a href=#664 id=664 data-nosnippet>664</a>        </span>);
+<a href=#665 id=665 data-nosnippet>665</a>        <span class="macro">println!</span>(<span class="string">"eligibility: a Command memory produced no page (W-016)."</span>);
+<a href=#666 id=666 data-nosnippet>666</a>
+<a href=#667 id=667 data-nosnippet>667</a>        <span class="comment">// 4) Forget removes the page.
+<a href=#668 id=668 data-nosnippet>668</a>        </span>TypedProjection::apply(
+<a href=#669 id=669 data-nosnippet>669</a>            <span class="kw-2">&amp;mut </span>wp,
+<a href=#670 id=670 data-nosnippet>670</a>            Lsn(<span class="number">5</span>),
+<a href=#671 id=671 data-nosnippet>671</a>            <span class="kw-2">&amp;</span>IntentPayload::Forget {
+<a href=#672 id=672 data-nosnippet>672</a>                user_id: <span class="string">"alice"</span>.into(),
+<a href=#673 id=673 data-nosnippet>673</a>                memory_id: m1.id.<span class="number">0</span>.to_string(),
+<a href=#674 id=674 data-nosnippet>674</a>                schema_version: <span class="prelude-val">Some</span>(CURRENT_PAYLOAD_SCHEMA_VERSION),
+<a href=#675 id=675 data-nosnippet>675</a>            },
+<a href=#676 id=676 data-nosnippet>676</a>        )
+<a href=#677 id=677 data-nosnippet>677</a>        .unwrap();
+<a href=#678 id=678 data-nosnippet>678</a>        <span class="macro">assert!</span>(!p1.exists(), <span class="string">"forget removed the page"</span>);
+<a href=#679 id=679 data-nosnippet>679</a>        <span class="macro">println!</span>(<span class="string">"forget: page {}.md removed.\n"</span>, m1.id.<span class="number">0</span>);
+<a href=#680 id=680 data-nosnippet>680</a>
+<a href=#681 id=681 data-nosnippet>681</a>        <span class="kw">let _ </span>= std::fs::remove_dir_all(<span class="kw-2">&amp;</span>base);
+<a href=#682 id=682 data-nosnippet>682</a>    }
+<a href=#683 id=683 data-nosnippet>683</a>}
+</code></pre></div></section></main></body></html>

@@ -1,0 +1,350 @@
+<!DOCTYPE HTML>
+<html lang="en" class="rust sidebar-visible" dir="ltr">
+    <head>
+        <!-- Book generated using mdBook -->
+        <meta charset="UTF-8">
+        <title>0008 — Local IPC transport - Veld — Agentic Memory</title>
+
+
+        <!-- Custom HTML head -->
+
+        <meta name="description" content="">
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <meta name="theme-color" content="#ffffff">
+
+        <link rel="icon" href="../favicon.svg">
+        <link rel="shortcut icon" href="../favicon.png">
+        <link rel="stylesheet" href="../css/variables.css">
+        <link rel="stylesheet" href="../css/general.css">
+        <link rel="stylesheet" href="../css/chrome.css">
+        <link rel="stylesheet" href="../css/print.css" media="print">
+
+        <!-- Fonts -->
+        <link rel="stylesheet" href="../FontAwesome/css/font-awesome.css">
+        <link rel="stylesheet" href="../fonts/fonts.css">
+
+        <!-- Highlight.js Stylesheets -->
+        <link rel="stylesheet" id="highlight-css" href="../highlight.css">
+        <link rel="stylesheet" id="tomorrow-night-css" href="../tomorrow-night.css">
+        <link rel="stylesheet" id="ayu-highlight-css" href="../ayu-highlight.css">
+
+        <!-- Custom theme stylesheets -->
+
+
+        <!-- Provide site root and default themes to javascript -->
+        <script>
+            const path_to_root = "../";
+            const default_light_theme = "rust";
+            const default_dark_theme = "navy";
+            window.path_to_searchindex_js = "../searchindex.js";
+        </script>
+        <!-- Start loading toc.js asap -->
+        <script src="../toc.js"></script>
+    </head>
+    <body>
+    <div id="mdbook-help-container">
+        <div id="mdbook-help-popup">
+            <h2 class="mdbook-help-title">Keyboard shortcuts</h2>
+            <div>
+                <p>Press <kbd>←</kbd> or <kbd>→</kbd> to navigate between chapters</p>
+                <p>Press <kbd>S</kbd> or <kbd>/</kbd> to search in the book</p>
+                <p>Press <kbd>?</kbd> to show this help</p>
+                <p>Press <kbd>Esc</kbd> to hide this help</p>
+            </div>
+        </div>
+    </div>
+    <div id="body-container">
+        <!-- Work around some values being stored in localStorage wrapped in quotes -->
+        <script>
+            try {
+                let theme = localStorage.getItem('mdbook-theme');
+                let sidebar = localStorage.getItem('mdbook-sidebar');
+
+                if (theme.startsWith('"') && theme.endsWith('"')) {
+                    localStorage.setItem('mdbook-theme', theme.slice(1, theme.length - 1));
+                }
+
+                if (sidebar.startsWith('"') && sidebar.endsWith('"')) {
+                    localStorage.setItem('mdbook-sidebar', sidebar.slice(1, sidebar.length - 1));
+                }
+            } catch (e) { }
+        </script>
+
+        <!-- Set the theme before any content is loaded, prevents flash -->
+        <script>
+            const default_theme = window.matchMedia("(prefers-color-scheme: dark)").matches ? default_dark_theme : default_light_theme;
+            let theme;
+            try { theme = localStorage.getItem('mdbook-theme'); } catch(e) { }
+            if (theme === null || theme === undefined) { theme = default_theme; }
+            const html = document.documentElement;
+            html.classList.remove('rust')
+            html.classList.add(theme);
+            html.classList.add("js");
+        </script>
+
+        <input type="checkbox" id="sidebar-toggle-anchor" class="hidden">
+
+        <!-- Hide / unhide sidebar before it is displayed -->
+        <script>
+            let sidebar = null;
+            const sidebar_toggle = document.getElementById("sidebar-toggle-anchor");
+            if (document.body.clientWidth >= 1080) {
+                try { sidebar = localStorage.getItem('mdbook-sidebar'); } catch(e) { }
+                sidebar = sidebar || 'visible';
+            } else {
+                sidebar = 'hidden';
+                sidebar_toggle.checked = false;
+            }
+            if (sidebar === 'visible') {
+                sidebar_toggle.checked = true;
+            } else {
+                html.classList.remove('sidebar-visible');
+            }
+        </script>
+
+        <nav id="sidebar" class="sidebar" aria-label="Table of contents">
+            <!-- populated by js -->
+            <mdbook-sidebar-scrollbox class="sidebar-scrollbox"></mdbook-sidebar-scrollbox>
+            <noscript>
+                <iframe class="sidebar-iframe-outer" src="../toc.html"></iframe>
+            </noscript>
+            <div id="sidebar-resize-handle" class="sidebar-resize-handle">
+                <div class="sidebar-resize-indicator"></div>
+            </div>
+        </nav>
+
+        <div id="page-wrapper" class="page-wrapper">
+
+            <div class="page">
+                <div id="menu-bar-hover-placeholder"></div>
+                <div id="menu-bar" class="menu-bar sticky">
+                    <div class="left-buttons">
+                        <label id="sidebar-toggle" class="icon-button" for="sidebar-toggle-anchor" title="Toggle Table of Contents" aria-label="Toggle Table of Contents" aria-controls="sidebar">
+                            <i class="fa fa-bars"></i>
+                        </label>
+                        <button id="theme-toggle" class="icon-button" type="button" title="Change theme" aria-label="Change theme" aria-haspopup="true" aria-expanded="false" aria-controls="theme-list">
+                            <i class="fa fa-paint-brush"></i>
+                        </button>
+                        <ul id="theme-list" class="theme-popup" aria-label="Themes" role="menu">
+                            <li role="none"><button role="menuitem" class="theme" id="default_theme">Auto</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="light">Light</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="rust">Rust</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="coal">Coal</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="navy">Navy</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="ayu">Ayu</button></li>
+                        </ul>
+                        <button id="search-toggle" class="icon-button" type="button" title="Search (`/`)" aria-label="Toggle Searchbar" aria-expanded="false" aria-keyshortcuts="/ s" aria-controls="searchbar">
+                            <i class="fa fa-search"></i>
+                        </button>
+                    </div>
+
+                    <h1 class="menu-title">Veld — Agentic Memory</h1>
+
+                    <div class="right-buttons">
+                        <a href="../print.html" title="Print this book" aria-label="Print this book">
+                            <i id="print-button" class="fa fa-print"></i>
+                        </a>
+                        <a href="https://github.com/Portll/veld" title="Git repository" aria-label="Git repository">
+                            <i id="git-repository-button" class="fa fa-github"></i>
+                        </a>
+                        <a href="https://github.com/Portll/veld/edit/main/docs/src/decisions/0008-local-ipc-transport.md" title="Suggest an edit" aria-label="Suggest an edit" rel="edit">
+                            <i id="git-edit-button" class="fa fa-edit"></i>
+                        </a>
+
+                    </div>
+                </div>
+
+                <div id="search-wrapper" class="hidden">
+                    <form id="searchbar-outer" class="searchbar-outer">
+                        <div class="search-wrapper">
+                            <input type="search" id="searchbar" name="searchbar" placeholder="Search this book ..." aria-controls="searchresults-outer" aria-describedby="searchresults-header">
+                            <div class="spinner-wrapper">
+                                <i class="fa fa-spinner fa-spin"></i>
+                            </div>
+                        </div>
+                    </form>
+                    <div id="searchresults-outer" class="searchresults-outer hidden">
+                        <div id="searchresults-header" class="searchresults-header"></div>
+                        <ul id="searchresults">
+                        </ul>
+                    </div>
+                </div>
+
+                <!-- Apply ARIA attributes after the sidebar and the sidebar toggle button are added to the DOM -->
+                <script>
+                    document.getElementById('sidebar-toggle').setAttribute('aria-expanded', sidebar === 'visible');
+                    document.getElementById('sidebar').setAttribute('aria-hidden', sidebar !== 'visible');
+                    Array.from(document.querySelectorAll('#sidebar a')).forEach(function(link) {
+                        link.setAttribute('tabIndex', sidebar === 'visible' ? 0 : -1);
+                    });
+                </script>
+
+                <div id="content" class="content">
+                    <main>
+                        <hr />
+<h2>id: 0008
+title: Whether veld takes upstream's authenticated local IPC transport
+status: draft
+date: 2026-10-04</h2>
+<h1 id="0008--whether-veld-takes-upstreams-authenticated-local-ipc-transport"><a class="header" href="#0008--whether-veld-takes-upstreams-authenticated-local-ipc-transport">0008 — Whether veld takes upstream's authenticated local IPC transport</a></h1>
+<p>Upstream shodh-memory #399 (merge <code>2843d91f</code>, 2026-07-15) adds a second way into the server: an
+authenticated local IPC endpoint beside the HTTP listener. W1 of the upstream catch-up
+(<code>docs/upstream/PLAN.md</code>) opens with this decision; the ledger row stays <code>pending</code> until it is made.</p>
+<h2 id="what-399-does"><a class="header" href="#what-399-does">What #399 does</a></h2>
+<ul>
+<li><strong>One local endpoint, the same route table.</strong> The server binds a Unix-domain socket (Linux,
+macOS) or a named pipe (Windows) at startup and dispatches each request into the same Axum router
+the HTTP listener serves. Defaults: <code>~/.local/share/shodh/shodh-memory.sock</code>,
+<code>~/Library/Application Support/shodh/shodh-memory.sock</code>, <code>\\.\pipe\shodh-memory-&lt;user SID&gt;</code>;
+<code>SHODH_IPC_ENDPOINT</code> overrides.</li>
+<li><strong>On by default, non-fatal.</strong> A bind failure is logged and the server carries on over HTTP.
+<code>SHODH_IPC_ENABLED=false</code> turns it off; <code>SHODH_IPC_REQUIRED=true</code> makes server and Rust client
+fail closed.</li>
+<li><strong>OS access control.</strong> The socket is 0600 inside a 0700 parent opened with <code>O_NOFOLLOW</code>, both
+ends check the peer UID, and stale-socket cleanup checks owner, type, liveness and inode. The
+Windows pipe carries a protected DACL for the current user and LocalSystem, refuses remote
+clients, and both ends check the peer account.</li>
+<li><strong>Mutual authentication without sending the key.</strong> Protocol v2 is newline-delimited JSON, one
+request per connection, frames capped at 8 MiB. A client first sends <code>GET /health</code> with a random
+challenge; the server answers with its per-process nonce and an HMAC proof per configured API
+key. Each request then carries an HMAC over the nonce, request id, method, path and raw body,
+checked before any route or body processing, and each response carries a proof bound to the
+request. The API key itself never crosses the socket.</li>
+<li><strong>Limits.</strong> At most 16 connections in the pre-authentication stage, two seconds each, and a
+separate dispatch concurrency limit. Streaming routes (SSE, WebSocket) are refused with 501;
+public, webhook and HTML routes are not exposed.</li>
+<li><strong>Clients.</strong> The Rust MCP client (<code>shodh serve</code>) prefers IPC and falls back to HTTP. The
+TypeScript MCP server uses IPC when <code>SHODH_IPC_ENDPOINT</code> is set, through a 566-line client, and on
+Windows routes pipe I/O through helper processes of the Rust binary.</li>
+<li><strong>Size.</strong> 3,924 added lines across 21 files: <code>src/local_ipc.rs</code> (2,287), <code>mcp-server/ipc-client.ts</code>
+(566) and its tests (352), plus changes to <code>server.rs</code>, <code>cli.rs</code>, <code>auth.rs</code> and the MCP server.</li>
+</ul>
+<p>Upstream's own design note lists what it does not do: the streaming and public-route exclusion
+lists are kept by hand, because Axum cannot enumerate routes; HTTP middleware (rate limiting, CORS,
+security headers) does not run on IPC requests, and new middleware does not cover IPC
+automatically; responses lose their headers and content type and are capped at 8 MiB where HTTP has
+no cap; and an API key keeps full authority over every <code>user_id</code>.</p>
+<h2 id="velds-loopback-clients-today"><a class="header" href="#velds-loopback-clients-today">veld's loopback clients today</a></h2>
+<p>Every local client reaches the server over HTTP on <code>127.0.0.1:3030</code> with the API key in
+<code>X-API-Key</code>:</p>
+<ul>
+<li>the menu-bar supervisor (<code>veld-desktop</code>), which writes <code>VELD_API_URL</code>, <code>VELD_API_KEY</code> and
+<code>VELD_USER_ID</code> into <code>~/.config/veld/&lt;user&gt;/connection.env</code> for each enabled project;</li>
+<li>the TUI (<code>tui/</code>) and its event stream;</li>
+<li>the Rust MCP server (<code>veld serve</code>, <code>src/mcp/client.rs</code>) and the TypeScript MCP server
+(<code>@veld/memory-mcp</code>);</li>
+<li>the Claude Code hooks (<code>hooks/memory-hook.ts</code>, the shell hooks, <code>statusline.ts</code>) and
+<code>veld hook ...</code>;</li>
+<li>discovery through <code>src/instance_registry.rs</code>, which advertises host and port.</li>
+</ul>
+<p>The listener binds loopback only, every protected route sits behind <code>auth_middleware</code>, and the
+route inventory test (<code>public_router_paths_match_const</code>) pins which paths are public.</p>
+<h2 id="what-adopting-it-would-mean-for-veld"><a class="header" href="#what-adopting-it-would-mean-for-veld">What adopting it would mean for veld</a></h2>
+<ul>
+<li><strong>Auth runs in two places.</strong> veld's <code>auth_middleware</code> does more than check a key: under
+<code>multi-tenant</code> it binds the key to a tenant and attaches <code>AuthenticatedUser</code>, which
+<code>resolve_request_user_id</code> enforces on every handler; <code>/api/user_auth/*</code> uses session tokens.
+#399 dispatches past the HTTP middleware, so the port has to rebuild the tenant binding inside the
+IPC layer, or an IPC request would reach handlers without the binding HTTP requests carry.
+Upstream's statement that a key has authority over every namespace is not true of veld's
+multi-tenant mode.</li>
+<li><strong>The middleware stack splits.</strong> Rate limiting (<code>rate_limit_governance</code>), security headers and
+request timeouts would apply to HTTP only, and each new layer would need an IPC decision.</li>
+<li><strong>The route inventory has to cover a second transport.</strong> The hand-kept streaming and public
+lists would join the route and tool auth inventory (PLAN 1.6), so a new route that is public or
+streaming fails a test until it is classified for IPC.</li>
+<li><strong>Every client gains a second path.</strong> The TypeScript MCP server takes the IPC client; the Rust MCP
+client and <code>veld hook</code> take the Rust one; the desktop supervisor would write an endpoint as well
+as a URL into <code>connection.env</code>; the shell hooks use <code>curl</code> and stay on HTTP. The instance
+registry would advertise the endpoint.</li>
+<li><strong>The endpoint lands in the data directory.</strong> The default socket sits in
+<code>~/Library/Application Support/veld/</code>, which holds the live store, and #399 tightens its parent
+to 0700, which the backup, migrate and boot-guard paths would then see.</li>
+<li><strong>What it buys.</strong> A second local OS user, or a sandboxed process without the key, cannot use the
+socket, and the key stays off the wire. On loopback HTTP a local process still needs the key, and
+reading loopback traffic already needs root. The gain is real on shared multi-user hosts and
+small on a single-user workstation, which is how veld runs today.</li>
+</ul>
+<h2 id="options"><a class="header" href="#options">Options</a></h2>
+<ol>
+<li><strong>Do not take it now.</strong> Keep HTTP with the API key as the only local transport. Record the row as
+<code>declined</code> with this ADR as the reason, and revisit when a deployment needs OS-level peer
+authentication (a shared host, or tenants that must not see each other's sockets).</li>
+<li><strong>Take it as upstream ships it.</strong> On by default, all clients prefer IPC. Largest change and
+largest surface: a second entry point beside HTTP, and the auth and middleware split above.</li>
+<li><strong>Take it opt-in, Unix first.</strong> <code>VELD_IPC_ENABLED</code> off by default; the IPC dispatch runs veld's
+key and tenant-binding check (one function shared with <code>auth_middleware</code>, not a copy); the route
+inventory test classifies every route for IPC; clients use IPC only when an endpoint is
+configured; the Windows named pipe follows once a Windows deployment exists.</li>
+<li><strong>Take only the transport-independent parts.</strong> Nothing in #399 improves the HTTP path on its own:
+the HMAC request proof only makes sense with the per-process nonce exchange, so this collapses
+into option 1.</li>
+</ol>
+<h2 id="recommendation"><a class="header" href="#recommendation">Recommendation</a></h2>
+<p>Option 1 now, with option 3 as the shape if a deployment needs it. Taking #399 means a second
+authenticated entry point whose auth and middleware must be kept equal to HTTP's by hand, for a
+gain that veld's single-user, loopback-only deployments do not need.</p>
+<h2 id="consequences"><a class="header" href="#consequences">Consequences</a></h2>
+<ul>
+<li>Until this is decided, the ledger row for #399 stays <code>pending</code> with the reason
+"awaiting ADR 0008".</li>
+<li>If option 1 is chosen, the row becomes <code>declined</code> naming this ADR, and the quarterly review of
+declined rows (PLAN, phase 4) reconsiders it.</li>
+<li>If option 3 is chosen, the port is its own wave item: the shared auth function and the route
+classification test land first, then the server listener, then each client.</li>
+</ul>
+
+                    </main>
+
+                    <nav class="nav-wrapper" aria-label="Page navigation">
+                        <!-- Mobile navigation buttons -->
+                            <a rel="prev" href="../decisions/0007-rocksdb-default-engine.html" class="mobile-nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                                <i class="fa fa-angle-left"></i>
+                            </a>
+
+                            <a rel="next prefetch" href="../decisions/0009-index-text-derived-not-stored.html" class="mobile-nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                                <i class="fa fa-angle-right"></i>
+                            </a>
+
+                        <div style="clear: both"></div>
+                    </nav>
+                </div>
+            </div>
+
+            <nav class="nav-wide-wrapper" aria-label="Page navigation">
+                    <a rel="prev" href="../decisions/0007-rocksdb-default-engine.html" class="nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                        <i class="fa fa-angle-left"></i>
+                    </a>
+
+                    <a rel="next prefetch" href="../decisions/0009-index-text-derived-not-stored.html" class="nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                        <i class="fa fa-angle-right"></i>
+                    </a>
+            </nav>
+
+        </div>
+
+
+
+
+        <script>
+            window.playground_copyable = true;
+        </script>
+
+
+        <script src="../elasticlunr.min.js"></script>
+        <script src="../mark.min.js"></script>
+        <script src="../searcher.js"></script>
+
+        <script src="../clipboard.min.js"></script>
+        <script src="../highlight.js"></script>
+        <script src="../book.js"></script>
+
+        <!-- Custom JS scripts -->
+        <script src="../mermaid.min.js"></script>
+        <script src="../mermaid-init.js"></script>
+
+
+
+    </div>
+    </body>
+</html>

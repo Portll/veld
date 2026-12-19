@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["resolve_or_fit","resolve_or_fit_with_secondary"]};

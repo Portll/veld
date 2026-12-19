@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["MODEL_ID"],"fn":["pool_size_from_env"],"struct":["NomicConfig","NomicEmbedder"]};

@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["spawn_wiki_watcher","wiki_watch_enabled"]};

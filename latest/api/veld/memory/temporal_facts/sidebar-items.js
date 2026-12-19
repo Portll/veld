@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["ContradictionType","EventType","ResolvedTime","TemporalBound"],"fn":["detect_semantic_opposition","extract_temporal_facts","last_weekday","next_weekday","query_signals_planned_intent","resolve_relative_time","text_similarity"],"struct":["TemporalFact","TemporalFactStore"]};
