@@ -169,6 +169,11 @@ pub const ROUTES: &[(&str, &str, Access)] = &[
     ("POST", "/api/admin/storage/export", Read),
     ("POST", "/api/admin/storage/import", Write),
     ("POST", "/api/admin/storage/migrate", Write),
+    // Moving the primary embedder re-embeds every record, as reembed does; cancelling
+    // only stops this process's own job, so a follower can still stop one.
+    ("GET", "/api/admin/embedder/swap", Read),
+    ("POST", "/api/admin/embedder/swap", Write),
+    ("POST", "/api/admin/embedder/swap/cancel", Local),
     ("GET", "/api/admin/replication/status", Read),
     ("GET", "/api/admin/replication/records", Read),
     // Unfollowing is how an operator promotes a follower.
