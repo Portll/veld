@@ -6,7 +6,7 @@
 
 # Configuration Reference
 
-Veld is configured via environment variables. The generator scanned `src/**/*.rs` and found **187** distinct `VELD_*` and `SHODH_*` variables, read directly or through a named constant.
+Veld is configured via environment variables. The generator scanned `src/**/*.rs` and found **193** distinct `VELD_*` and `SHODH_*` variables, read directly or through a named constant.
 
 | Variable | Default | First seen in |
 |---|---|---|
@@ -52,7 +52,7 @@ Veld is configured via environment variables. The generator scanned `src/**/*.rs
 | `VELD_BACKUP_INTERVAL` | — | `src/config.rs` |
 | `VELD_BACKUP_MAX_COUNT` | — | `src/config.rs` |
 | `VELD_CA_CERT` | — | `src/replication.rs` |
-| `VELD_COLLECTIVE_STORE_DIR` | — | `src/config.rs` |
+| `VELD_COLLECTIVE_STORE_DIR` | — | `src/auth.rs` |
 | `VELD_CORS_CREDENTIALS` | — | `src/config.rs` |
 | `VELD_CORS_HEADERS` | — | `src/config.rs` |
 | `VELD_CORS_MAX_AGE` | — | `src/config.rs` |
@@ -71,6 +71,8 @@ Veld is configured via environment variables. The generator scanned `src/**/*.rs
 | `VELD_DIALS_RERANK_MODEL` | — | `src/memory/dials.rs` |
 | `VELD_DOCS_DIR` | — | `src/handlers/docs.rs` |
 | `VELD_EMBEDDER` | — | `src/memory/mod.rs` |
+| `VELD_EMBEDDER_SWAP_MIN_FREE_BYTES` | — | `src/handlers/embedder_swap.rs` |
+| `VELD_EMBEDDER_SWAP_TARGET_WAIT_SECS` | — | `src/handlers/embedder_swap.rs` |
 | `VELD_EMBEDDING_API_FALLBACK_URL` | — | `src/embeddings/http_embedder.rs` |
 | `VELD_EMBEDDING_API_KEY` | — | `src/embeddings/http_embedder.rs` |
 | `VELD_EMBEDDING_API_MAX_TOKENS` | — | `src/embeddings/http_embedder.rs` |
@@ -86,8 +88,8 @@ Veld is configured via environment variables. The generator scanned `src/**/*.rs
 | `VELD_ENCLAVE_HELPER` | — | `src/keyring/enclave.rs` |
 | `VELD_ENCRYPTION_KEY` | — | `src/legacy_field_encryption.rs` |
 | `VELD_ENFORCE_HTTPS` | — | `src/integrations/mod.rs` |
-| `VELD_ENV` | — | `src/config.rs` |
-| `VELD_EVAL_NOW` | — | `src/memory/ablation.rs` |
+| `VELD_ENV` | — | `src/auth.rs` |
+| `VELD_EVAL_NOW` | — | `src/graph_memory.rs` |
 | `VELD_GAP_TIMEOUT` | — | `src/config.rs` |
 | `VELD_GAP_WORKER_CHUNK_ROWS` | — | `src/config.rs` |
 | `VELD_GAP_WORKER_CPU_PCT` | — | `src/config.rs` |
@@ -99,7 +101,7 @@ Veld is configured via environment variables. The generator scanned `src/**/*.rs
 | `VELD_INTENT_LOG_SEGMENT_MB` | — | `src/config.rs` |
 | `VELD_JOURNAL_FORGET_PURGE_DAYS` | — | `src/config.rs` |
 | `VELD_KEYRING_PATH` | — | `src/keyring.rs` |
-| `VELD_KEYSTORE_PATH` | — | `src/keystore.rs` |
+| `VELD_KEYSTORE_PATH` | — | `src/handlers/health.rs` |
 | `VELD_KEY_USER_BINDINGS_PATH` | — | `src/auth.rs` |
 | `VELD_KMS_WRAP_KEY` | — | `src/keystore.rs` |
 | `VELD_LAZY_CROSS_ENCODER` | — | `src/embeddings/cross_encoder.rs` |
@@ -111,13 +113,15 @@ Veld is configured via environment variables. The generator scanned `src/**/*.rs
 | `VELD_LLM_HOST` | `_\| decl.default.clone(` | `src/query_parsing/llm_parser.rs` |
 | `VELD_LLM_MODEL` | `_\|` | `src/memory/llm.rs` |
 | `VELD_LLM_REFINER_API_KEY` | — | `src/memory/llm_refiner.rs` |
-| `VELD_LLM_REFINER_ENDPOINT` | — | `src/memory/llm_refiner.rs` |
-| `VELD_LLM_REFINER_MODEL` | — | `src/memory/llm_refiner.rs` |
+| `VELD_LLM_REFINER_ENDPOINT` | — | `src/bin/llm_eval.rs` |
+| `VELD_LLM_REFINER_MODEL` | — | `src/bin/llm_eval.rs` |
 | `VELD_LLM_URL` | `_\| {` | `src/query_parsing/llm_parser.rs` |
 | `VELD_LOG_PERIODIC_SCALES` | — | `src/config.rs` |
 | `VELD_MAINTENANCE_INTERVAL` | — | `src/config.rs` |
-| `VELD_MASTER_PASSPHRASE` | — | `src/keystore.rs` |
+| `VELD_MASTER_PASSPHRASE` | — | `src/cli.rs` |
+| `VELD_MAX_BLOCKING_THREADS` | — | `src/server.rs` |
 | `VELD_MAX_CONCURRENT` | — | `src/config.rs` |
+| `VELD_MAX_CONTENT_BYTES` | — | `src/validation.rs` |
 | `VELD_MAX_ENTITIES` | — | `src/config.rs` |
 | `VELD_MAX_USERS` | — | `src/config.rs` |
 | `VELD_MEMORY_PATH` | — | `src/config.rs` |
@@ -126,7 +130,7 @@ Veld is configured via environment variables. The generator scanned `src/**/*.rs
 | `VELD_MODEL_TAPE_RECORD` | — | `src/embeddings/model_tape.rs` |
 | `VELD_MODEL_TAPE_REPLAY` | — | `src/embeddings/model_tape.rs` |
 | `VELD_MSSQL_ADO_STRING` | — | `src/config.rs` |
-| `VELD_MULTI_TENANT` | — | `src/config.rs` |
+| `VELD_MULTI_TENANT` | — | `src/auth.rs` |
 | `VELD_NER_CONFIDENCE` | — | `src/embeddings/ner.rs` |
 | `VELD_NER_MODEL_PATH` | — | `src/embeddings/ner.rs` |
 | `VELD_NEW_MASTER_PASSPHRASE` | — | `src/cli.rs` |
@@ -140,7 +144,7 @@ Veld is configured via environment variables. The generator scanned `src/**/*.rs
 | `VELD_ONNX_THREADS` | — | `src/embeddings/minilm.rs` |
 | `VELD_ORPHAN_REPAIR` | `On by default.` | `src/memory/orphan_repair.rs` |
 | `VELD_PACKAGE_DIR` | — | `src/embeddings/minilm.rs` |
-| `VELD_PORT` | — | `src/config.rs` |
+| `VELD_PORT` | — | `src/cli.rs` |
 | `VELD_POSTGRES_URL` | — | `src/config.rs` |
 | `VELD_PROBE_IDS` | — | `src/memory/storage.rs` |
 | `VELD_PROBE_STORE` | — | `src/memory/storage.rs` |
@@ -148,7 +152,8 @@ Veld is configured via environment variables. The generator scanned `src/**/*.rs
 | `VELD_QUERY_NER` | — | `src/handlers/state.rs` |
 | `VELD_RATE_BURST` | — | `src/config.rs` |
 | `VELD_RATE_LIMIT` | — | `src/config.rs` |
-| `VELD_RECALL_READONLY` | — | `src/recall_harness/runner.rs` |
+| `VELD_RECALL_READONLY` | — | `src/graph_memory.rs` |
+| `VELD_REDACT_SECRETS` | — | `src/redaction.rs` |
 | `VELD_RELATIONAL_BACKEND` | — | `src/config.rs` |
 | `VELD_RELATIONAL_SQLITE_PATH` | — | `src/config.rs` |
 | `VELD_REPLICATE_ADMIN_KEY` | — | `src/replication.rs` |
@@ -158,6 +163,7 @@ Veld is configured via environment variables. The generator scanned `src/**/*.rs
 | `VELD_REPLICATE_FROM` | — | `src/replication.rs` |
 | `VELD_REPLICATE_INSECURE_HTTP` | — | `src/replication.rs` |
 | `VELD_REPLICATE_INTERVAL_SECS` | — | `src/replication.rs` |
+| `VELD_REPO` | — | `src/change_record.rs` |
 | `VELD_REQUEST_TIMEOUT` | — | `src/config.rs` |
 | `VELD_RERANK_DEPTH` | — | `src/embeddings/cross_encoder.rs` |
 | `VELD_SECONDARY_EMBEDDER` | — | `src/memory/mod.rs` |
@@ -165,13 +171,13 @@ Veld is configured via environment variables. The generator scanned `src/**/*.rs
 | `VELD_SIMILARITY_SCALE` | — | `src/similarity/scale.rs` |
 | `VELD_SLEEP_TIME_PROFILE` | — | `src/server.rs` |
 | `VELD_SPACE_CODEC` | — | `src/memory/space_index.rs` |
-| `VELD_SPACE_MIGRATION_BATCH` | — | `src/memory/mod.rs` |
-| `VELD_SPACE_MIGRATION_TICK_SECS` | — | `src/memory/mod.rs` |
+| `VELD_SPACE_MIGRATION_BATCH` | — | `src/memory/space_migration.rs` |
+| `VELD_SPACE_MIGRATION_TICK_SECS` | — | `src/memory/space_migration.rs` |
 | `VELD_STORAGE_BACKEND` | — | `src/config.rs` |
 | `VELD_SUPABASE_DB_PASSWORD` | — | `src/config.rs` |
 | `VELD_SUPABASE_PROJECT_REF` | — | `src/config.rs` |
 | `VELD_TEST_INTEGRATION_URL` | — | `src/integrations/mod.rs` |
-| `VELD_TLS_ACK` | — | `src/server.rs` |
+| `VELD_TLS_ACK` | — | `src/handlers/keys.rs` |
 | `VELD_TLS_PORT` | — | `src/config.rs` |
 | `VELD_UI_PLUMBING_EXTRA` | — | `src/handlers/ui.rs` |
 | `VELD_UI_USER_ID` | — | `src/handlers/ui.rs` |
@@ -193,10 +199,10 @@ Veld is configured via environment variables. The generator scanned `src/**/*.rs
 | `VELD_ZENOH_EMBED_MODEL` | — | `src/embeddings/zenoh_embedder.rs` |
 | `VELD_ZENOH_EMBED_PREFIX` | `_\|` | `src/embeddings/zenoh_embedder.rs` |
 | `VELD_ZENOH_EMBED_TIMEOUT_MS` | — | `src/embeddings/zenoh_embedder.rs` |
-| `VELD_ZENOH_ENABLED` | — | `src/zenoh_transport/config.rs` |
+| `VELD_ZENOH_ENABLED` | — | `src/server.rs` |
 | `VELD_ZENOH_LISTEN` | — | `src/zenoh_transport/config.rs` |
 | `VELD_ZENOH_MODE` | — | `src/zenoh_transport/config.rs` |
-| `VELD_ZENOH_PREFIX` | `_\|` | `src/zenoh_transport/config.rs` |
+| `VELD_ZENOH_PREFIX` | `_\|` | `src/server.rs` |
 
 ---
 

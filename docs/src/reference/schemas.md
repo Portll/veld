@@ -6,7 +6,7 @@
 
 # HTTP API schemas
 
-The request and response shape of every HTTP route, read from the handler signatures and the types they name: **279** routes over **591** types. `schemas.json` beside this page holds the same facts for tools and tests.
+The request and response shape of every HTTP route, read from the handler signatures and the types they name: **282** routes over **597** types. `schemas.json` beside this page holds the same facts for tools and tests.
 
 **How to read a type.** *Required* means the field has no `Option` and no serde default, so a request without it is rejected and a response always carries it. A field marked *omitted when empty* is left out of a response when it has no value. Enum variants are listed in wire form. `DateTime<Utc>` is an RFC 3339 string, `Uuid` and `MemoryId` are UUID strings, and `Value` is any JSON. A response shown as *opaque* is built by hand in the handler; read the handler for it.
 
@@ -36,6 +36,9 @@ The request and response shape of every HTTP route, read from the handler signat
 
 | Method | Path | Request | Response |
 |---|---|---|---|
+| `GET` | `/api/admin/embedder/swap` | none | `opaque` |
+| `POST` | `/api/admin/embedder/swap` | body [`StartRequest`](#startrequest) | `opaque` |
+| `POST` | `/api/admin/embedder/swap/cancel` | none | `opaque` |
 | `POST` | `/api/admin/replication/follow` | none | `opaque` |
 | `GET` | `/api/admin/replication/records` | query [`RecordsQuery`](#recordsquery) | `opaque` |
 | `GET` | `/api/admin/replication/status` | none | `opaque` |
@@ -976,16 +979,6 @@ Defined in `src/handlers/user_admin.rs`.
 |---|---|---|---|
 | `limit` | `Option<usize>` | no |  |
 
-### BackendCensus
-
-Defined in `src/storage/boot_guard.rs`. Tenants holding at least one memory, per backend, measured at boot.
-
-| Field | Type | Required | Notes |
-|---|---|---|---|
-| `rocksdb` | `usize` | yes |  |
-| `redb` | `Option<usize>` | no | `None` when this build cannot read redb, which is unknown rather than zero. |
-| `measured_at` | `chrono::DateTime<chrono::Utc>` | yes |  |
-
 ### BacklogReport
 
 Defined in `src/memory/embedding_backlog.rs`.
@@ -1073,6 +1066,7 @@ Defined in `src/handlers/remember.rs`. Single item in batch remember
 | `writer` | Option&lt;crate::memory::facets::[`DeclaredWriter`](#declaredwriter)&gt; | no | default when absent; Per-item writer identity — see [`RememberRequest::writer`]. Declared per ITEM rather than per batch: a batch is a transport convenience, and nothing guarantees every item in one came from the same session or the same model. |
 | `entities` | Vec&lt;[`DeclaredEntityInput`](#declaredentityinput)&gt; | no | default when absent; Per-item declared entities — see [`RememberRequest::entities`]. An invalid declaration fails its item, as an unknown memory type does. |
 | `repo` | `Option<String>` | no | default when absent; Per-item repository — see [`RememberRequest::repo`]. An invalid one fails its item. |
+| `branch` | `Option<String>` | no | default when absent; Per-item branch — see [`RememberRequest::branch`]. An invalid one, or one without `repo`, fails its item. |
 
 ### BatchRememberOptions
 
@@ -1510,6 +1504,8 @@ Defined in `src/memory/dials.rs`. Runtime-tunable cognitive parameters for a sin
 | `ce_top_margin` | `Option<f32>` | no | default when absent; Layer 5.97: a leading result within this fraction of rank 1's score joins the top `constants::CE_TOP_ORDER_COUNT` the cross-encoder orders; `0` leaves rank 1 alone. Default `constants::CE_TOP_MARGIN`. The `ce_top_order` signal switches the layer off. |
 | `query_coverage_weight` | `Option<f32>` | no | default when absent; score; Layer 5.36 query-term coverage weight; `0` disables. Default `constants::QUERY_COVERAGE_WEIGHT`. |
 | `people_boost_max` | `Option<f32>` | no | default when absent; Layer 5.37 person-density boost ceiling for people questions; `0` disables. Default `constants::PEOPLE_BOOST_MAX`. |
+| `scope_boost` | `Option<f32>` | no | default when absent; Layer 5.375 scope preference weight for memories from the repository and branch a question is asked from; `0` disables. Default `constants::SCOPE_BOOST`. |
+| `objective_kappa` | `Option<f32>` | no | default when absent; Objective lensing weight for the graph walk: an edge between entities the query's objective names conducts up to `1 + objective_kappa` times its weight; `0` disables. Default `constants::OBJECTIVE_KAPPA`. |
 | `use_prf` | `Option<bool>` | no | default when absent; Pseudo-relevance feedback leg. Default `constants::PRF_ENABLED_DEFAULT`. |
 | `prf_docs` | `Option<usize>` | no | default when absent; Top first-pass documents PRF reads terms from. Default `constants::PRF_DOCS`. |
 | `prf_terms` | `Option<usize>` | no | default when absent; Expansion terms PRF appends. Default `constants::PRF_TERMS`. |
@@ -2701,6 +2697,7 @@ Enum, externally tagged: a bare string for a unit variant, `{"<variant>": <paylo
 | `Command` | none |  |
 | `Observation` | none |  |
 | `Intention` | none | Prospective memory - future intention/reminder (SHO-116) Filtered from normal recall, surfaces via dedicated reminder queries or when context triggers via spreading activation |
+| `Episodic` | none | An episode: something that HAPPENED, in sequence, rather than a fact that is true. |
 
 ### ExportMifResponse
 
@@ -3486,11 +3483,15 @@ Defined in `src/handlers/health.rs`. Health response for main health endpoint
 | `user_evictions` | `usize` | yes |  |
 | `max_cache_size` | `usize` | yes |  |
 | `embedder` | Option&lt;crate::embeddings::[`PrimaryEmbedderInfo`](#primaryembedderinfo)&gt; | no | omitted when empty; The primary embedder this process chose (id, model, dimension, kind, reason). `null` until the first user's memory system has been constructed. Measured 2026-09-10: the running server was on hash-bigram vectors and nothing on this endpoint said so. |
-| `tenants_with_data` | crate::storage::boot_guard::[`BackendCensus`](#backendcensus) | yes | Tenants holding data on each backend at boot. `users_count` over an empty store is the 2026-09-10 outage; this is what tells the two apart. |
+| `embedder_swap` | Option&lt;super::embedder_swap::[`SwapStatus`](#swapstatus)&gt; | no | omitted when empty; The primary-embedder swap, once one has started in this process. |
+| `has_tenant_data` | `bool` | yes | Whether any tenant holds data, at boot. |
 | `embedding_spaces` | Vec&lt;crate::embeddings::space::[`SpaceSummary`](#spacesummary)&gt; | yes | Embedding spaces across the users in cache, summed by space: memories each index holds, backlog rows waiting for a vector in the space, and memories stored in it that an index in another space refused. Space ids name models and widths, never a tenant. |
 | `orphaned_corpora` | `usize` | yes | omitted when empty; Users in cache whose corpus no index here can search by vector: memories stored, none indexed, vectors waiting. Any makes `status` degraded. A count, never a tenant id. |
 | `space_migrations` | Vec&lt;crate::memory::space_migration::[`MigrationProgress`](#migrationprogress)&gt; | yes | omitted when empty; Space migrations under way for users in cache: a change of embedder re-embedding in the background, or the one-time stamp of spaces. Absent when none is running. |
 | `write_latch` | Vec&lt;crate::storage::write_latch::[`LatchSnapshot`](#latchsnapshot)&gt; | yes | omitted when empty; One entry per store currently refusing writes; absent when none is. Measured 2026-10-11: this endpoint served `healthy` through 11,088 consecutive failed writes. |
+| `embedder_fallbacks` | `u64` | yes | Embeddings produced by the fallback path because the embedder was unavailable. |
+| `encryption_at_rest` | `&'static str` | yes | Whether the store is encrypted at rest: `enabled` or `disabled`. |
+| `write_divergences` | `u64` | yes | Writes that landed in the primary store but not in a derived store. |
 
 ### HiddenCount
 
@@ -5113,6 +5114,8 @@ Defined in `src/handlers/recall.rs`. Request for proactive context - returns rel
 | `emotional_valence` | `Option<f32>` | no | default when absent; Emotional valence for auto-ingested memories (FIX-05) |
 | `emotional_arousal` | `Option<f32>` | no | default when absent; Emotional arousal for auto-ingested memories (FIX-05) |
 | `repo` | `Option<String>` | no | default when absent; Surface only memories scoped to this repository slug, and scope auto-ingested memories to it. Todos, reminders and facts are not scoped. |
+| `scope` | Option&lt;super::types::[`ScopeRequest`](#scoperequest)&gt; | no | default when absent; Where the context is asked from. Memories from this repository and branch are preferred by the `scope_boost` dial; none is hidden. `repo` above is the filter. |
+| `objective` | `Option<String>` | no | default when absent; What the caller is working on, as free text (a plan and task title, say). The graph walk conducts more strongly between entities it names, weighed by the `objective_kappa` dial; nothing is hidden. |
 
 ### ProactiveContextResponse
 
@@ -5542,7 +5545,8 @@ Defined in `src/handlers/recall.rs`. Recall memories by tags
 | Field | Type | Required | Notes |
 |---|---|---|---|
 | `user_id` | `String` | yes |  |
-| `tags` | `Vec<String>` | yes | Tags to search for (returns memories matching ANY of these tags) |
+| `tags` | `Vec<String>` | no | default when absent; Tags to search for (returns memories matching ANY of these tags) |
+| `all_tags` | `Vec<String>` | no | default when absent; Tags a memory must carry every one of, on top of matching `tags`; with `tags` empty a memory matches on these alone. Applied before `limit`, so `kind:decision` with `project:veld` returns the newest decisions in that project, not the newest decisions of any project with the rest filtered out afterwards. |
 | `limit` | `Option<usize>` | no | Maximum number of results (default: 50) |
 | `include_embeddings` | `bool` | no | default when absent; Both embedding vectors are about 17 KB per memory; a caller that reads text does not need them. |
 | `include_derived` | `bool` | no | default when absent; Also match tags veld derived from the content (NER, keywords, ingest hints). Off by default: a keyword such as `handoff` or `decision` pulled out of the text would otherwise answer for the writer's own tag of the same name. |
@@ -5645,7 +5649,9 @@ Defined in `src/handlers/types.rs`.
 | `id` | `String` | yes |  |
 | `experience` | [`RecallExperience`](#recallexperience) | yes |  |
 | `importance` | `f32` | yes | score |
-| `created_at` | `String` | yes |  |
+| `created_at` | `String` | yes | When the memory was written: the date its content was mentioned. |
+| `occurred` | `Option<Vec<String>>` | no | omitted when empty; Dates the content says something happened, resolved against `created_at` ("last Saturday" in a memory written on 2023-05-08 reads `2023-05-06`). A day is `YYYY-MM-DD`, a month `YYYY-MM`, a year `YYYY`; an open or fuzzy one is prefixed `after `, `before ` or `around `. Resolved when the memory is returned and never stored or indexed, so it does not move ranking. Absent when the content names no date that resolves. |
+| `planned` | `Option<Vec<String>>` | no | omitted when empty; Dates the content says something is planned for, in the same form as `occurred`. |
 | `score` | `f32` | yes | The pipeline's unified score divided by the top result's, so it sits in `[0, 1]`, falls with rank, and the gap between two results means something. Rank-based when the pipeline attached no score. |
 | `raw_score` | `Option<f32>` | no | omitted when empty; score; The unified score as the pipeline left it, unnormalised, so a reader can check a ranking against its signal attribution. Absent when the pipeline attached none. |
 | `tier` | `String` | yes |  |
@@ -5686,8 +5692,12 @@ Defined in `src/handlers/types.rs`. Simplified recall request - just query text
 | `as_of` | `Option<chrono::DateTime<chrono::Utc>>` | no | default when absent; R6 bi-temporal as-of: return memories valid AS OF this instant (point-in-time query) instead of the default "currently valid" filter. |
 | `tags` | `Option<Vec<String>>` | no | default when absent; Filter by tags (any match). Ported from shodh-memory `5aa1d5d`: the field was absent here, so serde dropped it and a tagged recall returned untagged records while looking filtered. MemoryQuery already enforced the filter; only the wiring was missing. |
 | `repo` | `Option<String>` | no | default when absent; Return only memories scoped to this repository slug (ASCII case-insensitive). Todos, reminders and facts are not scoped. |
+| `scope` | Option&lt;[`ScopeRequest`](#scoperequest)&gt; | no | default when absent; Where the question is asked from. Memories from this repository and branch are preferred by the `scope_boost` dial; none is hidden. `repo` above is the filter. |
+| `objective` | `Option<String>` | no | default when absent; What the caller is working on, as free text (a plan and task title, say). The graph walk conducts more strongly between entities it names, weighed by the `objective_kappa` dial; nothing is hidden. |
 | `episode_id` | `Option<String>` | no | default when absent; The asking session's transcript id, recorded on the recall event log. |
 | `layers` | `Option<String>` | no | default when absent; Pipeline rung for per-layer attribution: "vamana_only", "+spreading", "+bm25", "+rerank", "+facts" or "full". Omitted means full, the production pipeline. |
+| `fast` | `bool` | no | default when absent; Latency-bounded recall for prompt hooks: the vector and BM25 legs only, and no reminders, todos, facts or lineage in the response. |
+| `min_score` | `Option<f32>` | no | default when absent; score; Drop memories whose `score` is below this floor, in 0..=1. `score` is relative to the top result of this recall, so the floor trims a long tail; it is not a calibrated relevance threshold. |
 
 ### RecallResponse
 
@@ -5820,6 +5830,19 @@ Defined in `src/memory/facets.rs`. A detected recurrence pattern. Free-form for 
 |---|---|---|---|
 | `period` | `Option<String>` | no | e.g. `"weekly"`, `"daily"`, `"monthly"`. |
 | `description` | `Option<String>` | no | Free-form description of the recurrence rule. |
+
+### RedactionSummary
+
+Defined in `src/redaction.rs`. What was redacted, in a shape a client can read.
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `key` | `usize` | yes |  |
+| `private_key` | `usize` | yes |  |
+| `token` | `usize` | yes |  |
+| `login` | `usize` | yes |  |
+| `secret` | `usize` | yes |  |
+| `total` | `usize` | yes |  |
 
 ### ReembedResponse
 
@@ -6086,6 +6109,7 @@ Defined in `src/handlers/remember.rs`. Remember request - store a new memory
 | `writer` | Option&lt;crate::memory::facets::[`DeclaredWriter`](#declaredwriter)&gt; | no | default when absent; WHO IS WRITING THIS, as the caller describes itself — session, model, transcript, workspace. Optional, and recorded verbatim under `session.declared`; nothing here is verified and nothing here grants anything. See [`crate::memory::facets::DeclaredWriter`] for why it has to come from the caller: the server's own session detection describes the server. |
 | `entities` | Vec&lt;[`DeclaredEntityInput`](#declaredentityinput)&gt; | no | default when absent; Typed entities the writer declares this memory is about. See [`crate::declared_entities`]: validated (400 on an unknown label, a weight outside [0, 1], or more than 50), exempt from the derived-entity cut, and stored as authored tags. |
 | `repo` | `Option<String>` | no | default when absent; Repository slug this memory belongs to, e.g. `"Portll/veld"`. Stored as the leading [`crate::memory::facets::Place::Repo`]; a recall with `repo` set returns only memories scoped to it. |
+| `branch` | `Option<String>` | no | default when absent; Branch of `repo` this memory was written on, e.g. `"main"`. Recorded on the same [`crate::memory::facets::Place::Repo`] and preferred by recall's `scope` when it names the same branch. Only meaningful with `repo`: a branch without one is refused (400). |
 
 ### RememberResponse
 
@@ -6095,6 +6119,7 @@ Defined in `src/handlers/remember.rs`. Remember response
 |---|---|---|---|
 | `id` | `String` | yes |  |
 | `success` | `bool` | yes |  |
+| `redacted` | Option&lt;crate::redaction::[`RedactionSummary`](#redactionsummary)&gt; | no | omitted when empty; What was redacted from the stored content, when anything was. |
 
 ### ReminderActionResponse
 
@@ -6437,6 +6462,15 @@ Defined in `src/memory/gap_topology/scope.rs`. The scope a result covers.
 | `nodes_analyzed` | `usize` | yes | Entities the analysis ran over. |
 | `sampled` | `bool` | yes | Fewer entities were analyzed than matched. |
 | `sample_method` | `Option<&'static str>` | no | How the sample was drawn, when `sampled`. |
+
+### ScopeRequest
+
+Defined in `src/handlers/types.rs`. Where a recall is asked from: the asker's repository and, when known, its branch.
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `repo` | `String` | yes | Repository slug, compared ASCII case-insensitively. |
+| `branch` | `Option<String>` | no | default when absent; Branch the asker has checked out, compared exactly. |
 
 ### ScoreStats
 
@@ -6947,6 +6981,14 @@ Defined in `src/handlers/graph.rs`.
 | `min_tags` | `Option<usize>` | no |  |
 | `limit` | `Option<usize>` | no |  |
 
+### StartRequest
+
+Defined in `src/handlers/embedder_swap.rs`.
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `id` | `String` | yes | A canonical embedder id: `nomic…`, `minilm…`, `arctic…` or `http(s)://host#model`. |
+
 ### StatsQuery
 
 Defined in `src/handlers/users.rs`. Query parameters for stats endpoint
@@ -7003,6 +7045,59 @@ Defined in `src/relevance.rs`. A surfaced memory with relevance scoring
 | `semantic_similarity` | `Option<f32>` | no | score; Semantic similarity score (if semantic-based) |
 | `created_at` | `DateTime<Utc>` | yes | When the memory was created |
 | `tags` | `Vec<String>` | yes | Tags associated with the memory |
+
+### SwapPhase
+
+Defined in `src/handlers/embedder_swap.rs`.
+
+Enum, externally tagged: a bare string for a unit variant, `{"<variant>": <payload>}` otherwise.
+
+| Variant | Payload | Notes |
+|---|---|---|
+| `probe` | none |  |
+| `prepare` | none |  |
+| `walk` | none |  |
+| `chunks` | none |  |
+| `graph` | none |  |
+| `cut_over` | none |  |
+| `promote` | none |  |
+
+### SwapState
+
+Defined in `src/handlers/embedder_swap.rs`.
+
+Enum, externally tagged: a bare string for a unit variant, `{"<variant>": <payload>}` otherwise.
+
+| Variant | Payload | Notes |
+|---|---|---|
+| `idle` | none |  |
+| `running` | none |  |
+| `completed` | none |  |
+| `failed` | none |  |
+| `cancelled` | none |  |
+
+### SwapStatus
+
+Defined in `src/handlers/embedder_swap.rs`.
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `state` | [`SwapState`](#swapstate) | yes |  |
+| `target` | `Option<String>` | no | omitted when empty |
+| `from` | `Option<String>` | no | omitted when empty |
+| `started_at` | `Option<DateTime<Utc>>` | no | omitted when empty |
+| `finished_at` | `Option<DateTime<Utc>>` | no | omitted when empty |
+| `pass` | `usize` | yes |  |
+| `tenants_total` | `usize` | yes |  |
+| `tenants_done` | `usize` | yes |  |
+| `tenant` | `Option<String>` | no | omitted when empty |
+| `phase` | Option&lt;[`SwapPhase`](#swapphase)&gt; | no | omitted when empty |
+| `done` | `usize` | yes |  |
+| `total` | `usize` | yes |  |
+| `memories_kept` | `usize` | yes |  |
+| `memories_promoted` | `usize` | yes |  |
+| `failed` | Vec&lt;[`TenantFailure`](#tenantfailure)&gt; | yes |  |
+| `last_error` | `Option<String>` | no | omitted when empty |
 
 ### SyncMode
 
@@ -7148,6 +7243,15 @@ Defined in `src/handlers/facts.rs`. Request for searching temporal facts
 | `query` | `String` | yes |  |
 | `limit` | `usize` | no | default when absent |
 | `include_expired` | `bool` | no | default when absent; When true, include facts that have been invalidated by contradiction detection. |
+
+### TenantFailure
+
+Defined in `src/handlers/embedder_swap.rs`.
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `tenant` | `String` | yes |  |
+| `error` | `String` | yes |  |
 
 ### TierMoveRequest
 
@@ -7594,7 +7698,8 @@ Defined in `src/handlers/remember.rs`. Upsert request - create or update memory
 | `agent_id` | `Option<String>` | no | default when absent |
 | `writer` | Option&lt;crate::memory::facets::[`DeclaredWriter`](#declaredwriter)&gt; | no | default when absent; See [`RememberRequest::writer`]. |
 | `entities` | Vec&lt;[`DeclaredEntityInput`](#declaredentityinput)&gt; | no | default when absent; See [`RememberRequest::entities`]. On an update the graph episode is rebuilt from these. |
-| `repo` | `Option<String>` | no | default when absent; See [`RememberRequest::repo`]. On update a provided repo replaces the stored one. |
+| `repo` | `Option<String>` | no | default when absent; See [`RememberRequest::repo`]. On update a provided repo replaces the stored repository and branch together, so a repo sent without `branch` clears the stored branch; an update that sends neither keeps both. |
+| `branch` | `Option<String>` | no | default when absent; See [`RememberRequest::branch`]. Only meaningful with `repo`: a branch without one is refused (400), so a stored branch cannot be changed apart from its repository. |
 
 ### UpsertResponse
 
