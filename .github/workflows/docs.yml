@@ -134,7 +134,7 @@ jobs:
         # separate scheduled workflow.
         uses: lycheeverse/lychee-action@v2
         with:
-          args: --offline --base ./docs/book './docs/book/**/*.html'
+          args: --offline --root-dir ${{ github.workspace }}/docs/book './docs/book/**/*.html'
           fail: true
 
       - name: Build rustdoc
