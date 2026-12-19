@@ -4,18 +4,20 @@
 //!
 //! Behaviour:
 //!   - If the section exists in CLAUDE.md, mirror its body into the output
-//!     path with a "GENERATED FROM" header.
+//!     path with a "GENERATED FROM" header. Links relative to the repository root
+//!     become book links under docs/src and GitHub links anywhere else.
 //!   - If the section does NOT exist in CLAUDE.md, leave the output file
 //!     untouched. (Useful while LLM-Wiki Phase 1+5 are landing the sections.)
 //!   - If the output file does not exist yet AND the section is missing,
 //!     write a placeholder noting the section is pending.
 
 use anyhow::Result;
+use regex::{Captures, Regex};
 use std::path::PathBuf;
 use veld_docs_generators::{docs_src_root, generated_header, read_source, repo_root, write_output};
 
 struct Mirror {
-    section_header: &'static str, // e.g. "## Epistemic Hygiene"
+    section_header: &'static str,  // e.g. "## Epistemic Hygiene"
     output_rel_path: &'static str, // relative to docs/src/
 }
 
@@ -72,6 +74,28 @@ fn extract_section(source: &str, header: &str) -> Option<String> {
     Some(body.join("\n").trim().to_string())
 }
 
+const REPO_BLOB_URL: &str = "https://github.com/Portll/veld/blob/main/";
+
+fn rebase_links(body: &str, output_rel_path: &str) -> String {
+    let code_or_link =
+        Regex::new(r"(?s)```.*?```|``.*?``|`[^`]*`|\]\(([^)\s]+)\)").expect("valid regex");
+    let up = "../".repeat(output_rel_path.matches('/').count());
+    code_or_link
+        .replace_all(body, |caps: &Captures| {
+            match caps.get(1).map(|m| m.as_str()) {
+                None => caps[0].to_string(),
+                Some(target) if target.starts_with('#') || target.contains("://") => {
+                    caps[0].to_string()
+                }
+                Some(target) => match target.strip_prefix("docs/src/") {
+                    Some(page) => format!("]({up}{page})"),
+                    None => format!("]({REPO_BLOB_URL}{target})"),
+                },
+            }
+        })
+        .into_owned()
+}
+
 fn main() -> Result<()> {
     let claude_md = repo_root().join("CLAUDE.md");
     let source = read_source(&claude_md)?;
@@ -90,8 +114,10 @@ fn main() -> Result<()> {
                     "gen-claude-sections",
                 );
                 out.push_str(&format!("# {title}\n\n"));
-                out.push_str("> Mirrored from CLAUDE.md. Edit the source there, not this file.\n\n");
-                out.push_str(&body);
+                out.push_str(
+                    "> Mirrored from CLAUDE.md. Edit the source there, not this file.\n\n",
+                );
+                out.push_str(&rebase_links(&body, m.output_rel_path));
                 out.push_str("\n");
                 write_output(&output_path, &out)?;
                 mirrored += 1;
@@ -124,4 +150,27 @@ fn main() -> Result<()> {
         "gen-claude-sections: {mirrored} mirrored, {missing} placeholders written, {skipped} existing pages untouched"
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repo_relative_links_resolve_from_the_mirrored_page() {
+        let body = "[a](docs/src/decisions/0001.md) [b](src/auth.rs) [c](https://x.test/) [d](#e)";
+        assert_eq!(
+            rebase_links(body, "guides/page.md"),
+            "[a](../decisions/0001.md) [b](https://github.com/Portll/veld/blob/main/src/auth.rs) \
+             [c](https://x.test/) [d](#e)"
+        );
+    }
+
+    #[test]
+    fn links_with_code_labels_are_rebased_and_links_inside_code_are_not() {
+        assert_eq!(
+            rebase_links("[`D`](docs/src/a.md) `[x](src/y.rs)`", "guides/page.md"),
+            "[`D`](../a.md) `[x](src/y.rs)`"
+        );
+    }
 }
