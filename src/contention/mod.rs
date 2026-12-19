@@ -3,3 +3,4 @@
 
 pub mod lane;
 pub mod permits;
+pub mod queries;

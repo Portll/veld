@@ -55,10 +55,18 @@ impl PermitPool {
 
     /// A permit, waiting at most `budget` for one to come free; None when the budget runs out.
     pub fn acquire_within(&self, budget: Duration) -> Option<Permit<'_>> {
+        self.acquire_under(budget, || self.capacity)
+    }
+
+    /// [`Self::acquire_within`] under a `limit` that may change while the caller waits, such as
+    /// one that shrinks while queries run. It is read again at each release and holds at least
+    /// one permit.
+    pub fn acquire_under(&self, budget: Duration, limit: impl Fn() -> usize) -> Option<Permit<'_>> {
+        let full = |in_use: usize| in_use >= limit().clamp(1, self.capacity);
         let started = Instant::now();
         let deadline = started.checked_add(budget);
         let mut in_use = self.in_use.lock();
-        while *in_use >= self.capacity {
+        while full(*in_use) {
             let timed_out = match deadline {
                 Some(deadline) => self.released.wait_until(&mut in_use, deadline).timed_out(),
                 None => {
@@ -66,7 +74,7 @@ impl PermitPool {
                     false
                 }
             };
-            if timed_out && *in_use >= self.capacity {
+            if timed_out && full(*in_use) {
                 drop(in_use);
                 self.observe_wait(started, "timeout");
                 return None;
@@ -158,6 +166,16 @@ mod tests {
         std::thread::sleep(Duration::from_millis(20));
         drop(held);
         assert!(waiter.join().expect("waiter"));
+    }
+
+    #[test]
+    fn a_shrunk_limit_holds_back_permits_the_pool_still_has() {
+        let pool = PermitPool::new("test_limit", 2);
+        let brief = Duration::from_millis(10);
+        let _held = pool.acquire_under(brief, || 1).expect("first");
+        assert!(pool.acquire_under(brief, || 1).is_none());
+        assert!(pool.acquire_under(brief, || 2).is_some());
+        assert!(pool.acquire_under(brief, || 0).is_none());
     }
 
     #[test]

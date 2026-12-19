@@ -7559,7 +7559,7 @@ impl MemorySystem {
                 .with_label_values(&["miss"])
                 .inc_by(misses.len() as u64);
             let texts: Vec<&str> = misses.iter().map(|(_, text, _)| text.as_str()).collect();
-            match embedder.encode_batch(&texts) {
+            match with_lane(Lane::Bulk, || embedder.encode_batch(&texts)) {
                 Ok(vectors) => {
                     for ((id, _, hash), vector) in misses.into_iter().zip(vectors) {
                         let space = embedder.primary_space_for(&vector);
