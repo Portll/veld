@@ -22,6 +22,8 @@ on:
 jobs:
   build:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write # the deploy step pushes gh-pages
     steps:
       - uses: actions/checkout@v7
         with:
@@ -111,7 +113,9 @@ jobs:
 
       - name: Build mdBook
         working-directory: docs
-        run: mdbook build
+        run: |
+          mdbook-mermaid install .
+          mdbook build
 
       - name: Inject version banner (tagged release only)
         # Tagged-version pages get a banner at the top of every <body>
@@ -134,11 +138,13 @@ jobs:
         # separate scheduled workflow.
         uses: lycheeverse/lychee-action@v2
         with:
-          args: --offline --base ./docs/book './docs/book/**/*.html'
+          # 404.html carries <base href="/veld/">, which resolves only on the deployed site.
+          args: --offline --exclude-path '404\.html$' './docs/book/**/*.html'
           fail: true
 
       - name: Build rustdoc
-        run: cargo doc --no-deps --workspace
+        # veld-py's library is also named `veld`, so both would be written to the same path.
+        run: cargo doc --no-deps --workspace --exclude veld-py
 
       - name: Stitch rustdoc into the book
         run: |

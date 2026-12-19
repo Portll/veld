@@ -78,6 +78,7 @@
 - [0007 — RocksDB default engine](decisions/0007-rocksdb-default-engine.md)
 
 - [0008 — Local IPC transport](decisions/0008-local-ipc-transport.md)
+- [0009 — Index text derived, not stored](decisions/0009-index-text-derived-not-stored.md)
 - [redb live soak log](guides/redb-soak-log.md)
 
 ---
