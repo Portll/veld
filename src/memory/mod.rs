@@ -8932,6 +8932,7 @@ impl MemorySystem {
                             user_id,
                             &fact,
                             embedding.as_deref(),
+                            &mut vectors,
                             now,
                         ) {
                             Ok(outcome) => outcome,
@@ -9727,20 +9728,22 @@ impl MemorySystem {
             let mut newly_active: Vec<SemanticFact> = Vec::new();
             let mut reinforced = 0usize;
             for (fact, emb) in &gated_facts {
-                let outcome =
-                    match self
-                        .fact_store
-                        .ingest_candidate(user_id, fact, emb.as_deref(), now)
-                    {
-                        Ok(outcome) => outcome,
-                        Err(e) => {
-                            tracing::warn!(
-                                fact_id = %fact.id,
-                                "Fact ingest failed during distillation: {e}"
-                            );
-                            continue;
-                        }
-                    };
+                let outcome = match self.fact_store.ingest_candidate(
+                    user_id,
+                    fact,
+                    emb.as_deref(),
+                    &mut vectors,
+                    now,
+                ) {
+                    Ok(outcome) => outcome,
+                    Err(e) => {
+                        tracing::warn!(
+                            fact_id = %fact.id,
+                            "Fact ingest failed during distillation: {e}"
+                        );
+                        continue;
+                    }
+                };
                 if outcome.reinforced_fact().is_some() {
                     reinforced += 1;
                 }

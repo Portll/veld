@@ -353,5 +353,10 @@ fn re_extraction_after_an_embedder_swap_stores_no_fact_twice() {
             texts(&before),
             "new width {new_width}"
         );
+
+        system.distill_facts(user, 2, 7).expect("third distill");
+        for fact in &before {
+            assert_eq!(new.times_encoded(&fact.fact), 1, "{}", fact.fact);
+        }
     }
 }
