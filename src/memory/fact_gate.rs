@@ -22,6 +22,11 @@ use crate::storage::KeyValueStore;
 /// Key prefix of stored text vectors: `facts_text_vector:{embedder id}:{sha256 hex}`.
 pub const TEXT_VECTOR_PREFIX: &str = "facts_text_vector:";
 
+/// Failed encodes in a row after which a pass stops asking the embedder. A request to one that is
+/// down can hold its whole timeout (30 s by default), and a cold pass has over a thousand texts;
+/// a server reloading an idle model answers again within this many.
+const MAX_FAILURES_IN_A_ROW: u32 = 3;
+
 /// Text vectors read through the fact store, encoded on a miss.
 pub struct TextVectors<'a> {
     store: &'a dyn KeyValueStore,
@@ -29,6 +34,7 @@ pub struct TextVectors<'a> {
     prefix: String,
     used: HashSet<Vec<u8>>,
     failed: bool,
+    failures_in_a_row: u32,
     pub stored: usize,
     pub encoded: usize,
 }
@@ -41,6 +47,7 @@ impl<'a> TextVectors<'a> {
             prefix: format!("{TEXT_VECTOR_PREFIX}{}:", embedder.id()),
             used: HashSet::new(),
             failed: false,
+            failures_in_a_row: 0,
             stored: 0,
             encoded: 0,
         }
@@ -53,7 +60,8 @@ impl<'a> TextVectors<'a> {
         key
     }
 
-    /// The document-side vector of `text`, `None` when the embedder fails.
+    /// The document-side vector of `text`, `None` when it is not stored and the embedder fails
+    /// or has been given up on for this pass.
     pub fn get(&mut self, text: &str) -> Option<Vec<f32>> {
         let key = self.key(text);
         self.used.insert(key.clone());
@@ -64,9 +72,13 @@ impl<'a> TextVectors<'a> {
                 return Some(v);
             }
         }
+        if self.failures_in_a_row >= MAX_FAILURES_IN_A_ROW {
+            return None;
+        }
         self.encoded += 1;
         match self.embedder.encode_batch(&[text]) {
             Ok(mut vs) if vs.len() == 1 => {
+                self.failures_in_a_row = 0;
                 let v = vs.pop()?;
                 if let Ok(bytes) = bincode::serde::encode_to_vec(&v, bincode::config::standard()) {
                     if let Err(e) = self.store.put_bytes(&key, &bytes) {
@@ -77,13 +89,15 @@ impl<'a> TextVectors<'a> {
             }
             _ => {
                 self.failed = true;
+                self.failures_in_a_row += 1;
                 None
             }
         }
     }
 
-    /// Every text's vector, or `None` when any fails, as one `encode_batch` call would give.
-    pub fn get_all(&mut self, texts: &[&str]) -> Option<Vec<Vec<f32>>> {
+    /// Each text's vector, `None` for those [`Self::get`] could not give, so one failed request
+    /// leaves only its own fact ungated.
+    pub fn get_all(&mut self, texts: &[&str]) -> Vec<Option<Vec<f32>>> {
         texts.iter().map(|t| self.get(t)).collect()
     }
 
@@ -123,8 +137,7 @@ pub fn quality_gate(
     max_sources: usize,
 ) -> (Vec<(SemanticFact, Option<Vec<f32>>)>, GateStats) {
     let by_id: HashMap<&MemoryId, &Memory> = memories.iter().map(|m| (&m.id, m)).collect();
-    // None records a failed encode: a fact with a failed source passes, as when its
-    // per-fact batch failed.
+    // None records a failed encode: a fact with a failed source passes.
     let mut encoded: HashMap<MemoryId, Option<Vec<f32>>> = HashMap::new();
     let mut stats = GateStats {
         facts: facts.len(),
@@ -146,9 +159,11 @@ pub fn quality_gate(
                 return true;
             }
             for m in &sources {
-                if !encoded.contains_key(&m.id) {
-                    let v = vectors.get(&m.experience.content);
-                    encoded.insert(m.id.clone(), v);
+                let vector = encoded
+                    .entry(m.id.clone())
+                    .or_insert_with(|| vectors.get(&m.experience.content));
+                if vector.is_none() {
+                    return true;
                 }
             }
             let mut source_vectors: Vec<&Vec<f32>> = Vec::with_capacity(sources.len());
@@ -201,12 +216,15 @@ mod tests {
     use std::collections::BTreeMap;
     use std::sync::Mutex;
 
-    /// Maps a text to a fixed direction and records every text it encodes; "fail" errors.
-    struct Counting(Mutex<Vec<String>>);
+    /// Maps a text to a fixed direction and records every text it encodes; "fail…" errors.
+    struct Counting(Mutex<Vec<String>>, &'static str);
 
     impl Counting {
         fn new() -> Self {
-            Self(Mutex::new(Vec::new()))
+            Self::named("counting")
+        }
+        fn named(id: &'static str) -> Self {
+            Self(Mutex::new(Vec::new()), id)
         }
         fn seen(&self) -> Vec<String> {
             self.0.lock().unwrap().clone()
@@ -217,7 +235,7 @@ mod tests {
         fn encode(&self, text: &str) -> anyhow::Result<Vec<f32>> {
             self.0.lock().unwrap().push(text.to_string());
             match text {
-                "fail" => anyhow::bail!("embedder down"),
+                t if t.starts_with("fail") => anyhow::bail!("embedder down"),
                 t if t.starts_with('x') => Ok(vec![1.0, 0.0]),
                 _ => Ok(vec![0.0, 1.0]),
             }
@@ -226,7 +244,7 @@ mod tests {
             2
         }
         fn id(&self) -> &str {
-            "counting"
+            self.1
         }
     }
 
@@ -379,13 +397,47 @@ mod tests {
     }
 
     #[test]
-    fn get_all_fails_whole_when_one_text_fails() {
+    fn a_failed_text_leaves_the_others_their_vectors() {
         let kv = MemKv::default();
         let embedder = Counting::new();
         let mut vectors = TextVectors::new(&kv, &embedder);
 
-        assert!(vectors.get_all(&["x-1", "fail", "x-2"]).is_none());
-        assert_eq!(vectors.get_all(&["x-1"]), Some(vec![vec![1.0, 0.0]]));
+        let v = Some(vec![1.0, 0.0]);
+        assert_eq!(
+            vectors.get_all(&["x-1", "fail", "x-2"]),
+            vec![v.clone(), None, v]
+        );
+    }
+
+    #[test]
+    fn an_embedder_that_stays_down_is_given_up_on_and_stored_vectors_still_serve() {
+        let kv = MemKv::default();
+        TextVectors::new(&kv, &Counting::new()).get("x-stored");
+
+        let down = Counting::new();
+        let mut vectors = TextVectors::new(&kv, &down);
+        vectors.get_all(&["fail-1", "fail-2", "x-up", "fail-3", "fail-4", "fail-5"]);
+        assert_eq!(vectors.get("x-new"), None);
+        assert_eq!(vectors.get("x-stored"), Some(vec![1.0, 0.0]));
+        assert_eq!(
+            down.seen(),
+            vec!["fail-1", "fail-2", "x-up", "fail-3", "fail-4", "fail-5"],
+            "a success resets the count and the third failure in a row ends it"
+        );
+        assert_eq!(vectors.sweep().unwrap(), 0);
+    }
+
+    #[test]
+    fn after_an_embedder_swap_no_vector_of_the_old_one_is_read_and_the_sweep_drops_them() {
+        let kv = MemKv::default();
+        TextVectors::new(&kv, &Counting::named("http://h:1#old")).get("x-a");
+
+        let new = Counting::named("http://h:1#new");
+        let mut vectors = TextVectors::new(&kv, &new);
+        vectors.get("x-a");
+        assert_eq!(new.seen(), vec!["x-a"]);
+        assert_eq!(vectors.sweep().unwrap(), 1);
+        assert_eq!(kv.0.lock().unwrap().len(), 1);
     }
 
     #[test]

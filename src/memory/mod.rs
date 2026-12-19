@@ -8887,16 +8887,15 @@ impl MemorySystem {
                         .iter()
                         .map(|f| f.fact.as_str())
                         .collect();
-                    let fact_embeddings: Vec<Option<Vec<f32>>> = match vectors.get_all(&fact_texts)
-                    {
-                        Some(embs) => embs.into_iter().map(Some).collect(),
-                        None => {
-                            tracing::debug!(
-                                "Fact embedding batch failed, falling back to Jaccard-only dedup"
-                            );
-                            vec![None; fact_texts.len()]
-                        }
-                    };
+                    let fact_embeddings = vectors.get_all(&fact_texts);
+                    let unembedded = fact_embeddings.iter().filter(|v| v.is_none()).count();
+                    if unembedded > 0 {
+                        tracing::warn!(
+                            unembedded,
+                            facts = fact_embeddings.len(),
+                            "Facts without an embedding skip the gate and dedup by Jaccard only"
+                        );
+                    }
 
                     // Quality gate: reject facts whose embeddings diverge from
                     // source cluster centroid. Prevents hallucinated consolidations.
@@ -9701,13 +9700,15 @@ impl MemorySystem {
             let mut vectors =
                 fact_gate::TextVectors::new(self.fact_store.key_value_store(), embedder.as_ref());
             let fact_texts: Vec<&str> = result.new_facts.iter().map(|f| f.fact.as_str()).collect();
-            let fact_embeddings: Vec<Option<Vec<f32>>> = match vectors.get_all(&fact_texts) {
-                Some(embs) => embs.into_iter().map(Some).collect(),
-                None => {
-                    tracing::warn!("Failed to encode facts for quality gate");
-                    vec![None; fact_texts.len()]
-                }
-            };
+            let fact_embeddings = vectors.get_all(&fact_texts);
+            let unembedded = fact_embeddings.iter().filter(|v| v.is_none()).count();
+            if unembedded > 0 {
+                tracing::warn!(
+                    unembedded,
+                    facts = fact_embeddings.len(),
+                    "Facts without an embedding skip the quality gate"
+                );
+            }
 
             let (gated_facts, _) = fact_gate::quality_gate(
                 &mut vectors,
