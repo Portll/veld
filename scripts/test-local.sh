@@ -250,12 +250,15 @@ run_source_scans() {
 run_quick_gate() {
   lock_dir="${TMPDIR:-/tmp}/veld-test-local-quick.lock"
   take_run_lock
+  # veld is one crate, so without this a one-line change recompiles all of it. Not
+  # CARGO_INCREMENTAL=1: sccache refuses to run under that.
+  export CARGO_BUILD_INCREMENTAL=true
   local changed plan
   if changed="$(changed_paths)"; then
     plan="$("$repo_root/scripts/quick-select.sh" <<<"$changed")"
   else
-    echo "test-local: cannot tell what changed since origin/main; selecting every library test and handler_tests"
-    plan=$'lint\nlib-all\ntest\thandler_tests'
+    echo "test-local: cannot tell what changed since origin/main; selecting every library test"
+    plan=$'lint\nlib-all'
   fi
 
   step "selected"

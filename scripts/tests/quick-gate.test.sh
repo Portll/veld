@@ -45,10 +45,14 @@ check "a file with feature-gated tests falls back to its top-level module" \
   "lint, lib embeddings" "$(plan src/embeddings/zenoh_embedder.rs)"
 check "a feature-gated module falls back to its top-level module" \
   "lint, lib storage" "$(plan src/storage/relational/postgres.rs)"
-check "a handler change adds the handler suite" \
-  "lint, lib handlers::health, test handler_tests" "$(plan src/handlers/health.rs)"
+check "a handler change leaves the handler suite to GitHub" \
+  "lint, lib handlers::health, note src/handlers/health.rs" "$(plan src/handlers/health.rs)"
 check "a non-Rust file under src maps to its module" \
-  "lint, lib handlers, test handler_tests" "$(plan src/handlers/graph_view.html)"
+  "lint, lib handlers, note src/handlers/graph_view.html" "$(plan src/handlers/graph_view.html)"
+check "the router runs every handler test, since several read its source" \
+  "lint, lib handlers::router, lib handlers, note src/handlers/router.rs" "$(plan src/handlers/router.rs)"
+check "a change to the handler suite runs it" \
+  "lint, test handler_tests" "$(plan tests/handler_tests.rs)"
 check "a changed integration test runs" \
   "lint, test ui_contracts" "$(plan tests/ui_contracts.rs)"
 check "a deleted integration test is noted" \
@@ -101,6 +105,7 @@ cp "$repo_root/scripts/"{test-local.sh,quick-select.sh,cargo-dev.sh,setup-libcla
 cat >"$tmp/bin/cargo" <<EOF
 #!/bin/sh
 echo "\$*" >>"$tmp/cargo.log"
+echo "\${CARGO_BUILD_INCREMENTAL:-}" >"$tmp/incremental"
 [ "\$1" != "\${STUB_FAIL:-}" ]
 EOF
 cat >"$tmp/bin/rustc" <<'EOF'
@@ -139,6 +144,7 @@ commit_change src/alpha.rs
 run_gate
 check "a source change is green" 0 "$status"
 check "it runs fmt, one clippy and one nextest" "fmt clippy nextest " "$calls"
+check "it builds incrementally" true "$(cat "$tmp/incremental")"
 check_has "nextest gets the module filter" \
   "--lib -E (binary_id(veld) & (test(/^alpha::/) | test(=redaction::tests::every_capping" "$(cat "$tmp/cargo.log")"
 check_has "the gate says what GitHub still runs" "left to GitHub CI" "$output"
@@ -163,8 +169,8 @@ check "a docs change runs no cargo" "" "$calls"
 
 git_gate reset --quiet --hard "$base"
 run_gate
-check_has "an unknown change runs every library test and the handler suite" \
-  "--lib -E binary_id(veld::handler_tests) | binary_id(veld)" "$(cat "$tmp/cargo.log")"
+check_has "an unknown change runs every library test" \
+  "--lib -E binary_id(veld)" "$(cat "$tmp/cargo.log")"
 
 if ((failed)); then
   echo "$failed failed"

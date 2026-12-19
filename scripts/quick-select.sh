@@ -127,8 +127,12 @@ select_path() {
       emit lint
       select_module "$path"
       case "$path" in
-        # handler_tests also reads the source of src/server.rs.
-        src/handlers/* | src/server.rs) emit test handler_tests ;;
+        # Tests across the handlers read its source.
+        src/handlers/router.rs) emit lib handlers ;;
+      esac
+      case "$path" in
+        # As an integration test it builds the library again and links every binary.
+        src/handlers/* | src/server.rs) emit note "$path" "handler_tests covers it: left to GitHub" ;;
       esac
       ;;
     tests/recall/*)
