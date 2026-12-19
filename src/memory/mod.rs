@@ -20,6 +20,7 @@ pub mod embed_queue;
 pub mod embedding_backlog;
 pub mod embedding_cache;
 pub mod facets;
+pub mod fact_gate;
 pub mod facts;
 pub mod feedback;
 pub mod files;
@@ -6389,6 +6390,7 @@ impl MemorySystem {
                 "facts_by_entity:",
                 "facts_by_type:",
                 "facts_embedding:",
+                fact_gate::TEXT_VECTOR_PREFIX,
                 "temporal_facts:",
             ] {
                 match default_keyspace.scan_prefix(prefix.as_bytes(), None) {
@@ -8873,20 +8875,23 @@ impl MemorySystem {
                 );
 
                 if !consolidation_result.new_facts.is_empty() {
-                    // Batch-encode all new fact texts for hybrid dedup
+                    let gate_started = std::time::Instant::now();
+                    let embedder = self.embedder();
+                    let mut vectors = fact_gate::TextVectors::new(
+                        self.fact_store.key_value_store(),
+                        embedder.as_ref(),
+                    );
+                    // Fact texts for hybrid dedup
                     let fact_texts: Vec<&str> = consolidation_result
                         .new_facts
                         .iter()
                         .map(|f| f.fact.as_str())
                         .collect();
-                    let fact_embeddings: Vec<Option<Vec<f32>>> = match self
-                        .embedder()
-                        .encode_batch(&fact_texts)
+                    let fact_embeddings: Vec<Option<Vec<f32>>> = match vectors.get_all(&fact_texts)
                     {
-                        Ok(embs) => embs.into_iter().map(Some).collect(),
-                        Err(e) => {
+                        Some(embs) => embs.into_iter().map(Some).collect(),
+                        None => {
                             tracing::debug!(
-                                error = %e,
                                 "Fact embedding batch failed, falling back to Jaccard-only dedup"
                             );
                             vec![None; fact_texts.len()]
@@ -8898,55 +8903,27 @@ impl MemorySystem {
                     let quality_threshold = crate::constants::CONSOLIDATION_QUALITY_GATE_THRESHOLD;
                     let max_sources = crate::constants::CONSOLIDATION_QUALITY_GATE_MAX_SOURCES;
 
-                    let gated: Vec<(SemanticFact, Option<Vec<f32>>)> = consolidation_result
-                        .new_facts
-                        .into_iter()
-                        .zip(fact_embeddings)
-                        .filter(|(fact, fact_emb)| {
-                            let Some(ref fv) = fact_emb else { return true };
-                            let source_texts: Vec<&str> = fact
-                                .source_memories
-                                .iter()
-                                .filter_map(|id| {
-                                    memories.iter().find(|m| &m.id == id)
-                                })
-                                .take(max_sources)
-                                .map(|m| m.experience.content.as_str())
-                                .collect();
-                            if source_texts.is_empty() {
-                                return true;
-                            }
-                            match self.embedder().encode_batch(&source_texts) {
-                                Ok(src_embs) if !src_embs.is_empty() => {
-                                    let dim = src_embs[0].len();
-                                    let mut centroid = vec![0.0f32; dim];
-                                    for emb in &src_embs {
-                                        for (i, &v) in emb.iter().enumerate() {
-                                            if i < dim {
-                                                centroid[i] += v;
-                                            }
-                                        }
-                                    }
-                                    let n = src_embs.len() as f32;
-                                    for v in &mut centroid {
-                                        *v /= n;
-                                    }
-                                    let sim = crate::similarity::cosine_similarity(fv, &centroid);
-                                    if sim < quality_threshold {
-                                        tracing::debug!(
-                                            fact = %fact.fact,
-                                            similarity = %format!("{sim:.3}"),
-                                            threshold = quality_threshold,
-                                            "Quality gate: rejected fact diverging from source centroid"
-                                        );
-                                        return false;
-                                    }
-                                    true
-                                }
-                                _ => true,
-                            }
-                        })
-                        .collect();
+                    let (gated, gate) = fact_gate::quality_gate(
+                        &mut vectors,
+                        consolidation_result.new_facts,
+                        fact_embeddings,
+                        &memories,
+                        quality_threshold,
+                        max_sources,
+                    );
+                    let swept = vectors.sweep().unwrap_or_else(|e| {
+                        tracing::warn!("fact text vector sweep failed: {e}");
+                        0
+                    });
+                    tracing::info!(
+                        facts = gate.facts,
+                        rejected = gate.rejected,
+                        vectors_stored = vectors.stored,
+                        vectors_encoded = vectors.encoded,
+                        vectors_swept = swept,
+                        elapsed_ms = gate_started.elapsed().as_millis() as u64,
+                        "Fact quality gate"
+                    );
 
                     // One arbitration policy, shared with distill_facts: see
                     // SemanticFactStore::ingest_candidate.
@@ -9718,64 +9695,28 @@ impl MemorySystem {
             let quality_threshold = crate::constants::CONSOLIDATION_QUALITY_GATE_THRESHOLD;
             let max_sources = crate::constants::CONSOLIDATION_QUALITY_GATE_MAX_SOURCES;
 
-            // Encode all fact texts
+            // Encode all fact texts. No sweep here: this pass's thresholds are the caller's,
+            // so its working set is not the maintenance one.
+            let embedder = self.embedder();
+            let mut vectors =
+                fact_gate::TextVectors::new(self.fact_store.key_value_store(), embedder.as_ref());
             let fact_texts: Vec<&str> = result.new_facts.iter().map(|f| f.fact.as_str()).collect();
-            let fact_embeddings: Vec<Option<Vec<f32>>> =
-                match self.embedder().encode_batch(&fact_texts) {
-                    Ok(embs) => embs.into_iter().map(Some).collect(),
-                    Err(e) => {
-                        tracing::warn!("Failed to encode facts for quality gate: {e}");
-                        vec![None; fact_texts.len()]
-                    }
-                };
+            let fact_embeddings: Vec<Option<Vec<f32>>> = match vectors.get_all(&fact_texts) {
+                Some(embs) => embs.into_iter().map(Some).collect(),
+                None => {
+                    tracing::warn!("Failed to encode facts for quality gate");
+                    vec![None; fact_texts.len()]
+                }
+            };
 
-            let gated_facts: Vec<(SemanticFact, Option<Vec<f32>>)> =
-                std::mem::take(&mut result.new_facts)
-                    .into_iter()
-                    .zip(fact_embeddings)
-                    .filter(|(fact, fact_emb)| {
-                        let Some(ref fv) = fact_emb else { return true };
-                        let source_texts: Vec<&str> = fact
-                            .source_memories
-                            .iter()
-                            .filter_map(|id| memories.iter().find(|m| &m.id == id))
-                            .take(max_sources)
-                            .map(|m| m.experience.content.as_str())
-                            .collect();
-                        if source_texts.is_empty() {
-                            return true;
-                        }
-                        match self.embedder().encode_batch(&source_texts) {
-                            Ok(src_embs) if !src_embs.is_empty() => {
-                                let dim = src_embs[0].len();
-                                let mut centroid = vec![0.0f32; dim];
-                                for emb in &src_embs {
-                                    for (i, &v) in emb.iter().enumerate() {
-                                        if i < dim {
-                                            centroid[i] += v;
-                                        }
-                                    }
-                                }
-                                let n = src_embs.len() as f32;
-                                for v in &mut centroid {
-                                    *v /= n;
-                                }
-                                let sim = crate::similarity::cosine_similarity(fv, &centroid);
-                                if sim < quality_threshold {
-                                    tracing::debug!(
-                                        fact = %fact.fact,
-                                        similarity = %format!("{sim:.3}"),
-                                        threshold = quality_threshold,
-                                        "Quality gate: rejected fact diverging from source centroid"
-                                    );
-                                    return false;
-                                }
-                                true
-                            }
-                            _ => true,
-                        }
-                    })
-                    .collect();
+            let (gated_facts, _) = fact_gate::quality_gate(
+                &mut vectors,
+                std::mem::take(&mut result.new_facts),
+                fact_embeddings,
+                &memories,
+                quality_threshold,
+                max_sources,
+            );
             let facts_gated = result.facts_extracted.saturating_sub(gated_facts.len());
 
             // The same ingest as maintenance: dedup, reinforcement and contradiction

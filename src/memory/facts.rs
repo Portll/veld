@@ -1312,6 +1312,11 @@ impl SemanticFactStore {
     // EMBEDDING PERSISTENCE
     // =========================================================================
 
+    /// The keyspace the facts live in, shared with the quality gate's text vectors.
+    pub(crate) fn key_value_store(&self) -> &dyn crate::storage::KeyValueStore {
+        self.store.as_ref()
+    }
+
     /// Store pre-computed embedding vector for a fact
     ///
     /// Key format: `facts_embedding:{user_id}:{fact_id}` → bincode Vec<f32>
