@@ -23,10 +23,12 @@ use parking_lot::{Mutex, MutexGuard};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokenizers::Tokenizer;
 
 use super::Embedder;
+use crate::contention::lane::{self, Lane};
+use crate::contention::permits::{Permit, PermitPool};
 
 /// Threading for every ONNX session veld builds: both embedders, the cross-encoder and NER.
 ///
@@ -122,12 +124,39 @@ pub(crate) fn default_session_pool_size() -> usize {
     }
 }
 
+/// Sessions bulk work may hold at once in a pool of `sessions`: all but one, and at least one.
+fn bulk_sessions(sessions: usize) -> usize {
+    sessions.saturating_sub(1).max(1)
+}
+
 /// Independently lockable sessions for one model.
 ///
 /// `Session::run` takes `&mut self`, so a session runs one inference at a time; N sessions run N.
+/// Work outside the query lane holds at most N-1 of them, so a query never queues behind
+/// ingestion unless the pool has a single session.
 pub(crate) struct SessionPool {
     sessions: Vec<Mutex<Session>>,
     next: AtomicUsize,
+    bulk: PermitPool,
+}
+
+/// A session held for one inference. Fields drop in order: the session frees before its permit.
+pub(crate) struct SessionLease<'a> {
+    session: MutexGuard<'a, Session>,
+    _bulk: Option<Permit<'a>>,
+}
+
+impl std::ops::Deref for SessionLease<'_> {
+    type Target = Session;
+    fn deref(&self) -> &Session {
+        &self.session
+    }
+}
+
+impl std::ops::DerefMut for SessionLease<'_> {
+    fn deref_mut(&mut self) -> &mut Session {
+        &mut self.session
+    }
 }
 
 impl SessionPool {
@@ -139,9 +168,11 @@ impl SessionPool {
         let sessions = (0..size.max(1))
             .map(|slot| build(slot).map(Mutex::new))
             .collect::<Result<Vec<_>>>()?;
+        let bulk = PermitPool::new("onnx_bulk", bulk_sessions(sessions.len()));
         Ok(Self {
             sessions,
             next: AtomicUsize::new(0),
+            bulk,
         })
     }
 
@@ -150,7 +181,21 @@ impl SessionPool {
     }
 
     /// A free session if one is free, else the next in turn once it frees within `timeout`.
-    pub(crate) fn acquire(&self, timeout: Duration) -> Option<MutexGuard<'_, Session>> {
+    /// Outside the query lane the call first waits its turn among bulk work, also in `timeout`.
+    pub(crate) fn acquire(&self, timeout: Duration) -> Option<SessionLease<'_>> {
+        let deadline = Instant::now() + timeout;
+        let bulk = match lane::current() {
+            Some(Lane::Query) => None,
+            _ => Some(self.bulk.acquire_within(timeout)?),
+        };
+        let session = self.lock_session(deadline.saturating_duration_since(Instant::now()))?;
+        Some(SessionLease {
+            session,
+            _bulk: bulk,
+        })
+    }
+
+    fn lock_session(&self, timeout: Duration) -> Option<MutexGuard<'_, Session>> {
         let start = self.next.fetch_add(1, Ordering::Relaxed);
         let n = self.sessions.len();
         (0..n)
@@ -1034,6 +1079,13 @@ mod tests {
         }
         assert_eq!(OrtThreading::with_pin(wide, Some(1)).intra, 1);
         assert_eq!(OrtThreading::with_pin(wide, None), wide);
+    }
+
+    #[test]
+    fn bulk_work_leaves_a_session_for_queries() {
+        assert_eq!(bulk_sessions(1), 1);
+        assert_eq!(bulk_sessions(2), 1);
+        assert_eq!(bulk_sessions(4), 3);
     }
 
     #[test]

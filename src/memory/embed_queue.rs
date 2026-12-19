@@ -7,6 +7,8 @@
 //! queues again.
 
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use super::types::MemoryId;
 
@@ -18,6 +20,30 @@ pub enum EmbedPurpose {
     /// A snapshot replicated from a leader, which already judged it: its vectors only. The
     /// leader's own frames carry whatever its write gate decided.
     Replica,
+}
+
+/// One tenant's right to drain its queue. Every write starts a drain, and drains running side by
+/// side only queue against each other, and against queries, for the same model sessions.
+#[derive(Default)]
+pub struct DrainSlot(Arc<AtomicBool>);
+
+/// A held [`DrainSlot`], given back when dropped, also when the drain panics.
+#[must_use = "the claim is released as soon as it is dropped"]
+pub struct DrainClaim(Arc<AtomicBool>);
+
+impl DrainSlot {
+    pub fn claim(&self) -> Option<DrainClaim> {
+        self.0
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| DrainClaim(Arc::clone(&self.0)))
+    }
+}
+
+impl Drop for DrainClaim {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
 }
 
 #[derive(Default)]
@@ -79,6 +105,15 @@ mod tests {
 
     fn ids(batch: Vec<(MemoryId, EmbedPurpose)>) -> Vec<MemoryId> {
         batch.into_iter().map(|(id, _)| id).collect()
+    }
+
+    #[test]
+    fn a_drain_slot_has_one_holder_until_it_is_dropped() {
+        let slot = DrainSlot::default();
+        let held = slot.claim().expect("free");
+        assert!(slot.claim().is_none());
+        drop(held);
+        assert!(slot.claim().is_some());
     }
 
     #[test]

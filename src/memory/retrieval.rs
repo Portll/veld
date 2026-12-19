@@ -2450,9 +2450,10 @@ impl RetrievalEngine {
         let query_embedding = if let Some(embedding) = &query.query_embedding {
             embedding.clone()
         } else if let Some(query_text) = &query.query_text {
-            self.embedder()
-                .encode_for_query(query_text)
-                .context("Failed to generate query embedding")?
+            crate::contention::lane::with_lane(crate::contention::lane::Lane::Query, || {
+                self.embedder().encode_for_query(query_text)
+            })
+            .context("Failed to generate query embedding")?
         } else {
             tracing::warn!("Empty query in search_ids: no query_text or query_embedding provided");
             return Ok(Vec::new());
@@ -2932,9 +2933,10 @@ impl RetrievalEngine {
         let query_embedding = if let Some(embedding) = &query.query_embedding {
             embedding.clone()
         } else if let Some(query_text) = &query.query_text {
-            self.embedder()
-                .encode_for_query(query_text)
-                .context("Failed to generate query embedding")?
+            crate::contention::lane::with_lane(crate::contention::lane::Lane::Query, || {
+                self.embedder().encode_for_query(query_text)
+            })
+            .context("Failed to generate query embedding")?
         } else {
             tracing::warn!(
                 "Empty query in similarity_search: no query_text or query_embedding provided"
