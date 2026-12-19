@@ -187,7 +187,7 @@
      Regenerate: bash docs/regenerate.sh
      (or, inside docs/generators/, run `cargo run --bin gen-config-ref`) -->
 <h1 id="configuration-reference"><a class="header" href="#configuration-reference">Configuration Reference</a></h1>
-<p>Veld is configured via environment variables. The generator scanned <code>src/**/*.rs</code> and found <strong>193</strong> distinct <code>VELD_*</code> and <code>SHODH_*</code> variables, read directly or through a named constant.</p>
+<p>Veld is configured via environment variables. The generator scanned <code>src/**/*.rs</code> and found <strong>194</strong> distinct <code>VELD_*</code> and <code>SHODH_*</code> variables, read directly or through a named constant.</p>
 <div class="table-wrapper"><table><thead><tr><th>Variable</th><th>Default</th><th>First seen in</th></tr></thead><tbody>
 <tr><td><code>SHODH_ALLOW_FALLBACK_NER</code></td><td>—</td><td><code>src/recall_harness/runner.rs</code></td></tr>
 <tr><td><code>SHODH_BRIDGE_GATE</code></td><td>—</td><td><code>src/recall_harness/bridge_harness.rs</code></td></tr>
@@ -261,6 +261,7 @@
 <tr><td><code>VELD_EMBEDDING_API_URL</code></td><td>—</td><td><code>src/embeddings/http_embedder.rs</code></td></tr>
 <tr><td><code>VELD_EMBED_BACKLOG_BATCH</code></td><td>—</td><td><code>src/server.rs</code></td></tr>
 <tr><td><code>VELD_EMBED_BACKLOG_INTERVAL_SECS</code></td><td>—</td><td><code>src/server.rs</code></td></tr>
+<tr><td><code>VELD_EMBED_BACKLOG_SAVE_INTERVAL_SECS</code></td><td>—</td><td><code>src/memory/save_throttle.rs</code></td></tr>
 <tr><td><code>VELD_EMBED_BATCH</code></td><td>—</td><td><code>src/server.rs</code></td></tr>
 <tr><td><code>VELD_EMBED_QUEUE_INTERVAL_MS</code></td><td>—</td><td><code>src/server.rs</code></td></tr>
 <tr><td><code>VELD_EMBED_TIMEOUT_MS</code></td><td>—</td><td><code>src/embeddings/minilm.rs</code></td></tr>

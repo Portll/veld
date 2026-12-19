@@ -9669,7 +9669,7 @@ the result once logging is up.</p>
      Regenerate: bash docs/regenerate.sh
      (or, inside docs/generators/, run `cargo run --bin gen-config-ref`) -->
 <h1 id="configuration-reference"><a class="header" href="#configuration-reference">Configuration Reference</a></h1>
-<p>Veld is configured via environment variables. The generator scanned <code>src/**/*.rs</code> and found <strong>193</strong> distinct <code>VELD_*</code> and <code>SHODH_*</code> variables, read directly or through a named constant.</p>
+<p>Veld is configured via environment variables. The generator scanned <code>src/**/*.rs</code> and found <strong>194</strong> distinct <code>VELD_*</code> and <code>SHODH_*</code> variables, read directly or through a named constant.</p>
 <div class="table-wrapper"><table><thead><tr><th>Variable</th><th>Default</th><th>First seen in</th></tr></thead><tbody>
 <tr><td><code>SHODH_ALLOW_FALLBACK_NER</code></td><td>—</td><td><code>src/recall_harness/runner.rs</code></td></tr>
 <tr><td><code>SHODH_BRIDGE_GATE</code></td><td>—</td><td><code>src/recall_harness/bridge_harness.rs</code></td></tr>
@@ -9743,6 +9743,7 @@ the result once logging is up.</p>
 <tr><td><code>VELD_EMBEDDING_API_URL</code></td><td>—</td><td><code>src/embeddings/http_embedder.rs</code></td></tr>
 <tr><td><code>VELD_EMBED_BACKLOG_BATCH</code></td><td>—</td><td><code>src/server.rs</code></td></tr>
 <tr><td><code>VELD_EMBED_BACKLOG_INTERVAL_SECS</code></td><td>—</td><td><code>src/server.rs</code></td></tr>
+<tr><td><code>VELD_EMBED_BACKLOG_SAVE_INTERVAL_SECS</code></td><td>—</td><td><code>src/memory/save_throttle.rs</code></td></tr>
 <tr><td><code>VELD_EMBED_BATCH</code></td><td>—</td><td><code>src/server.rs</code></td></tr>
 <tr><td><code>VELD_EMBED_QUEUE_INTERVAL_MS</code></td><td>—</td><td><code>src/server.rs</code></td></tr>
 <tr><td><code>VELD_EMBED_TIMEOUT_MS</code></td><td>—</td><td><code>src/embeddings/minilm.rs</code></td></tr>
@@ -12546,14 +12547,26 @@ Eclipse Foundation's protocol for distributed edge systems. ROS2-native pub/sub 
 <li>chore(deps-dev): bump vite in /integrations/vercel-ai (de508b2c)</li>
 <li>chore(ci): bump actions/setup-python (e4829ab4)</li>
 <li>chore(deps): bump cookie from 0.18.2 to 0.18.3 (de93d5f8)</li>
+<li>chore(deps): bump typescript from 5.9.3 to 7.0.2 in /veld-telegram (61153552)</li>
+<li>chore(deps): bump @doist/todoist-api-typescript in /veld-todoist (60b1e75e)</li>
+<li>chore(deps): bump node-telegram-bot-api in /veld-telegram (7496eaae)</li>
+<li>chore(deps): update langchain-core requirement from &gt;=0.2.0 to &gt;=1.7.0 (f05dac94)</li>
+<li>chore(deps): update llama-index-core requirement (2cf99c63)</li>
+<li>chore(deps): update openai requirement from &gt;=1.0.0 to &gt;=3.37.0 (7ff6eeb9)</li>
 <li>chore(deps): update huggingface-hub requirement from &gt;=2.2.0 to &gt;=2.3.0 (f6348e95)</li>
+<li>chore(deps): update datasets requirement from &gt;=2.14.0 to &gt;=5.1.0 (b659a95d)</li>
+<li>chore(deps): bump mem0ai from 1.0.11 to 2.0.18 in /benchmarks (6f32bff4)</li>
 </ul>
 <h3 id="docs"><a class="header" href="#docs">docs</a></h3>
 <ul>
+<li>docs: keep the changelog as it was; a pull request's own merge commit cannot be in it (57dd4ca6)</li>
+<li>docs: regenerate the reference pages and changelog (6ac92076)</li>
 <li>docs: the mdBook preprocessors are held to the versions mdBook 0.4 reads (8cbdb08c)</li>
 <li>docs: module index lists change_record (f0bd9497)</li>
 <li>docs(ingest): fixed short id, resend rule, and what upsert is keyed by (7a30ac6f)</li>
 <li>docs(ingest): the change-record contract for Git commits and Nota rings, pinned by handler tests (902c905e)</li>
+<li>docs: the mdBook preprocessors are held to the versions mdBook 0.4 reads (b63dbb24)</li>
+<li>docs(save_throttle): name the backlog reconcile as the crash recovery, since orphan repair can be off (d01ebb84)</li>
 <li>docs: regenerate the changelog with the turn-derivation and neighbour scoring commits (29a2b5a3)</li>
 </ul>
 <h3 id="embeddings-2"><a class="header" href="#embeddings-2">embeddings</a></h3>
@@ -12580,8 +12593,11 @@ Eclipse Foundation's protocol for distributed edge systems. ROS2-native pub/sub 
 <li>fix(replica): classify the embedder swap routes for a follower (6130031e)</li>
 <li>fix(clients): send an invalid repository as given so the server refuses it (161e3ce1)</li>
 <li>fix(recall): memories recorded in different repositories or branches do not compete (59448719)</li>
+<li>fix(retrieval): a running save cannot vouch for an index that compact or rebuild replaced (5c473508)</li>
 <li>fix(scripts): build verdicts and local tests under ~/.cargo-target-internal (1084d088)</li>
 <li>fix(ci): main goes green again: the Episodic layout is accepted and the docs build finds libclang (5143ab57)</li>
+<li>fix(retrieval): space-index saves gate their writers, and a drain's save is throttled (7c42964b)</li>
+<li>fix(retrieval): keep searches running while the vector index is saved (e496226e)</li>
 <li>fix(mcp): stop storing echoes of read-only tool calls (b7694686)</li>
 <li>fix(lane): a veld runner returns stranded veld jobs on a host with no spine lane (d23d6040)</li>
 <li>fix(embedders): every lms call in the embedders keeper runs under an alarm, and stray queries are reaped (4b865f6c)</li>
@@ -12592,6 +12608,19 @@ Eclipse Foundation's protocol for distributed edge systems. ROS2-native pub/sub 
 </ul>
 <h3 id="misc"><a class="header" href="#misc">misc</a></h3>
 <ul>
+<li>Merge pull request #127 from Portll/perf/recall-latency-20261203 (e8a04063)</li>
+<li>Merge pull request #108 from Portll/dependabot/pip/llama-index-core-gte-0.14.25 (53fb9881)</li>
+<li>Merge pull request #113 from Portll/dependabot/npm_and_yarn/veld-telegram/typescript-7.0.2 (aa2da5fb)</li>
+<li>Merge remote-tracking branch 'origin/main' into p127 (13b3c8be)</li>
+<li>Merge remote-tracking branch 'origin/main' into fix108 (9260f287)</li>
+<li>Merge pull request #102 from Portll/dependabot/pip/benchmarks/mem0ai-2.0.18 (850b8962)</li>
+<li>Merge pull request #107 from Portll/dependabot/pip/datasets-gte-5.1.0 (4180b222)</li>
+<li>Merge pull request #109 from Portll/dependabot/pip/openai-gte-3.37.0 (43fc8e31)</li>
+<li>Merge pull request #111 from Portll/dependabot/pip/langchain-core-gte-1.7.0 (330c20cc)</li>
+<li>Merge pull request #112 from Portll/dependabot/npm_and_yarn/veld-telegram/node-telegram-bot-api-2.1.0 (0bf14d5e)</li>
+<li>Merge pull request #114 from Portll/dependabot/npm_and_yarn/veld-todoist/doist/todoist-api-typescript-7.10.0 (919e57ae)</li>
+<li>Merge main: the TLS formatting fix (8a120b72)</li>
+<li>Merge main with the swap route and docs fixes (9006db8b)</li>
 <li>Merge #138 fix/replica-embedder-swap-routes (6130031e) onto main (f02ff6bd)</li>
 <li>Merge remote-tracking branch 'origin/main' into feat/pqc-default (2cbc8f09)</li>
 <li>Merge remote-tracking branch 'origin/main' into feat/pqc-default (c1c42d2b)</li>
@@ -12599,6 +12628,8 @@ Eclipse Foundation's protocol for distributed edge systems. ROS2-native pub/sub 
 <li>Merge #135 feat/temporal-render-20261030 (b2f87808) onto main (e57b345c)</li>
 <li>Merge #106 dependabot/github_actions/actions-696b649f44 (b6ced303) onto main (99246969)</li>
 <li>Merge #126 dependabot/cargo/monitor/src-tauri/cookie-0.18.3 (c3b96fd9) onto main (ab70a199)</li>
+<li>Merge fix/main-red-20261217: main's route and docs fixes (c59eb5c7)</li>
+<li>Merge origin/main: the embedder hot swap's cutover takes the save gate and clears the saved-index marker under the lock (0ea867b1)</li>
 <li>Merge land/embswap-memfix-20261217: embedder hot swap and the vector memory fix (f8a60d43)</li>
 <li>Merge #136 land/inject-precision-20261126 (bce031a0) onto main (7c15816e)</li>
 <li>Merge #134 fix/3361-veld-host-sweep (d23d6040) onto main (26394451)</li>
@@ -12608,6 +12639,7 @@ Eclipse Foundation's protocol for distributed edge systems. ROS2-native pub/sub 
 <li>Merge #110 dependabot/pip/huggingface-hub-gte-2.3.0 (f6348e95) onto main (64457a3d)</li>
 <li>Merge #124 dependabot/cargo/cookie-0.18.3 (de93d5f8) onto main (1c124961)</li>
 <li>Merge #105 fix/lmstudio-embedders-bounded-20261030 (4b865f6c) onto main (48f9e617)</li>
+<li>Merge origin/main 660bfee6 into perf/recall-latency-20261203 (8285fcd0)</li>
 <li>Merge origin/main into land/embswap-memfix-20261217 (9f87d898)</li>
 <li>Merge feat/embedder-hot-swap-20261123 into the vector memory fix (8c25b730)</li>
 </ul>
@@ -12620,6 +12652,10 @@ Eclipse Foundation's protocol for distributed edge systems. ROS2-native pub/sub 
 <li>perf(config): lower the VELD_REDB_CACHE_BYTES default to 64 MiB (df0f0b46)</li>
 <li>perf(memory): skip saving a vector index unchanged since its last save or load (767b984c)</li>
 <li>perf(vector_db): serve Vamana vectors from the index file, save without a copy (a3ba3b27)</li>
+</ul>
+<h3 id="replica"><a class="header" href="#replica">replica</a></h3>
+<ul>
+<li>replica: the embedder swap routes have a follower access (bcebbc61)</li>
 </ul>
 <h3 id="replication-2"><a class="header" href="#replication-2">replication</a></h3>
 <ul>
