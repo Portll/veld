@@ -10,8 +10,13 @@
 //! Memories here are at least four days old: veld's consolidator never takes a memory younger
 //! than `HEAT_SCORE_MIN_AGE_DAYS` (3), whatever `min_age_days` says.
 
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex};
+
 use tempfile::TempDir;
 
+use veld::embeddings::Embedder;
 use veld::memory::compression::is_active;
 use veld::memory::{Experience, ExperienceType, MemoryConfig, MemorySystem, SemanticFact};
 
@@ -248,4 +253,105 @@ fn repeated_distillation_is_idempotent() {
     assert_eq!(rescanned[0].support_count, first[0].support_count);
     assert_eq!(rescanned[0].confidence, first[0].confidence);
     assert_eq!(rescanned[0].last_reinforced, first[0].last_reinforced);
+}
+
+/// Words hashed into buckets salted by the model name: texts that share words are close under one
+/// model, and the same text is unrelated across two. Records every text it encodes.
+struct WordModel {
+    id: String,
+    width: usize,
+    encoded: Mutex<Vec<String>>,
+}
+
+impl WordModel {
+    fn new(model: &str, width: usize) -> Arc<Self> {
+        Arc::new(Self {
+            id: format!("http://stub#{model}"),
+            width,
+            encoded: Mutex::default(),
+        })
+    }
+
+    fn times_encoded(&self, text: &str) -> usize {
+        let encoded = self.encoded.lock().unwrap();
+        encoded.iter().filter(|t| *t == text).count()
+    }
+}
+
+impl Embedder for WordModel {
+    fn encode(&self, text: &str) -> anyhow::Result<Vec<f32>> {
+        self.encoded.lock().unwrap().push(text.to_string());
+        let mut v = vec![0.0; self.width];
+        for word in text.to_lowercase().split_whitespace() {
+            let mut h = DefaultHasher::new();
+            (&self.id, word).hash(&mut h);
+            let bits = h.finish();
+            let sign = if bits & 1 == 0 { 1.0 } else { -1.0 };
+            v[(bits >> 1) as usize % self.width] += sign;
+        }
+        Ok(v)
+    }
+    fn dimension(&self) -> usize {
+        self.width
+    }
+    fn id(&self) -> &str {
+        &self.id
+    }
+}
+
+/// The steps the swap route takes for one tenant.
+fn swap_embedder(system: &MemorySystem, embedder: &Arc<WordModel>) {
+    let go = AtomicBool::new(false);
+    system
+        .prepare_primary_swap(embedder.as_ref(), &go, &mut |_, _| {})
+        .expect("prepare");
+    let staged = system
+        .build_staged_primary(embedder.as_ref(), &go, &mut |_, _, _| {})
+        .expect("build");
+    system
+        .cut_over_primary(staged, embedder.clone())
+        .expect("cut over");
+}
+
+fn remember_corroborated_claims(system: &MemorySystem) {
+    for content in [
+        "The staging cluster runs on four nodes in the Frankfurt region.",
+        "The staging cluster in the Frankfurt region runs on four nodes.",
+        "The ingestion pipeline writes batches to the events topic every thirty seconds.",
+        "Every thirty seconds the ingestion pipeline writes batches to the events topic.",
+    ] {
+        system
+            .remember(declarative(content), Some(days_ago(8)))
+            .expect("remember");
+    }
+}
+
+/// Dedup compares a candidate's vector with the stored fact's. After a swap those came from two
+/// models, where cosine says nothing, and every known fact was minted again.
+#[test]
+fn re_extraction_after_an_embedder_swap_stores_no_fact_twice() {
+    for new_width in [256, 384] {
+        let (system, _dir) = setup();
+        let user = "swap";
+        swap_embedder(&system, &WordModel::new("model-a", 256));
+        remember_corroborated_claims(&system);
+        system.distill_facts(user, 2, 7).expect("first distill");
+        let before = all_facts(&system, user);
+        assert!(!before.is_empty(), "the corpus must mint facts");
+
+        let new = WordModel::new("model-b", new_width);
+        swap_embedder(&system, &new);
+        system.distill_facts(user, 2, 7).expect("re-distill");
+
+        let texts = |facts: &[SemanticFact]| {
+            let mut t: Vec<String> = facts.iter().map(|f| f.fact.clone()).collect();
+            t.sort();
+            t
+        };
+        assert_eq!(
+            texts(&all_facts(&system, user)),
+            texts(&before),
+            "new width {new_width}"
+        );
+    }
 }
