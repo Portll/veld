@@ -81,7 +81,9 @@ pub fn http_client_builder() -> reqwest::ClientBuilder {
 }
 
 pub fn http_client() -> reqwest::Client {
-    http_client_builder().build().expect("TLS backend initialises")
+    http_client_builder()
+        .build()
+        .expect("TLS backend initialises")
 }
 
 pub fn blocking_http_client_builder() -> reqwest::blocking::ClientBuilder {
