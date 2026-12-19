@@ -865,7 +865,7 @@ impl LeaderTls {
     }
 
     fn client(self, timeout: Duration) -> Result<reqwest::Client> {
-        let mut builder = reqwest::Client::builder().timeout(timeout);
+        let mut builder = crate::tls::http_client_builder().timeout(timeout);
         for root in self.roots {
             builder = builder.add_root_certificate(root);
         }

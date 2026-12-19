@@ -15,6 +15,41 @@ const PROACTIVE_EXCLUDED_TOOLS = new Set([
   "memory_stats",
 ]);
 
+// An echo of a read returns what veld already holds as a new memory, so every
+// recall would surface the recall that found it. Writes that store their own
+// record (remember) or remove one (forget) would echo noise too.
+const UNSTREAMED_TOOLS = new Set([
+  "remember",
+  "forget",
+  "recall",
+  "recall_by_tags",
+  "read_memory",
+  "list_memories",
+  "context_summary",
+  "proactive_context",
+  "memory_stats",
+  "verify_index",
+  "consolidation_report",
+  "fact_narratives",
+  "facts_preview_purge",
+  "token_status",
+  "get_dials",
+  "backup_list",
+  "backup_verify",
+  "list_reminders",
+  "list_todos",
+  "list_subtasks",
+  "list_todo_comments",
+  "list_projects",
+  "todo_stats",
+  "dataset_list",
+  "dataset_query",
+]);
+
+export function shouldStreamToolCall(toolName: string): boolean {
+  return !UNSTREAMED_TOOLS.has(toolName);
+}
+
 export function buildProgressBar(percentUsed: number, barLength = 20): string {
   const clamped = Math.max(0, Math.min(100, Math.round(percentUsed)));
   const filledLength = Math.round((clamped / 100) * barLength);
@@ -119,4 +154,77 @@ export function autoStreamText(
         ? args.context
         : "";
   return text.length >= AUTO_STREAM_MIN_LENGTH ? text : null;
+}
+
+const MAX_SCOPE_VALUE_CHARS = 200;
+const SCOPE_CONTROL_CHARS = /[\u0000-\u001f\u007f-\u009f]/;
+
+/**
+ * A repository slug or branch name as the server accepts it: trimmed, non-empty, at most 200
+ * characters, no control characters. Anything else is undefined, so a value this server derives
+ * (VELD_REPO, the git branch) is left out of the request instead of failing it with a 400.
+ */
+export function cleanScopeValue(value: string | null | undefined): string | undefined {
+  const trimmed = value?.trim();
+  if (!trimmed) return undefined;
+  if ([...trimmed].length > MAX_SCOPE_VALUE_CHARS || SCOPE_CONTROL_CHARS.test(trimmed)) {
+    return undefined;
+  }
+  return trimmed;
+}
+
+/** The branch named by `git rev-parse --abbrev-ref HEAD` output; undefined for a detached HEAD ("HEAD") or no output. */
+export function branchFromAbbrevRef(output: string | null | undefined): string | undefined {
+  const name = output?.trim();
+  return name && name !== "HEAD" ? name : undefined;
+}
+
+function asciiLower(value: string): string {
+  return value.replace(/[A-Z]/g, (c) => c.toLowerCase());
+}
+
+/**
+ * The repository a tool call is about, and the branch to pair with it.
+ *
+ * The repository is sent trimmed, as given, whether it is the explicit `repo` argument or the
+ * default (VELD_REPO), so the server still judges it: a bad filter fails loudly with a 400 rather
+ * than widening to every repository. The detected branch is the working directory's, which is
+ * the default repository's checkout, so it is paired only with a valid default repository
+ * (compared ASCII case-insensitively, as the server compares slugs).
+ */
+export function resolveRepoAndBranch(
+  explicitRepo: string | undefined,
+  defaultRepo: string | undefined,
+  defaultBranch: string | undefined,
+): { repo?: string; branch?: string } {
+  const explicit = explicitRepo?.trim();
+  const cleanDefault = cleanScopeValue(defaultRepo);
+  const repo = explicit || defaultRepo?.trim() || undefined;
+  if (!repo) return {};
+  const branch =
+    cleanDefault && asciiLower(repo) === asciiLower(cleanDefault)
+      ? cleanScopeValue(defaultBranch)
+      : undefined;
+  return branch ? { repo, branch } : { repo };
+}
+
+/** `repo` and `branch` for a write. A branch is sent only with a repo: the server refuses it alone. */
+export function writeScopeFields(
+  repo: string | undefined,
+  branch: string | undefined,
+): { repo?: string; branch?: string } {
+  if (!repo) return {};
+  return branch ? { repo, branch } : { repo };
+}
+
+/**
+ * `repo` and `scope` for a read. `repo` is the server's hard filter; `scope` says where the
+ * question is asked from, so the scope_boost dial prefers that repository and branch.
+ */
+export function readScopeFields(
+  repo: string | undefined,
+  branch: string | undefined,
+): { repo?: string; scope?: { repo: string; branch?: string } } {
+  if (!repo) return {};
+  return { repo, scope: branch ? { repo, branch } : { repo } };
 }

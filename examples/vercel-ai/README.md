@@ -71,7 +71,7 @@ Tell it your name, press Ctrl+D, run `npm start` again and ask. Environment:
 | `LLM_MODEL` | `qwen3:8b` | Model name on that endpoint; it must support tool calls |
 | `LLM_API_KEY` | none | Key for the endpoint, if it needs one |
 
-Requires Node 22.18 or later, which runs `chat.ts` directly.
+Requires Node 26 or later, which runs `chat.ts` directly.
 
 ## Documentation
 

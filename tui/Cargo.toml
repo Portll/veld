@@ -19,8 +19,9 @@ crossterm = "0.29"
 tokio = { version = "1.40", features = ["full"] }
 futures-util = "0.3"
 
-# HTTP client for SSE (rustls for cross-compilation compatibility)
-reqwest = { version = "0.12", default-features = false, features = ["stream", "json", "rustls-tls"] }
+# HTTP client for SSE. No provider of its own: http::build installs aws-lc-rs, for hybrid X25519MLKEM768.
+reqwest = { version = "0.12", default-features = false, features = ["stream", "json", "rustls-tls-webpki-roots-no-provider"] }
+rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
 reqwest-eventsource = "0.6"
 
 # Serialization

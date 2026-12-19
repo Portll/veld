@@ -16,7 +16,10 @@ import {
   agentSessionMarkerPath,
   buildAgentSessionMarker,
   buildPreToolContext,
+  branchFromAbbrevRef,
+  cleanScopeValue,
   detectBinary,
+  detectBranch,
   detectRepo,
   formatRelativeTime,
   formatMemoriesForContext,
@@ -26,12 +29,14 @@ import {
   loadSessionState,
   pruneSessionStates,
   removeAgentSessionMarker,
+  readScopeFields,
   repoSlugFromRemote,
   saveSessionState,
   sessionStatePath,
   shellErrorText,
   toolResponseText,
   writeAgentSessionMarker,
+  writeScopeFields,
 } from "./memory-hook";
 
 describe("formatRelativeTime", () => {
@@ -205,6 +210,88 @@ describe("detectRepo", () => {
     expect(detectRepo(checkout)).toBe("widget");
     Bun.spawnSync(["git", "-C", checkout, "remote", "add", "origin", "git@github.com:acme/widget.git"]);
     expect(detectRepo(checkout)).toBe("acme/widget");
+  });
+});
+
+/** A repository in `dir` with one empty commit on `branch`. */
+function commitOnBranch(dir: string, branch: string): void {
+  Bun.spawnSync(["git", "init", "-q", dir]);
+  Bun.spawnSync(["git", "-C", dir, "checkout", "-q", "-b", branch]);
+  Bun.spawnSync(["git", "-C", dir, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "--allow-empty", "-m", "init"]);
+}
+
+describe("branchFromAbbrevRef", () => {
+  it("names the branch and treats a detached HEAD or no output as none", () => {
+    expect(branchFromAbbrevRef("feature/scope\n")).toBe("feature/scope");
+    expect(branchFromAbbrevRef("HEAD\n")).toBeNull();
+    expect(branchFromAbbrevRef("")).toBeNull();
+    expect(branchFromAbbrevRef(null)).toBeNull();
+  });
+});
+
+describe("detectBranch", () => {
+  let dir: string;
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), "veld-hook-branch-"));
+  });
+  afterEach(() => {
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("is null outside a repository", () => {
+    expect(detectBranch(dir)).toBeNull();
+  });
+
+  it("names the checked-out branch, and none on a detached HEAD", () => {
+    commitOnBranch(dir, "feature/scope");
+    expect(detectBranch(dir)).toBe("feature/scope");
+    Bun.spawnSync(["git", "-C", dir, "checkout", "-q", "--detach"]);
+    expect(detectBranch(dir)).toBeNull();
+  });
+});
+
+describe("cleanScopeValue", () => {
+  it("trims a value the server accepts", () => {
+    expect(cleanScopeValue("  acme/one  ")).toBe("acme/one");
+    expect(cleanScopeValue("x".repeat(200))).toBe("x".repeat(200));
+    expect(cleanScopeValue("é".repeat(200))).toBe("é".repeat(200));
+  });
+
+  it("drops what the server would reject", () => {
+    expect(cleanScopeValue(undefined)).toBeNull();
+    expect(cleanScopeValue(null)).toBeNull();
+    expect(cleanScopeValue("   ")).toBeNull();
+    expect(cleanScopeValue("x".repeat(201))).toBeNull();
+    expect(cleanScopeValue("main\nother")).toBeNull();
+    expect(cleanScopeValue("main\u0085")).toBeNull();
+  });
+});
+
+describe("writeScopeFields", () => {
+  it("sends the branch with its repo", () => {
+    expect(writeScopeFields("acme/one", "main")).toEqual({ repo: "acme/one", branch: "main" });
+    expect(writeScopeFields(" acme/one ", null)).toEqual({ repo: "acme/one" });
+  });
+
+  it("never sends a branch without a repo", () => {
+    expect(writeScopeFields(null, "main")).toEqual({});
+    expect(writeScopeFields("bad\trepo", "main")).toEqual({ repo: "bad\trepo" });
+  });
+
+  it("drops an invalid branch and keeps the repo", () => {
+    expect(writeScopeFields("acme/one", "x".repeat(201))).toEqual({ repo: "acme/one" });
+  });
+});
+
+describe("readScopeFields", () => {
+  it("keeps the repo filter and adds the scope", () => {
+    expect(readScopeFields("acme/one", "main")).toEqual({ repo: "acme/one", scope: { repo: "acme/one", branch: "main" } });
+    expect(readScopeFields("acme/one", null)).toEqual({ repo: "acme/one", scope: { repo: "acme/one" } });
+  });
+
+  it("sends neither without a valid repo", () => {
+    expect(readScopeFields(null, "main")).toEqual({});
+    expect(readScopeFields("", "main")).toEqual({});
   });
 });
 
@@ -630,9 +717,37 @@ describe("hook process against a mock veld server", () => {
     expect(to("/api/remember")[0].body.repo).toBe("acme/one");
   });
 
+  it("sends the branch on stored memories and the scope on surfacing", async () => {
+    commitOnBranch(workDir, "feature/scope");
+    const env = { VELD_REPO: "acme/one" };
+    await runHook({ hook_event_name: "UserPromptSubmit", session_id: "s-branch", prompt: "How do the cargo builds work here?" }, env);
+    await runHook(
+      { hook_event_name: "PostToolUseFailure", session_id: "s-branch", tool_name: "Bash", tool_input: { command: "cargo test" }, error: "Exit code 101\nerror: test failed" },
+      env
+    );
+    const [surfacing] = to("/api/proactive_context");
+    expect(surfacing.body.repo).toBe("acme/one");
+    expect(surfacing.body.scope).toEqual({ repo: "acme/one", branch: "feature/scope" });
+    expect(surfacing.body.branch).toBeUndefined();
+    const [stored] = to("/api/remember");
+    expect(stored.body.repo).toBe("acme/one");
+    expect(stored.body.branch).toBe("feature/scope");
+    expect(stored.body.scope).toBeUndefined();
+  });
+
+  it("sends a repo the server would reject as given, without the branch", async () => {
+    commitOnBranch(workDir, "main");
+    const badRepo = "x".repeat(201);
+    await runHook({ hook_event_name: "UserPromptSubmit", session_id: "s-badrepo", prompt: "How do the cargo builds work here?" }, { VELD_REPO: badRepo });
+    const [surfacing] = to("/api/proactive_context");
+    expect(surfacing.body.repo).toBe(badRepo);
+    expect(surfacing.body.scope).toEqual({ repo: badRepo });
+  });
+
   it("sends no repo outside a repository", async () => {
     await runHook({ hook_event_name: "UserPromptSubmit", session_id: "s-norepo", prompt: "How do the cargo builds work here?" }, { VELD_REPO: "" });
     expect(to("/api/proactive_context")[0].body.repo).toBeUndefined();
+    expect(to("/api/proactive_context")[0].body.scope).toBeUndefined();
   });
 
   it("injects nothing on a timeout and does not treat the backend as down", async () => {

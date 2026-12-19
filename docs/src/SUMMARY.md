@@ -14,6 +14,7 @@
 - [Memory tiers](architecture/memory-tiers.md)
 - [Consolidation](architecture/consolidation.md)
 - [Ingest](architecture/ingest.md)
+- [Change records](architecture/change-records.md)
 - [Intent log](architecture/intent-log.md)
 - [Knowledge graph](architecture/knowledge-graph.md)
 - [Alignment](architecture/alignment.md)
