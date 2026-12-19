@@ -10,140 +10,6 @@ Generated from git history. Sections are conventional-commit prefixes; hashes li
 
 ## Unreleased
 
-### change
-
-- change(node): raise engines to >=22.20.0 for published packages, >=26 for the example (c6dee0d5)
-
-### chore
-
-- chore: raise the Node floor to 26 in the MCP server and integrations (8fccde40)
-- chore(deps): bump cookie from 0.18.2 to 0.18.4 in /monitor/src-tauri (c3b96fd9)
-- chore(deps-dev): bump vite in /integrations/vercel-ai (de508b2c)
-- chore(ci): bump actions/setup-python (e4829ab4)
-- chore(deps): bump cookie from 0.18.2 to 0.18.3 (de93d5f8)
-- chore(deps): bump @doist/todoist-api-typescript in /veld-todoist (60b1e75e)
-- chore(deps): bump node-telegram-bot-api in /veld-telegram (7496eaae)
-- chore(deps): update langchain-core requirement from >=0.2.0 to >=1.7.0 (f05dac94)
-- chore(deps): update openai requirement from >=1.0.0 to >=3.37.0 (7ff6eeb9)
-- chore(deps): update huggingface-hub requirement from >=2.2.0 to >=2.3.0 (f6348e95)
-- chore(deps): update datasets requirement from >=2.14.0 to >=5.1.0 (b659a95d)
-- chore(deps): bump mem0ai from 1.0.11 to 2.0.18 in /benchmarks (6f32bff4)
-
-### docs
-
-- docs: the mdBook preprocessors are held to the versions mdBook 0.4 reads (8cbdb08c)
-- docs: module index lists change_record (f0bd9497)
-- docs(ingest): fixed short id, resend rule, and what upsert is keyed by (7a30ac6f)
-- docs(ingest): the change-record contract for Git commits and Nota rings, pinned by handler tests (902c905e)
-- docs: the mdBook preprocessors are held to the versions mdBook 0.4 reads (b63dbb24)
-- docs(save_throttle): name the backlog reconcile as the crash recovery, since orphan repair can be off (d01ebb84)
-- docs: regenerate the changelog with the turn-derivation and neighbour scoring commits (29a2b5a3)
-
-### embeddings
-
-- embeddings: swap the primary embedder at runtime, in the background (22b0a6ab)
-
-### feat
-
-- feat(clients): send the branch on writes and the scope on reads (c4530ecc)
-- feat(ingest): git commits as change records, upserted by the hook and a backfill (12f8c1b2)
-- feat(recall): objective lensing, a soft field over the graph walk for what the caller is working on (b50542fe)
-- feat(memory): write paths record the branch beside the repository (4ecc5e25)
-- feat(recall): scope preference, a soft boost for the repository and branch a question is asked from (0d5f45e4)
-- feat(memory): VELD_ORPHAN_REPAIR = on | off | pause, settable from loopback (529109e9)
-- feat(recall): score neighbour turns per leg, lower the predecessor without rerank (79f10e67)
-- feat(recall): AND tag recall, and a fast recall with a score floor for prompt hooks (bce031a0)
-- feat(chunking): long markdown memories are cut at their headings (46fdc784)
-- feat(recall): recalled memories carry the dates their content resolves to, at output only (b2f87808)
-
-### fix
-
-- fix(docs): leave veld-py out of rustdoc, its library shares veld's name (8a2e82d6)
-- fix(docs): resolve mirrored links and let the docs job deploy to Pages (f0ecb06b)
-- fix(replica): classify the embedder swap routes for a follower (6130031e)
-- fix(clients): send an invalid repository as given so the server refuses it (161e3ce1)
-- fix(recall): memories recorded in different repositories or branches do not compete (59448719)
-- fix(retrieval): a running save cannot vouch for an index that compact or rebuild replaced (5c473508)
-- fix(scripts): build verdicts and local tests under ~/.cargo-target-internal (1084d088)
-- fix(ci): main goes green again: the Episodic layout is accepted and the docs build finds libclang (5143ab57)
-- fix(retrieval): space-index saves gate their writers, and a drain's save is throttled (7c42964b)
-- fix(retrieval): keep searches running while the vector index is saved (e496226e)
-- fix(mcp): stop storing echoes of read-only tool calls (b7694686)
-- fix(lane): a veld runner returns stranded veld jobs on a host with no spine lane (d23d6040)
-- fix(embedders): every lms call in the embedders keeper runs under an alarm, and stray queries are reaped (4b865f6c)
-
-### memory
-
-- memory: derive episode links at ingest and bring in the prior turn by default (975a435a)
-
-### misc
-
-- Merge 13b3c8bef5de728ce1c0a3577414d26791fb8349 into 850b89621f3f6e7bad7756cd70de679c54a9e392 (7fa42831)
-- Merge remote-tracking branch 'origin/main' into p127 (13b3c8be)
-- Merge pull request #102 from Portll/dependabot/pip/benchmarks/mem0ai-2.0.18 (850b8962)
-- Merge pull request #107 from Portll/dependabot/pip/datasets-gte-5.1.0 (4180b222)
-- Merge pull request #109 from Portll/dependabot/pip/openai-gte-3.37.0 (43fc8e31)
-- Merge pull request #111 from Portll/dependabot/pip/langchain-core-gte-1.7.0 (330c20cc)
-- Merge pull request #112 from Portll/dependabot/npm_and_yarn/veld-telegram/node-telegram-bot-api-2.1.0 (0bf14d5e)
-- Merge pull request #114 from Portll/dependabot/npm_and_yarn/veld-todoist/doist/todoist-api-typescript-7.10.0 (919e57ae)
-- Merge main: the TLS formatting fix (8a120b72)
-- Merge main with the swap route and docs fixes (9006db8b)
-- Merge #138 fix/replica-embedder-swap-routes (6130031e) onto main (f02ff6bd)
-- Merge remote-tracking branch 'origin/main' into feat/pqc-default (2cbc8f09)
-- Merge remote-tracking branch 'origin/main' into feat/pqc-default (c1c42d2b)
-- Merge #121 feat/turn-derivation-20261123 (29a2b5a3) onto main (5ff5dc3a)
-- Merge #135 feat/temporal-render-20261030 (b2f87808) onto main (e57b345c)
-- Merge #106 dependabot/github_actions/actions-696b649f44 (b6ced303) onto main (99246969)
-- Merge #126 dependabot/cargo/monitor/src-tauri/cookie-0.18.3 (c3b96fd9) onto main (ab70a199)
-- Merge fix/main-red-20261217: main's route and docs fixes (c59eb5c7)
-- Merge origin/main: the embedder hot swap's cutover takes the save gate and clears the saved-index marker under the lock (0ea867b1)
-- Merge land/embswap-memfix-20261217: embedder hot swap and the vector memory fix (f8a60d43)
-- Merge #136 land/inject-precision-20261126 (bce031a0) onto main (7c15816e)
-- Merge #134 fix/3361-veld-host-sweep (d23d6040) onto main (26394451)
-- Merge #133 fix/main-red-20261209 (5143ab57) onto main (62e1e4c5)
-- Merge #131 dependabot/npm_and_yarn/integrations/vercel-ai/vite-8.4.4 (de508b2c) onto main (fee454eb)
-- Merge branch 'main' into dependabot/github_actions/actions-696b649f44 (b6ced303)
-- Merge #110 dependabot/pip/huggingface-hub-gte-2.3.0 (f6348e95) onto main (64457a3d)
-- Merge #124 dependabot/cargo/cookie-0.18.3 (de93d5f8) onto main (1c124961)
-- Merge #105 fix/lmstudio-embedders-bounded-20261030 (4b865f6c) onto main (48f9e617)
-- Merge origin/main 660bfee6 into perf/recall-latency-20261203 (8285fcd0)
-- Merge origin/main into land/embswap-memfix-20261217 (9f87d898)
-- Merge feat/embedder-hot-swap-20261123 into the vector memory fix (8c25b730)
-
-### new
-
-- new(tls): offer hybrid X25519MLKEM768 by default via rustls on aws-lc-rs (87af62c3)
-
-### perf
-
-- perf(config): lower the VELD_REDB_CACHE_BYTES default to 64 MiB (df0f0b46)
-- perf(memory): skip saving a vector index unchanged since its last save or load (767b984c)
-- perf(vector_db): serve Vamana vectors from the index file, save without a copy (a3ba3b27)
-
-### replica
-
-- replica: the embedder swap routes have a follower access (bcebbc61)
-
-### replication
-
-- replication: a failed migration prepare ends the follower's tick (1901f861)
-- replication: a follower runs its own embedding space migration (81a5cee5)
-
-### style
-
-- style(tls): rustfmt the hybrid key exchange code (cffeb11a)
-
-### test
-
-- test(recall): the scope agreement test names the types it uses (007df43d)
-- test(recall): recall-eval --suite scoped, with a category per kind (660bfee6)
-- test(recall): scoped suite fixtures, where only the asking project or branch separates a gold from its twins (fe5449e7)
-- test(layout): accept ExperienceType::Episodic, appended last in 68d19092 (fcf7feba)
-- test(ner): double the long-text extraction bound to 10ms for loaded machines (c1502bc4)
-- test: a prior turn naming no stored memory is replaced by the conversation's (125dfdba)
-
-## v0.8.2
-
 ### acl
 
 - acl: the ACL store takes a key-value handle, not a database (2ca8b046)
@@ -261,7 +127,6 @@ Generated from git history. Sections are conventional-commit prefixes; hashes li
 - ci: fix invalid YAML in version-check (heredoc dedented out of block scalar) (02a40442)
 - ci(docs): GitHub Actions workflow for mdBook build and GitHub Pages deploy (30ca3578)
 - ci(docs): GitHub Actions workflow for mdBook build and GitHub Pages deploy (aff3e120)
-- ci: install NSIS via choco before makensis-action (3e7560f6)
 
 ### cli
 
@@ -389,6 +254,7 @@ Generated from git history. Sections are conventional-commit prefixes; hashes li
 
 ### feat
 
+- feat(recall): score neighbour turns per leg, lower the predecessor without rerank (79f10e67)
 - feat(recall): Layer 5.97 is off by default, its gain does not clear zero on the train C3 tree (3ddeb361)
 - feat(recall): Layer 5.97, the cross-encoder orders the top three results (c619f977)
 - feat(recall-harness): per-case top results with attribution, and the stage that took rank 1 (2c568b81)
@@ -619,16 +485,6 @@ Generated from git history. Sections are conventional-commit prefixes; hashes li
 - feat(alignment): Procrustes + Ridge fitters, fit/eval bins, retrieval integration (#2) (090166d5)
 - feat(hooks): write .veld-agent-session.<pid> marker on SessionStart (5160687a)
 - feat: agentic-memory feature parity — bi-temporal, self-paging, HNSW, ranker, connectors, LLM hook, ACL (#1) (e56dd8d4)
-- feat(user-auth): password + TOTP + recovery codes behind VELD_USER_AUTH_ENABLED (Phase C) (d2ea6669)
-- feat(backup): include intent log + cf_user_auth; add --max-lsn PITR (2a350614)
-- feat(intent-log): explicit format_version header + per-record schema_version (f7f9bfc3)
-- feat(intent-log): Prometheus metrics + tracing spans (observability) (8f670a2a)
-- feat(tui): git tab — branches, worktrees, recent commits (Phase A) (0bfb5683)
-- feat(facets): AgentSession — worktree/branch/agent identity (8b82fda4)
-- feat(scripts): veld-worktree-spawn — sibling-worktree-per-agent automation (d2d71595)
-- feat(intent-log): JournaledWriter — log-first writer-side primitive (e2fbaa94)
-- feat(intent-log): typed IntentPayload with bincode encode/decode (3173a160)
-- feat(intent-log): Projection trait + replay driver + checkpoint store (eff7987d)
 
 ### feedback
 
@@ -640,9 +496,7 @@ Generated from git history. Sections are conventional-commit prefixes; hashes li
 
 ### fix
 
-- fix(docs): the mermaid diagram that failed the docs build on every version (3cf631aa)
-- fix(docs): the ADR lint that stopped every release since v0.2.0 (f0231ace)
-- fix(uptake): the five blockers that made veld unrecommendable (68d19092)
+- fix(mcp): stop storing echoes of read-only tool calls (b7694686)
 - fix(embeddings): fetch ONNX Runtime from Microsoft's NuGet package (497c134b)
 - fix(recall): the cross-encoder rerank is off unless the use_reranking dial turns it on (0ee16494)
 - fix(recall): the cross-encoder takes half the blend over the top 30 of 50 candidates (60a04008)
@@ -852,7 +706,6 @@ Generated from git history. Sections are conventional-commit prefixes; hashes li
 - fix: brand whitelist + argon2 semaphore + 503-on-disabled-auth + recovery-code charset audit (31f45a1d)
 - fix(alignment): paths-relative-to-CWD in TOML specs; add pairs.vec cache (623a4863)
 - fix(intent-log): repair conflict-resolution build breaks (a1b67b80)
-- fix(user-auth): session middleware sets Extension<AuthenticatedUser> (f3a71b07)
 
 ### graph
 
@@ -903,6 +756,10 @@ Generated from git history. Sections are conventional-commit prefixes; hashes li
 - mcp: remember reads the handler's success field, not a stored field that never arrives (6224a50a)
 - mcp: the original tools decode what the server sends (088eebff)
 - mcp: expand VELD_* from the environment, dev key only as fallback (0ae4dbc4)
+
+### memory
+
+- memory: derive episode links at ingest and bring in the prior turn by default (975a435a)
 
 ### metadata
 
@@ -1242,7 +1099,6 @@ Generated from git history. Sections are conventional-commit prefixes; hashes li
 
 ### release
 
-- release: 0.8.2 — the first published release under AGPL-3.0-or-later (7ed63733)
 - release: 0.8.0 — Data panel, restart with launch recipes, live replication (559e97af)
 
 ### remember
@@ -1301,6 +1157,8 @@ Generated from git history. Sections are conventional-commit prefixes; hashes li
 
 ### test
 
+- test(ner): double the long-text extraction bound to 10ms for loaded machines (c1502bc4)
+- test: a prior turn naming no stored memory is replaced by the conversation's (125dfdba)
 - test(replica): the stream test turns the time trigger off before it flushes (7842936f)
 - test(recall): spend the 29 hold-out cases read to diagnose the fusion=rrf top-1 losses (7db1e401)
 - test(recall): a user-less recall on an owned system runs the owner's fact layers (216566b8)
@@ -1365,6 +1223,761 @@ Generated from git history. Sections are conventional-commit prefixes; hashes li
 ### versions
 
 - Versions: mcp-server/package.json and pyproject.toml to 0.7.39, matching Cargo.toml (2342c715)
+
+## v0.8.2
+
+### perf
+
+- perf(replication): coalesce pages, one BM25 commit per page; raise the file limit (edd9b341)
+
+## v0.8.1
+
+### fix
+
+- fix(replication): decode legacy memory snapshots with the store's decoder (b38d86b2)
+
+## v0.8.0
+
+### acl
+
+- acl: the ACL store takes a key-value handle, not a database (068c6d07)
+
+### b
+
+- B: long_term_memory is a trait object, and the trait stopped lying about its width (8b365f1e)
+
+### backup
+
+- backup: the five backup operations work on redb, built on the migration dump (3441eab0)
+- backup: the engine handle is captured at construction, and get_db() is gone (0b38e532)
+
+### bench
+
+- bench: durable pinned recall harness + gold labels (locomo-mc10) (#36) (d92017d3)
+
+### build
+
+- build: dev and test builds carry line tables for veld and no debug info for dependencies (13d84ce9)
+- build: the release profile unwinds, so cargo test --release can link and a panic stays on its task (ad49321a)
+- build: RocksDB is the default engine; both engines build by default and CI tests a redb-only build (9b667cfe)
+- build: RocksDB is optional behind legacy-rocksdb; the default build runs on redb only (b6d3b0b3)
+- build(windows-service): harden -Configure race + add shawl/WinSW backends (9d2afcaf)
+
+### chore
+
+- chore(loops): bring the loop producers in from ~/.claude/scratch as found (84fd0b37)
+- chore: gitignore shodh runtime-data directories (#21) (dd722d67)
+- chore(bench): exclude bench output from git + funnel it to a temp/output dir (481efe1a)
+- chore: bump version to 0.7.28 (f77a2c87)
+- chore(memory): delete orphan src/memory/maintenance.rs (undeclared dead code; FIX-R1 expiry now ported into live run_maintenance) (ae785704)
+- chore: bump version 0.7.20 -> 0.7.21 (e0cfbd5f)
+- chore(clippy): resolve all lib warnings (fixes + targeted allows) (32c82633)
+- chore(lib): apply cargo fix — drop unused import + mark unused binding (e59b6b2f)
+- chore(docs): move veld-vs-shodh-comparison.html to ../veld-docs/ (e285a431)
+- chore: remove duplicate rlm_refiner.rs; fix comparison HTML; update generated docs (7f59e813)
+- chore(gitignore): exclude entire evaluations/ directory (cc20ca03)
+- chore(gitignore): exclude benchmark result snapshots from git (298c4ad5)
+- chore(locomo): warm-veld result snapshot (MRR 0.917) (dbbdcd33)
+- chore(carry): include llm_reranker.rs to unblock compile (63a75628)
+
+### ci
+
+- ci: the test suite runs on every push and pull request again (dddab160)
+- ci(recall): give the held-out suite the job maximum of 360 minutes (80f18ff9)
+- ci(recall): test the diff renderer and let a dispatch run the held-out suite (9e5c5e85)
+- ci(recall): let a dispatch run every layer rung (adb99e27)
+- ci: clippy denies the correctness lints on both builds (431c3575)
+- ci(recall): compare the engines' scores and leave their latencies out (bc974cd7)
+- ci(recall): cache the cross-encoder model so every repeat ranks with the same one (38ad5c5a)
+- ci(recall): the recall gate measures veld's shipped NER, the rule-based one (6e769253)
+- ci(upstream): CI fails when the upstream watcher has not succeeded for 48 hours (247501f1)
+- ci(upstream): a daily watcher appends new upstream commits and release tags to the ledger (a22acbe3)
+- ci(clippy): the clippy step fails when clippy does; three vacuous test asserts check something (df967de5)
+- CI: tests get the ONNX runtime and MiniLM, and run on tags and dispatch (1110c5c9)
+- CI: tests build without debug info, and a failing test fails the job (87a56fc9)
+- CI: the Linux release build runs on release tags and dispatch, not every push (f49ca2e4)
+- CI: macOS and Windows builds on release tags and manual dispatch, not every push; cancel superseded runs (6fe10988)
+- ci(recall): add evidence-recall + latency regression guard (#22) (1d519476)
+- ci: fix invalid YAML in version-check (heredoc dedented out of block scalar) (3ccec28d)
+- ci(docs): GitHub Actions workflow for mdBook build and GitHub Pages deploy (945b045d)
+- ci(docs): GitHub Actions workflow for mdBook build and GitHub Pages deploy (977468e8)
+- ci: install NSIS via choco before makensis-action (3e7560f6)
+
+### cli
+
+- cli: the MCP and hook clients match the API, and --help stops printing secrets (cc3b3bc3)
+
+### compression
+
+- compression: the semantic pass is additive, and a destroyed record says so instead of returning its summary (b7fff76c)
+- compression: the default path was lossy, and it labelled itself lossless (401c833e)
+
+### config
+
+- config: request rocksdb, because redb is unfinished and every request for it is served rocksdb (c11e9b7b)
+
+### cross-encoder
+
+- cross-encoder: pre-warm only downloads, on one worker, and never builds an ONNX session (0e298906)
+- cross-encoder: pad a batch to its longest pair, not to 512 tokens (7b95c74b)
+- cross-encoder: the exit segfault was a detached pre-warm thread, not rocksdb (79a80157)
+
+### deps
+
+- deps: clear rmcp, lopdf and pyo3 RustSec advisories (f15e6840)
+- deps: clear rustls and sqlx RustSec advisories (cd7b23a0)
+- deps: hold zenoh at 1.8.0 so twox-hash 1.6.3 and lz4_flex 0.10.0 leave the lock (f781e82d)
+- deps: cargo update across the three lockfiles — 26 advisories drop to 9, and the 9 that remain need manifest bumps (#43) (408b8d77)
+
+### docs
+
+- docs(graph): retract a measurement error in the hygiene module comment (5658f916)
+- docs(upstream): give every W0 row an outcome and name its veld commits (173aca18)
+- docs(upstream): ledger rows for W5 name their veld commits (e56dc34c)
+- docs(upstream): the pr-133 row records its two ports (e9848c75)
+- docs(upstream): ledger rows for W1 name their veld commits (9cb8e30d)
+- docs(decisions): ADR 0008 sets out what taking upstream's local IPC transport would mean (fca95f11)
+- docs(upstream): the #325 row names the rebased #321 commit (4c701461)
+- docs(upstream): the #325 row records the hebbian default from #321 (2f1f8239)
+- docs(upstream): #462's repeat-stable graph ordering is ported in part (8dd40794)
+- docs(upstream): the PMI gate (#336) belongs to the graph wave (2a7146ac)
+- docs(upstream): triage the upstream commits filed under no wave (7640c886)
+- docs(upstream): latency budgets from a live clone, gate status, and #399 re-read (5dd17e67)
+- docs(upstream): veld tracks shodh-memory: the plan, ADR 0007 and a ledger of every upstream commit (65ed6e86)
+- docs: parity status ledger at 2026-09-16 — landed, in flight, and findings that are not port bugs (bca037cd)
+- docs(adr): 0006 — backend parity and on-demand migration (90fde9a8)
+- docs(recall): four documented entrypoints that do not exist, and a gate nothing reads (c7f70702)
+- docs: the evaluation engine is spine, not sleight (bb54d0e6)
+- docs: handoff for the remaining parity work and the attribution defect (f9077efe)
+- docs: dependency-ordered execution prompt for the rest of redb parity (6de3769a)
+- docs(encryption): confidentiality boundary + production sign-off (H4) (c06e22cb)
+- docs(sidecar): gen-cli-ref + versioned subdirs + embedded-docs release + CLAUDE.md sections (b93c160c)
+- docs(sidecar): gen-changelog + lychee CI + smoke-test + consolidation accuracy (e981c9ce)
+- docs(refresh): post-dials regeneration + dials + instance-registry pages (e4bff85d)
+- docs(reference): regenerate config.md (92 env vars) (30b08696)
+- docs(guides): add relational-backends operator guide (26771da3)
+- docs(comparison): correct and extend veld-vs-shodh-comparison.html (e8a158b8)
+- docs(claude-md): correct streaming/metrics/visualization; pointer to exhaustive module-index (8429d8a2)
+- docs(sidecar): polish generators, content, and plugin set (86f5b336)
+- docs(meta): update README, CLAUDE.md, and .gitignore for docs sidecar (a395d995)
+- docs(generators): Phase B+C generator workspace (8 Rust binaries) (345d3d83)
+- docs: Phase A+B mdBook skeleton with all reference stubs (3d5eea75)
+- docs(claude): expand CLAUDE.md with architecture, MCP table, codebase layout (794de654)
+- docs(facts): SECURITY.md + decision record 0005 (967d31f4)
+- docs(claude-md): correct streaming/metrics/visualization; pointer to exhaustive module-index (dfb0181c)
+- docs(sidecar): polish generators, content, and plugin set (68a3ffa6)
+- docs(meta): update README, CLAUDE.md, and .gitignore for docs sidecar (c81d8b23)
+- docs(generators): Phase B+C generator workspace (8 Rust binaries) (6b6cfa85)
+- docs: Phase A+B mdBook skeleton with all reference stubs (a182628b)
+- docs(claude): expand CLAUDE.md with architecture, MCP table, codebase layout (42d2f5a3)
+
+### embeddings
+
+- embeddings: nomic over HTTP is a primary, chosen deliberately, and the store knows which (235ec430)
+- embeddings: the corpus marker recorded a dimension, so a model swap at 384 was invisible (de04f1db)
+- embeddings: stop degrading silently, and stop inventing entity positions (78a530d5)
+- embeddings: the configured window was 256, the tokenizer cut at 128, and the module built to stop that was feeding it (62d04ad7)
+
+### facets
+
+- facets: a stored Place can be read back (492a1c75)
+- facets: serde(default) covers JSON, not the bincode store (88f298c0)
+
+### facts
+
+- facts: a purge reason is externally tagged on disk, and tagged-layout records still decode (7a9d3f5c)
+- facts: a purged fact reads back purged (c300d1ce)
+
+### feat
+
+- feat(demo): a publishable demo profile and a screenshot harness (80f1c61f)
+- feat(brand): savannah grass mark / grass sheaf (6c354820)
+- feat(graph): key synapse strengthening on its source (424e95c1)
+- feat(memories): exact tag filter on listing, and a filtered count (f4ae2e28)
+- feat(monitor): add a Security tab for keys, recovery and logins (667edd37)
+- feat(admin): administer logins and the keyring over HTTP behind 2FA step-up (ba2bb9b3)
+- feat(keys): unlock the keyring with Touch ID or a passkey (8a4c9201)
+- feat(keys): add a keyring with named recovery codes, device factors and rotation (2f5c0e60)
+- feat(memory): an embedding backlog that drains itself, and a fallback embedder host (b85d1a9d)
+- feat(cli): add reseal-journal to seal what a passphrase-only tenant wrote in plaintext (55780079)
+- feat(recall): resolve declared file paths from a query, keep identifiers whole, trust NER less on code (6ce99ff3)
+- feat(graph): typed entities declared by the writer, and a gate on generic derived ones (c46072a3)
+- feat(graph): census of tags that sit on exactly the same records (4299406a)
+- feat(graph): hygiene shelf on every entity row, and mentions per day or week (b046e2f6)
+- feat(graph): classify entity names onto cast, vocabulary and noise shelves (4712c0ef)
+- feat(ui): read-only /api/ui/* contracts for the integrated GUI (13c2783b)
+- feat(memory): record each stored tag's source, and log every recall (9dba2b51)
+- feat(upsert): carry episode, agent and writer provenance on upsert (8cceb6c1)
+- feat(api): let /api/recall run one rung of the layer ladder (3e2d6eb8)
+- feat(recall): replay a pinned model tape in the gate, and refuse to compare outputs from two sources (0f884b32)
+- feat(recall-harness): record every model output of a gate run, so a later run can replay it (6ab967ec)
+- feat(recall-harness): refuse to gate a run reranked differently from its baseline (7f8a5380)
+- feat(recall): name the cases that moved against a per-case gate baseline (c1e5bc99)
+- feat(recall-harness): pair every ablation delta against its reference, with a bootstrap interval (171723fd)
+- feat(recall-harness): report which entity labels carry the graph, and the top hubs by name (773b66c0)
+- feat(migrate): carry sealed records and the keystore between engines (cffb2cb1)
+- feat(server): background writes run on a task tracker, and shutdown waits for them (08c84a77)
+- feat(tui): add a Loops view of the self-evaluation loops (4099bf8d)
+- feat(upstream): the ledger check fails on a port commit that does not name its upstream source (3d1c0e30)
+- feat(storage): the semantic merge pass and its tombstone GC run on redb, as one implementation for both engines (4d06b690)
+- feat(recall): the recall gate runs: recall-eval, a weekly workflow per storage engine, and an engines-equal check (e2502e73)
+- feat(storage): record-level encryption (encryption-v2) on redb (bb872ca1)
+- feat(upstream): a translator that turns an upstream commit into a veld-shaped patch and reports what applies (395c3b2a)
+- feat(embeddings): embed over-long text in pieces, and serve the embedder on its own llama-server (43040971)
+- feat(gap): gap analysis runs in the background and serves its kept result (bdaa1263)
+- feat(memory): record who wrote a memory, and let a reader see it (f8d9ae21)
+- feat(api): add /api/spine/dimensions, retain /api/sleight/dimensions as alias (01a4ea65)
+- feat(temporal): intent-verb expansion + word-boundary precision + tense routing (#37) (c4854e74)
+- feat(temporal): extraction patterns — explicit dates, "in N", pronoun-entity fallback (coverage 65%->~85%) (#35) (55aa5435)
+- feat(recall): surface B4 derived temporal answer on /api/recall (eval-path fix) (#34) (1e9e7e4c)
+- feat(temporal): answer-derivation surface — return derived date for temporal questions (B4) (#32) (9968ccc1)
+- feat(dials): runtime disable-signals dial for per-signal recall ablation (#31) (dc510b39)
+- feat(temporal): query-time event-anchor resolution for anchor-relative dates (#27) (d360ab22)
+- feat(temporal): anchor-relative date resolution (the <weekday> before/after <date>) (#26) (c0233958)
+- feat(memory): semantic merge via tombstone+audit, lazy remap (flag-gated, default off) (#24) (929d1118)
+- feat(recall): shadow learned-weight injection + feedback update plumbing (live OFF) (#23) (af8c0ad7)
+- feat(graph): path-credit reinforcement + bounded spontaneous recovery (#20) (13434f4f)
+- feat(gc): inbound-ref index covers SemanticFact + TemporalFact citations (Fold 3) (#19) (88a0b3f4)
+- feat(dials): expose recall ranking as runtime sliders (3988571a)
+- feat(temporal): resolve before/after <named-event> via second hop (write-time, cycle-safe) (#15) (da66d2ae)
+- feat(temporal): inferential After/Before/Fuzzy bounds (since/after/before/around) (#14) (a7b8a506)
+- feat(memory): R3a — persist learned ranker weights (no behavior change) (e8364dad)
+- feat(memory): wave 1 substrate — prefetch, reverse index, LTR shadow capture (d05e4b04)
+- feat(temporal): validate temporal facts on event-time via bound algebra (#9) (c49ceca2)
+- feat(crypto): bind primary records to their identity (anti-relocation AAD) (3c4b81a0)
+- feat(intent-log): encrypt journal frame payloads at rest (f04d8fb5)
+- feat(crypto): generalized AAD identity context — bind TOTP + slow-store secrets (204be106)
+- feat(slow_store): per-column encryption toggles (payload / graph / embeddings) (673e090e)
+- feat(storage): operator override to accept a restored (older) keystore (2fd6f31f)
+- feat(keyctl): recovery-code recovery flow — recovery codes are now usable (e7ab3589)
+- feat(crypto): multi-epoch record read — data-key rotation no longer orphans data (2e149cd5)
+- feat(crypto): harden slow-store + TOTP secrets onto the v2 keystore (e66b845c)
+- feat(keyctl): veld-keyctl rotation CLI (H5) (415a9ef6)
+- feat(keystore): XChaCha20-Poly1305 record encryption (H3) — removes nonce ceiling (ea8bbe1b)
+- feat(keystore): integrity MAC + rollback guard (H2) (41fca775)
+- feat(oblivious,pir): encryption-v2 P6 + P7 — oblivious-access seam + 2-server PIR (55580bbd)
+- feat(keystore,storage): encryption-v2 P5 — pluggable KMS unseal provider (7e5d35a8)
+- feat(keystore): encryption-v2 P4 — passphrase rotation, recovery code, DEK rotation (fe281b52)
+- feat(storage): encryption-v2 P3(b) — finish exact-match index blinding + rebuild-index (e14717d5)
+- feat(keystore,storage): encryption-v2 P3(a) — index blinding (tag + entity) (b4ffdcd7)
+- feat(storage): encryption-v2 P2(b) — record-level encryption wiring (record-only) (3b2f4621)
+- feat(keystore): encryption-v2 P2(a) — record envelope primitive (fcbdd0ea)
+- feat(keystore): encryption-v2 P1 — envelope keystore crypto core (f0b44b15)
+- feat(monitor): custom frameless title bar with baseline-aligned controls (af200005)
+- feat(monitor): directory browser for first-run path inputs (13d93a97)
+- feat(cross-encoder): autodetect output head + input layout from ONNX session; swap BGE to apache-2.0 O4 export (5ef600b4)
+- feat(handlers): LenientJson extractor for /api/remember (78c417ae)
+- feat(cli): veld stop --port — stop a running server by its port (8f4296c0)
+- feat(slow-store): encrypt the memory payload at rest (parity with the primary store) (2b1f1c7b)
+- feat(alignment): v2 engine — payload hardening, conditioning, whitened-Procrustes, CSLS, perf-flag config (3e415ece)
+- feat(cross-encoder): per-model rerank_top_k + VELD_RERANK_DEPTH override + CPU-O3 BGE export (85565c54)
+- feat(monitor): first-run setup panel (seed a project + check Claude hooks) (d510a2bd)
+- feat(dials): make max_active_shadows + working_memory_threshold runtime dials (92144c9c)
+- feat(monitor): multi-instance discovery + tabs (consumes the registry) (ce9f3dae)
+- feat(wiki): live edit-back watcher — optional, default-off [W-003/004 live layer] (745a6e94)
+- feat(memory): file_answer + anti-autophagy, merge/split with char-safe ranges [A5/W-022/J3/W-021] (19b6e72c)
+- feat(wiki): edit-back — Obsidian edits flow back to the canonical store [W-003/004] (648aec66)
+- feat(wiki): authed POST /api/wiki/render endpoint [W-018] (0352e9b0)
+- feat(wiki): WikiProjection foundation — wiki render as an intent-log projection [W-007/008/013/014/016] (aa2bcc1c)
+- feat(c3.1): surface injection_suspected for non-trusted-source content [W-006] (33a8ed26)
+- feat(c2,c4,c5): store↔log durability — reconcile-on-startup, Lsn ordering, bulk-forget journaling (300a04ca)
+- feat(hooks): statusline discovers live instances from the registry (f7a80297)
+- feat(monitor): expose the graph viewer through Tauri (c257a9dc)
+- feat(graph-view): add manual Refresh button to the server graph viewer (4f6e915b)
+- feat(storage): implement redb primary/graph/audit stores (7cf04117)
+- feat(c3): surface source-trust at recall (injection boundary, W-006) (2f65c361)
+- feat(c1): per-user write-path serialization lock (W-005) (c930d590)
+- feat(p4): iterative re-cueing (pattern completion) + clippy sweep (ff92e750)
+- feat(r3): populate EngramBinding conjunctive binding + surface reliability (4e69c1bf)
+- feat(r6): bi-temporal as-of point-in-time queries (06f6f47e)
+- feat(discovery): server-authored instance registry (replaces port-guessing) (4149d82a)
+- feat(hooks): statusline accepts URL list as CLI arg; wire dual-server in settings (a42e5004)
+- feat(hooks): wire Claude session → veld so the monitor sees live sessions (d717c102)
+- feat(monitor): polish dials UI — ranges, tooltips, descriptions (c3f3025d)
+- feat(monitor): Dials panel in Tauri tray monitor (get_dials/set_dials commands + status-core helpers + frontend) (4595987d)
+- feat(dials): persist runtime dials via KeyValueStore (rocksdb kv CF accessor + load-on-ctor/persist-on-set) (d45b1064)
+- feat(storage): implement real redb KeyValueStore (was a stub) + round-trip/scan/persist test (f4263445)
+- feat(tui): add Dials tab (view + nav); documents reconsolidation/retrieval dials and how to set them (1af50401)
+- feat(dials): MCP get_dials/set_dials tools (rmcp Rust + TS); client get/put (7fdf8ea4)
+- feat(dials): GET/PUT /api/dials handlers (protected, per-user, sanitized) (8fdb6951)
+- feat(dials): per-query retrieval overrides (refiner/rerank/candidate/rrf) via attached dials handle (46e4f753)
+- feat(reconsolidation): Layers 2 & 3 re-encode — entity enrich + embedding nudge (dial-gated, single re-index) (4d4e05ac)
+- feat(reconsolidation): Layer 1 re-encode — strengthen graph edges to retrieval-context entities (dial-gated) (a3c48951)
+- feat(reconsolidation): run_reconsolidation_expiry Layer 0 (drain+decay), gated; called from run_maintenance (7bf7151f)
+- feat(reconsolidation): accumulate retrieval_context across labile window; window length from dial (f746a3d7)
+- feat(dials): seed CognitiveDials from VELD_* env at construction (7b7aa8c1)
+- feat(dials): wire CognitiveDials runtime state onto MemorySystem (f3432808)
+- feat(dials): add CognitiveDials runtime tuning struct (inert by default) (c0c78268)
+- feat(e6): full TCM context_drift — graded temporal-context contiguity (dd666318)
+- feat(cross-encoder): default to mxbai-xsmall + add jina-tiny/turbo MiniLM updates (ee5c01f1)
+- feat(m4): return query-level entity coverage + weighted-available FOK (7d265105)
+- feat(m3.1): cross-embedder agreement signal for query-level FOK (5b66dcbb)
+- feat(cross-encoder): register mxbai-rerank-{xsmall,base}-v1 small-model options (7530bfb7)
+- feat(cross-encoder): registry-driven catalogue + BGE-reranker-v2-m3 default (58f7416d)
+- feat(m3): return query-level feeling-of-knowing (FOK) on recall (3ed3aa82)
+- feat(cross-encoder): pluggable trait + ensemble support (d0db7520)
+- feat(m5): wire gap_topology persistence + scope-filtered query-in-gap (91d65a7c)
+- feat(w4): MssqlRelationalStore backend via tiberius (gated behind mssql feature) (8cf09688)
+- feat(w7): dataset row CDC events (ca722e11)
+- feat(w7): dataset MCP tools (rmcp Rust + TypeScript) (ba9cf877)
+- feat(w7): tabular ingest mode — CSV/JSON -> relational dataset (a69740e4)
+- feat(w4): wire a configured relational backend at startup (cutover activation) (97f59e84)
+- feat(storage): ErasedRelationalStore — type-erase any backend to Error=BoxError (0ba55ee7)
+- feat(w4): memories projection auto-uses the configured relational store (30f7ea2f)
+- feat(w4): SupabaseRelationalStore — thin Postgres wrapper (gated) (c4362f18)
+- feat(w4): PostgresRelationalStore backend (gated behind postgres feature) (f606b952)
+- feat(w4): wire the memories projection through the RelationalStore trait (gated) (26c6ba52)
+- feat(w4): BlockingRelationalStore — sync->async bridge for the projection cutover (1eb92bbe)
+- feat(w4): extend RelationalSlowStoreAdapter to the memories projection table (94237eb3)
+- feat(w6): /api/query/plan + /api/query/execute planner HTTP surface (47609e60)
+- feat(w6): RealGraphQuerier over entity/episode topology (6d053dfe)
+- feat(w6): real VamanaProvider for MultiUserMemoryManager via live writer (2412f089)
+- feat(w6): RealRelationalQuerier + RealVectorQuerier + StubGraphQuerier (no HTTP) (1d5101fa)
+- feat(sleep-time): V1 stage 2 + V2 stage 1 — orchestrator, worker, handlers, R27/R42/R43/R46/R48/R66 (02700269)
+- feat(vamana): public memory_id_for(vector_id) reverse accessor (c2492be4)
+- feat(tui): bind ? and F1 to open the embedded docs in the browser (eb197297)
+- feat(server): host docs sidecar at /docs with optional embedded-docs feature (0b2b8467)
+- feat(locomo): single-call combined judge + interleaved recall/judge + Llama serverless (edf32be3)
+- feat(memory): sleep-time V1 scaffold — async LLM context-block rewriter (ead8b00f)
+- feat(retrieval): RLM refiner — optional LLM-driven final-stage reranker (42e050ce)
+- feat(alignment): expand corpus to 7 more domains (PM/DB/analytics/devops/sec/test/ai_loop) (f2ff6ffc)
+- feat(alignment): alignment-eval dispatches on method + reads pairs.vec cache (54f3a57d)
+- feat(facts): destructive purge_facts under FACT_PURGE_LOCKS + reaper (5ce880f7)
+- feat(facts): facts_preview_purge — bucketed, audit-logged, read-only (41b6408d)
+- feat(facts): purged_at field + is_active filter + fact_narratives MCP tool (2b92620c)
+- feat(w4): RelationalSlowStoreAdapter — parallel path proving trait against slow-store DDL (0cea1500)
+- feat(w7): RelationalDatasetStore + LinkStore + HTTP CRUD (7ee315c1)
+- feat(tui): bind ? and F1 to open the embedded docs in the browser (bb6cb1fb)
+- feat(server): host docs sidecar at /docs with optional embedded-docs feature (75df4606)
+- feat(locomo): single-call combined judge + interleaved recall/judge + Llama serverless (40f22dd2)
+- feat(w6): query planner data model + selectivity planner + executor skeleton (foundation) (65424e53)
+- feat(w7): Dataset schema + DatasetStore trait + in-memory impl (foundation) (3de2ba9e)
+- feat(w4): RelationalStore trait + SqliteRelationalStore (foundation) (e01ec5ce)
+- feat(vamana): multi-embedding-kind projections + persist memory_id map via CheckpointStore side data (f6a3d4d3)
+- feat(bm25): unify retrieval-side BM25Index with projection-owned Arc<BM25Index> (ed12dad9)
+- feat(memory): sleep-time V1 scaffold — async LLM context-block rewriter (3484cc9c)
+- feat(retrieval): RLM refiner — optional LLM-driven final-stage reranker (650aed4d)
+- feat(intent-log): BM25 as third real TypedProjection (5ed09e03)
+- feat(intent-log): Vamana as second real TypedProjection (05424c2f)
+- feat(intent-log): SQLite as first real TypedProjection — journaled writes + replay (e5c1de33)
+- feat(user-auth): admin promote/demote + persistent throttle + session revocation (d8b367c0)
+- feat(memory): wire AgentSession into writer paths with detection helper (3f7405c0)
+- feat(alignment): expand corpus to 7 more domains (PM/DB/analytics/devops/sec/test/ai_loop) (127e9147)
+- feat: wire ACL into reads, LLM into consolidation, schema-constrained extraction (#3) (3b2359b1)
+- feat(alignment): alignment-eval dispatches on method + reads pairs.vec cache (e7ad23ce)
+- feat(alignment): corpus expansion tooling (MDN/cpython/Rust/React/TS) + multi-lambda Ridge sweep (68e959b7)
+- feat(alignment): Procrustes + Ridge fitters, fit/eval bins, retrieval integration (#2) (1b0863dc)
+- feat(hooks): write .veld-agent-session.<pid> marker on SessionStart (52dd1559)
+- feat: agentic-memory feature parity — bi-temporal, self-paging, HNSW, ranker, connectors, LLM hook, ACL (#1) (e3739415)
+- feat(user-auth): password + TOTP + recovery codes behind VELD_USER_AUTH_ENABLED (Phase C) (d2ea6669)
+- feat(backup): include intent log + cf_user_auth; add --max-lsn PITR (2a350614)
+- feat(intent-log): explicit format_version header + per-record schema_version (f7f9bfc3)
+- feat(intent-log): Prometheus metrics + tracing spans (observability) (8f670a2a)
+- feat(tui): git tab — branches, worktrees, recent commits (Phase A) (0bfb5683)
+- feat(facets): AgentSession — worktree/branch/agent identity (8b82fda4)
+- feat(scripts): veld-worktree-spawn — sibling-worktree-per-agent automation (d2d71595)
+- feat(intent-log): JournaledWriter — log-first writer-side primitive (e2fbaa94)
+- feat(intent-log): typed IntentPayload with bincode encode/decode (3173a160)
+- feat(intent-log): Projection trait + replay driver + checkpoint store (eff7987d)
+
+### feedback
+
+- feedback: second secondary store off Arc<DB>, and a discarded flush error (ee8bb08e)
+
+### files
+
+- files: third secondary store off Arc<DB>, first user of ColumnStore (da47bfef)
+
+### fix
+
+- fix(demo): delete the tracked TUI debug log (4bc3de87)
+- fix(demo): untrack the TUI debug log (57a76143)
+- fix(embeddings): pin the default reranker and verify downloads (8d703d10)
+- fix(tests): CI's two red tests on main, left by the key-management merge (65921528)
+- fix(tests): the RocksDB-backed tests build only with the rocksdb feature (69cadafa)
+- fix(memory): record the embedding backlog on the upsert path too (0d33ad70)
+- fix(slow-store): seal payloads under the store keystore when it is the only one (1a14cfa6)
+- fix(ui): count recalls from the recall log, not from access_count (e25f16d5)
+- fix(bm25): keep an encrypted tenant's lexical index in memory (1d8526b5)
+- fix(storage): migrate v0.7 field-encrypted content into the record envelope (4d922439)
+- fix(recall-harness): leave the cross-encoder pre-warm pair out of a recording's table (40dea81d)
+- fix(recall-harness): time the gate's recalls with no diagnostic recall between them (5acf877e)
+- fix(benchmarks): count an unanswered judge call as an abstention, not option 0 (8c639a7e)
+- fix(user-auth): refuse to start when the configured keystore cannot seal TOTP secrets (58da5560)
+- fix(keystore): seal the journal under the store keystore when it is the only one (a71571d0)
+- fix(migrate): a plaintext store migrated into rocksdb stays plaintext with a passphrase set (ef4a6c31)
+- fix(todos): the flat todo aliases work, todo responses drop the embedding, and memories link back to the todos citing them (a5b6d018)
+- fix(todos): todo search reads the embeddings stored on the todos, and todos link the memories and dependencies they cite (0a36e88d)
+- fix(facts): extraction re-reads the whole eligible corpus, so an age-gated memory is no longer lost to the watermark (b44dc780)
+- fix(memory): a content duplicate merges its enrichment, and every fact ingest goes through one arbitration policy (24ceaf4e)
+- fix(facts): a plain declarative sentence becomes a fact candidate on every non-operational type (6573927c)
+- fix(facts): a contradicted fact is superseded instead of living beside its correction, and a session promotion reaches storage (8415afab)
+- fix(facts): extraction is gated by experience type and sentence shape, and support counts distinct evidence (2cb14cbb)
+- fix(facts): protocol output that reaches a memory verbatim never becomes a fact (288a2d2a)
+- fix(api): an unknown memory type, todo field or filter value is a 400, not a silent default (7dfa0892)
+- fix(facts): the extractor no longer mints "X relates to Y" facts, and drops operational noise (3a2741dc)
+- fix(query-parsing): a query cannot close its line in the LLM parser's prompt (980b722c)
+- fix(files): a codebase scan or index reads only a project directory (97800bd7)
+- fix(storage): a read error in a legacy-DB migration stops it before the old DB is renamed aside (aef47086)
+- fix: graph handlers keep the graph lock off the runtime, and fact updates reindex (af09e173)
+- fix(mcp): the recall_by_tags tool the server's help lists is registered (137858d9)
+- fix(integrations): an insecure remote integration URL is refused by default, and the guard now covers Linear and GitHub (a3e4178b)
+- fix(audit): audit writes run on the task tracker, so a drain waits for them (7a2e987a)
+- fix(storage): say which engine is the default and what redb backups capture (98c77388)
+- fix(recall): switch off the Layer-5 hebbian term by default (003a0645)
+- fix(backup): close the tenant's stores before a restore replaces their files (bdb7f947)
+- fix(vector-index): small indexes are searched exactly, and Vamana is built with its pruning rule (9a6b2609)
+- fix(rerank): the cross-encoder honours VELD_ONNX_THREADS like the embedders (3b1f6eeb)
+- fix(search): BM25 cutoff ties are ordered by content and RRF fusion keeps first-appearance order (0592199a)
+- fix(recall): graph-leg candidates and fused-score ties are ordered by content, not hash order (8d332409)
+- fix(graph): equal-strength edges and fuzzy name matches resolve by name, not by uuid or hash order (103e60c9)
+- fix(backup): a RocksDB restore no longer deletes the tenant's data, and waits for its store to close (f44e1490)
+- fix(boot-guard): a build without RocksDB reads an empty RocksDB store as empty (f25a17fd)
+- fix(graph): deleting an entity deletes the relationships it is an endpoint of (0aa4aa57)
+- fix(gap): the slow-store mirror syncs only edges between entities (4ace039b)
+- fix(relevance): bound the graph walk /api/relevant runs per named entity (b2a47508)
+- fix(chunking): chunk_text always advances; startup orphan repair persists progress every 500 (47ac00fe)
+- fix(webhooks): an empty secret no longer verifies forged signatures, and malformed headers are errors (4b548c51)
+- fix(mif): a Custom relation was renamed by its own backup, silently (f7e5b746)
+- fix(decay): a rate learned per edge, and an L1 window that pruned a third of returns (5468917f)
+- fix: four defects shodh-memory had already fixed, and one that helped hide them (643dbd5a)
+- fix(durability): LSN-consistent backup cut, both-direction reconcile, honest init errors (8d431d8b)
+- fix(alignment): live-secondary autofit + canonical pair_id + wire aligned secondary into recall (#38) (1a91627a)
+- fix(memory): compute secondary embedding on live ingest so dual-embedder index populates (#33) (66a8c138)
+- fix(benchmarks): make locomo_mc10_eval OOTB-correct on mac/windows (26722a07)
+- fix(cross-encoder): fail soft when ONNX Runtime is unavailable (223f19ec)
+- fix(temporal): resolve N-months/years-ago to MonthYear/Year; drop entity leak from event_stems (#13) (f768cf71)
+- fix(monitor): authenticate graph preview (4d1fd7e5)
+- fix(monitor): authenticate graph preview (b1899fff)
+- fix(storage): surface decrypt failures in forget/decay passes (veld) (13406a55)
+- fix(2fa): fail closed on TOTP encryption — never store a 2FA seed in plaintext (4e1b5d0a)
+- fix(storage): blind episode_id in the episode_seq index (3b91284e)
+- fix(keystore): reject KDF-downgraded Argon2 params on unseal (dd9eb6ef)
+- fix(keyctl): disarm rotate-dek data-loss footgun (2f8870d7)
+- fix(crypto): wire operator signals to the keystore + fail closed on partial config (1a6c20f8)
+- fix(keystore): bound Argon2 params from untrusted keystore (audit/breakers) (ecbb9a6d)
+- fix(keystore): atomic keystore persistence (H1) — temp+fsync+rename+backup (f28e6d45)
+- fix(keystore): zeroize intermediate key-material buffers (breakers finding) (e2b3b336)
+- fix(security): port shodh-memory PR #285 hardening to veld siblings (8ef863bc)
+- fix(monitor): minimize to tray on close; start visible; drop strict CSP (7af1bc91)
+- fix(slow-store): log unreadable rows instead of silently dropping them (33cbc872)
+- fix(slow-store): run retention cleanup deletes in one transaction (8a3a5a81)
+- fix(slow-store): purge entities/edges dropped from the graph on sync (dfcc822a)
+- fix(monitor): self-heal dials + add graph reload (resilient to server flaps) (26620604)
+- fix(monitor): open graph viewer in-window (iframe), not a crashing OS window (57fc4c32)
+- fix(relational-bridge): bound the synchronous recv so a hung backend can't wedge a worker (48196654)
+- fix(slow-store): edge sync aborted on multi-relation entity pairs (c264474a)
+- fix(mcp-server): make the server typecheckable and tsc-clean (c1fda011)
+- fix(tests): initialize SemanticFact purge fields in adaptive_memory_tests (84a1e28a)
+- fix(relational): bridge_block_on returns Result instead of panicking (1b57c9b5)
+- fix(datasets): dialect-correct relational dataset layer for Postgres and SQL Server (259c3e8b)
+- fix(m5): clippy explicit_auto_deref at gap-persist call sites (8e557ab6)
+- fix(w4): dialect-correct memories DDL/upsert for Postgres/Supabase/MSSQL (c849ca54)
+- fix(cross-encoder): track HF main + pre-warm on startup (878979b7)
+- fix(tests): complete BoxError migration + facts/visibility in test harness (12a11f01)
+- fix(build): unblock lib + bin compile (40 errors) (4b5f5125)
+- fix(retrieval): restore rlm_refiner.rs accidentally dropped in HTML commit (dbd9ede6)
+- fix(relational): switch type-erased Error from anyhow::Error to BoxError (StdError-compatible) (ad01e889)
+- fix(alignment): swap langchain → huggingface/transformers for ai_loop source (f0d92861)
+- fix(facts): add purged_at/purge_reason to inline-test SemanticFact constructions (9d1ea279)
+- fix(w4): close pluggability gaps — Row::from_owned, RelationalBackend::Custom, docstring example, Cargo dupe (8cbb3305)
+- fix(memory): finish AgentSession writer-read — marker file + writer paths + e2e test (1e190e00)
+- fix(alignment): swap langchain → huggingface/transformers for ai_loop source (9d2b777e)
+- fix: brand whitelist + argon2 semaphore + 503-on-disabled-auth + recovery-code charset audit (c68771fc)
+- fix(alignment): paths-relative-to-CWD in TOML specs; add pairs.vec cache (619550f1)
+- fix(intent-log): repair conflict-resolution build breaks (a7f73dc1)
+- fix(user-auth): session middleware sets Extension<AuthenticatedUser> (f3a71b07)
+
+### graph
+
+- graph: clock-injected decay and the causal walk the recall harness needs (a1525934)
+- graph: a read-only recall walks edges without strengthening them, and the hub cap prunes the same edges every ingest (afc83727)
+- graph: the last store off Arc<DB> — nine families onto ColumnStore (00a80471)
+- graph: delete_entity left its entity_episodes index rows behind (847a09f8)
+- graph: an entity's merge scope is a property of its type, not of its name (1538d759)
+- graph: the entity namespace had five ways in and none out, and UUID entities are ruled to stay (c7b79186)
+
+### handoff
+
+- handoff: the remaining storage work, dependency-ordered (5eaa32db)
+- handoff: the suite segfaults on exit intermittently, and it predates this work (29774221)
+- handoff: the traits were never the bottleneck — the stores outside them are (4cc0ac2c)
+- handoff: replace the estimates with the executable measurement (3bbc7c18)
+- handoff: R-6a/b is a prerequisite for R-3, not a follow-on (8a09da4d)
+
+### health
+
+- health: report tenants with data on each backend, measured at boot (0defd53a)
+
+### ingest
+
+- ingest: type causal lineage verbs as Triggers so the causal walk has edges to follow (433ad8a0)
+
+### lib
+
+- lib: declare recall_harness, which 4d5d44d committed but never referenced (f5934798)
+
+### licence
+
+- licence: veld is published under an evaluation licence (aa2ad197)
+- licence: BUSL-1.1 → AGPL-3.0-or-later, and the Apache-2.0 conditions the fork never met (d987919c)
+
+### list
+
+- list: offset paging, a lifted cap, and a preview that says it is one (a4287ed8)
+
+### mcp
+
+- mcp: expand VELD_* from the environment, dev key only as fallback (5dcc0592)
+
+### metadata
+
+- metadata: discovery terms chosen from measured adoption, not from what the code calls itself (76512eec)
+
+### minilm
+
+- minilm: the runtime extractor could only ever match a symlink, so nothing had ever been installed (b5b414d1)
+
+### misc
+
+- slow store: one mirror rebuild at a time, and the TTL counts from its start (d9a362f9)
+- Merge pull request #50 from Portll/fix/pin-reranker (10ffd49a)
+- Merge pull request #49 from Portll/fix/ci-tests (94a62d9a)
+- Merge pull request #48 from Portll/licence/evaluation (fa398834)
+- Merge pull request #47 from Portll/wave/w0-land (a65fefa8)
+- Merge wave/w0-measurement: the recall gate, per-case baseline, model tapes and the W0 ledger outcomes (0f1b152f)
+- Merge pull request #46 from Portll/fix/hub-cap-test-race (e816e311)
+- Merge pull request #45 from Portll/feat/key-management (3b845d95)
+- Merge origin/main into feat/key-management (63a60f93)
+- Merge pull request #44 from Portll/feat/typed-entities (8191c4f8)
+- recall harness: the ablation arms measure the thing they name, or say they cannot (feb4a42a)
+- cargo fmt over the files the ablation port touches (2ec298bb)
+- session detect: resolve the branch of a repository with no commits yet (12efd7c8)
+- recall harness: seven tests that measure a veld difference are ignored, with the finding as the reason (7f442f7e)
+- recall harness: declare the eight remaining modules (116ae69f)
+- shared stores: boot the rocksdb arm through with_store and delete the legacy constructors (e8d84201)
+- shared stores: prove the rocksdb with_store constructors read what the legacy ones wrote (2bdf4035)
+- LoCoMo 10x runners and the visual model page (7b6ec16c)
+- Stop tracking .claude/settings.json; add a generic settings.json.example (30c8a489)
+- Benches compile again; a 14-day point on the L2 decay curve; CLAUDE.md architecture notes (8f29b779)
+- Ignore the cargo fmt commit in blame (473cb3f3)
+- cargo fmt: format the tree with CI's rustfmt (1.9.0, Rust 1.98.1) (0069820d)
+- sleep_time: the four stores and the orchestrator build from a ColumnStore (d015be38)
+- storage tests: the decoder-counter tests take one lock, because the metric they assert on is process-wide (f4fd752f)
+- mif export: a store read that fails fails the export (4abe8e7b)
+- expose index coverage, and mount the probe routes the harness never had (ca6b2f9d)
+- reconcile stored against indexed, and delete a test that proved nothing (2f0648d5)
+- recall harness: a report that cannot say what embedded it says unknown, and unknown is refused (1c4c2ba8)
+- recall harness: a report names the embedder that ran it, and a diff across embedders is refused (117cbe32)
+- get memory: the response says whether its content is the document (1398c68d)
+- path_guard: one user-id rule, checked at the request and at the filesystem (4d50116c)
+- index-insert loss is counted too, and the counter is proven to move (5c57be78)
+- recall harness: 45 errors to 5, and a silent-loss guard veld did not have (e39ce42c)
+- harness APIs: three of five ported, and two that are not 15-line ports (fa72733a)
+- recall capture: the two modules, four wired stages, and a corrected gap (3c8a3028)
+- sleep_time: the last four stores off Arc<DB> (b40ba6ab)
+- recall harness: record the measured gap for the eight gated modules (a9e48af8)
+- ablation switch: the retrieval pipeline can be run one rung at a time (7caedd3d)
+- redb boots: the last construction refusal is wired, and the request is honoured (e1cd6c95)
+- recall harness: import upstream's measurement layer, with its corpora (4d5d44d9)
+- auth seam + four fixes shodh-memory already merged (ede90e40)
+- R-5: MemorySystem constructs over the trait, and redb's arm is wired (5acb70a1)
+- facts, lineage, learning-history, temporal-facts: four default-keyspace stores off Arc<DB> (d5004b55)
+- R-5 (first half): the shared bundle and backup engine stop assuming their engine (ba08f303)
+- Merge remote-tracking branch 'origin/main' into HEAD (999761ec)
+- secondary stores: with_store constructors, and ensure_cf closes a masked divergence (dc8bd28a)
+- context_blocks: the first secondary store off Arc<DB> — and onto the LIGHTER trait (3ddf5df1)
+- R-6c: verify an imported target against its dump, both directions (c1932db9)
+- R-6b: portable import for redb, and cf:None meant two keyspaces (c874dce0)
+- R-6a: portable export for rocksdb, with a format that refuses a partial read (51bf2e26)
+- forget_all: erase facts through the store, not through db() (f1bcd39e)
+- storage handoff: A's batch API must be DB-scoped, because 4 call sites already batch across column families (6323192d)
+- storage handoff: the order is A then B, and my own recommendation was the wrong way round (77d5eb4a)
+- R-1 storage: the TODO under-scoped the work fourfold, and the count was never the hard part (139d96aa)
+- a backup that omitted a store said success, and a spread that went nowhere (5cf5a64c)
+- entity cap + NER: the cap kept the wrong fifty, and NER never saw past token 128 (1c8a85a8)
+- llm hosts: carry the exposure facts — which hosts bind every interface, which fetch models on demand, and that runners are off by default (59fbd85f)
+- llm hosts: carry the declaration's contextNote — the KV-cache guardrail ollama's removal cost, recorded where both repos can see it (95a4e5e1)
+- llm hosts: ollama out, and the two defaults that disagreed with each other are now one declaration (2a507bf1)
+- onnx extractor: checking shodh-memory found the bug fixed there first, and my fix wrong in the way theirs documents (ee166804)
+- entity tail: the tail is nineteen times more selective than the head, so cut-the-tail was backwards (82666c53)
+- graph sweep: the population says zero live secrets, and the tenant binding I claimed yesterday is not compiled (be74b8da)
+- graph-entry doc: the design prescribed a rule the implementation refuses, and said so nowhere (f20913a7)
+- graph entry: an entity is a one-way door, so redaction has to happen on the way in (7a4507cc)
+- Merge remote-tracking branch 'origin/main' (c0516a24)
+- Merge branch 'feat/encryption-v2' (97de98e5)
+- Merge remote-tracking branch 'origin/main' into remediation/prediction-error (52c34599)
+- Merge remote-tracking branch 'origin/main' into remediation/prediction-error (a73f974a)
+- Merge remote-tracking branch 'origin/main' into remediation/prediction-error (4168bd76)
+- Merge remote-tracking branch 'origin/main' into remediation/prediction-error (c3b3bcc0)
+- Merge remote-tracking branch 'origin/main' into remediation/prediction-error (76b4f7a4)
+- Merge remote-tracking branch 'origin/main' into remediation/prediction-error (06c356d2)
+- Merge remote-tracking branch 'origin/main' into remediation/prediction-error (920aea4f)
+- Merge remote-tracking branch 'origin/main' into remediation/prediction-error (7406fdd6)
+- Merge branch 'main' into reconcile/unify-mainline (a1175cc8)
+- Merge remote-tracking branch 'origin/main' into remediation/prediction-error (e7e7ec03)
+- Merge origin/main into local main: facts + sleep-time + relational + intent-log (efc8a2b9)
+
+### monitor
+
+- monitor: working Tauri GUI — IPC, tray, X-quit, diagnostics (#4) (2c7fbd5f)
+
+### nomic
+
+- nomic: unblock concurrent inference + dynamic seq-len + split metrics + hook debounce (#6) (7c5b05f6)
+
+### observability
+
+- observability: a wrapper that renamed its model, and a warning that was 26% of the log (bcc2b19f)
+
+### packaging
+
+- packaging: add cross-platform service installation scripts (5fe17aa1)
+- packaging: add cross-platform service installation scripts (fce5e337)
+
+### perf
+
+- perf: score each rerank pair at its own length, not padded together (92a21c8a)
+- perf(gap): find open triads and diamonds in memory; count orbit links in one pass (fe689f8e)
+- perf(recall): batch + de-duplicate cross-encoder reranking (14.5s -> ~1s target) (#28) (f74f9c93)
+- perf(feedback): batch pending-bound enforcement off the per-insert recall hot path (#16) (865b79a3)
+- perf(slow-store): amortize the live-arm checkpoint fsync over a batch (1a1ca4ad)
+- perf(slow-store): add a read-connection pool so reads don't serialize behind the writer (7c4c9757)
+- perf(slow-store): batch entity-name and embedding lookups into one query (46de43b4)
+- perf(slow-store): collapse find_star_gaps inter-spoke check to one query (1bed97bb)
+- perf(retrieval): reuse stored embeddings in bi-encoder rerank (d04f7224)
+- perf(retrieval): reuse stored embeddings in bi-encoder rerank (22bb6ae5)
+
+### projections
+
+- projections: decode snapshots through the store's legacy arms (8d7de2ed)
+
+### prospective
+
+- prospective: fourth secondary store off Arc<DB>, both cross-family batches preserved (c4223e07)
+
+### recall
+
+- recall: a filter-only recall returns every match instead of letting competition drop them (0721c8cd)
+- recall: a read-only recall writes nothing, and the harness's flag is finally read by something (2c3f1a59)
+- recall: the tags filter reaches the query (29108a10)
+- recall: a failure is not an empty result set (cee2f134)
+
+### redaction
+
+- redaction: credential shapes get a class label before the graph, and the lexicon is measured not imagined (ef9a5ea5)
+
+### redb
+
+- redb: BackupStore and portable export — 57/69 to 66/69 (1ee74700)
+- redb: 29/33 to 31/33, and the last two refuse instead of panicking (724d08bf)
+- redb: seven more PrimaryMemoryStore methods — 22/33 to 29/33 (7eb39ce2)
+- redb: six PrimaryMemoryStore methods, matching rocksdb's semantics not just its signatures (efd299f4)
+
+### refactor
+
+- refactor(loops): code runs from the repo, data stays where it is (67d41d37)
+- refactor: the user auth store reads and writes through ColumnStore (090447d2)
+- refactor: de-metaphor earth/roots identifiers to literal names (#25) (0a812f87)
+- refactor(recall): compute temporal boost via bound overlap (align with gate) (#18) (c61e1329)
+- refactor(graph): single idempotent reinforcement coordinator for edge.strength (#17) (ce3ec0db)
+- refactor(temporal): resolve relative query dates to TemporalBound (F6) (#12) (7c5fa41c)
+- refactor(temporal): remove dead EventType::Recurring phantom variant (#10) (915fe123)
+- refactor(user-auth): rename field_encryptor -> totp_encryptor + drop TOTP hex detour (8b8aaa97)
+- refactor(crypto): remove orphaned v1 FieldEncryptor (b934c324)
+- refactor(refiner)!: rename RLM->LLM refiner; consolidate duplicate module (3f68e712)
+
+### release
+
+- release: 0.8.0 — Data panel, restart with launch recipes, live replication (5fbc9405)
+
+### remember
+
+- remember: a caller may not assert its own trustworthiness (3600381d)
+
+### restore
+
+- restore: deleting the graph before knowing the replacement copied is not a restore (80b6ed5a)
+
+### retrieval
+
+- retrieval: memory-tier trust scales the graph evidence, not the weight mix (daddfcc4)
+- retrieval: every truncating sort has a total order, and a tag search has an order at all (7aa8336c)
+- retrieval: the engine reads through the trait, and the trait grew the two methods it proved missing (00f46001)
+
+### security
+
+- security: confine per-user paths to their base directory, and stop printing the full API key (#40) (49a15194)
+
+### storage
+
+- storage: import rocksdb::Cache once, and the memory ratchet falls to 67 (d311d34b)
+- storage: the write latch is per store, and the public body names a store by digest (e4193ad7)
+- storage: a NoSpace write latch is detected, bounded-retried, and reported instead of served as healthy (c9f2c24f)
+- storage: an undecodable value stays undecodable; lazy migration writes only under its own key (fde22bb4)
+- storage: veld export / import / migrate between rocksdb and redb, verified (01e50e87)
+- storage: the probe opens a copied store through a read-only helper, not rocksdb:: directly (ae0197a9)
+- storage: restore swaps by rename-aside, and SPANN keeps inserts after load (0e8df63e)
+- storage: recover records persisted with a pre-f8d9ae2 AgentSession (187fa3a3)
+- storage: an undecodable record is named, not counted (0e7d1840)
+- storage: a ratchet so rocksdb:: outside src/storage/ can only fall (379c130b)
+- storage: refuse to boot an empty backend while the other holds the data (6896b0dc)
+- storage: the full-consumption guard belongs to the two tiny candidates, not the full-memory ones (6b8065c9)
+- storage: a legacy decoder that read half a record was calling it a match (3a818d42)
+- storage: ColumnStore — the multi-family shape the five secondary stores need (a77805b0)
+- storage: an executable coverage matrix — every trait method CALLED on both backends (69fe1ebe)
+- storage: PrimaryMemoryStore gains the 21 methods MemorySystem calls (0d1ec38e)
+- storage: a DB-scoped batch API, so supports_transactional_batch means something (bd4ef572)
+
+### style
+
+- style: cargo fmt over the files main left unformatted (0eb54408)
+
+### test
+
+- test(graph): wait for remember's background work before reading the capped hub (593d9e81)
+- test(graph): name the frequency fixture tuple clippy flagged as type_complexity (36eb1517)
+- test(facts): measure what fact distillation yields on the recall corpora (73c8f79a)
+- test(stress): the two graph-integrity asserts in the brutal stress tests can fail (15e1d82f)
+- test(storage): lower the memory ratchet to the 68 rocksdb uses left (c4164c7c)
+- test(recall): record the LoCoMo gate baseline at 2f1f8239 (796e27b1)
+- test(recall): an ignored test ingests the gate corpus twice and compares every rank list (9d2be1bc)
+- test(storage): snapshot the layout of every bincode-persisted root, not only Memory (25e25174)
+- test(backup): backup and point-in-time restore leave the same store on both engines (d420b3f6)
+- test(auth): every protected route refuses a request without an API key (33acf7d2)
+- test(storage): pin the position of every variant a bincode record stores (ead61862)
+- test(storage): the trait coverage matrix fails when redb lacks a method RocksDB has (bd54343d)
+- test: four more memory stores run on both engines (18078014)
+- test: temporal facts run on both engines, not only rocksdb (b188daf1)
+- test(graph-memory): 34 integration tests that had never run, and 4 recovered without widening the API (86b7a446)
+- test(temporal): anchor-relative dual-path contract + q53/q63/duration regression guards (#30) (2adf2a1c)
+- test(temporal): integration test for event-time gate validation (#11) (b9cb2979)
+- test(wiki): end-to-end render / edit-back / forget demo (aceb95cc)
+- test(reconsolidation): Layer-0 expiry gate + drain unit tests (passing) (fbda2021)
+- test(stress): gate brutal_stress_tests behind a stress feature (fe053fc5)
+
+### tests
+
+- tests: every bincode-persisted root is walked for a type bincode cannot decode (6b27a538)
+- tests: the benchmark's latency bound moves to its own ignored release-only test (41406580)
+- tests: BUG-007 asserts scaling, and benchmark latency is the minimum of warm runs (75a63711)
+- tests(webhooks): the handler's empty-secret and malformed-signature paths are exercised end to end (1e91bf97)
+- tests: the persisted layout of Memory is pinned, and changing it fails (4cb90969)
+- tests: a source file no mod declaration reaches fails the suite (283a034c)
+- tests: three of veld's four red tests were wrong about the code, not the code about them (875acd4e)
+
+### todos
+
+- todos: fifth secondary store off Arc<DB> — the largest, and the last (b0f6e258)
+
+### vamana
+
+- vamana: an id map is only valid for the index it was built against (e5973654)
+- vamana: the test that was wrong was hiding a defect that is not (66396f0c)
+
+### versions
+
+- Versions: mcp-server/package.json and pyproject.toml to 0.7.39, matching Cargo.toml (e29b4e8b)
 
 ## v0.7.18
 
