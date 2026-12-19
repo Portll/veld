@@ -159,7 +159,7 @@ async fn serve_router(cert: &Path, key: &Path, client_ca: Option<&Path>, router:
 
 /// A fresh client, so no pooled connection carries an earlier handshake's certificate.
 fn client(ca_pem: &str, identity: Option<&Leaf>) -> reqwest::Client {
-    let mut builder = reqwest::Client::builder()
+    let mut builder = veld::tls::http_client_builder()
         .use_rustls_tls()
         .tls_built_in_root_certs(false)
         .add_root_certificate(reqwest::Certificate::from_pem(ca_pem.as_bytes()).unwrap())
@@ -213,7 +213,7 @@ async fn a_router_served_without_tls_carries_no_tls_mark() {
         )
         .await
     });
-    let body = reqwest::Client::builder()
+    let body = veld::tls::http_client_builder()
         .no_proxy()
         .build()
         .unwrap()
@@ -244,13 +244,11 @@ async fn alpn_negotiates_http1_even_when_the_client_offers_h2_first() {
             ca.issuer.der().to_vec(),
         ))
         .unwrap();
-    let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .unwrap()
-    .with_root_certificates(roots)
-    .with_no_client_auth();
+    let mut config = rustls::ClientConfig::builder_with_provider(veld::tls::provider())
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
     config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     let tcp = tokio::net::TcpStream::connect(served.addr).await.unwrap();
     let mut tls = tokio_rustls::TlsConnector::from(Arc::new(config))
@@ -274,6 +272,117 @@ async fn alpn_negotiates_http1_even_when_the_client_offers_h2_first() {
     assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
     assert!(reply.ends_with("tls 127.0.0.1"), "{reply}");
     served.stop().await;
+}
+
+/// aws-lc-rs offering or accepting the hybrid post-quantum group alone.
+fn x25519mlkem768_only() -> Arc<rustls::crypto::CryptoProvider> {
+    Arc::new(rustls::crypto::CryptoProvider {
+        kx_groups: vec![rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768],
+        ..rustls::crypto::aws_lc_rs::default_provider()
+    })
+}
+
+/// The key exchange group of a handshake with `addr` by a rustls client on `provider`.
+async fn negotiated_group(
+    addr: SocketAddr,
+    ca: &Ca,
+    provider: Arc<rustls::crypto::CryptoProvider>,
+) -> std::io::Result<rustls::NamedGroup> {
+    let mut roots = rustls::RootCertStore::empty();
+    roots
+        .add(rustls::pki_types::CertificateDer::from(
+            ca.issuer.der().to_vec(),
+        ))
+        .unwrap();
+    let config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let tcp = tokio::net::TcpStream::connect(addr).await?;
+    let tls = tokio_rustls::TlsConnector::from(Arc::new(config))
+        .connect(
+            rustls::pki_types::ServerName::try_from("127.0.0.1").unwrap(),
+            tcp,
+        )
+        .await?;
+    Ok(tls
+        .get_ref()
+        .1
+        .negotiated_key_exchange_group()
+        .expect("a finished handshake has a group")
+        .name())
+}
+
+#[tokio::test]
+async fn the_listener_negotiates_hybrid_x25519mlkem768_by_default() {
+    let dir = TempDir::new().unwrap();
+    let ca = Ca::new("veld test CA");
+    let leaf = ca.server_leaf(1);
+    let cert = write(dir.path(), "chain.pem", &leaf.cert_pem);
+    let key = write(dir.path(), "key.pem", &leaf.key_pem);
+    let served = serve(&cert, &key, None).await;
+
+    let by_default = negotiated_group(served.addr, &ca, veld::tls::provider()).await;
+    assert_eq!(by_default.unwrap(), rustls::NamedGroup::X25519MLKEM768);
+    let pq_only = negotiated_group(served.addr, &ca, x25519mlkem768_only()).await;
+    assert_eq!(pq_only.unwrap(), rustls::NamedGroup::X25519MLKEM768);
+    served.stop().await;
+}
+
+#[tokio::test]
+async fn the_http_client_reaches_a_server_that_allows_only_x25519mlkem768() {
+    let ca = Ca::new("veld test CA");
+    let leaf = ca.server_leaf(1);
+    let key = rustls::pki_types::pem::PemObject::from_pem_slice(leaf.key_pem.as_bytes()).unwrap();
+    let config = rustls::ServerConfig::builder_with_provider(x25519mlkem768_only())
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![rustls::pki_types::CertificateDer::from(
+                leaf.cert_der.clone(),
+            )],
+            key,
+        )
+        .unwrap();
+    let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = tcp.local_addr().unwrap();
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+    let server = tokio::spawn(async move {
+        let (socket, _) = tcp.accept().await?;
+        let mut tls = acceptor.accept(socket).await?;
+        let group = tls
+            .get_ref()
+            .1
+            .negotiated_key_exchange_group()
+            .map(|g| g.name());
+        let mut request = Vec::new();
+        let mut chunk = [0u8; 1024];
+        while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+            let n = tls.read(&mut chunk).await?;
+            if n == 0 {
+                break;
+            }
+            request.extend_from_slice(&chunk[..n]);
+        }
+        tls.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+            .await?;
+        tls.shutdown().await?;
+        Ok::<_, std::io::Error>(group)
+    });
+
+    let body = client(&ca.issuer.pem(), None)
+        .get(format!("https://127.0.0.1:{}/", addr.port()))
+        .send()
+        .await
+        .expect("the handshake needs X25519MLKEM768 from the client")
+        .text()
+        .await
+        .unwrap();
+    assert_eq!(body, "ok");
+    let group = server.await.unwrap().unwrap();
+    assert_eq!(group, Some(rustls::NamedGroup::X25519MLKEM768));
 }
 
 #[tokio::test]

@@ -6,10 +6,54 @@ use regex::Regex;
 
 /// Maximum lengths for security
 pub const MAX_USER_ID_LENGTH: usize = 128;
-pub const MAX_CONTENT_LENGTH: usize = 50_000; // 50KB
+/// The default maximum content length, in BYTES.
+///
+/// Bytes, not characters: a CJK document is rejected at roughly a third of
+/// this many characters, and the error message says bytes so the caller is
+/// not misled about which limit it hit.
+pub const DEFAULT_MAX_CONTENT_LENGTH: usize = 50_000;
+
+/// The maximum content length in bytes, read at call time.
+///
+/// Read at call time, never cached at module load: a cached read defeats every
+/// test and every operator who sets the variable afterwards. The variable name
+/// is written out here rather than passed in, so
+/// `docs/generators/src/bin/gen-config-ref.rs` — which matches literal
+/// `env::var("VELD_…")` — lists it.
+pub fn max_content_length() -> usize {
+    std::env::var("VELD_MAX_CONTENT_BYTES")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|v| *v > 0)
+        .unwrap_or(DEFAULT_MAX_CONTENT_LENGTH)
+}
+
+/// The content exceeded the configured cap.
+///
+/// Its own type, so the HTTP layer can answer 413 instead of 400. "Too large"
+/// and "malformed" are different answers and a client cannot act on one of
+/// them: a 400 says fix your request, a 413 says split it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ContentTooLarge {
+    pub size: usize,
+    pub max: usize,
+}
+
+impl std::fmt::Display for ContentTooLarge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "content too long: {} bytes (max: {} bytes)",
+            self.size, self.max
+        )
+    }
+}
+
+impl std::error::Error for ContentTooLarge {}
 pub const MAX_PATTERN_LENGTH: usize = 256; // Max regex pattern length
 pub const MAX_ENTITY_LENGTH: usize = 256; // Max entity name length
 pub const MAX_REPO_LENGTH: usize = 200; // Max repository slug length, in chars
+pub const MAX_OBJECTIVE_LENGTH: usize = 2_000; // Max recall objective length, in chars
 #[allow(unused)] // Public API - available for validation
 pub const MAX_METADATA_SIZE: usize = 10_000; // Max metadata JSON size (10KB)
 #[allow(unused)] // Public API - available for validation
@@ -153,12 +197,12 @@ pub fn validate_content(content: &str, allow_empty: bool) -> Result<()> {
         return Err(anyhow!("content cannot be empty"));
     }
 
-    if content.len() > MAX_CONTENT_LENGTH {
-        return Err(anyhow!(
-            "content too long: {} bytes (max: {})",
-            content.len(),
-            MAX_CONTENT_LENGTH
-        ));
+    let max = max_content_length();
+    if content.len() > max {
+        return Err(anyhow::Error::new(ContentTooLarge {
+            size: content.len(),
+            max,
+        }));
     }
 
     Ok(())
@@ -285,6 +329,70 @@ pub fn validate_repo(repo: &str) -> Result<String> {
     Ok(repo.to_string())
 }
 
+/// Validate a branch name and return it trimmed: non-empty, at most [`MAX_REPO_LENGTH`]
+/// chars, no control characters.
+pub fn validate_branch(branch: &str) -> Result<String> {
+    let branch = branch.trim();
+    if branch.is_empty() {
+        return Err(anyhow!("branch cannot be empty"));
+    }
+    let chars = branch.chars().count();
+    if chars > MAX_REPO_LENGTH {
+        return Err(anyhow!(
+            "branch too long: {chars} chars (max: {MAX_REPO_LENGTH})"
+        ));
+    }
+    if branch.chars().any(|c| c.is_control()) {
+        return Err(anyhow!("branch contains control characters"));
+    }
+    Ok(branch.to_string())
+}
+
+/// Validate the branch a write records with its repository. A branch belongs to a
+/// repository, so a branch without `repo` is refused rather than dropped; otherwise it is
+/// checked by [`validate_branch`] and comes back trimmed.
+pub fn validate_write_branch(repo: Option<&str>, branch: Option<&str>) -> Result<Option<String>> {
+    match (repo, branch) {
+        (_, None) => Ok(None),
+        (None, Some(_)) => Err(anyhow!("branch requires repo")),
+        (Some(_), Some(branch)) => validate_branch(branch).map(Some),
+    }
+}
+
+/// Validate where a question is asked from: a repository slug under [`validate_repo`]'s
+/// rules and, when given, a branch name under [`validate_branch`]'s. Both come back trimmed.
+pub fn validate_scope(repo: &str, branch: Option<&str>) -> Result<(String, Option<String>)> {
+    let repo = validate_repo(repo)?;
+    let branch = branch
+        .map(validate_branch)
+        .transpose()
+        .map_err(|e| anyhow!("scope {e}"))?;
+    Ok((repo, branch))
+}
+
+/// Validate what a recall's caller says it is working on, and return it trimmed. Free text
+/// such as a plan and task title: newlines and tabs are kept, other control characters are
+/// refused, and it is at most [`MAX_OBJECTIVE_LENGTH`] chars.
+pub fn validate_objective(objective: &str) -> Result<String> {
+    let objective = objective.trim();
+    if objective.is_empty() {
+        return Err(anyhow!("objective cannot be empty"));
+    }
+    let chars = objective.chars().count();
+    if chars > MAX_OBJECTIVE_LENGTH {
+        return Err(anyhow!(
+            "objective too long: {chars} chars (max: {MAX_OBJECTIVE_LENGTH})"
+        ));
+    }
+    if objective
+        .chars()
+        .any(|c| c.is_control() && c != '\n' && c != '\t')
+    {
+        return Err(anyhow!("objective contains control characters"));
+    }
+    Ok(objective.to_string())
+}
+
 /// Validate entities list
 #[allow(unused)] // Public API - available for validation
 pub fn validate_entities(entities: &[String]) -> Result<()> {
@@ -404,6 +512,33 @@ mod tests {
         assert!(validate_content(&"x".repeat(100_000), false).is_err()); // too long
     }
 
+    /// The cap is a knob, not a constant: an operator who needs a bigger
+    /// memory must not have to rebuild the binary.
+    #[test]
+    fn the_content_cap_is_read_at_call_time() {
+        // SAFETY: single-threaded test body; the variable is process-global and
+        // restored before the assertion.
+        unsafe { std::env::set_var("VELD_MAX_CONTENT_BYTES", "64") };
+        let capped = max_content_length();
+        let too_long = validate_content(&"x".repeat(65), false);
+        unsafe { std::env::remove_var("VELD_MAX_CONTENT_BYTES") };
+        assert_eq!(capped, 64);
+        assert!(too_long.is_err(), "65 bytes must exceed a 64-byte cap");
+    }
+
+    /// Oversize carries its own type, so the HTTP layer can answer 413 rather
+    /// than 400: "too large" and "malformed" are different answers.
+    #[test]
+    fn oversize_content_carries_its_own_error_type() {
+        let err = validate_content(&"x".repeat(DEFAULT_MAX_CONTENT_LENGTH + 1), false)
+            .expect_err("one byte over the cap must be rejected");
+        let too_large = err
+            .downcast_ref::<ContentTooLarge>()
+            .expect("the error must be a ContentTooLarge");
+        assert_eq!(too_large.size, DEFAULT_MAX_CONTENT_LENGTH + 1);
+        assert_eq!(too_large.max, DEFAULT_MAX_CONTENT_LENGTH);
+    }
+
     #[test]
     fn repo_is_trimmed_and_bounded() {
         assert_eq!(validate_repo("  acme/one\n").unwrap(), "acme/one");
@@ -418,6 +553,62 @@ mod tests {
         assert!(validate_repo(" \t ").is_err());
         assert!(validate_repo(&"a".repeat(MAX_REPO_LENGTH + 1)).is_err());
         assert!(validate_repo("acme/\u{0}one").is_err());
+    }
+
+    #[test]
+    fn a_branch_is_trimmed_non_empty_bounded_and_free_of_control_characters() {
+        assert_eq!(validate_branch(" release/2.x\n").unwrap(), "release/2.x");
+        assert_eq!(
+            validate_branch(&"é".repeat(MAX_REPO_LENGTH)).unwrap(),
+            "é".repeat(MAX_REPO_LENGTH)
+        );
+        assert!(validate_branch("").is_err());
+        assert!(validate_branch(" \t ").is_err());
+        assert!(validate_branch(&"b".repeat(MAX_REPO_LENGTH + 1)).is_err());
+        assert!(validate_branch("ma\u{7}in").is_err());
+    }
+
+    #[test]
+    fn a_write_branch_needs_a_repo() {
+        assert_eq!(validate_write_branch(None, None).unwrap(), None);
+        assert_eq!(validate_write_branch(Some("acme/one"), None).unwrap(), None);
+        assert_eq!(
+            validate_write_branch(Some("acme/one"), Some(" main ")).unwrap(),
+            Some("main".to_string())
+        );
+        let err = validate_write_branch(None, Some("main")).unwrap_err();
+        assert!(err.to_string().contains("repo"), "{err}");
+        assert!(validate_write_branch(Some("acme/one"), Some("  ")).is_err());
+    }
+
+    #[test]
+    fn a_scope_is_a_valid_repo_and_an_optional_valid_branch() {
+        assert_eq!(
+            validate_scope(" acme/one ", Some(" release/2.x\n")).unwrap(),
+            ("acme/one".to_string(), Some("release/2.x".to_string()))
+        );
+        assert_eq!(
+            validate_scope("acme/one", None).unwrap(),
+            ("acme/one".to_string(), None)
+        );
+        assert!(validate_scope("", Some("main")).is_err());
+        assert!(validate_scope("acme/one", Some("  ")).is_err());
+        assert!(validate_scope("acme/one", Some("ma\u{7}in")).is_err());
+        assert!(validate_scope("acme/one", Some(&"b".repeat(MAX_REPO_LENGTH + 1))).is_err());
+    }
+
+    #[test]
+    fn an_objective_is_trimmed_free_text_without_control_characters() {
+        assert_eq!(
+            validate_objective("  Plan: recall lensing\n\tTask: objective dial \n").unwrap(),
+            "Plan: recall lensing\n\tTask: objective dial"
+        );
+        assert!(validate_objective("").is_err());
+        assert!(validate_objective(" \n\t ").is_err());
+        assert!(validate_objective("task\u{0}title").is_err());
+        assert!(validate_objective("task\rtitle").is_err());
+        assert!(validate_objective(&"o".repeat(MAX_OBJECTIVE_LENGTH)).is_ok());
+        assert!(validate_objective(&"o".repeat(MAX_OBJECTIVE_LENGTH + 1)).is_err());
     }
 
     #[test]

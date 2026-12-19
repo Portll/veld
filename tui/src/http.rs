@@ -15,10 +15,22 @@ pub fn init() -> Result<(), String> {
 }
 
 pub fn client() -> Client {
-    CLIENT.get_or_init(Client::new).clone()
+    CLIENT
+        .get_or_init(|| build(None).expect("TLS backend initialises"))
+        .clone()
+}
+
+/// reqwest is built without a provider: install aws-lc-rs, for hybrid X25519MLKEM768,
+/// unless the process already chose one.
+fn install_crypto_provider() {
+    static INSTALL: std::sync::Once = std::sync::Once::new();
+    INSTALL.call_once(|| {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    });
 }
 
 fn build(ca_bundle: Option<&str>) -> Result<Client, String> {
+    install_crypto_provider();
     let builder = Client::builder();
     let Some(path) = ca_bundle.map(str::trim).filter(|p| !p.is_empty()) else {
         return builder.build().map_err(|e| e.to_string());

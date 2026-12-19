@@ -1,7 +1,7 @@
 ---
 id: 0006
 title: Backend parity and on-demand migration
-status: proposed
+status: accepted
 date: 2026-09-11
 ---
 

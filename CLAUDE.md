@@ -1,7 +1,7 @@
 # Veld — Agentic Memory: Project Instructions
 
 > Product: **Veld — Agentic Memory**. Crate / package IDs remain `veld`.
-> Repository: https://github.com/Portll/veld • License: Veld Evaluation Licence (PolyForm Internal Use by agreement; AGPL-3.0-or-later intended at 2.0 — see LICENSING.md) • Cargo version: see `Cargo.toml` (`0.7.x` line at time of writing).
+> Repository: https://github.com/Portll/veld • License: AGPL-3.0-or-later (PolyForm Internal Use by agreement — see LICENSING.md) • Cargo version: see `Cargo.toml` (`0.8.2` at time of writing).
 > Branch status (per [PROGRESS.md](PROGRESS.md)): first packaged release cut (repo moved to `Portll/veld`, CI added); the `0.7.x` line on `main` is stabilizing toward a clean `v0.8`. `v0.9` is the public-release target; redb stays a second engine until the gates in [ADR 0007](docs/src/decisions/0007-rocksdb-default-engine.md) hold.
 
 ---
@@ -14,7 +14,7 @@
 - On **macOS**, prefer `./scripts/cargo-dev.sh ...` so Cargo inherits the local `libclang` workaround needed by the current RocksDB build path. (See `scripts/setup-libclang-env.sh`.)
 - **No git-commit signatures** — no "Generated with Claude Code", no "Co-Authored-By" lines. Clean commit messages only.
 - Maintain the per-user lock pattern (see [src/handlers/consolidation.rs](src/handlers/consolidation.rs) `CONSOLIDATION_LOCKS`) for any new write path that mutates shared per-user state.
-- When you must serialize a new field on `Memory`, make it backwards-compatible: `Option<T>` with `#[serde(default)]`, or wire a migration in [src/storage/](src/storage/).
+- `Memory` and every type inside it (`Experience` included) are stored as positional bincode, so `#[serde(default)]` does **not** make a new field safe: an added or reordered field makes every stored record undecodable. Keep new data off the record where you can, or add a legacy decode arm; see Record-schema migration below.
 
 ---
 
@@ -97,7 +97,7 @@ The retrieval pipeline is **multi-layer hybrid search**, not a single algorithm.
 - **Vector search**: HNSW (default), Vamana/DiskANN, SPANN, and PQ codecs all live in [src/vector_db/](src/vector_db/). HNSW is the active retrieval engine. Every embedding space but the primary is indexed as flat PQ codes reranked against the records' exact vectors ([src/vector_db/quantized.rs](src/vector_db/quantized.rs); `VELD_SPACE_CODEC=f32` keeps a Vamana graph instead).
 - **BM25 keyword search** via Tantivy (full-text index).
 - **Graph spreading activation** over Hebbian edges in [src/memory/graph_retrieval.rs](src/memory/graph_retrieval.rs).
-- **Cross-encoder reranking** ([src/embeddings/cross_encoder.rs](src/embeddings/cross_encoder.rs)) at ~18% blend, top-20 budget.
+- **Cross-encoder reranking** ([src/embeddings/cross_encoder.rs](src/embeddings/cross_encoder.rs)), off by default; `VELD_DIALS_USE_RERANKING=true` opts in (`RERANK_ENABLED_DEFAULT`): a 50% blend (0 for identifier queries), scoring the top 30 of a 50-candidate pool.
 - **Dual-embedder competition**: MiniLM 384d + Nomic 768d via LM Studio / Ollama / vLLM HTTP API (auto-detect). `CompetitiveEmbedder` uses `Arc<dyn Embedder>`.
 - **20-signal scoring** ([src/memory/types.rs](src/memory/types.rs) `ScoringSignals`): base score, recency, arousal, source credibility, temporal match, session boost, access count, graph strength, calibrated confidence (Bayesian α/β), confidence observations, feedback momentum (EMA), cross-encoder, importance, entity match, tag match, episode coherence, source-type multiplier, emotional valence intensity, sequence proximity, activation level, temporal fact density, entity density.
 - **External-dimension modulation** from Spine's evaluation engine via `ExternalDimensionScores` (density, coherence, closure, confidence, isotropy) — modulates retrieval rank when fresh.
@@ -235,7 +235,7 @@ Cross-embedder alignment, now on a **v2 engine**: whitened-Procrustes + CSLS (be
   ```
 
 - **Background work**: long-running handlers spawn a detached `tokio::task` and return 202 Accepted. This avoids the 60s HTTP timeout killing pipelines mid-flight.
-- **Storage migrations**: when adding a `Memory` field, deserialize with `#[serde(default)]`; existing on-disk records must round-trip.
+- **Storage migrations**: a change to the field layout of any type reachable from `Memory` needs a legacy decode arm for the old shape, and existing on-disk records must round-trip. `tests/persisted_layout.rs` fails at the commit that changes the layout.
 - **Public route safety**: only public-router probes (`/health/*`) may live without auth. The `public_router_has_no_per_user_handlers` test enforces no public handler reads `?user_id=`. Do not bypass it.
 
 ---
@@ -332,7 +332,7 @@ How veld behaves as data grows, and the migration paths between tiers / backends
 |---|---|
 | < 1 000 | Working/Session brute-force cosine (Layer 3.5) covers everything |
 | 1 000 – 50 000 | HNSW + BM25 (Tantivy) hybrid kicks in for the LongTerm tier |
-| 50 000 – 500 000 | Cross-encoder rerank budget (top-20, 18% blend) is the dominant cost; consider tuning [`CognitiveDials`](docs/src/architecture/dials.md) to reduce rerank K |
+| 50 000 – 500 000 | With reranking on (it is off by default), the cross-encoder budget (top 30 of a 50-candidate pool, 50% blend) is the dominant cost; consider tuning [`CognitiveDials`](docs/src/architecture/dials.md) to reduce rerank K |
 | 500 000+ | Vamana / SPANN large-collection indexes available in [src/vector_db/](src/vector_db/); SQLite slow store for gap topology queries |
 
 ### Tier promotion (drives what's hot vs cold)
@@ -355,7 +355,14 @@ See [decision 0001](docs/src/decisions/0001-redb-migration.md) (amended) and [de
 
 ### Record-schema migration
 
-When you add a field on `Memory`, make it backwards-compatible: `Option<T>` with `#[serde(default)]`. The legacy `bincode1` format support in [Cargo.toml](Cargo.toml) handles pre-2.0 memories. Forward-incompatible changes need an explicit migration in [src/storage/](src/storage/); these are rare and should land paired with a `## Schema Version & CHANGELOG` entry once that section exists (LLM-Wiki Phase 1).
+`Memory` is bincode-encoded by position, and so is every type reachable from it, `Experience` included. `#[serde(default)]` does nothing there: a field added, removed or reordered on any of those types makes every record written before it undecodable (4a54053 appended two fields to `AgentSession` and 24 live records stopped decoding). `tests/persisted_layout.rs` snapshots the traced layout and fails at the commit that changes it.
+
+In order of preference:
+
+1. **Keep the data off the record.** Write-time-only data travels as a parameter, as the graph build's `Option<&TagSources>` does. Data that must persist can live beside the record in the user's key-value keyspace, keyed by memory id, as `memory::tag_sources` does.
+2. **If it must be on the record**, add a legacy decode arm for the old shape (the `Legacy*` structs in [src/memory/storage.rs](src/memory/storage.rs)), then accept the new layout as the header of `tests/persisted_layout.rs` describes.
+
+The legacy `bincode1` format support in [Cargo.toml](Cargo.toml) handles pre-2.0 memories. These changes are rare and should land paired with a `## Schema Version & CHANGELOG` entry once that section exists (LLM-Wiki Phase 1).
 
 ### Distribution-binary scaling
 

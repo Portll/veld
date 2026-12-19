@@ -99,7 +99,7 @@ impl LlmParser {
     /// * `endpoint` - Base URL, e.g. `http://127.0.0.1:8080` (llama.cpp) or `:1234` (LM Studio)
     /// * `model` - Model identifier as the server names it
     pub fn new(endpoint: &str, model: &str) -> Self {
-        let client = reqwest::blocking::Client::builder()
+        let client = crate::tls::blocking_http_client_builder()
             .timeout(Duration::from_secs(30))
             .build()
             .expect("Failed to create HTTP client");

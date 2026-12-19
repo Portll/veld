@@ -17,6 +17,45 @@ This directory holds the fixtures, ground truth, and frozen baselines for the re
 The gate compares veld with veld: upstream's published numbers are hypotheses to test, never a
 reason to accept or decline a port (`docs/upstream/PLAN.md`, 1.5).
 
+## Who did what to whom (`directional`)
+
+`directional` (ported from upstream #571) asks 240 questions over 60 pairs of twin memories made
+of exactly the same words with the roles swapped ("Priya invited Caroline …" and "Caroline invited
+Priya …"), in three categories: `dir_object` ("Who did Priya invite?"), `dir_subject` ("Who invited
+Caroline?") and `dir_passive` (the same questions over passive memories). Each question's twin is
+its decisive distractor, so a retriever that ignores direction scores exactly 0.5 p@1. Upstream
+measured the embedder at cosine 0.979 between twins and 51% correct. Diagnostic, not gated:
+`gh workflow run recall.yml -f suite=directional -f record=true`. The fixtures test
+`directional_fixtures_give_every_gold_a_same_words_twin` pins the twin property; the generator is
+`benchmarks/build_directional_suite.py`.
+
+## Which project or branch is asking (`scoped`)
+
+`scoped` holds 204 questions over 222 memories, built by `benchmarks/build_scoped_suite.py`.
+Each case carries the `scope` its question is asked from, passed to recall as `Query::scope`,
+and the harness records each memory's `project:` and `branch:` tags as its repository and
+branch. The `scope_boost` dial is 0 by default, so a plain run reads the scope-blind floor.
+Diagnostic, not gated: `gh workflow run recall.yml -f suite=scoped -f record=true`, with
+`-f scope_boost=0.15` to measure a weight.
+
+A gold memory has twins: the same sentence in other projects, or on the other branch of one
+project, differing only in its value. Project and branch are in the memory's tags
+(`project:<name>`, `branch:<name>`) and in each case's `scope`, never in the memory's text or in
+the question, so only scope separates a gold from its twins. Each kind is its own category
+(`scope_project`, `scope_branch`, `scope_cross`), so the report gives each its own row:
+
+| Kind | Cases | What it asks | p@1 with scope ignored |
+| --- | --- | --- | --- |
+| `proj` | 156 | one fact stated in each of 6 projects, asked once from each | 1/6 in expectation |
+| `branch` | 24 | one fact stated on two branches of one project, asked once from each | 1/2 |
+| `cross` | 24 | a fact only another project holds | unaffected; a hard scope filter scores 0 |
+
+`cross` is the cost side: a scope boost that lifts `proj` and `branch` must not lower it.
+Cases are split by sentence frame into `sc-dev-*` (140, to tune on) and `sc-ho-*` (64, to
+report). The generator's `check` pins the twin properties, including that every twin shares the
+same number of words with its question. Every twin is asked once, so the gold is the newest of
+its six in one `proj` case in six: recency cannot lift the score either.
+
 ## The gate baseline (`locomo-gate`)
 
 `.github/workflows/recall.yml` runs the 100-case `locomo-gate` suite and compares each engine's
@@ -107,9 +146,20 @@ for it.
   measures fit as well as generalisation.
 - `corpora/locomo-holdout.jsonl`, `locomo-holdout-cases.jsonl` — the same set without the gate's
   conversation (conv-42) and without the cases in `locomo-holdout-spent.txt`: 5,253 turns in nine
-  conversations, and 1,166 cases on 2026-10-21. Run ungated with `suite=locomo-holdout`. This is
+  conversations, and 1,132 cases on 2026-11-17 (1,166 before the cases spent on 2026-10-30 and
+  2026-11-15). Run ungated with `suite=locomo-holdout`. This is
   the number to report, with its interval.
 - `locomo-holdout-spent.txt` — hold-out cases whose individual results someone has examined.
+- `corpora/agent-episodes.jsonl`, `agent-episodes-cases.jsonl` — `suite=agent-episodes`: 187
+  coding-agent memories over five fictional projects, 147 of them in 14 sessions threaded the way
+  the Claude Code hook threads a session (each item's `episode` names its episode id, sequence
+  number and the item it follows; the harness sends them as `episode_id`, `sequence_number` and
+  `preceding_memory_id`), and 40 unthreaded project notes. Every memory carries its project tag.
+  80 cases: `adj` asks about a fix or outcome in the words of the memory before it, `back` about a
+  cause in the words of the memory after it, `dir` are direct lookups (controls), `dec` decisions,
+  `tmp` a fact that changed between sessions, `xp` the same kind of event in two projects. Cases
+  `agent-dev-*` may be read case by case; `agent-ho-*` are reported in aggregate only, as with
+  `locomo-holdout`. Synthetic, authored 2026-10-21 without reference to the ranking code; ungated.
 
 ## The held-out set (`locomo-holdout`)
 
@@ -131,7 +181,13 @@ short-acronym changes.
   mean and 95% percentile-bootstrap interval, overall and per category. Two runs whose difference
   lies inside the intervals have not been shown to differ. For an A/B on the same cases pair them:
   `recall-eval --ablation` reports paired bootstrap intervals per arm, and `scripts/recall_diff.py`
-  lists the cases that moved.
+  lists the cases that moved. For two dispatched runs (a dial arm against the shipped default),
+  `python3 scripts/recall_compare.py <baseline.per-case.json> <candidate.per-case.json>` gives the
+  paired difference twice: per case, and per conversation, where every question about one
+  conversation moves as a unit. LoCoMo's questions share their conversation's memories, so the
+  per-case interval is too narrow; decide on the per-conversation columns. With the hold-out's
+  nine conversations the per-conversation randomisation test is exact and cannot go below
+  p = 2/512.
 - These are retrieval metrics (where the gold turn ranks). They are not the LLM-judged answer
   accuracy that Mem0, Zep and Letta publish for LoCoMo, and do not compare with it.
 
@@ -240,3 +296,6 @@ per mode.
 | 2026-10-06 | `ef3e2ec` | minilm-l6-v2   | `locomo-gate`, veld's own: RocksDB report of run 37485608452, 3 repeats, redb equal on every metric. The per-case file from the same run was added on 2026-10-07, and so was its `rerank` field (mxbai-rerank-xsmall-v1, cap 20): an arm64 rerun of the tree with reranking on differed from it in 1 case of 100, with reranking off in 40. |
 | 2026-10-18 | `0a841a9` | minilm-l6-v2   | RocksDB report of run 39132263820, 5 repeats, models live, `RECALL_DIAG_K=100` so the per-case `recall_at_50`/`recall_at_100` fields are real for the first time (41 cases miss at 10; 21 of them hold gold in 11..100, 20 hold none). p@1 0.37 → 0.35 and recall@10 0.522 → 0.519 against `ef3e2ec`: the drop the 2026-10-12 schedule reported, now the baseline. redb differed in 1 case of 100 (`conv-42_q58`, a gold at rank 9 vs 10), so `recall_engines_equal.py` was red on this run by a near-tie, not a defect. Miss taxonomy: `scripts/recall_miss_taxonomy.py`. |
 | 2026-10-21 | `90572ea` | minilm-l6-v2   | RocksDB report of run 39603628147, 5 repeats, models live, redb equal (`Engines score equal` green). Re-recorded because the measurement changed, not only the code: `f744e186` ingests with the tags `remember` stores (YAKE keywords, cold-start entities, redaction, the selectivity cap) and `90572ea9` keeps a keyword that overlaps an event name out of causal typing. Against `0a841a9`: p@1 0.35 → 0.38, recall@10 0.519 → 0.559, MRR 0.425 → 0.459, nDCG@10 0.427 → 0.460; 3 cases lost gold from the top 10, 9 gained. p50 890 ms with `VELD_CROSS_ENCODER_CACHE=0`: the 332 ms a `294ceada` gate showed came from the shared pair cache serving repeats 2..5. 38 cases miss at 10; 19 of them hold gold in 11..100. Decide defaults on `locomo-holdout`, not on this suite alone. |
+| 2026-11-18 | `60a0400` | minilm-l6-v2   | RocksDB report of run 44262500801, 5 repeats, models live, redb equal. Re-recorded because the cross-encoder defaults changed (share 0.5 for every shape but Identifier, top 30 of a 50-candidate pool; chosen on `locomo-holdout`, see `docs/src/benchmarks.md`), so the gate refused the cap-20 baseline. Against `90572ea`: p@1 0.38 → 0.46, MRR 0.459 → 0.530, recall@10 0.559 → 0.641, nDCG@10 0.460 → 0.541 (9 cases gained rank 1, 1 lost it). That includes the `c10715e`/`1ceb1e6` ranking fixes, which had moved the scheduled gate to p@1 0.43 and turned it red on one open_domain case. p50 1214 ms against 659 ms on the 2026-11-16 schedule, a different runner; the paired hold-out runs put the cost of the larger budget at about 4%. |
+| 2026-11-18 | `5f6390f` | minilm-l6-v2   | RocksDB report of run 44268537774 on `87f16f0`, train C3 before its rebase onto `6925ad4` (the two trees differ only in these baseline files), 5 repeats, models live, redb equal. Re-recorded because train C3 changes the ranking: neighbour expansion and turn context for episode-threaded memories (`162b7a2`), equal vector similarities ordered by content and Person typing only when the text says so (`462d6b2`), entity word matches weighed by specificity and post-fusion boosts as shares of the fused score (`e9c6606`), with Layer 5.97 off (`3ddeb36`). Against `60a0400`: p@1 0.46 → 0.48, MRR 0.530 → 0.569, recall@10 0.641 → 0.697, nDCG@10 0.541 → 0.582 (4 cases gained rank 1; `conv-42_q119` and `conv-42_q49` lost it); 9 cases gained gold in the top 10, `conv-42_q30` and `conv-42_q49` lost some. p50 1207 ms against 1214 ms. 23 cases miss at 10; 14 of them hold gold in 11..100. The report now records the ingest path and the similarity-bar counts, and the per-case file each case's top results with their signals (`2c568b8`), so it is four times larger. |
+| 2026-11-26 | `0ee1649` | minilm-l6-v2   | RocksDB report of run 45628700508 on `7842936`, 5 repeats, models live, redb equal. Re-recorded because main turns the cross-encoder off unless the `use_reranking` dial turns it on (`0ee1649`), so the gate's comparison against `87f16f0` measured another pipeline and was refused. Rerank on lives on `land/c3-20261124-reranker`. Against `87f16f0` (cross-encoder mxbai-rerank-xsmall-v1, cap 30): p@1 0.48 → 0.35, MRR 0.569 → 0.478, recall@10 0.697 → 0.669, nDCG@10 0.582 → 0.505; 12 cases lost rank 1 with reach unchanged and 1 gained it (`conv-42_q119`); 9 cases lost gold from the top 10, mostly multi_hop, and `conv-42_q106` and `conv-42_q66` gained some. p50 117 ms against 1207 ms. 24 cases miss at 10; 15 of them hold gold in 11..100. |

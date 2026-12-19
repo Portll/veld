@@ -70,7 +70,7 @@ isolate_environment() {
   export CARGO_HOME="${CARGO_HOME:-$real_home/.cargo}"
   export RUSTUP_HOME="${RUSTUP_HOME:-$real_home/.rustup}"
   if [[ -z "${CARGO_TARGET_DIR:-}" ]]; then
-    local target_root="${VELD_TEST_TARGET_ROOT:-$real_home/.cargo-target-drive}"
+    local target_root="${VELD_TEST_TARGET_ROOT:-$real_home/.cargo-target-internal}"
     if [[ -d "$target_root" ]]; then
       CARGO_TARGET_DIR="$target_root/$(basename "$repo_root")-test"
       export CARGO_TARGET_DIR

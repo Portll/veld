@@ -19,6 +19,7 @@ overrides). For the canonical source, see [src/cli.rs](https://github.com/Portll
 | `veld doctor` | Diagnose common issues (storage, ONNX, port, server health) | — |
 | `veld restart` | Stop a server gracefully and bring it back the way the monitor does | `--port` |
 | `veld hook session-start \| prompt \| commit` | Output Claude Code hook JSON | (per subcommand) |
+| `veld commits backfill` | Store a branch's git history, one memory per commit | `--ref`, `--branch`, `--since`, `--max-count`, `--dry-run`, `--user-id` |
 | `veld claude [args...]` | Launch Claude Code with the Veld proxy wired up | `--port`, plus trailing args forwarded to `claude` |
 | `veld version` | Print version and build information | — |
 
@@ -115,6 +116,62 @@ job, a supervisor, or the new pid), where the output goes, and any `VELD_*`
 variable the old process was started with that the new one could not be given.
 If the server is not answering `/health` again within 90 s, it exits non-zero
 with the error chain.
+
+## Git commits as memories: `veld hook commit` and `veld commits backfill`
+
+Both store a commit as a **change record**: one memory per commit, written
+through `` `POST /api/upsert` `` and keyed `git:<owner/name>:<full sha>`
+([src/change_record.rs](https://github.com/Portll/veld/blob/main/src/change_record.rs)).
+The repository is resolved as the Claude Code hook resolves it (`VELD_REPO`,
+else the origin remote's `owner/name`, else the main checkout's directory
+name), so a commit memory and a hook memory from one repository carry the same
+`repo`. Each memory has type `CodeEdit`, tags `git` and `commit`, the
+repository and branch as its scope, the commit's author date as `created_at`,
+the author name as `changed_by`, the commit and up to 28 changed files as
+declared entities, and this content:
+
+```text
+Commit <first 12 hex of the sha> on <branch> of <owner/name> by <author>
+
+<subject>
+
+<body, without the Intent trailer>
+
+Intent: <value of an Intent: trailer, when the message has one>
+
+Files changed:
+<one path per line, at most 200>
+```
+
+An `Intent:` line counts only as a trailer, in the message's final paragraph;
+its value is also sent as `change_reason`. The content is a function of the
+commit alone, and a commit whose stored content is already identical is not
+sent again, so either command can run any number of times.
+
+`veld hook commit` is the git post-commit hook. Enable the repository's hook
+with `git config core.hooksPath .githooks`; [.githooks/post-commit](https://github.com/Portll/veld/blob/main/.githooks/post-commit)
+calls it. It files HEAD under the current branch (none on a detached HEAD),
+skips a merge commit, uses a 10 s timeout and never fails the commit.
+
+`veld commits backfill` stores existing history, run inside the repository:
+
+```sh
+veld commits backfill --dry-run              # print each request as a JSON line; send nothing
+veld commits backfill                        # the current branch's whole history, oldest first
+veld commits backfill --ref origin/main      # another branch, filed under `main`
+veld commits backfill --since 2026-01-01 --max-count 500
+veld commits backfill --ref v1.0 --branch release   # a tag names no branch; file it under one
+```
+
+It skips merge commits; the commits a merge brought in are stored. Git does
+not record the branch a commit was made on, so every commit is filed under the
+branch whose history is walked. Requests that hit a rate limit (429) or a
+transient failure (no response, 408, 502, 503, 504) are retried up to five
+times, waiting for `Retry-After` when the server sends it (at most 30 s), else
+0.5 s doubling to 8 s. A commit that still fails is reported and the run
+continues. Progress goes to stderr every 100 commits, and the run ends with a
+summary line (created, updated, unchanged, skipped as forgotten, failed); the
+exit status is non-zero when any commit failed.
 
 ## See also
 

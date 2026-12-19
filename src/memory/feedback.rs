@@ -502,6 +502,10 @@ impl FeedbackMomentum {
             ExperienceType::Search => 0.35,
             ExperienceType::Command => 0.35,
             ExperienceType::Intention => 0.60,
+            // An episode is a record of what happened. It is not a belief, so
+            // it does not resist change the way a learning or a decision
+            // does; it is not chatter either.
+            ExperienceType::Episodic => 0.45,
         }
     }
 

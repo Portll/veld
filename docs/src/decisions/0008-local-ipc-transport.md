@@ -1,7 +1,7 @@
 ---
 id: 0008
 title: Whether veld takes upstream's authenticated local IPC transport
-status: proposed
+status: draft
 date: 2026-10-04
 ---
 

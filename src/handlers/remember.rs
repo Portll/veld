@@ -470,6 +470,11 @@ pub struct RememberRequest {
     /// scoped to it.
     #[serde(default)]
     pub repo: Option<String>,
+    /// Branch of `repo` this memory was written on, e.g. `"main"`. Recorded on the same
+    /// [`crate::memory::facets::Place::Repo`] and preferred by recall's `scope` when it names
+    /// the same branch. Only meaningful with `repo`: a branch without one is refused (400).
+    #[serde(default)]
+    pub branch: Option<String>,
 }
 
 /// Remember response
@@ -477,6 +482,13 @@ pub struct RememberRequest {
 pub struct RememberResponse {
     pub id: String,
     pub success: bool,
+    /// What was redacted from the stored content, when anything was.
+    ///
+    /// The client needs this: a secret that comes back as `redacted:secret` is
+    /// otherwise a silent data loss, and a caller who does not know the content
+    /// was rewritten will assume the server lost it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub redacted: Option<crate::redaction::RedactionSummary>,
 }
 
 /// Batch remember request
@@ -543,6 +555,10 @@ pub struct BatchMemoryItem {
     /// Per-item repository — see [`RememberRequest::repo`]. An invalid one fails its item.
     #[serde(default)]
     pub repo: Option<String>,
+    /// Per-item branch — see [`RememberRequest::branch`]. An invalid one, or one without
+    /// `repo`, fails its item.
+    #[serde(default)]
+    pub branch: Option<String>,
 }
 
 /// Error detail for batch item
@@ -591,9 +607,15 @@ pub struct UpsertRequest {
     /// See [`RememberRequest::entities`]. On an update the graph episode is rebuilt from these.
     #[serde(default)]
     pub entities: Vec<DeclaredEntityInput>,
-    /// See [`RememberRequest::repo`]. On update a provided repo replaces the stored one.
+    /// See [`RememberRequest::repo`]. On update a provided repo replaces the stored
+    /// repository and branch together, so a repo sent without `branch` clears the stored
+    /// branch; an update that sends neither keeps both.
     #[serde(default)]
     pub repo: Option<String>,
+    /// See [`RememberRequest::branch`]. Only meaningful with `repo`: a branch without one is
+    /// refused (400), so a stored branch cannot be changed apart from its repository.
+    #[serde(default)]
+    pub branch: Option<String>,
 }
 
 fn default_change_type() -> String {
@@ -619,7 +641,11 @@ pub fn parse_experience_type(s: Option<&String>) -> Result<ExperienceType, AppEr
     let Some(s) = s else {
         return Ok(ExperienceType::Observation);
     };
-    match s.to_lowercase().as_str() {
+    // Trimmed and lowercased once, and the hyphen is folded away, so
+    // "Code-Edit", "code_edit" and "CodeEdit" are one type. A client that
+    // sends the hyphenated form of a documented type used to get a 400.
+    let normalized = s.trim().to_lowercase().replace('-', "_");
+    match normalized.as_str() {
         "observation" => Ok(ExperienceType::Observation),
         "decision" => Ok(ExperienceType::Decision),
         "learning" => Ok(ExperienceType::Learning),
@@ -634,12 +660,13 @@ pub fn parse_experience_type(s: Option<&String>) -> Result<ExperienceType, AppEr
         "command" => Ok(ExperienceType::Command),
         "conversation" => Ok(ExperienceType::Conversation),
         "intention" => Ok(ExperienceType::Intention),
+        "episodic" | "episode" => Ok(ExperienceType::Episodic),
         _ => Err(AppError::InvalidInput {
             field: "type".to_string(),
             reason: format!(
                 "Unknown memory type '{s}'. Valid types: Observation, Decision, Learning, \
                  Error, Discovery, Pattern, Context, Task, CodeEdit, FileAccess, Search, Command, \
-                 Conversation, Intention"
+                 Conversation, Intention, Episodic"
             ),
         }),
     }
@@ -737,6 +764,7 @@ pub fn build_rich_context(
     preceding_memory_id: Option<String>,
     declared_writer: Option<crate::memory::facets::DeclaredWriter>,
     repo: Option<String>,
+    branch: Option<String>,
 ) -> Option<RichContext> {
     let has_explicit_context = emotional_valence.is_some()
         || emotional_arousal.is_some()
@@ -761,8 +789,10 @@ pub fn build_rich_context(
     if let Some(declared) = declared_writer {
         ctx.session.declared = declared;
     }
+    // A branch is recorded only on its repository's place; without a repository it has
+    // nowhere to live, and the write routes refuse that combination before reaching here.
     if let Some(repo) = repo {
-        ctx.set_repo(repo);
+        ctx.set_repo_on_branch(repo, branch);
     }
     // The server's own half. `received_at` is the one writer fact that needs no
     // trust at all — this process observed it. It is deliberately not the
@@ -1192,6 +1222,8 @@ pub async fn remember(
         .map(validation::validate_repo)
         .transpose()
         .map_validation_err("repo")?;
+    let branch = validation::validate_write_branch(repo.as_deref(), req.branch.as_deref())
+        .map_validation_err("branch")?;
 
     // ── Ingest pipeline: extract clean text from structured formats ──────
     let (processed_content, ingest_tags) = if req.filename.is_some() || {
@@ -1218,6 +1250,25 @@ pub async fn remember(
     } else {
         (req.content.clone(), vec![])
     };
+
+    // Redact BEFORE anything reads the content: NER, YAKE, the embedder and
+    // the store all see the redacted text, so a credential cannot reach the
+    // graph, the vector index or the plaintext store by another route.
+    let (processed_content, redaction) =
+        crate::redaction::redact_content_for_storage(&processed_content);
+    if redaction.total() > 0 {
+        {
+            tracing::warn!(
+                total = redaction.total(),
+                key = redaction.key,
+                private_key = redaction.private_key,
+                token = redaction.token,
+                login = redaction.login,
+                secret = redaction.secret,
+                "credentials redacted from memory content before storage"
+            );
+        }
+    }
 
     let experience_type = parse_experience_type(req.memory_type.as_ref())?;
     let mut declared = crate::declared_entities::validate(&req.entities)?;
@@ -1329,6 +1380,7 @@ pub async fn remember(
         req.preceding_memory_id.clone(),
         req.writer.clone(),
         repo,
+        branch,
     );
 
     let experience = Experience {
@@ -1455,7 +1507,13 @@ pub async fn remember(
                 schema_version: Some(crate::intent_log::payload::CURRENT_PAYLOAD_SCHEMA_VERSION),
             };
             if let Err(e) = state.journal_and_apply(&user_id, &payload) {
-                tracing::warn!(
+                // The primary write is durable and the journal frame is not, so
+                // the projection will not catch up by replay. The request still
+                // succeeds — the memory IS stored, and failing it here would
+                // make a client retry a write that already landed — but the
+                // divergence is counted and reported rather than swallowed.
+                crate::metrics::record_write_divergence("intent_log");
+                tracing::error!(
                     user_id = %user_id,
                     memory_id = %mid.0,
                     error = %e,
@@ -1726,6 +1784,7 @@ pub async fn remember(
     }
 
     Ok(Json(RememberResponse {
+        redacted: crate::redaction::RedactionSummary::from_report(&redaction),
         id: response_id,
         success: true,
     }))
@@ -1948,6 +2007,16 @@ pub async fn batch_remember(
                 continue;
             }
         }
+        match validation::validate_write_branch(item.repo.as_deref(), item.branch.as_deref()) {
+            Ok(branch) => item.branch = branch,
+            Err(e) => {
+                validation_errors.push(BatchErrorItem {
+                    index,
+                    error: e.to_string(),
+                });
+                continue;
+            }
+        }
         // Deduplicate within the batch: skip items with identical content
         let content_hash = {
             use std::hash::{Hash, Hasher};
@@ -2025,9 +2094,21 @@ pub async fn batch_remember(
                     parent_ids.insert(index, pid.clone());
                 }
 
+                // Redact BEFORE extraction: NER, YAKE and the store all see the
+                // redacted text, so a credential cannot reach the graph, the
+                // vector index or the plaintext store by another route.
+                let (item_content, item_redaction) =
+                    crate::redaction::redact_content_for_storage(&item.content);
+                if item_redaction.total() > 0 {
+                    tracing::warn!(
+                        total = item_redaction.total(),
+                        "credentials redacted from batch memory content before storage"
+                    );
+                }
+
                 let (merged_entities, ner_records, labelled_tags) = if extract_entities {
                     // NER for named entities (Person, Org, Location, Misc)
-                    let ner_records: Vec<NerEntityRecord> = match neural_ner.extract(&item.content)
+                    let ner_records: Vec<NerEntityRecord> = match neural_ner.extract(&item_content)
                     {
                         Ok(entities) => entities
                             .into_iter()
@@ -2049,11 +2130,11 @@ pub async fn batch_remember(
                         }
                     };
                     let ner_records =
-                        drop_person_location_in_code(ner_records, None, &item.content);
+                        drop_person_location_in_code(ner_records, None, &item_content);
 
                     // YAKE for common nouns, verbs, concepts
                     let extracted_keywords: Vec<String> =
-                        keyword_extractor.extract_texts(&item.content);
+                        keyword_extractor.extract_texts(&item_content);
 
                     let (mut merged, mut sources) = authored_tags(&declared, &item.tags);
                     // Derived from here on — see crate::entity_cap.
@@ -2132,10 +2213,11 @@ pub async fn batch_remember(
                     item.preceding_memory_id.clone(),
                     item.writer.clone(),
                     item.repo.clone(),
+                    item.branch.clone(),
                 );
 
                 let experience = Experience {
-                    content: item.content,
+                    content: item_content,
                     experience_type,
                     entities: merged_entities.clone(),
                     tags: merged_entities,
@@ -2631,6 +2713,8 @@ pub async fn upsert_memory(
         .map(validation::validate_repo)
         .transpose()
         .map_validation_err("repo")?;
+    let branch = validation::validate_write_branch(repo.as_deref(), req.branch.as_deref())
+        .map_validation_err("branch")?;
 
     let experience_type = parse_experience_type(req.memory_type.as_ref())?;
 
@@ -2648,8 +2732,16 @@ pub async fn upsert_memory(
     let extract_start = std::time::Instant::now();
     let ner = state.get_neural_ner();
     let yake = state.get_keyword_extractor();
-    let content_for_ner = req.content.clone();
-    let content_for_yake = req.content.clone();
+    let (upsert_content, upsert_redaction) =
+        crate::redaction::redact_content_for_storage(&req.content);
+    if upsert_redaction.total() > 0 {
+        tracing::warn!(
+            total = upsert_redaction.total(),
+            "credentials redacted from upsert content before storage"
+        );
+    }
+    let content_for_ner = upsert_content.clone();
+    let content_for_yake = upsert_content.clone();
     let (ner_result, yake_result) = tokio::join!(
         tokio::task::spawn_blocking(move || match ner.extract(&content_for_ner) {
             Ok(entities) => entities
@@ -2673,7 +2765,7 @@ pub async fn upsert_memory(
         tracing::error!("NER extraction task failed in upsert: {e}");
         Vec::new()
     });
-    let ner_entities = drop_person_location_in_code(ner_entities, None, &req.content);
+    let ner_entities = drop_person_location_in_code(ner_entities, None, &upsert_content);
     let extracted_keywords: Vec<String> = yake_result.unwrap_or_else(|e| {
         tracing::error!("YAKE extraction task failed in upsert: {e}");
         Vec::new()
@@ -2738,7 +2830,7 @@ pub async fn upsert_memory(
 
     // Built the way `remember` builds it, so an upsert-created record carries the same
     // AgentSession facet, declared writer, received_at stamp and episode context. Only the
-    // episode id, writer and repo are fields upsert accepts; the other hints stay unset.
+    // episode id, writer, repo and branch are fields upsert accepts; the other hints stay unset.
     let context = build_rich_context(
         None,
         None,
@@ -2750,10 +2842,11 @@ pub async fn upsert_memory(
         None,
         req.writer.clone(),
         repo.clone(),
+        branch.clone(),
     );
 
     let experience = Experience {
-        content: req.content.clone(),
+        content: upsert_content,
         experience_type,
         entities: merged_entities.clone(),
         tags: merged_entities,
@@ -2776,6 +2869,7 @@ pub async fn upsert_memory(
         episode_id: req.episode_id.clone(),
         writer: req.writer.clone(),
         repo,
+        branch,
     };
 
     let store_start = std::time::Instant::now();
@@ -2979,6 +3073,69 @@ pub async fn upsert_memory(
         was_update,
         version,
     }))
+}
+
+#[cfg(test)]
+mod experience_type_tests {
+    use super::parse_experience_type;
+    use crate::memory::types::ExperienceType;
+
+    fn parse(s: &str) -> Result<ExperienceType, crate::errors::AppError> {
+        parse_experience_type(Some(&s.to_string()))
+    }
+
+    /// The type that was missing: an episodic record was rejected by the API
+    /// because no such type existed, and the error message listed fourteen
+    /// types, none of them episodic.
+    #[test]
+    fn episodic_is_an_accepted_memory_type() {
+        assert_eq!(
+            parse("episodic").expect("episodic is a valid type"),
+            ExperienceType::Episodic
+        );
+        assert_eq!(
+            parse("Episodic").expect("casing is not a rejection"),
+            ExperienceType::Episodic
+        );
+        assert_eq!(
+            parse("episode").expect("the singular is accepted"),
+            ExperienceType::Episodic
+        );
+    }
+
+    /// A client that sends the hyphenated form of a documented type used to
+    /// get a 400.
+    #[test]
+    fn a_hyphenated_type_is_accepted() {
+        assert_eq!(
+            parse("code-edit").expect("hyphenated form is accepted"),
+            ExperienceType::CodeEdit
+        );
+        assert_eq!(
+            parse("file-access").expect("hyphenated form is accepted"),
+            ExperienceType::FileAccess
+        );
+    }
+
+    #[test]
+    fn a_type_is_trimmed_before_it_is_matched() {
+        assert_eq!(
+            parse("  decision  ").expect("whitespace is not a rejection"),
+            ExperienceType::Decision
+        );
+    }
+
+    /// The error message must name the type the caller wanted, or the caller
+    /// cannot tell "unsupported" from "unrecognised".
+    #[test]
+    fn the_rejection_message_lists_episodic() {
+        let err = parse("nonsense").expect_err("an unknown type is rejected");
+        let message = err.message();
+        assert!(
+            message.contains("Episodic"),
+            "the valid-type list must include Episodic: {message}"
+        );
+    }
 }
 
 #[cfg(test)]

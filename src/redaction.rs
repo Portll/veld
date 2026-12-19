@@ -211,6 +211,139 @@ pub fn redact_entities(entities: &mut [String]) -> RedactionReport {
     report
 }
 
+/// `scheme://user:pass@host` with the userinfo captured, so the replacement can keep the scheme
+/// and the host and drop only the credentials.
+static CONTENT_LOGIN: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"([a-zA-Z][a-zA-Z0-9+.\-]*://)[^/\s:@]+:[^/\s@]+(@)").expect("literal")
+});
+
+/// An explicit assignment with a value, with the NAME captured so the replacement can keep it:
+/// `password=hunter2` becomes `password=redacted:secret`, and the sentence still says what was
+/// there. The value class excludes `*`, so `password=***` never matches in the first place.
+static CONTENT_SECRET: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(
+        r#"(?i)\b(pass(?:word|wd)?|secret|api[_\-]?key|auth[_\-]?token|credential)\b(\s*[:=]\s*)["']?[A-Za-z0-9+/=_\-]{6,}"#,
+    )
+    .expect("literal")
+});
+
+/// Redact credential-shaped substrings inside free text.
+///
+/// WHY THIS EXISTS. The lexicon above classifies whole strings, and it is applied to the ENTITY
+/// list. The CONTENT of a memory was never passed through it: a secret pasted into a memory was
+/// stored verbatim and returned verbatim by recall, straight into the next agent's prompt. The
+/// only secret filter in the repository was client-side (`hooks/memory-hook.ts`), so it protected
+/// exactly the clients that happened to use the hook and nobody else. A privacy boundary that
+/// holds only for one client is not a boundary.
+///
+/// WHAT IT DOES NOT CATCH, for the same reason the entity lexicon does not: a secret that looks
+/// like a word. A passphrase, or a project codename used as a shared secret, passes every rule
+/// here. Filtering is not containment; the only complete control is not submitting the content.
+///
+/// PATHS ARE NOT REDACTED HERE, unlike in the entity lexicon. A path in prose is usually a file
+/// the memory is ABOUT — redacting it would destroy the recall value of most technical memories
+/// for no confidentiality gain. The entity layer still redacts paths, because an entity that is a
+pub fn redact_content(content: &str) -> (String, RedactionReport) {
+    let mut report = RedactionReport::default();
+    let mut out = content.to_string();
+
+    // Count before replacing, per class: the replacement label does not match
+    // its own pattern, but counting after the fact would count the survivors.
+    report.private_key = PRIVATE_KEY.find_iter(&out).count();
+    out = PRIVATE_KEY
+        .replace_all(&out, Redacted::PrivateKey.label())
+        .to_string();
+
+    report.key = KEY.find_iter(&out).count();
+    out = KEY.replace_all(&out, Redacted::Key.label()).to_string();
+
+    report.token = TOKEN.find_iter(&out).count();
+    out = TOKEN.replace_all(&out, Redacted::Token.label()).to_string();
+
+    // Keep the scheme and the host; drop only the userinfo.
+    report.login = CONTENT_LOGIN.find_iter(&out).count();
+    out = CONTENT_LOGIN
+        .replace_all(&out, "${1}redacted:login${2}")
+        .to_string();
+
+    // Keep the assignment name; drop the value. A placeholder is documentation,
+    // not a credential, and is left alone.
+    report.secret = CONTENT_SECRET
+        .find_iter(&out)
+        .filter(|m| !PLACEHOLDER.is_match(m.as_str()))
+        .count();
+    out = CONTENT_SECRET
+        .replace_all(&out, |caps: &regex::Captures<'_>| {
+            let whole = &caps[0];
+            if PLACEHOLDER.is_match(whole) {
+                whole.to_string()
+            } else {
+                format!("{}{}{}", &caps[1], &caps[2], Redacted::Secret.label())
+            }
+        })
+        .to_string();
+
+    (out, report)
+}
+
+/// Whether server-side content redaction is on.
+
+///
+/// Default ON. A privacy boundary that has to be switched on is not a boundary,
+/// and the failure mode of "off" is a credential in a plaintext store that is
+/// handed back to the next agent's prompt. The variable name is written out
+/// here rather than passed in, so `docs/generators/src/bin/gen-config-ref.rs`
+/// — which matches literal `env::var("VELD_…")` — lists it.
+pub fn content_redaction_enabled() -> bool {
+    !matches!(
+        std::env::var("VELD_REDACT_SECRETS").as_deref(),
+        Ok("0") | Ok("false") | Ok("off") | Ok("no")
+    )
+}
+
+/// Redact credentials in `content` for storage, unless the operator has turned
+/// it off. The single entry point every write path uses, so the rule is stated
+/// once and cannot drift between transports.
+pub fn redact_content_for_storage(content: &str) -> (String, RedactionReport) {
+    if !content_redaction_enabled() {
+        return (content.to_string(), RedactionReport::default());
+    }
+    redact_content(content)
+}
+
+/// What was redacted, in a shape a client can read.
+///
+/// The client needs this: a secret that comes back as `redacted:secret` is
+/// otherwise a silent data loss, and a caller who does not know the content was
+/// rewritten will assume the server lost it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub struct RedactionSummary {
+    pub key: usize,
+    pub private_key: usize,
+    pub token: usize,
+    pub login: usize,
+    pub secret: usize,
+    pub total: usize,
+}
+
+impl RedactionSummary {
+    /// `None` when nothing was redacted, so the field can be omitted entirely.
+    pub fn from_report(report: &RedactionReport) -> Option<Self> {
+        let total = report.total();
+        if total == 0 {
+            return None;
+        }
+        Some(Self {
+            key: report.key,
+            private_key: report.private_key,
+            token: report.token,
+            login: report.login,
+            secret: report.secret,
+            total,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -226,6 +359,75 @@ mod tests {
         ] {
             assert_eq!(classify(s), Some(want), "failed to classify {s}");
         }
+    }
+
+    // ── content redaction ────────────────────────────────────────────────
+
+    #[test]
+    fn a_vendor_key_in_prose_is_replaced_by_its_class_label() {
+        let (out, report) = redact_content("the key is sk_live_abcdefghijklmnop ok");
+        assert_eq!(out, "the key is redacted:key ok");
+        assert_eq!(report.key, 1);
+        assert_eq!(report.total(), 1);
+    }
+
+    #[test]
+    fn a_jwt_in_prose_is_replaced_by_its_class_label() {
+        let (out, report) =
+            redact_content("token eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NX0.dBjftJeZ4CVPmB92K27u");
+        assert_eq!(out, "token redacted:token");
+        assert_eq!(report.token, 1);
+    }
+
+    #[test]
+    fn a_connection_string_keeps_its_scheme_and_host_and_loses_its_password() {
+        let (out, report) = redact_content("postgres://user:hunter2pass@db.internal/memories");
+        assert_eq!(out, "postgres://redacted:login@db.internal/memories");
+        assert_eq!(report.login, 1);
+    }
+
+    #[test]
+    fn an_assigned_secret_keeps_its_name_and_loses_its_value() {
+        let (out, report) = redact_content("password=hunter2secret");
+        assert_eq!(out, "password=redacted:secret");
+        assert_eq!(report.secret, 1);
+    }
+
+    /// The false-positive guard: prose about a credential is not a credential.
+    #[test]
+    fn a_placeholder_assignment_is_left_alone() {
+        let (out, report) = redact_content("password=changeme");
+        assert_eq!(out, "password=changeme");
+        assert_eq!(report.secret, 0);
+    }
+
+    /// Paths are redacted in the ENTITY lexicon and not in content: a path in
+    /// prose is usually the subject of the memory.
+    #[test]
+    fn a_path_in_content_is_left_alone() {
+        let (out, report) = redact_content("see /Users/john/notes.md for the details");
+        assert_eq!(out, "see /Users/john/notes.md for the details");
+        assert_eq!(report.total(), 0);
+    }
+
+    #[test]
+    fn content_with_no_credentials_is_returned_unchanged() {
+        let (out, report) = redact_content("the deploy script lives in scripts/");
+        assert_eq!(out, "the deploy script lives in scripts/");
+        assert_eq!(report.total(), 0);
+    }
+
+    /// The knob is read at call time, so an operator who sets it afterwards
+    /// gets the behaviour they asked for.
+    #[test]
+    fn the_redaction_knob_is_read_at_call_time() {
+        // SAFETY: single-threaded test body; the variable is process-global and
+        // restored before the assertion.
+        unsafe { std::env::set_var("VELD_REDACT_SECRETS", "0") };
+        let (out, report) = redact_content_for_storage("key sk_live_abcdefghijklmnop");
+        unsafe { std::env::remove_var("VELD_REDACT_SECRETS") };
+        assert_eq!(out, "key sk_live_abcdefghijklmnop");
+        assert_eq!(report.total(), 0);
     }
 
     #[test]

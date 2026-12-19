@@ -47,7 +47,7 @@ impl GithubClient {
     /// resources. Passing an empty token is allowed but rate-limits will
     /// be tight and private repos will 404.
     pub fn new(token: impl Into<String>) -> Result<Self> {
-        let client = reqwest::blocking::Client::builder()
+        let client = crate::tls::blocking_http_client_builder()
             .user_agent(USER_AGENT)
             .timeout(std::time::Duration::from_secs(20))
             .build()?;

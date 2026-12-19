@@ -323,10 +323,10 @@ Content-hash dedup (SHA-256) ensures identical content is never stored twice.
 
 ## License
 
-veld is published under the **Veld Evaluation Licence** (see [LICENSE](LICENSE)): install,
-run, read and assess it on your own hardware, nothing more. Internal business use is licensed
-under the **PolyForm Internal Use License 1.0.0** by written agreement. Portll intends to
-release veld 2.0 under **AGPL-3.0-or-later**; that is a stated intention, not a grant. See
+veld is open source, published under the **GNU Affero General Public License v3 or later**
+(see [LICENSE](LICENSE)): install, run, read, modify, redistribute and host it, including
+commercially. If your organisation cannot take the AGPL, internal business use is licensed
+under the **PolyForm Internal Use License 1.0.0** by written agreement. See
 [LICENSING.md](LICENSING.md).
 
 A derivative work of [shodh-memory](https://github.com/varun29ankuS/shodh-memory)

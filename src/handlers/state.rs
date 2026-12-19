@@ -322,6 +322,11 @@ pub struct MultiUserMemoryManager {
     pub journaled_writers:
         DashMap<String, std::sync::Arc<parking_lot::Mutex<crate::intent_log::JournaledWriter>>>,
 
+    /// Each tenant's [`crate::memory::Bm25DocumentSlot`]: bound by `get_user_memory`, read
+    /// by the tenant's BM25 projection. Kept for the process lifetime, so a writer opened
+    /// before an eviction reads the source the reopened memory system binds.
+    bm25_document_slots: DashMap<String, std::sync::Arc<crate::memory::Bm25DocumentSlot>>,
+
     /// One init-lock per tenant for the lazy `JournaledWriter` creation.
     /// Without this, two concurrent first-touch requests for the same
     /// user could both miss the cache, both call `IntentLog::open`, and
@@ -404,6 +409,9 @@ pub struct MultiUserMemoryManager {
     /// every tenant store shares the flag, so recall makes no usage writes and
     /// maintenance changes no record.
     pub replication: Arc<crate::replication::Replication>,
+
+    /// The primary-embedder swap in force, if any, and its progress.
+    pub embedder_swap: Arc<super::embedder_swap::EmbedderSwap>,
 }
 
 /// How many tenants [`MultiUserMemoryManager::close_all_tenants`] closes at once.
@@ -487,6 +495,18 @@ impl Drop for TenantOpenWaiter<'_> {
     fn drop(&mut self) {
         self.0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
     }
+}
+
+/// The tenant's init lock was held for longer than a restore is willing to
+/// wait.
+///
+/// Its own type, so the HTTP layer can answer 503 rather than 500: the
+/// tenant is busy, not broken, and the caller should retry rather than treat
+/// it as a server fault.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("timed out waiting for the tenant's {which} lock")]
+pub struct RestoreLockTimeout {
+    pub which: &'static str,
 }
 
 impl MultiUserMemoryManager {
@@ -834,6 +854,7 @@ impl MultiUserMemoryManager {
             slow_store_opens: std::sync::atomic::AtomicUsize::new(0),
             bm25_indices: DashMap::new(),
             journaled_writers: DashMap::new(),
+            bm25_document_slots: DashMap::new(),
             journaled_writer_init_locks: DashMap::new(),
             reconciled_users: DashMap::new(),
             writes_closed: std::sync::atomic::AtomicBool::new(false),
@@ -858,6 +879,7 @@ impl MultiUserMemoryManager {
                 &base_path_for_floors,
             )),
             replication: Arc::default(),
+            embedder_swap: Arc::default(),
         };
 
         info!("Running initial audit log rotation...");
@@ -1662,6 +1684,10 @@ impl MultiUserMemoryManager {
         user_mem.set_owner_user_id(user_id);
         user_mem.share_replica_readonly(self.replication.following_flag());
 
+        // Bound before the reconcile below opens the writer, so its BM25 projection
+        // replays with the source in place.
+        self.bm25_document_slot(user_id)
+            .bind(user_mem.bm25_document_source());
         let memory_arc: SharedUserMemory = Arc::new(parking_lot::RwLock::new(user_mem));
 
         self.user_memories
@@ -2408,6 +2434,14 @@ impl MultiUserMemoryManager {
         Ok(index)
     }
 
+    /// The tenant's BM25 document slot, created empty on first use.
+    fn bm25_document_slot(&self, user_id: &str) -> Arc<crate::memory::Bm25DocumentSlot> {
+        self.bm25_document_slots
+            .entry(user_id.to_string())
+            .or_default()
+            .clone()
+    }
+
     /// Get or create a [`JournaledWriter`] for `user_id`.
     ///
     /// On first call for a tenant, this:
@@ -2586,7 +2620,7 @@ impl MultiUserMemoryManager {
         let bm25_index = self.get_user_bm25_index(user_id)?;
         // An in-memory index starts empty every time, so its projection replays
         // the whole log rather than resuming from the checkpoint a past index wrote.
-        let mut bm25_projection = if bm25_index.is_in_memory() {
+        let bm25_projection = if bm25_index.is_in_memory() {
             crate::memory::Bm25Projection::new_from_start(
                 bm25_index.clone(),
                 checkpoint_store.clone(),
@@ -2594,6 +2628,8 @@ impl MultiUserMemoryManager {
         } else {
             crate::memory::Bm25Projection::new(bm25_index.clone(), checkpoint_store.clone())
         };
+        let mut bm25_projection =
+            bm25_projection.with_document_slot(self.bm25_document_slot(user_id));
         // Fourth projection (default-OFF, gated by VELD_WIKI_RENDER): the
         // wiki render. Init or replay failure is non-fatal — the other
         // projections and the write path are unaffected; the wiki is simply
@@ -2922,7 +2958,7 @@ impl MultiUserMemoryManager {
             if mem.experience.content == new_content {
                 return Ok(false); // no real change
             }
-            mem.experience.content = new_content;
+            mem.experience.replace_content(new_content);
             mem.experience.clear_primary_vector(); // force re-embed / re-index
             guard.update_memory_journaled(&mem)?;
             bincode::serde::encode_to_vec(&mem, bincode::config::standard())
@@ -4281,6 +4317,10 @@ impl MultiUserMemoryManager {
         max_lsn: Option<u64>,
     ) -> Result<Vec<String>> {
         const RELEASE_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+        // How long a restore waits for the tenant's init locks before giving
+        // up. Long enough for a store close, short enough that the caller
+        // gets an answer inside the request timeout.
+        const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
         // Work a recent write started can still hold the tenant and may need its graph to
         // finish, so it is let go before the tenant's open locks are taken.
         self.evict_user_and_wait_for_release(user_id, RELEASE_WAIT)?;
@@ -4297,8 +4337,17 @@ impl MultiUserMemoryManager {
             .entry(user_id.to_string())
             .or_insert_with(|| Arc::new(parking_lot::Mutex::new(())))
             .clone();
-        let _memory_guard = memory_lock.lock();
-        let _graph_guard = graph_lock.lock();
+        // The wait is BOUNDED. `parking_lot::Mutex::lock` has no timeout: a
+        // restore that waits on a tenant's init lock waits until the request
+        // timeout, and every concurrent write for that tenant waits with it —
+        // a stall that looks exactly like a healthy server. A bounded wait
+        // turns that into a 503 the caller can act on.
+        let _memory_guard = memory_lock
+            .try_lock_for(LOCK_WAIT)
+            .ok_or_else(|| anyhow::Error::new(RestoreLockTimeout { which: "memory" }))?;
+        let _graph_guard = graph_lock
+            .try_lock_for(LOCK_WAIT)
+            .ok_or_else(|| anyhow::Error::new(RestoreLockTimeout { which: "graph" }))?;
         self.evict_user_and_wait_for_release(user_id, RELEASE_WAIT)?;
 
         let restored = self.restore_user_stores(user_id, backup_id, max_lsn)?;
@@ -5123,7 +5172,16 @@ impl MultiUserMemoryManager {
                 );
             }
             Err(e) => {
-                tracing::warn!("Failed to add episode: {}", e);
+                // The memory is stored and the episode is not: the two stores
+                // now disagree, and the memory is invisible to episodic
+                // recall. A warning says it happened; the counter says it is
+                // still happening, and `/health` carries the count.
+                crate::metrics::record_write_divergence("episodic_graph");
+                tracing::error!(
+                    error = %e,
+                    memory_id = %memory_id.0,
+                    "failed to add episode: the memory is stored but the episodic record is not"
+                );
             }
         }
 
@@ -6451,8 +6509,8 @@ impl MultiUserMemoryManager {
 
     /// Drain every cached user's embedding backlog, reconciling first when asked. Only users
     /// already in the cache: loading a cold user is seconds of work that a tick must not do.
-    /// Nothing on a follower: an embedding is part of the record, and its leader's frames
-    /// carry the one the leader computes.
+    /// A follower drains no backlog, since an embedding is part of the record and its
+    /// leader's frames carry the one the leader computes, but it runs its own space migration.
     pub fn drain_embedding_backlogs(
         &self,
         limit_per_user: usize,
@@ -6463,9 +6521,13 @@ impl MultiUserMemoryManager {
     )> {
         let mut out = Vec::new();
         if !self.replication.client_writes_allowed() {
+            self.run_follower_space_migrations();
             return out;
         }
         for user_id in self.list_cached_users() {
+            if self.embedder_swap.is_moving(&user_id) {
+                continue;
+            }
             let Some(memory) = self.user_memories.get(&user_id) else {
                 continue;
             };
@@ -6496,6 +6558,72 @@ impl MultiUserMemoryManager {
             out.push((user_id, result));
         }
         out
+    }
+
+    /// One tick of each cached tenant's space migration on a follower. A follower whose
+    /// embedder changed re-walks its corpus like a leader does, and the leader's frames have
+    /// already left its vectors in the leader's spaces here as kept vectors, so a follower
+    /// moving to its leader's embedder promotes them rather than re-embedding. Each batch runs
+    /// under the replica write lock, taken before the tenant's memory lock as page apply takes it;
+    /// the encode and the bridge fit, each minutes on a large model, run outside it so pages
+    /// keep landing.
+    pub fn run_follower_space_migrations(&self) {
+        let (batch, budget) = crate::memory::space_migration::tick_settings();
+        for user_id in self.list_cached_users() {
+            let Some(memory) = self.user_memories.get(&user_id) else {
+                continue;
+            };
+            if !memory
+                .read()
+                .space_migration()
+                .is_some_and(|m| !m.is_finished())
+            {
+                continue;
+            }
+            let started = std::time::Instant::now();
+            let mut total = crate::memory::space_migration::MigrationStep::default();
+            loop {
+                let prepared = match memory.read().prepare_space_batch(batch) {
+                    Ok(prepared) => prepared,
+                    Err(e) => {
+                        tracing::warn!(user = %user_id, "Embedding space migration prepare failed: {e:#}");
+                        break;
+                    }
+                };
+                let step = {
+                    let _writes = self.replication.lock_replica_writes();
+                    memory
+                        .read()
+                        .space_migration_batch_prepared(batch, prepared)
+                };
+                match step {
+                    Ok(Some(step)) => total.absorb(step),
+                    Ok(None) => break,
+                    Err(e) => {
+                        tracing::warn!(user = %user_id, "Embedding space migration tick failed: {e:#}");
+                        break;
+                    }
+                }
+                if total.ends_tick() {
+                    break;
+                }
+                if let Err(e) = memory.read().bridge_space_migration() {
+                    tracing::warn!(user = %user_id, "Embedding space migration bridge failed: {e:#}");
+                }
+                if started.elapsed() >= budget {
+                    break;
+                }
+            }
+            memory.read().save_migrated_index(&total);
+            crate::memory::space_migration::log_tick(&total);
+            crate::handlers::remember::journal_stored(
+                self,
+                &memory,
+                &user_id,
+                &total.rewritten,
+                crate::handlers::remember::SnapshotKind::Update,
+            );
+        }
     }
 }
 

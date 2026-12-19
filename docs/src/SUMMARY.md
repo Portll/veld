@@ -14,6 +14,7 @@
 - [Memory tiers](architecture/memory-tiers.md)
 - [Consolidation](architecture/consolidation.md)
 - [Ingest](architecture/ingest.md)
+- [Change records](architecture/change-records.md)
 - [Intent log](architecture/intent-log.md)
 - [Knowledge graph](architecture/knowledge-graph.md)
 - [Alignment](architecture/alignment.md)
@@ -75,8 +76,10 @@
 - [0005 — Facts purge and narratives](decisions/0005-facts-purge-and-narratives.md)
 - [0006 — Backend parity and on-demand migration](decisions/0006-backend-parity-and-on-demand-migration.md)
 - [0007 — RocksDB default engine](decisions/0007-rocksdb-default-engine.md)
-  - [0007 — redb live soak log](decisions/0007-redb-soak-log.md)
+
 - [0008 — Local IPC transport](decisions/0008-local-ipc-transport.md)
+- [0009 — Index text derived, not stored](decisions/0009-index-text-derived-not-stored.md)
+- [redb live soak log](guides/redb-soak-log.md)
 
 ---
 

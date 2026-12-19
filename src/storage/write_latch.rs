@@ -128,6 +128,10 @@ pub fn store_id(path: &Path) -> String {
 #[derive(Debug)]
 struct Latched {
     reason: String,
+    /// The disk fault that latched this store, as a publishable token. Kept
+    /// per store because a quota exhaustion and a full disk are different
+    /// conditions with different fixes, and the body says which.
+    condition: &'static str,
     since: DateTime<Utc>,
     failed_writes: u64,
     recovery_attempts: u32,
@@ -144,7 +148,7 @@ impl Latched {
             path: path.display().to_string(),
             reason: self.reason.clone(),
             store: store_id(path),
-            condition: LATCH_CONDITION,
+            condition: self.condition,
             since: self.since,
             failed_writes: self.failed_writes,
             recovery_attempts: self.recovery_attempts,
@@ -186,9 +190,9 @@ impl WriteLatch {
     /// NoSpace latch — newly latching or continuing one — which is the caller's
     /// cue to attempt recovery.
     pub fn note_write_error(&self, path: &Path, err: &anyhow::Error) -> bool {
-        if !chain_is_enospc(err) {
+        let Some(fault) = classify_disk_fault(err) else {
             return false;
-        }
+        };
         let reason = format!("{err:#}");
         let mut stores = self.stores.lock();
         match stores.get_mut(&Self::key(path)) {
@@ -201,6 +205,7 @@ impl WriteLatch {
                     Self::key(path),
                     Latched {
                         reason: reason.clone(),
+                        condition: fault.condition(),
                         since: Utc::now(),
                         failed_writes: 1,
                         recovery_attempts: 0,
@@ -213,7 +218,8 @@ impl WriteLatch {
                 tracing::warn!(
                     path = %path.display(),
                     reason = %reason,
-                    "storage writes latched: the store reported no space left on device"
+                    condition = fault.condition(),
+                    "storage writes latched: the store reported a disk fault"
                 );
             }
         }
@@ -385,7 +391,6 @@ pub(crate) mod test_serial {
         GLOBAL_LATCH.write().await
     }
 }
-
 /// ENOSPC is the one subcode RocksDB's error handler refuses to auto-recover
 /// without an SstFileManager, which the C API cannot register — see
 /// `error_handler.cc:446,541`. Every other write error either retries itself or
@@ -402,8 +407,227 @@ pub fn chain_is_enospc(err: &anyhow::Error) -> bool {
     err.chain().any(|cause| is_enospc(&cause.to_string()))
 }
 
+/// The disk faults that mean "the disk cannot take this write", as opposed to
+/// "this write was wrong".
+///
+/// The classification is by errno, not by message text. The text is not a
+/// contract: a quota-exhausted filesystem says `Disk quota exceeded (os error
+/// 122)` and an inode-exhausted one says `Too many open files (os error 24)`,
+/// and neither contains "no space left on device". A latch that only
+/// recognises ENOSPC lets those two through as ordinary 500s, which is the
+/// failure this whole module exists to prevent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiskFault {
+    /// ENOSPC — the filesystem is out of space.
+    NoSpace,
+    /// EDQUOT — the filesystem's quota for this user is exhausted.
+    Quota,
+    /// EMFILE / ENFILE — the process or the system is out of file descriptors.
+    FileLimit,
+    /// EFBIG — the write would exceed the maximum file size.
+    TooLarge,
+}
+
+impl DiskFault {
+    /// The condition token published in the health body, so a reader can tell
+    /// a full disk from an exhausted quota.
+    pub fn condition(self) -> &'static str {
+        match self {
+            Self::NoSpace => LATCH_CONDITION,
+            Self::Quota => "disk_quota_exceeded",
+            Self::FileLimit => "file_descriptor_limit",
+            Self::TooLarge => "file_too_large",
+        }
+    }
+}
+
+/// The errno values that mean the disk cannot take this write.
+const DISK_FAULT_ERRNOS: &[(i32, DiskFault)] = &[
+    (28, DiskFault::NoSpace),   // ENOSPC
+    (122, DiskFault::Quota),    // EDQUOT
+    (24, DiskFault::FileLimit), // EMFILE
+    (23, DiskFault::FileLimit), // ENFILE
+    (27, DiskFault::TooLarge),  // EFBIG
+];
+
+/// The disk fault an errno names, if it names one.
+fn errno_fault(code: i32) -> Option<DiskFault> {
+    DISK_FAULT_ERRNOS
+        .iter()
+        .find(|(errno, _)| *errno == code)
+        .map(|(_, fault)| *fault)
+}
+
+/// Classify an `io::Error` by errno.
+pub fn classify_io_error(err: &std::io::Error) -> Option<DiskFault> {
+    errno_fault(err.raw_os_error()?)
+}
+
+/// The errno carried in a message of the form `... (os error 28)`.
+///
+/// RocksDB renders the errno into its message and exposes no `io::Error`
+/// behind it, so the number in the text is the only errno available. Reading
+/// it back is what lets the RocksDB path classify by errno rather than by
+/// message wording — and the wording is not a contract: on macOS, `strerror`
+/// for EDQUOT is "Unknown error: 122", so a quota exhaustion carries no
+/// words to match at all.
+fn errno_from_message(message: &str) -> Option<i32> {
+    const MARKER: &str = "(os error ";
+    let start = message.rfind(MARKER)? + MARKER.len();
+    let rest = &message[start..];
+    let end = rest.find(')')?;
+    rest[..end].trim().parse::<i32>().ok()
+}
+
+/// Guard a write to a store that is not a RocksDB handle — the intent log's
+/// files, the SQLite slow store.
+///
+/// The same latch, the same rules, keyed by the store's own path. These stores
+/// were outside the latch entirely, which is why a full disk could fail the
+/// journal and the projection while `/health` reported a healthy process and
+/// the client got a 500 instead of a 503.
+///
+/// A successful write clears this store's latch, exactly as it does for
+/// RocksDB: the evidence that a store can take a write is a write that landed.
+pub fn guard_path<T>(path: &Path, op: impl FnOnce() -> Result<T>) -> Result<T> {
+    let latch = global();
+    match op() {
+        Ok(value) => {
+            latch.note_write_ok(path);
+            Ok(value)
+        }
+        Err(err) => {
+            latch.note_write_error(path, &err);
+            Err(err)
+        }
+    }
+}
+
+/// Note a failed write to a store that is not a RocksDB handle — the intent
+/// log's files, the SQLite slow store.
+///
+/// The same latch, the same rules, keyed by the store's own path.
+pub fn note_path_error(path: &Path, err: &anyhow::Error) {
+    global().note_write_error(path, err);
+}
+
+/// Note a successful write to a store that is not a RocksDB handle.
+pub fn note_path_ok(path: &Path) {
+    global().note_write_ok(path);
+}
+
+/// Classify a whole `anyhow` chain: errno first, message second.
+///
+/// The errno path is the one that carries the truth for a direct `io::Error`
+/// — the intent log's fsync and the SQLite slow store both produce one. The
+/// message path is the one that carries it for RocksDB, whose error type
+/// renders the errno into its text and exposes no `io::Error` behind it.
+pub fn classify_disk_fault(err: &anyhow::Error) -> Option<DiskFault> {
+    err.chain()
+        .find_map(|cause| {
+            cause
+                .downcast_ref::<std::io::Error>()
+                .and_then(classify_io_error)
+        })
+        .or_else(|| {
+            err.chain().find_map(|cause| {
+                let message = cause.to_string();
+                errno_from_message(&message)
+                    .and_then(errno_fault)
+                    .or_else(|| classify_disk_fault_text(&message))
+            })
+        })
+}
+
+/// The same question over a whole `anyhow` chain, for callers that only need
+/// the yes/no answer.
+pub fn chain_is_disk_fault(err: &anyhow::Error) -> bool {
+    classify_disk_fault(err).is_some()
+}
+
+/// Text forms of the disk faults, for the errors that arrive as a message with
+/// no `io::Error` behind them.
+fn classify_disk_fault_text(message: &str) -> Option<DiskFault> {
+    let lowered = message.to_ascii_lowercase();
+    if lowered.contains("no space left on device") || lowered.contains("enospc") {
+        Some(DiskFault::NoSpace)
+    } else if lowered.contains("disk quota exceeded") || lowered.contains("edquot") {
+        Some(DiskFault::Quota)
+    } else if lowered.contains("too many open files")
+        || lowered.contains("emfile")
+        || lowered.contains("too many open files in system")
+    {
+        Some(DiskFault::FileLimit)
+    } else if lowered.contains("file too large") || lowered.contains("efbig") {
+        Some(DiskFault::TooLarge)
+    } else if lowered.contains("database or disk is full")
+        || lowered.contains("sqlite_full")
+        || lowered.contains("disk i/o error")
+    {
+        // SQLite's own wording for ENOSPC. The slow store is a SQLite file, so
+        // this is the message its full-disk failures actually arrive with.
+        Some(DiskFault::NoSpace)
+    } else {
+        None
+    }
+}
+
+/// Whether the store's OWN directory can take a write right now.
+///
+/// The volume's free space is not the store's capacity. A quota, an inode
+/// limit, or a filesystem that is full inside a mount with hundreds of
+/// gigabytes free all fail writes while `available_bytes` reports plenty —
+/// and treating that as "space is back" restarted the process into the same
+/// failure, over and over, because the restart never changed the condition.
+///
+/// The only sound evidence that a store can recover is a write that landed.
+/// So this probe makes one: a small file in the store's own directory, fsynced,
+/// then removed. It is deliberately in the STORE's directory rather than the
+/// volume's root, because the store's directory is where the failing write
+/// goes.
+///
+/// The probe file is removed on every path, including the failure path. A
+/// process killed between the create and the remove leaves one small file
+/// behind; the name is distinctive so it is recognisable and harmless to the
+/// engines, which ignore files they did not write.
+pub fn store_can_take_a_write(path: &Path) -> bool {
+    let probe = path.join(WRITE_PROBE_FILE);
+    let outcome = (|| -> std::io::Result<()> {
+        let mut file = std::fs::File::create(&probe)?;
+        std::io::Write::write_all(&mut file, b"veld write probe")?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    let _ = std::fs::remove_file(&probe);
+    outcome.is_ok()
+}
+
+/// The name of the probe file. Distinctive so a stray one is recognisable.
+const WRITE_PROBE_FILE: &str = ".veld-write-probe";
+
+/// Whether the store can plausibly take a write again.
+///
+/// Two independent questions, and the second is the one that decides:
+///
+/// - does the VOLUME have room? A cheap hint, and the only thing that can say
+///   NO on its own: a plainly full disk should not have its retry budget
+///   spent on it.
+/// - can the STORE take a write? The only evidence that counts, because a
+///   quota, an inode limit or a full filesystem inside a mount with hundreds of
+///   gigabytes free all fail writes while the volume reports plenty.
+///
+/// `None` means neither question could be answered, which is neither zero nor
+/// plenty.
+pub fn space_is_back(path: &Path) -> Option<bool> {
+    let volume_has_room = available_bytes(path).map(|free| free >= min_free_bytes());
+    match volume_has_room {
+        Some(false) => Some(false),
+        _ => Some(store_can_take_a_write(path)),
+    }
+}
+
 /// Free bytes on the filesystem holding `path`, by longest mount-point prefix.
-/// `None` means unmeasurable, which is neither zero nor plenty.
+
 pub fn available_bytes(path: &Path) -> Option<u64> {
     // A failing store path may not exist yet; the nearest existing ancestor is
     // on the same filesystem for every case this gate is about.
@@ -550,7 +774,10 @@ pub fn recover_write<T>(
     }
 
     let min_free = min_free_bytes();
-    let space_back = available_bytes(path).map(|free| free >= min_free);
+    // The STORE decides whether space is back, not the volume. See
+    // [`space_is_back`]: a quota or an inode limit fails writes while the
+    // volume still reports hundreds of gigabytes free.
+    let space_back = space_is_back(path);
 
     if latch.is_hard_at(path) {
         if space_back == Some(true) {
@@ -564,7 +791,7 @@ pub fn recover_write<T>(
             tracing::warn!(
                 path = %path.display(),
                 min_free_bytes = min_free,
-                "storage writes latched and the filesystem is still full — not retrying"
+                "storage writes latched and the store still cannot take a write — not retrying"
             );
             return Err(err);
         }
@@ -642,7 +869,9 @@ pub fn latch_until_reopened(
     }
     latch.mark_hard(path);
     report_hard(latch, path, &format!("{err:#}"), why);
-    if latch.probe_due(path) && available_bytes(path).is_some_and(|free| free >= min_free_bytes()) {
+    // A restart is only justified by evidence that the store can take a write
+    // again. The volume's free space is not that evidence.
+    if latch.probe_due(path) && space_is_back(path) == Some(true) {
         maybe_restart(path);
     }
     true
@@ -703,6 +932,62 @@ mod tests {
 
     fn store_path() -> PathBuf {
         PathBuf::from("/store")
+    }
+
+    /// The classification is by errno, not by message text: a quota-exhausted
+    /// disk says "Disk quota exceeded (os error 122)" and an inode-exhausted
+    /// one says "Too many open files (os error 24)", and neither contains
+    /// "no space left on device".
+    #[test]
+    fn a_quota_exhaustion_is_classified_as_a_disk_fault() {
+        let err = std::io::Error::from_raw_os_error(122);
+        assert_eq!(classify_io_error(&err), Some(DiskFault::Quota));
+        let wrapped = anyhow::anyhow!("failed to write: {err}");
+        assert_eq!(classify_disk_fault(&wrapped), Some(DiskFault::Quota));
+    }
+
+    #[test]
+    fn an_inode_exhaustion_is_classified_as_a_disk_fault() {
+        let err = std::io::Error::from_raw_os_error(24);
+        assert_eq!(classify_io_error(&err), Some(DiskFault::FileLimit));
+        let wrapped = anyhow::anyhow!("failed to write: {err}");
+        assert_eq!(classify_disk_fault(&wrapped), Some(DiskFault::FileLimit));
+    }
+
+    #[test]
+    fn a_permission_error_is_not_a_disk_fault() {
+        let err = std::io::Error::from_raw_os_error(13);
+        assert_eq!(classify_io_error(&err), None);
+        let wrapped = anyhow::anyhow!("failed to write: {err}");
+        assert_eq!(classify_disk_fault(&wrapped), None);
+    }
+
+    #[test]
+    fn sqlite_full_is_classified_as_a_disk_fault() {
+        let wrapped = anyhow::anyhow!("database or disk is full");
+        assert_eq!(classify_disk_fault(&wrapped), Some(DiskFault::NoSpace));
+    }
+
+    /// The probe is the only evidence that counts: a store's own directory
+    /// taking a write.
+    #[test]
+    fn the_store_probe_writes_into_the_store_directory_and_cleans_up() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        assert!(store_can_take_a_write(dir.path()));
+        assert!(
+            !dir.path().join(WRITE_PROBE_FILE).exists(),
+            "the probe file must not survive the probe"
+        );
+    }
+
+    #[test]
+    fn the_store_probe_fails_when_the_store_directory_cannot_be_written() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let missing = dir.path().join("does-not-exist");
+        assert!(
+            !store_can_take_a_write(&missing),
+            "a store directory that does not exist cannot take a write"
+        );
     }
 
     #[test]

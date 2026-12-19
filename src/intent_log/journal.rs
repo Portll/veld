@@ -473,6 +473,22 @@ pub enum JournalError {
     Payload(#[from] PayloadError),
 }
 
+/// The reportable form of an intent-log I/O error.
+///
+/// The errno is preserved, because the latch classifies by errno first: a
+/// quota exhaustion and a full disk are different conditions and the message
+/// text alone is not a contract. `io::Error::from_raw_os_error` rebuilds the
+/// same OS error, so the code and the OS message both survive.
+fn intent_log_io_error(err: &IntentLogError) -> anyhow::Error {
+    match err {
+        IntentLogError::Io(io_err) => match io_err.raw_os_error() {
+            Some(code) => anyhow::Error::new(std::io::Error::from_raw_os_error(code)),
+            None => anyhow::anyhow!("intent log I/O error: {err}"),
+        },
+        _ => anyhow::anyhow!("intent log error: {err}"),
+    }
+}
+
 /// Outcome of a successful `record_and_apply`. The LSN is the log
 /// position that was assigned; `apply_errors` holds any per-projection
 /// failures (these do not fail the call — the log entry survives, and
@@ -707,9 +723,18 @@ impl JournaledWriter {
         &mut self,
         payload: &IntentPayload,
     ) -> Result<WriteOutcome, JournalError> {
+        // The intent log is a store like any other: a full disk fails its
+        // append and its fsync, and until it was latched those failures left
+        // `/health` reporting a healthy process while the durability record
+        // was not being written.
+        let log_path = self.log.path().to_path_buf();
         let lsn = match payload::append(&mut self.log, payload) {
-            Ok(lsn) => lsn,
+            Ok(lsn) => {
+                crate::storage::write_latch::note_path_ok(&log_path);
+                lsn
+            }
             Err(PayloadError::Log(e)) => {
+                crate::storage::write_latch::note_path_error(&log_path, &intent_log_io_error(&e));
                 tracing::error!(
                     error = %e,
                     "journal record_and_apply failed: intent log error during append",
@@ -752,6 +777,7 @@ impl JournaledWriter {
         };
         tracing::Span::current().record("lsn", lsn.0);
         if let Err(e) = self.log.sync() {
+            crate::storage::write_latch::note_path_error(&log_path, &intent_log_io_error(&e));
             tracing::error!(
                 error = %e,
                 lsn = lsn.0,
@@ -795,11 +821,25 @@ impl JournaledWriter {
             .iter()
             .map(payload::encode)
             .collect::<Result<Vec<_>, _>>()?;
+        let log_path = self.log.path().to_path_buf();
         let mut lsns = Vec::with_capacity(encoded.len());
         for bytes in &encoded {
-            lsns.push(self.log.append(bytes)?);
+            match self.log.append(bytes) {
+                Ok(lsn) => {
+                    crate::storage::write_latch::note_path_ok(&log_path);
+                    lsns.push(lsn);
+                }
+                Err(e) => {
+                    crate::storage::write_latch::note_path_error(
+                        &log_path,
+                        &intent_log_io_error(&e),
+                    );
+                    return Err(JournalError::Log(e));
+                }
+            }
         }
         if let Err(e) = self.log.sync() {
+            crate::storage::write_latch::note_path_error(&log_path, &intent_log_io_error(&e));
             tracing::error!(
                 error = %e,
                 records = lsns.len(),

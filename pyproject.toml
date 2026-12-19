@@ -4,17 +4,17 @@ build-backend = "maturin"
 
 [project]
 name = "veld"
-version = "0.8.4"
+version = "0.8.2"
 description = "Local-first AI memory system for robotics, drones, and edge AI - 100% offline capable"
 authors = [{name = "Veld Team", email = "john@portll.net"}]
-license = {file = "LICENSE"}
+license = "AGPL-3.0-or-later"
 readme = "README-python.md"
 requires-python = ">=3.8"
 classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Developers",
     "Intended Audience :: Science/Research",
-    "License :: Other/Proprietary License",
+    "License :: OSI Approved :: GNU Affero General Public License v3 or later (AGPLv3+)",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.8",
     "Programming Language :: Python :: 3.9",
@@ -39,7 +39,7 @@ Documentation = "https://github.com/Portll/veld"
 "Bug Tracker" = "https://github.com/Portll/veld/issues"
 
 [project.optional-dependencies]
-langchain = ["langchain-core>=0.2.0"]
+langchain = ["langchain-core>=1.7.0"]
 llamaindex = ["llama-index-core>=0.14.25"]
 openai-agents = ["openai-agents>=0.24.0", "pydantic>=2.14.1"]
 # Not in "all": crewai pins pydantic<2.13, which the openai-agents extra's pydantic>=2.14.1 excludes.
@@ -47,7 +47,7 @@ openai-agents = ["openai-agents>=0.24.0", "pydantic>=2.14.1"]
 # _submit_save and _storage, which CrewAI can change in any minor release. Raise the cap only
 # after its tests pass against the new minor.
 crewai = ["crewai>=1.15.0,<1.16; python_version >= '3.10'"]
-all = ["langchain-core>=0.2.0", "llama-index-core>=0.14.25", "openai-agents>=0.24.0", "pydantic>=2.14.1"]
+all = ["langchain-core>=1.7.0", "llama-index-core>=0.14.25", "openai-agents>=0.24.0", "pydantic>=2.14.1"]
 
 [tool.maturin]
 manifest-path = "veld-py/Cargo.toml"

@@ -1237,6 +1237,44 @@ pub const ONTOLOGICAL_RERANK_PENALTY: f32 = -0.08;
 pub const ONTOLOGICAL_PENALTY_MIN_CONFIDENCE: f32 = 0.4;
 
 // =============================================================================
+// CONVERSATION NEIGHBOUR EXPANSION
+// =============================================================================
+// An anaphoric reply ("I've had them for 3 years now!") shares no word with the
+// question about it, but the turn it answers usually does. Recall brings the
+// turn after a well-ranked conversation turn into the pre-rerank pool, just
+// below its parent, and the cross-encoder judges it on its own text.
+// =============================================================================
+
+/// Fused candidates neighbour expansion reads by default (`neighbour_expansion_top`).
+pub const NEIGHBOUR_EXPANSION_TOP_DEFAULT: usize = 10;
+
+/// Upper bound on `neighbour_expansion_top`: the widest pre-rerank pool (a
+/// decomposed query's) holds 50 candidates.
+pub const NEIGHBOUR_EXPANSION_TOP_MAX: usize = 50;
+
+/// Fraction of a ranked turn's fused score its neighbour enters the pool at.
+///
+/// Below 1, so the parent keeps its place and a neighbour can never be the top
+/// candidate before the cross-encoder runs. Close to 1, because fused scores are
+/// compressed: at RRF k = 20 adjacent ranks differ by 3–5%, and the additive entity
+/// boost most candidates of a speaker share (+0.10 on a ~0.04 RRF score) shrinks
+/// that to 1–2%. At 0.95 the neighbour of a top-10 turn stays inside the 20
+/// candidates the cross-encoder scores; at 0.9 a boosted rank-10 parent's
+/// neighbour would land past rank 20.
+pub const NEIGHBOUR_EXPANSION_SCORE_DECAY: f32 = 0.95;
+
+/// Fraction of a ranked turn's fused score its predecessor enters the pool at when
+/// the cross-encoder does not run. Nothing re-sorts the pool then, so a predecessor at
+/// 0.95 of the rank-1 hit takes rank 2 on no signal of its own; at RRF k = 20 a fused
+/// score 0.6 of rank 1's sits near rank 10, so it fills the pool's tail instead.
+pub const NEIGHBOUR_EXPANSION_PREDECESSOR_DECAY_UNRERANKED: f32 = 0.6;
+
+/// Successors taken per ranked turn. A turn is normally answered once; two keeps a
+/// turn two writers both threaded onto, and the bound stops one hub turn flooding
+/// the pool.
+pub const NEIGHBOUR_EXPANSION_SUCCESSORS_PER_TURN: usize = 2;
+
+// =============================================================================
 // QUERY DECOMPOSITION CONSTANTS
 // =============================================================================
 // Multi-hop and multi-entity queries dilute vector search signal when embedded
@@ -2422,6 +2460,13 @@ pub const COMPETITION_MAX_PAIRS: usize = 20;
 /// Minimum shared-entity overlap required before two memories can compete.
 pub const COMPETITION_ENTITY_OVERLAP_MIN: usize = 1;
 
+/// Score multiplier for the loser of a retrieval-time competition under the
+/// `competition_demote` opt-in. The loser stays in the results below its winner rather
+/// than leaving them: one shared entity (a speaker, a
+/// project) and a high pool-relative cosine also pair two memories that are both answers,
+/// and deleting one cost recall that ranking order alone would have kept.
+pub const COMPETITION_LOSER_DEMOTION: f32 = 0.85;
+
 /// How far above a candidate pool's own median pair cosine, as a share of the way to 1, a
 /// pair must sit to compete. The absolute bar ([`INTERFERENCE_SIMILARITY_THRESHOLD`]) was set
 /// on MiniLM, whose unrelated LoCoMo turns sit at a median cosine of 0.39 and cross 0.85 in
@@ -2842,40 +2887,52 @@ pub const RECENTLY_FLOOR_MULTIPLIER: f32 = 0.5;
 /// Cross-encoder share of the Layer 5.3 blend, by query shape
 /// ([`crate::memory::query_parser::RerankShape`]). The fused score keeps `1 - share`.
 ///
-/// The share is lowered where the reranker has nothing to add and can only re-sort what a
-/// better-informed layer ordered, and raised where the lexical and vector legs disagree and
-/// the question needs query-to-passage reasoning.
+/// Every shape but Identifier takes half. Measured on the LoCoMo hold-out (1,161 questions over
+/// nine conversations, paired against the shipped settings, 2026-11-18, `scripts/recall_compare.py`):
+/// a 0.5 share with the cross-encoder scoring 30 of a 50-candidate pool raised p@1 0.470 → 0.496,
+/// MRR 0.548 → 0.570, recall@10 0.630 → 0.648 and nDCG@10 0.545 → 0.565. Every conversation's MRR,
+/// recall@10 and nDCG@10 rose (exact per-conversation randomisation p = 2/512, the floor); p@1's
+/// per-conversation p was 0.012. The earlier per-shape shares (0.05 to 0.45, each set on one or two
+/// gate cases) left the reranker too small a say to move gold up from rank 11–30, where a quarter of
+/// the gate's gold sat. A share of 1.0 at the same depth gained less p@1 and lost more cases; 1.0
+/// at depth 50 over a pool of 100 matched it at a quarter more latency.
 ///
-/// - Identifier: the reranker tokenises `admin/serve.mjs` into fragments; BM25 exact match
-///   is the truth.
-/// - Ordinal ("first", "latest", "last"): Layer 5.9 pins the answer by time and the blend
-///   can only re-sort it back down. On the recall gate (2026-10-19) this gained a gold
-///   document.
-/// - Keyword (under three content words): a cross-encoder needs a question to read.
-/// - Temporal and People stay at the exploratory share. Both were lowered to 0.10 and
-///   measured: a date in a content question filters rather than answers, so the reranker
-///   still matches the content (the gate lost a gold document on "what filling did she use
-///   in the cake she made recently"), and a small reranker is what a who-question has until
-///   a person-density signal exists (LOCOMO-20 Q20 lost a top-5 answer). They remain
-///   separate dials so they can be tuned without touching everything else.
-/// - Attribute: entity-to-value matching is what the reranker is trained on; the gate
-///   gained rank on "what is Nate's favorite genre".
-/// - Relational ("how did X fix Y", "why"): under nomic-embed on LOCOMO-20 the
-///   EU-migration answer sat at rank 10 because the vector leg saw topic overlap and the
-///   lexical leg saw stems; only the reranker reads that one passage answers the other.
-/// - Abstract (decomposed): the 0.45 these queries already had.
+/// - Identifier stays 0: the reranker tokenises `admin/serve.mjs` into fragments, so BM25 exact
+///   match is the truth, and a declared file path keeps its fused rank. No LoCoMo question is one.
 ///
-/// The `ce_blend` dial overrides every shape except Abstract, which takes the larger of it and
-/// its own share; the per-shape dials override one shape each.
+/// Each shape keeps its own dial (`ce_blend_<shape>`) and the `ce_blend` dial sets every shape but
+/// Abstract, which takes the larger of the dial and its own share.
 pub const CE_BLEND_IDENTIFIER: f32 = 0.0;
-pub const CE_BLEND_ORDINAL: f32 = 0.05;
-pub const CE_BLEND_KEYWORD: f32 = 0.10;
-pub const CE_BLEND_TEMPORAL: f32 = 0.18;
-pub const CE_BLEND_PEOPLE: f32 = 0.18;
-pub const CE_BLEND_EXPLORATORY: f32 = 0.18;
-pub const CE_BLEND_ATTRIBUTE: f32 = 0.30;
-pub const CE_BLEND_RELATIONAL: f32 = 0.35;
-pub const CE_BLEND_ABSTRACT: f32 = 0.45;
+pub const CE_BLEND_ORDINAL: f32 = 0.5;
+pub const CE_BLEND_KEYWORD: f32 = 0.5;
+pub const CE_BLEND_TEMPORAL: f32 = 0.5;
+pub const CE_BLEND_PEOPLE: f32 = 0.5;
+pub const CE_BLEND_EXPLORATORY: f32 = 0.5;
+pub const CE_BLEND_ATTRIBUTE: f32 = 0.5;
+pub const CE_BLEND_RELATIONAL: f32 = 0.5;
+pub const CE_BLEND_ABSTRACT: f32 = 0.5;
+
+/// Fused candidates Layer 4 keeps for the cross-encoder when the `rerank_pool` dial is unset,
+/// for every query (it was 30, and 50 for a decomposed query). Measured with
+/// [`RERANK_COUNT_DEFAULT`] and the 0.5 shares above; see [`CE_BLEND_IDENTIFIER`].
+pub const RERANK_POOL_DEFAULT: usize = 50;
+
+/// Candidates the cross-encoder scores when neither the `rerank_count` dial nor the query sets a
+/// budget. It was the smaller of twice `max_results` and 20 (30 for a decomposed query), which
+/// for a ten-result recall stopped at rank 20 while a quarter of the gate's gold sat between rank
+/// 11 and 100. Each candidate is one forward pass: on the hold-out, scoring 30 of 50 cost about
+/// 4% median latency over scoring 20 of 30.
+pub const RERANK_COUNT_DEFAULT: usize = 30;
+
+/// Whether the Layer 5.3 cross-encoder rerank runs when no `use_reranking` dial is set.
+///
+/// Off. Since the depth went to 30 of a 50-candidate pool at a 0.5 share (2026-11-18), every recall
+/// makes 30 cross-encoder forward passes, and the recall harness pins the model to one ONNX thread:
+/// at load ~330 the planted-repetition and smoke-suite harness tests ran past thirty minutes each,
+/// against 289 s for the planted test with reranking off (2026-11-24). Off gives up the hold-out
+/// gains measured at that depth (p@1 0.470 → 0.496, MRR 0.548 → 0.570, recall@10 0.630 → 0.648;
+/// see [`CE_BLEND_IDENTIFIER`]). Set the dial, or `VELD_DIALS_USE_RERANKING=true`, to opt in.
+pub const RERANK_ENABLED_DEFAULT: bool = false;
 
 /// Below this share the reranker is not called at all: at scale it is the dominant
 /// latency cost and a share this small cannot move a rank.
@@ -2891,6 +2948,28 @@ pub const CE_BLEND_SKIP_BELOW: f32 = 0.05;
 /// job, so the weight is bounded and the layer needs [`QUERY_COVERAGE_MIN_TERMS`] terms.
 pub const QUERY_COVERAGE_WEIGHT: f32 = 0.25;
 
+/// Layer 5.97: how many leading results the cross-encoder orders by its own score.
+pub const CE_TOP_ORDER_COUNT: usize = 3;
+
+/// Layer 5.97: a leading result joins the cross-encoder's ordering when its score is within
+/// this fraction of rank 1's. At 1.0 the cross-encoder orders the whole top
+/// [`CE_TOP_ORDER_COUNT`]; at 0 the layer is off, the default.
+///
+/// At the Layer 5.3 share (0.18) the cross-encoder carries little of the final order under
+/// reciprocal-rank fusion: on the 394 LoCoMo cases outside the hold-out (run 40900902746) the
+/// fused score made +0.043 of the mean gap by which a wrong rank 1 led gold, the cross-encoder
+/// +0.001. Yet it preferred gold over that rank 1 in 60 of 135 near misses, and the second
+/// result over a correct rank 1 in 19 of 157 hits. Letting it order the top three, offline on
+/// the same run: p@1 +0.060 on the gate conversation (16 up, 4 down of 199), +0.066 on the
+/// earlier spent cases; at margin 0.2, +0.040 and +0.066. On the 1,137 hold-out cases against
+/// the same tree with `ce_top_order` disabled (runs 40910643178 and 40910648322), paired: p@1
+/// +0.019 on redb (95% +0.005 to +0.033, 43 up, 21 down) and +0.019 on RocksDB (+0.004 to
+/// +0.033), MRR +0.011, recall@10 unchanged. On the train C3 tree (0886a28a: graph leg,
+/// mxbai-rerank-xsmall at 20) the gain no longer clears zero: margin 1.0 against the layer
+/// disabled (runs 40926734533 and 40981795041), p@1 +0.010 on both engines (95% -0.004 to
+/// +0.023, 36 up, 25 down), open-domain -0.043 (n = 70). Off until a hold-out shows a gain.
+pub const CE_TOP_MARGIN: f32 = 0.0;
+
 /// Minimum distinct query stems before coverage applies. With one term coverage is all or
 /// nothing and would punish every synonym match.
 pub const QUERY_COVERAGE_MIN_TERMS: usize = 2;
@@ -2901,12 +2980,36 @@ pub const QUERY_COVERAGE_MIN_TERMS: usize = 2;
 /// band and cannot lift an irrelevant memory over a strong match.
 ///
 /// Off by default. Measured 2026-10-20 at 0.15 it moved nothing on LOCOMO-20 or the recall
-/// gate, because the rule-based `EntityExtractor` it reads labels a bare capitalised name
-/// ("Sarah", "Raj") as unknown or concept and marks it seen before its person rule can
-/// fire; only a title ("Dr", "Mrs") yields a Person. At 0 the layer is skipped, so
-/// who-questions do not pay for an extraction pass that finds no one. Raise it once person
-/// detection is fixed.
+/// gate, with the rule-based extractor and with neural NER alike, so the bound is too small
+/// to reorder the answers people questions miss, not short of person labels. (The
+/// extractor's labels were also wrong in both directions: every mid-sentence proper noun
+/// was a Person, `Redis` included, and a name opening a sentence was dropped;
+/// `EntityExtractor::has_person_cue` now decides.) At 0 the layer is skipped.
 pub const PEOPLE_BOOST_MAX: f32 = 0.0;
+
+/// Layer 5.375 scope preference: a candidate from the repository a question is asked from
+/// (`Query::scope`) has its score multiplied by `1 + SCOPE_BOOST * agreement`, with agreement
+/// 1 on the asker's branch and 0.5 in the repository off it. Multiplicative, so it orders
+/// candidates the query cannot tell apart and cannot lift an unrelated memory over a strong
+/// match.
+///
+/// Off by default: no value has been measured. The `scoped` recall suite is the measure. Its
+/// scope-blind floor, recorded 2026-12-17 on both engines, is p@1 0.167 on `scope_project`,
+/// 0.500 on `scope_branch` and 1.000 on `scope_cross`, the kind a boost must not lower. At 0
+/// the layer is skipped.
+pub const SCOPE_BOOST: f32 = 0.0;
+
+/// Objective lensing in the graph leg's personalized PageRank: when a query carries an
+/// objective (`Query::objective`, what the caller is working on), each edge the walk may take
+/// has its weight multiplied by `1 + OBJECTIVE_KAPPA * a`, where `a` in `[0, 1]` is the mean
+/// alignment of its two endpoint entities with the objective. An entity's alignment is the
+/// share of its name's content stems that the objective's content stems contain. A field and
+/// not a filter: an edge between two entities the objective does not name keeps its whole
+/// weight, so the walk still crosses it, and only the share of each node's out-flow moves.
+///
+/// Off by default: no value has been measured. At 0 the walk reads no entity names and its
+/// arithmetic is the unlensed walk's.
+pub const OBJECTIVE_KAPPA: f32 = 0.0;
 
 /// Pseudo-relevance feedback: a second lexical pass whose query is the original plus terms
 /// shared by the first pass's top documents, fused as its own leg at [`PRF_WEIGHT`] of the

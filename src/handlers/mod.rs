@@ -66,6 +66,9 @@ pub mod consolidation;
 // Embedding spaces and the maps between them
 pub mod spaces;
 
+// Moving the primary embedder at runtime
+pub mod embedder_swap;
+
 // Admin operational endpoints (rate-limit reset, etc.)
 pub mod admin;
 

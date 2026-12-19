@@ -61,6 +61,16 @@ pub struct BackendCensus {
     pub measured_at: chrono::DateTime<chrono::Utc>,
 }
 
+impl BackendCensus {
+    /// Whether any tenant holds data on any backend this build can read.
+    ///
+    /// The boolean, not the counts: the counts are a tenant census, and the
+    /// public health route is unauthenticated.
+    pub fn is_empty(&self) -> bool {
+        self.rocksdb == 0 && self.redb.unwrap_or(0) == 0
+    }
+}
+
 /// A probe that fails refuses the boot too: an unreadable store is unknown, and
 /// unknown is exactly what the outage served as healthy.
 pub fn refuse_stranded_data(

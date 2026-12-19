@@ -52,6 +52,18 @@ enum Suite {
     /// conversation's 629-turn corpus. The per-PR recall-regression gate that
     /// replaced the synthetic smoke suite. Fast (~1-2 min), real data.
     LocomoGate,
+    /// Who did what to whom: 240 questions over 60 pairs of role-swapped twin
+    /// memories with identical words. Chance is 50% p@1. Diagnostic, not gated.
+    Directional,
+    /// Agent sessions shaped the way the Claude Code hook writes them: tasks, errors, fixes
+    /// and decisions threaded by episode, among unthreaded project notes. Measures recall
+    /// off dialogue, where adjacency is an episode chain. Not gated.
+    AgentEpisodes,
+    /// Which project or branch is asking: 204 questions whose gold has twins in other projects
+    /// or on another branch that differ only in their value. Recall takes no scope, so this
+    /// reads the scope-blind floor (1/6 p@1 on `scope_project`, 1/2 on `scope_branch`).
+    /// Diagnostic, not gated.
+    Scoped,
 }
 
 impl Suite {
@@ -61,6 +73,9 @@ impl Suite {
             Suite::Locomo => "locomo",
             Suite::LocomoHoldout => "locomo-holdout",
             Suite::LocomoGate => "locomo-gate",
+            Suite::Directional => "directional",
+            Suite::AgentEpisodes => "agent-episodes",
+            Suite::Scoped => "scoped",
         }
     }
 
@@ -81,6 +96,18 @@ impl Suite {
             Suite::LocomoGate => Some((
                 fx::manifest_path(fx::LOCOMO_GATE_CORPUS_PATH),
                 fx::manifest_path(fx::LOCOMO_GATE_CASES_PATH),
+            )),
+            Suite::Directional => Some((
+                fx::manifest_path(fx::DIRECTIONAL_CORPUS_PATH),
+                fx::manifest_path(fx::DIRECTIONAL_CASES_PATH),
+            )),
+            Suite::AgentEpisodes => Some((
+                fx::manifest_path(fx::AGENT_EPISODES_CORPUS_PATH),
+                fx::manifest_path(fx::AGENT_EPISODES_CASES_PATH),
+            )),
+            Suite::Scoped => Some((
+                fx::manifest_path(fx::SCOPED_CORPUS_PATH),
+                fx::manifest_path(fx::SCOPED_CASES_PATH),
             )),
         }
     }
@@ -1299,9 +1326,24 @@ fn summarise_multihop(report: &MultiHopReport) {
 
 fn summarise(report: &Report) {
     eprintln!(
-        "recall-eval: suite={} cases={} repeats={} embedder={} sha={}",
-        report.suite, report.case_count, report.repeats, report.embedder, report.git_sha
+        "recall-eval: suite={} cases={} repeats={} embedder={} ingest={:?} sha={}",
+        report.suite,
+        report.case_count,
+        report.repeats,
+        report.embedder,
+        report.ingest,
+        report.git_sha
     );
+    for (bar, count) in &report.similarity_bars {
+        if count.evaluated > 0 {
+            eprintln!(
+                "  similarity bar {bar:<28} fired {:>7} of {:>8} ({:.4})",
+                count.fired,
+                count.evaluated,
+                count.fired as f64 / count.evaluated as f64
+            );
+        }
+    }
     match &report.rerank {
         Some(r) if r.enabled => eprintln!(
             "recall-eval: rerank=cross-encoder model={} cap={}",

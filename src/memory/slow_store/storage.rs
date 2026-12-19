@@ -393,21 +393,22 @@ impl SlowStore {
         // Encrypt the payload at rest when a key is configured (parity with the
         // RocksDB primary store); no-op passthrough otherwise.
         let stored = self.maybe_encrypt(memory_id, memory_bincode)?;
-        let conn = self.writer();
         let now = Utc::now().to_rfc3339();
-        conn.execute(
-            "INSERT INTO memories
-                (user_id, memory_id, lsn, memory_bincode, importance, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-             ON CONFLICT(user_id, memory_id) DO UPDATE SET
-                lsn = excluded.lsn,
-                memory_bincode = excluded.memory_bincode,
-                importance = excluded.importance,
-                updated_at = excluded.updated_at
-             WHERE excluded.lsn >= memories.lsn",
-            params![user_id, memory_id, lsn as i64, stored, importance, now],
-        )?;
-        Ok(())
+        self.write(|conn| {
+            conn.execute(
+                "INSERT INTO memories
+                    (user_id, memory_id, lsn, memory_bincode, importance, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(user_id, memory_id) DO UPDATE SET
+                    lsn = excluded.lsn,
+                    memory_bincode = excluded.memory_bincode,
+                    importance = excluded.importance,
+                    updated_at = excluded.updated_at
+                 WHERE excluded.lsn >= memories.lsn",
+                params![user_id, memory_id, lsn as i64, stored, importance, now],
+            )?;
+            Ok(())
+        })
     }
 
     /// UPDATE only the `importance` column for `(user_id, memory_id)`,
@@ -427,27 +428,29 @@ impl SlowStore {
         lsn: u64,
         importance: f32,
     ) -> Result<()> {
-        let conn = self.writer();
         let now = Utc::now().to_rfc3339();
-        conn.execute(
-            "UPDATE memories
-                SET importance = ?3, lsn = ?4, updated_at = ?5
-              WHERE user_id = ?1 AND memory_id = ?2 AND ?4 >= lsn",
-            params![user_id, memory_id, importance, lsn as i64, now],
-        )?;
-        Ok(())
+        self.write(|conn| {
+            conn.execute(
+                "UPDATE memories
+                    SET importance = ?3, lsn = ?4, updated_at = ?5
+                  WHERE user_id = ?1 AND memory_id = ?2 AND ?4 >= lsn",
+                params![user_id, memory_id, importance, lsn as i64, now],
+            )?;
+            Ok(())
+        })
     }
 
     /// DELETE the row for `(user_id, memory_id)`. Idempotent — a delete
     /// against a non-existent row returns successfully with zero rows
     /// affected.
     pub fn delete_memory(&self, user_id: &str, memory_id: &str) -> Result<()> {
-        let conn = self.writer();
-        conn.execute(
-            "DELETE FROM memories WHERE user_id = ?1 AND memory_id = ?2",
-            params![user_id, memory_id],
-        )?;
-        Ok(())
+        self.write(|conn| {
+            conn.execute(
+                "DELETE FROM memories WHERE user_id = ?1 AND memory_id = ?2",
+                params![user_id, memory_id],
+            )?;
+            Ok(())
+        })
     }
 
     /// Fetch the bincoded memory blob for `(user_id, memory_id)`, or
