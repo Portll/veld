@@ -15,8 +15,15 @@ creates a fresh tenant in the same run, and measures per-route latency on both:
   health_index    GET  /api/health/index?user_id=  (per-tenant index health)
   health_public   GET  /health/index               (public aggregate probe)
 
-It exits non-zero when any large-tenant p95 exceeds its threshold, when the
-large/fresh p95 ratio exceeds --max-ratio, or when any call times out or errors.
+Writes return before their memories are embedded, so seeding leaves a queue of embedding work.
+recall and relevant are measured twice: in the burst phase, while that queue drains, and in the
+settled phase with every other route, once each tenant's index holds every stored memory. The
+burst phase records how many memories were still waiting when it began and ended; a phase that
+began with none waiting measured no burst and is reported as such.
+
+It exits non-zero when any large-tenant p95 exceeds its threshold in either
+phase, when the settled large/fresh p95 ratio exceeds --max-ratio, when a tenant does not settle
+within --settle-timeout, or when any call times out or errors.
 A timeout or error is recorded as a failed sample charged at the timeout value;
 it is never dropped from the percentiles.
 
@@ -54,6 +61,8 @@ DEFAULT_THRESHOLDS = {
     "health_public": 0.2,
 }
 ROUTES = list(DEFAULT_THRESHOLDS)
+BURST_ROUTES = ["recall", "relevant"]
+SETTLE_POLL_S = 2.0
 
 TOPICS = ["payment gateway", "cache invalidation", "onboarding wizard", "kubernetes rollout",
           "analytics pipeline", "checkout latency", "retention policy", "incident review",
@@ -128,12 +137,35 @@ def percentile(sorted_vals, q):
     return sorted_vals[max(0, math.ceil(q * len(sorted_vals)) - 1)]
 
 
-def measure(client: Client, user: str, ids, calls: int, tag: str):
-    """Return {route: {p50, p95, max, samples, failures, errors}} for one tenant."""
+def waiting(client: Client, user: str) -> int:
+    """Memories stored for `user` that its vector index does not hold yet."""
+    uq = urllib.parse.quote(user, safe="")
+    _, health = client.call("GET", f"/api/health/index?user_id={uq}&exact=true")
+    coverage = health["index_coverage"]
+    return max(0, coverage["stored"] - coverage["vector_indexed"])
+
+
+def settle(client: Client, user: str, timeout_s: float, log=print):
+    """Wait until nothing waits for a vector. Returns (seconds, still_waiting)."""
+    t0 = time.perf_counter()
+    while True:
+        left = waiting(client, user)
+        elapsed = time.perf_counter() - t0
+        if left == 0 or elapsed >= timeout_s:
+            log(f"  {user}: {left} waiting after {elapsed:.0f}s")
+            return elapsed, left
+        time.sleep(SETTLE_POLL_S)
+
+
+def measure(client: Client, user: str, ids, calls: int, tag: str, routes=None):
+    """Return {route: {p50, p95, max, samples, failures, errors}} for one tenant. `tag` goes into
+    every query: the server caches query vectors, so a repeated query would skip the embed."""
     uq = urllib.parse.quote(user, safe="")
     out = {}
 
     def run(route, fn):
+        if routes is not None and route not in routes:
+            return
         lat, errors = [], []
         for i in range(calls):
             try:
@@ -150,10 +182,11 @@ def measure(client: Client, user: str, ids, calls: int, tag: str):
         "user_id": user, "content": varied_content(900000 + i, f"probe-{tag}-{uuid.uuid4().hex[:8]}"),
         "tags": ["store-size-probe"]}))
     run("recall", lambda i: client.call("POST", "/api/recall", {
-        "user_id": user, "query": f"{TOPICS[i % len(TOPICS)]} {PEOPLE[i % len(PEOPLE)]}", "limit": 10}))
+        "user_id": user, "query": f"{TOPICS[i % len(TOPICS)]} {PEOPLE[i % len(PEOPLE)]} {tag}{i}",
+        "limit": 10}))
     run("memory_get", lambda i: client.call("GET", f"/api/memory/{ids[i % len(ids)]}?user_id={uq}"))
     run("relevant", lambda i: client.call("POST", "/api/relevant", {
-        "user_id": user, "context": f"working on the {TOPICS[i % len(TOPICS)]} with {PEOPLE[i % len(PEOPLE)]}"}))
+        "user_id": user, "context": f"working on the {TOPICS[i % len(TOPICS)]} with {PEOPLE[i % len(PEOPLE)]} {tag}{i}"}))
     run("stats", lambda i: client.call("GET", f"/api/users/{uq}/stats"))
     run("health_index", lambda i: client.call("GET", f"/api/health/index?user_id={uq}"))
     run("health_public", lambda i: client.call("GET", "/health/index"))
@@ -171,24 +204,24 @@ def commit_sha():
         return "unknown"
 
 
-def evaluate(large, fresh, thresholds, max_ratio, ratio_floor):
-    """Return (rows, violations)."""
+def evaluate(large, fresh, thresholds, max_ratio, ratio_floor, phase="settled"):
+    """Return (rows, violations). `max_ratio` None leaves the ratio unjudged."""
     rows, violations = [], []
-    for r in ROUTES:
+    for r in [r for r in ROUTES if r in large]:
         L, F = large[r], fresh[r]
         ratio = L["p95"] / max(F["p95"], ratio_floor)
         thr = thresholds[r]
         row = {"route": r, "large_p50": L["p50"], "large_p95": L["p95"], "fresh_p50": F["p50"],
                "fresh_p95": F["p95"], "ratio": ratio, "threshold": thr, "status": "ok"}
         if L["failures"] or F["failures"]:
-            violations.append(f"{r}: {L['failures']} large / {F['failures']} fresh failed calls "
+            violations.append(f"{phase} {r}: {L['failures']} large / {F['failures']} fresh failed calls "
                               f"(timeout {CALL_TIMEOUT_S:.0f}s); first: {(L['errors'] or F['errors'])[0]}")
             row["status"] = "FAIL"
         if L["p95"] > thr:
-            violations.append(f"{r}: large-tenant p95 {L['p95']:.3f}s exceeds threshold {thr:.3f}s")
+            violations.append(f"{phase} {r}: large-tenant p95 {L['p95']:.3f}s exceeds threshold {thr:.3f}s")
             row["status"] = "FAIL"
-        if ratio > max_ratio:
-            violations.append(f"{r}: large/fresh p95 ratio {ratio:.1f}x exceeds {max_ratio:.1f}x")
+        if max_ratio is not None and ratio > max_ratio:
+            violations.append(f"{phase} {r}: large/fresh p95 ratio {ratio:.1f}x exceeds {max_ratio:.1f}x")
             row["status"] = "FAIL"
         rows.append(row)
     return rows, violations
@@ -214,6 +247,8 @@ def main(argv=None):
     ap.add_argument("--ratio-floor", type=float, default=0.05,
                     help="fresh p95 is floored at this many seconds in the ratio, so sub-50ms noise "
                          "on a fresh tenant cannot manufacture a ratio failure (default 0.05)")
+    ap.add_argument("--settle-timeout", type=float, default=1800.0,
+                    help="seconds to wait for each tenant's queued embeddings (default 1800)")
     ap.add_argument("--fresh-size", type=int, default=20, help="memories seeded on the fresh tenant (default 20)")
     args = ap.parse_args(argv)
 
@@ -246,15 +281,29 @@ def main(argv=None):
         fresh_ids = seed(client, fresh_user, args.fresh_size, "F")
         if not large_ids or not fresh_ids:
             raise CallFailure("seeding returned no memory ids")
-        print(f"measuring {args.calls} calls per route per tenant")
-        large = measure(client, large_user, large_ids, args.calls, "L")
-        fresh = measure(client, fresh_user, fresh_ids, args.calls, "F")
+        print(f"burst phase: {args.calls} calls per route per tenant while embeddings are queued")
+        burst_start = waiting(client, large_user)
+        burst_large = measure(client, large_user, large_ids, args.calls, "BL", BURST_ROUTES)
+        burst_fresh = measure(client, fresh_user, fresh_ids, args.calls, "BF", BURST_ROUTES)
+        burst_end = waiting(client, large_user)
+        print(f"  waiting at start {burst_start}, at end {burst_end}")
+        settled = {u: settle(client, u, args.settle_timeout) for u in (large_user, fresh_user)}
+        print(f"settled phase: {args.calls} calls per route per tenant")
+        large = measure(client, large_user, large_ids, args.calls, "SL")
+        fresh = measure(client, fresh_user, fresh_ids, args.calls, "SF")
     except CallFailure as e:
         print(f"probe could not complete: {e}", file=sys.stderr)
         return 2
 
-    rows, violations = evaluate(large, fresh, thresholds, args.max_ratio, args.ratio_floor)
-    print()
+    burst_rows, violations = evaluate(burst_large, burst_fresh, thresholds, None, args.ratio_floor, "burst")
+    rows, settled_violations = evaluate(large, fresh, thresholds, args.max_ratio, args.ratio_floor)
+    violations += settled_violations
+    violations += [f"settle: {left} memories of {u} still without a vector after {s:.0f}s"
+                   for u, (s, left) in settled.items() if left]
+    print(f"\nburst phase, {burst_start} to {burst_end} memories waiting"
+          + ("" if burst_start else ": NOT A BURST, nothing was queued"))
+    print_table(burst_rows)
+    print("\nsettled phase")
     print_table(rows)
 
     result = {
@@ -271,6 +320,10 @@ def main(argv=None):
         "finished_at": datetime.now(timezone.utc).isoformat(),
         "large_tenant": large_user,
         "fresh_tenant": fresh_user,
+        "burst": {"waiting_start": burst_start, "waiting_end": burst_end,
+                  "measured": burst_start > 0, "large": burst_large, "fresh": burst_fresh,
+                  "table": burst_rows},
+        "settle": {u: {"seconds": s, "still_waiting": left} for u, (s, left) in settled.items()},
         "large": large,
         "fresh": fresh,
         "table": rows,

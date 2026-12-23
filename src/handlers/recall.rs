@@ -20,6 +20,7 @@ use super::types::{
     TrackedRetrieveResponse,
 };
 use super::utils::{is_bare_question, is_boilerplate_response, strip_system_noise};
+use crate::contention::queries::QUERIES;
 use crate::errors::{AppError, ValidationErrorExt};
 use crate::memory::feedback;
 // Note: compute_relevance removed - using unified 5-layer pipeline scoring instead
@@ -767,6 +768,7 @@ pub async fn recall(
     State(state): State<AppState>,
     Json(req): Json<RecallRequest>,
 ) -> Result<Json<RecallResponse>, AppError> {
+    let _in_flight = QUERIES.enter();
     let op_start = std::time::Instant::now();
     validation::validate_user_id(&req.user_id).map_validation_err("user_id")?;
     validation::validate_max_results(req.limit).map_validation_err("limit")?;
@@ -1510,6 +1512,7 @@ pub async fn proactive_context(
     State(state): State<AppState>,
     Json(mut req): Json<ProactiveContextRequest>,
 ) -> Result<Json<ProactiveContextResponse>, AppError> {
+    let _in_flight = QUERIES.enter();
     validation::validate_user_id(&req.user_id).map_validation_err("user_id")?;
     validation::validate_max_results(req.max_results).map_validation_err("max_results")?;
     validation::validate_weight("semantic_threshold", req.semantic_threshold)
@@ -2932,6 +2935,7 @@ pub async fn surface_relevant(
     State(state): State<AppState>,
     Json(req): Json<relevance::RelevanceRequest>,
 ) -> Result<Json<relevance::RelevanceResponse>, AppError> {
+    let _in_flight = QUERIES.enter();
     validation::validate_user_id(&req.user_id).map_validation_err("user_id")?;
     validation::validate_max_results(req.config.max_results).map_validation_err("max_results")?;
 
@@ -3011,6 +3015,7 @@ pub async fn recall_tracked(
     State(state): State<AppState>,
     Json(req): Json<TrackedRetrieveRequest>,
 ) -> Result<Json<TrackedRetrieveResponse>, AppError> {
+    let _in_flight = QUERIES.enter();
     let op_start = std::time::Instant::now();
     validation::validate_user_id(&req.user_id).map_validation_err("user_id")?;
     validation::validate_max_results(req.limit).map_validation_err("limit")?;

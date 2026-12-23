@@ -501,6 +501,30 @@ pub static EMBEDDING_FALLBACK_TOTAL: LazyLock<IntCounter> = LazyLock::new(|| {
     .expect("EMBEDDING_FALLBACK_TOTAL metric must be valid at compile time")
 });
 
+/// Time spent waiting for a permit from a contention pool
+pub static PERMIT_WAIT_DURATION: LazyLock<HistogramVec> = LazyLock::new(|| {
+    HistogramVec::new(
+        HistogramOpts::new(
+            "veld_permit_wait_seconds",
+            "Wait for an embedding or inference permit, by pool and outcome",
+        )
+        .buckets(vec![
+            0.0005, 0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 5.0, 30.0,
+        ]),
+        &["pool", "outcome"],
+    )
+    .expect("PERMIT_WAIT_DURATION metric must be valid at compile time")
+});
+
+/// Permits held per contention pool
+pub static PERMITS_IN_USE: LazyLock<IntGaugeVec> = LazyLock::new(|| {
+    IntGaugeVec::new(
+        Opts::new("veld_permits_in_use", "Permits held per contention pool"),
+        &["pool"],
+    )
+    .expect("PERMITS_IN_USE metric must be valid at compile time")
+});
+
 /// Total memory system heap usage (estimated, aggregate)
 pub static MEMORY_HEAP_BYTES_TOTAL: LazyLock<IntGauge> = LazyLock::new(|| {
     IntGauge::new(
@@ -1147,6 +1171,8 @@ fn do_register_metrics() -> Result<(), MetricsError> {
         "EMBEDDING_BACKLOG_DRAINED_TOTAL"
     );
     register!(EMBEDDING_FALLBACK_TOTAL, "EMBEDDING_FALLBACK_TOTAL");
+    register!(PERMIT_WAIT_DURATION, "PERMIT_WAIT_DURATION");
+    register!(PERMITS_IN_USE, "PERMITS_IN_USE");
 
     // Memory operation metrics
     register!(MEMORY_STORE_TOTAL, "MEMORY_STORE_TOTAL");

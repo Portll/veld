@@ -136,7 +136,8 @@ write gate. A chunked memory's chunk vectors come from one call too. Concurrent 
 a drain that finds the queue already taken returns at once.
 
 `encode_batch` gives each text exactly the vector `encode` gives it alone. The local models
-and the HTTP embedder therefore run one text at a time. In a batched run, the quantized ONNX
+and the HTTP embedder therefore run one text per inference; the local models run as many
+inferences at once as they have sessions. In a batched run, the quantized ONNX
 models scale their activations over the whole batch, and an OpenAI-compatible server moved a
 vector by up to 5.9e-5, so a stored vector depended on the texts beside it.
 

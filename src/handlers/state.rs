@@ -6494,6 +6494,8 @@ impl MultiUserMemoryManager {
             if memory.read().embed_queue_len() == 0 {
                 continue;
             }
+            let claim = memory.read().claim_embed_drain();
+            let Some(_claim) = claim else { continue };
             let drain = memory.read().drain_embed_queue_journaled(batch);
             crate::handlers::remember::journal_stored(
                 self,

@@ -1613,7 +1613,10 @@ pub fn spreading_activation_retrieve_with_stats(
 
     // Generate query embedding once (for semantic scoring)
     let embedding_start = Instant::now();
-    let query_embedding = embedder.encode_for_query(query_text)?;
+    let query_embedding =
+        crate::contention::lane::with_lane(crate::contention::lane::Lane::Query, || {
+            embedder.encode_for_query(query_text)
+        })?;
     stats.embedding_time_us = embedding_start.elapsed().as_micros() as u64;
 
     for (_episode_uuid, (graph_activation, episode)) in activated_memories {

@@ -21,6 +21,7 @@ pub mod backup;
 pub mod change_record;
 pub mod config;
 pub mod constants;
+pub mod contention;
 pub mod datasets;
 pub mod decay;
 pub mod decay_scales;

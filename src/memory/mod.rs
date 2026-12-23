@@ -82,9 +82,10 @@ use std::sync::Arc;
 use tracing::debug;
 use uuid::Uuid;
 
+use crate::contention::lane::{with_lane, Lane};
 use crate::metrics::{EMBEDDING_CACHE_CONTENT, EMBEDDING_CACHE_CONTENT_SIZE};
 use crate::similarity::bars::WritePath;
-use embed_queue::EmbedPurpose;
+use embed_queue::{DrainClaim, DrainSlot, EmbedPurpose};
 
 use crate::constants::{
     DEFAULT_COMPRESSION_AGE_DAYS, DEFAULT_IMPORTANCE_THRESHOLD, DEFAULT_MAX_HEAP_PER_USER_MB,
@@ -500,6 +501,9 @@ pub struct MemorySystem {
 
     /// Memories a request stored without embedding, waiting for the next batch.
     embed_queue: parking_lot::Mutex<embed_queue::EmbedQueue>,
+
+    /// Held by the one drain working through `embed_queue`.
+    embed_drain: DrainSlot,
 
     /// Vectors replicated in spaces this corpus does not index, by space, and when the next
     /// map into each is tried.
@@ -1874,6 +1878,7 @@ impl MemorySystem {
             ),
             space_registry_written: parking_lot::Mutex::new(None),
             embed_queue: parking_lot::Mutex::new(Default::default()),
+            embed_drain: Default::default(),
             replica_spaces: parking_lot::Mutex::new(Default::default()),
             kept_census: parking_lot::Mutex::new(None),
             turn_successors: turn_successors::TurnSuccessorStore::with_kv(
@@ -5005,7 +5010,8 @@ impl MemorySystem {
     /// Honors the embedder's document/query asymmetry — Nomic prepends
     /// `search_query: `; symmetric models behave identically to `compute_embedding`.
     pub fn compute_query_embedding(&self, text: &str) -> Result<Vec<f32>> {
-        self.embedder().encode_for_query(text)
+        let embedder = self.embedder();
+        with_lane(Lane::Query, || embedder.encode_for_query(text))
     }
 
     /// Get all memories across all tiers for graph-aware retrieval
@@ -7473,6 +7479,13 @@ impl MemorySystem {
         self.embed_queue.lock().len()
     }
 
+    /// The right to drain the embed queue, or None while another drain holds it. A drain that
+    /// gives the claim up must look at [`Self::embed_queue_len`] again: a write that found the
+    /// claim taken left its memory to it.
+    pub fn claim_embed_drain(&self) -> Option<DrainClaim> {
+        self.embed_drain.claim()
+    }
+
     /// Embed and index up to `max` queued memories with one embedder call. Returns how many it
     /// took off the queue.
     pub fn drain_embed_queue(&self, max: usize) -> usize {
@@ -7550,7 +7563,7 @@ impl MemorySystem {
                 .with_label_values(&["miss"])
                 .inc_by(misses.len() as u64);
             let texts: Vec<&str> = misses.iter().map(|(_, text, _)| text.as_str()).collect();
-            match embedder.encode_batch(&texts) {
+            match with_lane(Lane::Bulk, || embedder.encode_batch(&texts)) {
                 Ok(vectors) => {
                     for ((id, _, hash), vector) in misses.into_iter().zip(vectors) {
                         let space = embedder.primary_space_for(&vector);
