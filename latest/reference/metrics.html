@@ -187,57 +187,88 @@
      Regenerate: bash docs/regenerate.sh
      (or, inside docs/generators/, run `cargo run --bin gen-metrics`) -->
 <h1 id="metrics-reference"><a class="header" href="#metrics-reference">Metrics Reference</a></h1>
-<p>Veld exposes <strong>51</strong> Prometheus metrics on the <code>/metrics</code> endpoint. Visibility is configured by <code>VELD_METRICS_PUBLIC</code> — when <code>true</code>, <code>/metrics</code> is unauthenticated; otherwise it requires an API key.</p>
+<p>Veld exposes <strong>82</strong> Prometheus metrics on the <code>/metrics</code> endpoint. Visibility is configured by <code>VELD_METRICS_PUBLIC</code> — when <code>true</code>, <code>/metrics</code> is unauthenticated; otherwise it requires an API key.</p>
 <div class="table-wrapper"><table><thead><tr><th>Name</th><th>Kind</th><th>Help</th><th>Source</th></tr></thead><tbody>
+<tr><td><code>veld_active_users</code></td><td>IntGauge</td><td>Number of users with active memory sessions</td><td><code>src/metrics.rs</code></td></tr>
 <tr><td><code>veld_batch_store_duration_seconds</code></td><td>Histogram</td><td>Batch memory store operation duration</td><td><code>src/metrics.rs</code></td></tr>
 <tr><td><code>veld_batch_store_size</code></td><td>Histogram</td><td>Number of memories in batch store operations</td><td><code>src/metrics.rs</code></td></tr>
 <tr><td><code>veld_checkpoint_persist_total</code></td><td>IntCounterVec</td><td>Total projection checkpoint persist operations</td><td><code>src/metrics.rs</code></td></tr>
+<tr><td><code>veld_concurrent_requests</code></td><td>IntGauge</td><td>Current number of concurrent requests</td><td><code>src/metrics.rs</code></td></tr>
 <tr><td><code>veld_consolidate_duration_seconds</code></td><td>Histogram</td><td>Memory consolidation operation duration</td><td><code>src/metrics.rs</code></td></tr>
 <tr><td><code>veld_consolidate_total</code></td><td>IntCounterVec</td><td>Total memory consolidation operations</td><td><code>src/metrics.rs</code></td></tr>
-<tr><td><code>veld_cross_encoder_pairs_total</code></td><td>IntCounter</td><td>Cross-encoder pairs scored, by source (model or cache)</td><td><code>src/metrics.rs</code></td></tr>
+<tr><td><code>veld_cross_encoder_pairs_total</code></td><td>IntCounterVec</td><td>Cross-encoder pairs scored, by source (model or cache)</td><td><code>src/metrics.rs</code></td></tr>
 <tr><td><code>veld_cross_encoder_sessions</code></td><td>IntGaugeVec</td><td>Open ONNX sessions per cross-encoder model</td><td><code>src/metrics.rs</code></td></tr>
+<tr><td><code>veld_dream_replay_edges_created_total</code></td><td>IntCounter</td><td>Graph edges discovered during dream replay consolidation</td><td><code>src/metrics.rs</code></td></tr>
+<tr><td><code>veld_dream_replay_pairs_evaluated_total</code></td><td>IntCounter</td><td>Memory pairs compared during dream replay</td><td><code>src/metrics.rs</code></td></tr>
 <tr><td><code>veld_embed_background_duration_seconds</code></td><td>Histogram</td><td>Background embed_and_index operation duration</td><td><code>src/metrics.rs</code></td></tr>
+<tr><td><code>veld_embedding_backlog_drained_total</code></td><td>IntCounter</td><td>Backlogged memories given a vector by the drainer</td><td><code>src/metrics.rs</code></td></tr>
 <tr><td><code>veld_embedding_backlog_pending</code></td><td>IntGaugeVec</td><td>Memories stored without a vector, awaiting the embedder</td><td><code>src/metrics.rs</code></td></tr>
+<tr><td><code>veld_embedding_cache_content_size</code></td><td>IntGauge</td><td>Current number of entries in content embedding cache</td><td><code>src/metrics.rs</code></td></tr>
 <tr><td><code>veld_embedding_cache_content_total</code></td><td>IntCounterVec</td><td>Content embedding cache operations</td><td><code>src/metrics.rs</code></td></tr>
-<tr><td><code>veld_embedding_cache_query_total</code></td><td>IntCounter</td><td>Query embedding cache operations</td><td><code>src/metrics.rs</code></td></tr>
+<tr><td><code>veld_embedding_cache_query_size</code></td><td>IntGauge</td><td>Current number of entries in query embedding cache</td><td><code>src/metrics.rs</code></td></tr>
+<tr><td><code>veld_embedding_cache_query_total</code></td><td>IntCounterVec</td><td>Query embedding cache operations</td><td><code>src/metrics.rs</code></td></tr>
+<tr><td><code>veld_embedding_fallback_total</code></td><td>IntCounter</td><td>Embedding requests served by VELD_EMBEDDING_API_FALLBACK_URL</td><td><code>src/metrics.rs</code></td></tr>
 <tr><td><code>veld_embedding_generate_duration_seconds</code></td><td>HistogramVec</td><td>Embedding generation duration</td><td><code>src/metrics.rs</code></td></tr>
 <tr><td><code>veld_embedding_generate_total</code></td><td>IntCounterVec</td><td>Total embedding generations</td><td><code>src/metrics.rs</code></td></tr>
+<tr><td><code>veld_embedding_timeout_total</code></td><td>IntCounter</td><td>Total embedding generation timeouts</td><td><code>src/metrics.rs</code></td></tr>
 <tr><td><code>veld_errors_total</code></td><td>IntCounterVec</td><td>Total errors by type</td><td><code>src/metrics.rs</code></td></tr>
+<tr><td><code>veld_graph_degree_cap_pruned_edges_total</code></td><td>IntCounter</td><td>Graph edges deleted by the insert-time per-entity degree cap</td><td><code>src/metrics.rs</code></td></tr>
+<tr><td><code>veld_graph_hub_edges_skipped_total</code></td><td>IntCounter</td><td>Co-occurrence edges skipped because a derived entity was already at the degree cap</td><td><code>src/metrics.rs</code></td></tr>
+<tr><td><code>veld_heap_bytes_total</code></td><td>IntGauge</td><td>Total estimated heap usage across all users</td><td><code>src/metrics.rs</code></td></tr>
 <tr><td><code>veld_hebbian_reinforce_duration_seconds</code></td><td>HistogramVec</td><td>Hebbian reinforcement operation duration</td><td><code>src/metrics.rs</code></td></tr>
-<tr><td><code>veld_hebbian_reinforce_total</code></td><td>IntGauge</td><td>Total Hebbian reinforcement operations</td><td><code>src/metrics.rs</code></td></tr>
+<tr><td><code>veld_hebbian_reinforce_total</code></td><td>IntCounterVec</td><td>Total Hebbian reinforcement operations</td><td><code>src/metrics.rs</code></td></tr>
 <tr><td><code>veld_hebbian_strengthen_events_total</code></td><td>IntCounterVec</td><td>Synapse strengthening events by evidential outcome</td><td><code>src/metrics.rs</code></td></tr>
 <tr><td><code>veld_http_request_duration_seconds</code></td><td>HistogramVec</td><td>HTTP request duration in seconds</td><td><code>src/metrics.rs</code></td></tr>
 <tr><td><code>veld_http_requests_total</code></td><td>IntCounterVec</td><td>Total HTTP requests</td><td><code>src/metrics.rs</code></td></tr>
 <tr><td><code>veld_intent_log_append_duration_seconds</code></td><td>Histogram</td><td>Intent log append duration</td><td><code>src/metrics.rs</code></td></tr>
 <tr><td><code>veld_intent_log_append_total</code></td><td>IntCounterVec</td><td>Total intent log append operations</td><td><code>src/metrics.rs</code></td></tr>
+<tr><td><code>veld_intent_log_durable_end_offset_bytes</code></td><td>IntGauge</td><td>Byte offset after the last durable intent log frame</td><td><code>src/metrics.rs</code></td></tr>
+<tr><td><code>veld_intent_log_next_lsn</code></td><td>IntGauge</td><td>LSN that will be assigned to the next intent log append</td><td><code>src/metrics.rs</code></td></tr>
 <tr><td><code>veld_intent_log_sync_duration_seconds</code></td><td>Histogram</td><td>Intent log sync (fsync) duration</td><td><code>src/metrics.rs</code></td></tr>
 <tr><td><code>veld_intent_log_sync_total</code></td><td>IntCounterVec</td><td>Total intent log sync (fsync) operations</td><td><code>src/metrics.rs</code></td></tr>
-<tr><td><code>veld_legacy_fallback_branch_total</code></td><td>HistogramVec</td><td>Total fallback deserialization branch hits</td><td><code>src/metrics.rs</code></td></tr>
-<tr><td><code>veld_memories_by_tier</code></td><td>IntGauge</td><td>Total memories by tier</td><td><code>src/metrics.rs</code></td></tr>
+<tr><td><code>veld_intent_log_truncate_corrupt_tail_total</code></td><td>IntCounter</td><td>Total intent log corrupt-tail truncation events</td><td><code>src/metrics.rs</code></td></tr>
+<tr><td><code>veld_legacy_fallback_branch_total</code></td><td>IntCounterVec</td><td>Total fallback deserialization branch hits</td><td><code>src/metrics.rs</code></td></tr>
+<tr><td><code>veld_ltr_trace_graduated_total</code></td><td>IntCounter</td><td>LTR trace rows graduated from PENDING to TRAINING after a feedback join</td><td><code>src/metrics.rs</code></td></tr>
+<tr><td><code>veld_ltr_trace_label_join_miss_total</code></td><td>IntCounter</td><td>Pending LTR trace rows evicted before a feedback label arrived (lost join)</td><td><code>src/metrics.rs</code></td></tr>
+<tr><td><code>veld_memories_by_tier</code></td><td>IntGaugeVec</td><td>Total memories by tier</td><td><code>src/metrics.rs</code></td></tr>
+<tr><td><code>veld_ner_lock_timeout_total</code></td><td>IntCounter</td><td>Total NER session lock timeouts (degraded entity extraction)</td><td><code>src/metrics.rs</code></td></tr>
+<tr><td><code>veld_ontological_density_skip_total</code></td><td>IntCounter</td><td>Queries where ontological filtering was disabled due to high graph density</td><td><code>src/metrics.rs</code></td></tr>
+<tr><td><code>veld_ontological_fallback_total</code></td><td>IntCounter</td><td>Queries where ontological intent was below confidence threshold</td><td><code>src/metrics.rs</code></td></tr>
 <tr><td><code>veld_ontological_intent_confidence</code></td><td>Histogram</td><td>Distribution of inferred ontological intent confidence scores</td><td><code>src/metrics.rs</code></td></tr>
 <tr><td><code>veld_ontological_rerank_boost</code></td><td>Histogram</td><td>Distribution of ontological re-rank boost values applied to memories</td><td><code>src/metrics.rs</code></td></tr>
+<tr><td><code>veld_permit_wait_seconds</code></td><td>HistogramVec</td><td>Wait for an embedding or inference permit, by pool and outcome</td><td><code>src/metrics.rs</code></td></tr>
+<tr><td><code>veld_permits_in_use</code></td><td>IntGaugeVec</td><td>Permits held per contention pool</td><td><code>src/metrics.rs</code></td></tr>
 <tr><td><code>veld_projection_apply_duration_seconds</code></td><td>HistogramVec</td><td>Projection apply duration (labelled per projection)</td><td><code>src/metrics.rs</code></td></tr>
-<tr><td><code>veld_projection_apply_total</code></td><td>IntGauge</td><td>Total projection apply operations</td><td><code>src/metrics.rs</code></td></tr>
+<tr><td><code>veld_projection_apply_total</code></td><td>IntCounterVec</td><td>Total projection apply operations</td><td><code>src/metrics.rs</code></td></tr>
 <tr><td><code>veld_projection_checkpoint_lsn</code></td><td>IntGaugeVec</td><td>Last persisted checkpoint LSN per projection</td><td><code>src/metrics.rs</code></td></tr>
 <tr><td><code>veld_projection_lag_records</code></td><td>IntGaugeVec</td><td>How far a projection lags the head of the intent log, in records</td><td><code>src/metrics.rs</code></td></tr>
 <tr><td><code>veld_projection_replay_records_total</code></td><td>IntCounterVec</td><td>Total records applied to a projection during replay</td><td><code>src/metrics.rs</code></td></tr>
+<tr><td><code>veld_recall_date_window_candidates_total</code></td><td>IntCounter</td><td>Candidates the date window leg handed to RRF fusion</td><td><code>src/metrics.rs</code></td></tr>
+<tr><td><code>veld_recall_date_window_queries_total</code></td><td>IntCounter</td><td>Queries that named a calendar day or month-year and ran the date window candidate leg</td><td><code>src/metrics.rs</code></td></tr>
 <tr><td><code>veld_recall_neighbour_candidates_total</code></td><td>IntCounterVec</td><td>Conversation turns neighbour expansion handed to the pre-rerank pool, by direction</td><td><code>src/metrics.rs</code></td></tr>
+<tr><td><code>veld_reconsolidation_total</code></td><td>IntCounter</td><td>Memories reconsolidated (importance updated on retrieval)</td><td><code>src/metrics.rs</code></td></tr>
+<tr><td><code>veld_request_queue_size</code></td><td>IntGauge</td><td>Number of queued requests</td><td><code>src/metrics.rs</code></td></tr>
 <tr><td><code>veld_resource_limit_rejections</code></td><td>IntCounterVec</td><td>Requests rejected due to resource limits</td><td><code>src/metrics.rs</code></td></tr>
 <tr><td><code>veld_retrieval_variance_graph</code></td><td>Histogram</td><td>Average graph signal contribution to final retrieval score</td><td><code>src/metrics.rs</code></td></tr>
 <tr><td><code>veld_retrieval_variance_linguistic</code></td><td>Histogram</td><td>Average linguistic signal contribution to final retrieval score</td><td><code>src/metrics.rs</code></td></tr>
-<tr><td><code>veld_retrieval_variance_semantic</code></td><td>IntGauge</td><td>Average semantic signal contribution to final retrieval score</td><td><code>src/metrics.rs</code></td></tr>
+<tr><td><code>veld_retrieval_variance_semantic</code></td><td>Histogram</td><td>Average semantic signal contribution to final retrieval score</td><td><code>src/metrics.rs</code></td></tr>
 <tr><td><code>veld_retrieve_duration_seconds</code></td><td>HistogramVec</td><td>Memory retrieve operation duration</td><td><code>src/metrics.rs</code></td></tr>
 <tr><td><code>veld_retrieve_results</code></td><td>HistogramVec</td><td>Number of results returned per query</td><td><code>src/metrics.rs</code></td></tr>
 <tr><td><code>veld_retrieve_total</code></td><td>IntCounterVec</td><td>Total memory retrieve operations</td><td><code>src/metrics.rs</code></td></tr>
-<tr><td><code>veld_rocksdb_ops_total</code></td><td>Histogram</td><td>Total RocksDB operations</td><td><code>src/metrics.rs</code></td></tr>
+<tr><td><code>veld_rocksdb_ops_duration_seconds</code></td><td>HistogramVec</td><td>RocksDB operation duration</td><td><code>src/metrics.rs</code></td></tr>
+<tr><td><code>veld_rocksdb_ops_total</code></td><td>IntCounterVec</td><td>Total RocksDB operations</td><td><code>src/metrics.rs</code></td></tr>
 <tr><td><code>veld_similarity_bar_evaluated_total</code></td><td>IntCounterVec</td><td>Mapped-cosine comparisons against each similarity bar</td><td><code>src/metrics.rs</code></td></tr>
 <tr><td><code>veld_similarity_bar_fired_total</code></td><td>IntCounterVec</td><td>Mapped-cosine comparisons that crossed each similarity bar</td><td><code>src/metrics.rs</code></td></tr>
 <tr><td><code>veld_store_duration_seconds</code></td><td>Histogram</td><td>Memory store operation duration</td><td><code>src/metrics.rs</code></td></tr>
 <tr><td><code>veld_store_total</code></td><td>IntCounterVec</td><td>Total memory store operations</td><td><code>src/metrics.rs</code></td></tr>
+<tr><td><code>veld_suppressor_detections_total</code></td><td>IntCounter</td><td>Total suppressor events where multi-signal competition removed or demoted a candidate</td><td><code>src/metrics.rs</code></td></tr>
 <tr><td><code>veld_turn_context_total</code></td><td>IntCounterVec</td><td>Conversation turns contextualised at ingest, by prior-turn source</td><td><code>src/metrics.rs</code></td></tr>
 <tr><td><code>veld_turn_derived_total</code></td><td>IntCounterVec</td><td>Episode links derived into linked memories at ingest, by field</td><td><code>src/metrics.rs</code></td></tr>
-<tr><td><code>veld_vector_search_total</code></td><td>IntGauge</td><td>Total vector search operations</td><td><code>src/metrics.rs</code></td></tr>
-<tr><td><code>veld_write_gate_duplicates_total</code></td><td>IntCounter</td><td>Memories kept and tagged as duplicates by the write gate, by kind</td><td><code>src/metrics.rs</code></td></tr>
+<tr><td><code>veld_vector_index_size_total</code></td><td>IntGauge</td><td>Total number of vectors in all indices</td><td><code>src/metrics.rs</code></td></tr>
+<tr><td><code>veld_vector_search_duration_seconds</code></td><td>Histogram</td><td>Vector search duration</td><td><code>src/metrics.rs</code></td></tr>
+<tr><td><code>veld_vector_search_total</code></td><td>IntCounterVec</td><td>Total vector search operations</td><td><code>src/metrics.rs</code></td></tr>
+<tr><td><code>veld_write_gate_absorbed_total</code></td><td>IntCounter</td><td>Memories absorbed by the write gate because their text exactly repeats another</td><td><code>src/metrics.rs</code></td></tr>
+<tr><td><code>veld_write_gate_duplicates_total</code></td><td>IntCounterVec</td><td>Memories kept and tagged as duplicates by the write gate, by kind</td><td><code>src/metrics.rs</code></td></tr>
 <tr><td><code>veld_write_stage_duration_seconds</code></td><td>HistogramVec</td><td>Duration of each stage of the memory write path</td><td><code>src/metrics.rs</code></td></tr>
 <tr><td><code>veld_write_stage_timeouts_total</code></td><td>IntCounterVec</td><td>Write-path stages that exceeded 30 seconds</td><td><code>src/metrics.rs</code></td></tr>
 </tbody></table>

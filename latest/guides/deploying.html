@@ -296,6 +296,15 @@ llama-server divides <code>-c</code> among its slots, and <code>-b</code>/<code>
 input must fit in one micro-batch. With llama-server's defaults any input over 512 tokens is
 refused. <code>packaging/macos/net.portll.veld-embedder.plist</code> runs it under launchd; then set
 <code>VELD_EMBEDDING_API_URL=http://127.0.0.1:8095</code>.</p>
+<h3 id="nv-embed-v2-on-its-own-server"><a class="header" href="#nv-embed-v2-on-its-own-server">NV-Embed-v2 on its own server</a></h3>
+<p>llama.cpp cannot serve NV-Embed-v2, so <code>scripts/nvembed-server.py</code> runs it under transformers,
+started by <code>scripts/nvembed-server.sh</code> and configured by <code>~/.config/veld/nvembed.env</code>; the keys are
+listed at the top of the script. Its FP8 weights hold about 9 GB of GPU memory whether or not
+anything is embedding. <code>NVEMBED_IDLE_UNLOAD_SECS=1800</code> frees them after 30 minutes without an
+embedding request, and the next request waits while they load again, 7 to 15 s for the FP8
+checkpoint. The server's own limits outlast that (<code>VELD_EMBEDDING_API_TIMEOUT_MS</code>, default 30 s;
+60 s for an API request), but the Claude Code hook's do not (4 s on tool events, 8 s on a prompt), so
+the first prompt after an unload usually gets no recalled context. It is off by default for that reason.</p>
 <p><strong>Switching embedders re-embeds the store, in the background.</strong> The embedder id and
 dimension are recorded in <code>.veld_embedder</code> / <code>.veld_embedding_dim</code> beside each tenant's storage,
 and every stored vector records its own <a href="../architecture/embedding-spaces.html">embedding space</a>.

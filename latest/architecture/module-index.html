@@ -187,7 +187,7 @@
      Regenerate: bash docs/regenerate.sh
      (or, inside docs/generators/, run `cargo run --bin gen-module-index`) -->
 <h1 id="module-index"><a class="header" href="#module-index">Module index</a></h1>
-<p>Top-level Rust modules in veld. <strong>53</strong> modules (plus <strong>4</strong> feature-gated).</p>
+<p>Top-level Rust modules in veld. <strong>54</strong> modules (plus <strong>4</strong> feature-gated).</p>
 <p>Each entry's summary is the first paragraph of that module's <code>//!</code> doc comment. Click into the crate docs (built by <code>cargo doc</code>) for full API.</p>
 <h2 id="always-on"><a class="header" href="#always-on">Always-on</a></h2>
 <div class="table-wrapper"><table><thead><tr><th>Module</th><th>Summary</th></tr></thead><tbody>
@@ -197,6 +197,7 @@
 <tr><td><code>change_record</code></td><td>Change records: one unit of version-control history stored as one memory.</td></tr>
 <tr><td><code>config</code></td><td>Configuration management for Veld</td></tr>
 <tr><td><code>constants</code></td><td>Documented constants for the memory system</td></tr>
+<tr><td><code>contention</code></td><td>Keeping queries fast while ingestion embeds: the lane an embed travels in and the permit pools that bound how much bulk work runs at once.</td></tr>
 <tr><td><code>datasets</code></td><td>Datasets — structured tabular storage with row-level graph links.</td></tr>
 <tr><td><code>decay</code></td><td>Hybrid Decay Model (SHO-103)</td></tr>
 <tr><td><code>decay_scales</code></td><td>Fourier-Learned Decay Scales (SHO-FFT)</td></tr>

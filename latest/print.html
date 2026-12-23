@@ -1515,7 +1515,8 @@ drainer ticks every 250 ms (<code>VELD_EMBED_QUEUE_INTERVAL_MS</code>). A drain 
 write gate. A chunked memory's chunk vectors come from one call too. Concurrent writes coalesce:
 a drain that finds the queue already taken returns at once.</p>
 <p><code>encode_batch</code> gives each text exactly the vector <code>encode</code> gives it alone. The local models
-and the HTTP embedder therefore run one text at a time. In a batched run, the quantized ONNX
+and the HTTP embedder therefore run one text per inference; the local models run as many
+inferences at once as they have sessions. In a batched run, the quantized ONNX
 models scale their activations over the whole batch, and an OpenAI-compatible server moved a
 vector by up to 5.9e-5, so a stored vector depended on the texts beside it.</p>
 <p>An upsert that changes content drops the old vectors and leaves the vector indexes until its new
@@ -2257,7 +2258,7 @@ the result once logging is up.</p>
      Regenerate: bash docs/regenerate.sh
      (or, inside docs/generators/, run `cargo run --bin gen-module-index`) -->
 <h1 id="module-index"><a class="header" href="#module-index">Module index</a></h1>
-<p>Top-level Rust modules in veld. <strong>53</strong> modules (plus <strong>4</strong> feature-gated).</p>
+<p>Top-level Rust modules in veld. <strong>54</strong> modules (plus <strong>4</strong> feature-gated).</p>
 <p>Each entry's summary is the first paragraph of that module's <code>//!</code> doc comment. Click into the crate docs (built by <code>cargo doc</code>) for full API.</p>
 <h2 id="always-on"><a class="header" href="#always-on">Always-on</a></h2>
 <div class="table-wrapper"><table><thead><tr><th>Module</th><th>Summary</th></tr></thead><tbody>
@@ -2267,6 +2268,7 @@ the result once logging is up.</p>
 <tr><td><code>change_record</code></td><td>Change records: one unit of version-control history stored as one memory.</td></tr>
 <tr><td><code>config</code></td><td>Configuration management for Veld</td></tr>
 <tr><td><code>constants</code></td><td>Documented constants for the memory system</td></tr>
+<tr><td><code>contention</code></td><td>Keeping queries fast while ingestion embeds: the lane an embed travels in and the permit pools that bound how much bulk work runs at once.</td></tr>
 <tr><td><code>datasets</code></td><td>Datasets — structured tabular storage with row-level graph links.</td></tr>
 <tr><td><code>decay</code></td><td>Hybrid Decay Model (SHO-103)</td></tr>
 <tr><td><code>decay_scales</code></td><td>Fourier-Learned Decay Scales (SHO-FFT)</td></tr>
@@ -10075,57 +10077,88 @@ Options:
      Regenerate: bash docs/regenerate.sh
      (or, inside docs/generators/, run `cargo run --bin gen-metrics`) -->
 <h1 id="metrics-reference"><a class="header" href="#metrics-reference">Metrics Reference</a></h1>
-<p>Veld exposes <strong>51</strong> Prometheus metrics on the <code>/metrics</code> endpoint. Visibility is configured by <code>VELD_METRICS_PUBLIC</code> — when <code>true</code>, <code>/metrics</code> is unauthenticated; otherwise it requires an API key.</p>
+<p>Veld exposes <strong>82</strong> Prometheus metrics on the <code>/metrics</code> endpoint. Visibility is configured by <code>VELD_METRICS_PUBLIC</code> — when <code>true</code>, <code>/metrics</code> is unauthenticated; otherwise it requires an API key.</p>
 <div class="table-wrapper"><table><thead><tr><th>Name</th><th>Kind</th><th>Help</th><th>Source</th></tr></thead><tbody>
+<tr><td><code>veld_active_users</code></td><td>IntGauge</td><td>Number of users with active memory sessions</td><td><code>src/metrics.rs</code></td></tr>
 <tr><td><code>veld_batch_store_duration_seconds</code></td><td>Histogram</td><td>Batch memory store operation duration</td><td><code>src/metrics.rs</code></td></tr>
 <tr><td><code>veld_batch_store_size</code></td><td>Histogram</td><td>Number of memories in batch store operations</td><td><code>src/metrics.rs</code></td></tr>
 <tr><td><code>veld_checkpoint_persist_total</code></td><td>IntCounterVec</td><td>Total projection checkpoint persist operations</td><td><code>src/metrics.rs</code></td></tr>
+<tr><td><code>veld_concurrent_requests</code></td><td>IntGauge</td><td>Current number of concurrent requests</td><td><code>src/metrics.rs</code></td></tr>
 <tr><td><code>veld_consolidate_duration_seconds</code></td><td>Histogram</td><td>Memory consolidation operation duration</td><td><code>src/metrics.rs</code></td></tr>
 <tr><td><code>veld_consolidate_total</code></td><td>IntCounterVec</td><td>Total memory consolidation operations</td><td><code>src/metrics.rs</code></td></tr>
-<tr><td><code>veld_cross_encoder_pairs_total</code></td><td>IntCounter</td><td>Cross-encoder pairs scored, by source (model or cache)</td><td><code>src/metrics.rs</code></td></tr>
+<tr><td><code>veld_cross_encoder_pairs_total</code></td><td>IntCounterVec</td><td>Cross-encoder pairs scored, by source (model or cache)</td><td><code>src/metrics.rs</code></td></tr>
 <tr><td><code>veld_cross_encoder_sessions</code></td><td>IntGaugeVec</td><td>Open ONNX sessions per cross-encoder model</td><td><code>src/metrics.rs</code></td></tr>
+<tr><td><code>veld_dream_replay_edges_created_total</code></td><td>IntCounter</td><td>Graph edges discovered during dream replay consolidation</td><td><code>src/metrics.rs</code></td></tr>
+<tr><td><code>veld_dream_replay_pairs_evaluated_total</code></td><td>IntCounter</td><td>Memory pairs compared during dream replay</td><td><code>src/metrics.rs</code></td></tr>
 <tr><td><code>veld_embed_background_duration_seconds</code></td><td>Histogram</td><td>Background embed_and_index operation duration</td><td><code>src/metrics.rs</code></td></tr>
+<tr><td><code>veld_embedding_backlog_drained_total</code></td><td>IntCounter</td><td>Backlogged memories given a vector by the drainer</td><td><code>src/metrics.rs</code></td></tr>
 <tr><td><code>veld_embedding_backlog_pending</code></td><td>IntGaugeVec</td><td>Memories stored without a vector, awaiting the embedder</td><td><code>src/metrics.rs</code></td></tr>
+<tr><td><code>veld_embedding_cache_content_size</code></td><td>IntGauge</td><td>Current number of entries in content embedding cache</td><td><code>src/metrics.rs</code></td></tr>
 <tr><td><code>veld_embedding_cache_content_total</code></td><td>IntCounterVec</td><td>Content embedding cache operations</td><td><code>src/metrics.rs</code></td></tr>
-<tr><td><code>veld_embedding_cache_query_total</code></td><td>IntCounter</td><td>Query embedding cache operations</td><td><code>src/metrics.rs</code></td></tr>
+<tr><td><code>veld_embedding_cache_query_size</code></td><td>IntGauge</td><td>Current number of entries in query embedding cache</td><td><code>src/metrics.rs</code></td></tr>
+<tr><td><code>veld_embedding_cache_query_total</code></td><td>IntCounterVec</td><td>Query embedding cache operations</td><td><code>src/metrics.rs</code></td></tr>
+<tr><td><code>veld_embedding_fallback_total</code></td><td>IntCounter</td><td>Embedding requests served by VELD_EMBEDDING_API_FALLBACK_URL</td><td><code>src/metrics.rs</code></td></tr>
 <tr><td><code>veld_embedding_generate_duration_seconds</code></td><td>HistogramVec</td><td>Embedding generation duration</td><td><code>src/metrics.rs</code></td></tr>
 <tr><td><code>veld_embedding_generate_total</code></td><td>IntCounterVec</td><td>Total embedding generations</td><td><code>src/metrics.rs</code></td></tr>
+<tr><td><code>veld_embedding_timeout_total</code></td><td>IntCounter</td><td>Total embedding generation timeouts</td><td><code>src/metrics.rs</code></td></tr>
 <tr><td><code>veld_errors_total</code></td><td>IntCounterVec</td><td>Total errors by type</td><td><code>src/metrics.rs</code></td></tr>
+<tr><td><code>veld_graph_degree_cap_pruned_edges_total</code></td><td>IntCounter</td><td>Graph edges deleted by the insert-time per-entity degree cap</td><td><code>src/metrics.rs</code></td></tr>
+<tr><td><code>veld_graph_hub_edges_skipped_total</code></td><td>IntCounter</td><td>Co-occurrence edges skipped because a derived entity was already at the degree cap</td><td><code>src/metrics.rs</code></td></tr>
+<tr><td><code>veld_heap_bytes_total</code></td><td>IntGauge</td><td>Total estimated heap usage across all users</td><td><code>src/metrics.rs</code></td></tr>
 <tr><td><code>veld_hebbian_reinforce_duration_seconds</code></td><td>HistogramVec</td><td>Hebbian reinforcement operation duration</td><td><code>src/metrics.rs</code></td></tr>
-<tr><td><code>veld_hebbian_reinforce_total</code></td><td>IntGauge</td><td>Total Hebbian reinforcement operations</td><td><code>src/metrics.rs</code></td></tr>
+<tr><td><code>veld_hebbian_reinforce_total</code></td><td>IntCounterVec</td><td>Total Hebbian reinforcement operations</td><td><code>src/metrics.rs</code></td></tr>
 <tr><td><code>veld_hebbian_strengthen_events_total</code></td><td>IntCounterVec</td><td>Synapse strengthening events by evidential outcome</td><td><code>src/metrics.rs</code></td></tr>
 <tr><td><code>veld_http_request_duration_seconds</code></td><td>HistogramVec</td><td>HTTP request duration in seconds</td><td><code>src/metrics.rs</code></td></tr>
 <tr><td><code>veld_http_requests_total</code></td><td>IntCounterVec</td><td>Total HTTP requests</td><td><code>src/metrics.rs</code></td></tr>
 <tr><td><code>veld_intent_log_append_duration_seconds</code></td><td>Histogram</td><td>Intent log append duration</td><td><code>src/metrics.rs</code></td></tr>
 <tr><td><code>veld_intent_log_append_total</code></td><td>IntCounterVec</td><td>Total intent log append operations</td><td><code>src/metrics.rs</code></td></tr>
+<tr><td><code>veld_intent_log_durable_end_offset_bytes</code></td><td>IntGauge</td><td>Byte offset after the last durable intent log frame</td><td><code>src/metrics.rs</code></td></tr>
+<tr><td><code>veld_intent_log_next_lsn</code></td><td>IntGauge</td><td>LSN that will be assigned to the next intent log append</td><td><code>src/metrics.rs</code></td></tr>
 <tr><td><code>veld_intent_log_sync_duration_seconds</code></td><td>Histogram</td><td>Intent log sync (fsync) duration</td><td><code>src/metrics.rs</code></td></tr>
 <tr><td><code>veld_intent_log_sync_total</code></td><td>IntCounterVec</td><td>Total intent log sync (fsync) operations</td><td><code>src/metrics.rs</code></td></tr>
-<tr><td><code>veld_legacy_fallback_branch_total</code></td><td>HistogramVec</td><td>Total fallback deserialization branch hits</td><td><code>src/metrics.rs</code></td></tr>
-<tr><td><code>veld_memories_by_tier</code></td><td>IntGauge</td><td>Total memories by tier</td><td><code>src/metrics.rs</code></td></tr>
+<tr><td><code>veld_intent_log_truncate_corrupt_tail_total</code></td><td>IntCounter</td><td>Total intent log corrupt-tail truncation events</td><td><code>src/metrics.rs</code></td></tr>
+<tr><td><code>veld_legacy_fallback_branch_total</code></td><td>IntCounterVec</td><td>Total fallback deserialization branch hits</td><td><code>src/metrics.rs</code></td></tr>
+<tr><td><code>veld_ltr_trace_graduated_total</code></td><td>IntCounter</td><td>LTR trace rows graduated from PENDING to TRAINING after a feedback join</td><td><code>src/metrics.rs</code></td></tr>
+<tr><td><code>veld_ltr_trace_label_join_miss_total</code></td><td>IntCounter</td><td>Pending LTR trace rows evicted before a feedback label arrived (lost join)</td><td><code>src/metrics.rs</code></td></tr>
+<tr><td><code>veld_memories_by_tier</code></td><td>IntGaugeVec</td><td>Total memories by tier</td><td><code>src/metrics.rs</code></td></tr>
+<tr><td><code>veld_ner_lock_timeout_total</code></td><td>IntCounter</td><td>Total NER session lock timeouts (degraded entity extraction)</td><td><code>src/metrics.rs</code></td></tr>
+<tr><td><code>veld_ontological_density_skip_total</code></td><td>IntCounter</td><td>Queries where ontological filtering was disabled due to high graph density</td><td><code>src/metrics.rs</code></td></tr>
+<tr><td><code>veld_ontological_fallback_total</code></td><td>IntCounter</td><td>Queries where ontological intent was below confidence threshold</td><td><code>src/metrics.rs</code></td></tr>
 <tr><td><code>veld_ontological_intent_confidence</code></td><td>Histogram</td><td>Distribution of inferred ontological intent confidence scores</td><td><code>src/metrics.rs</code></td></tr>
 <tr><td><code>veld_ontological_rerank_boost</code></td><td>Histogram</td><td>Distribution of ontological re-rank boost values applied to memories</td><td><code>src/metrics.rs</code></td></tr>
+<tr><td><code>veld_permit_wait_seconds</code></td><td>HistogramVec</td><td>Wait for an embedding or inference permit, by pool and outcome</td><td><code>src/metrics.rs</code></td></tr>
+<tr><td><code>veld_permits_in_use</code></td><td>IntGaugeVec</td><td>Permits held per contention pool</td><td><code>src/metrics.rs</code></td></tr>
 <tr><td><code>veld_projection_apply_duration_seconds</code></td><td>HistogramVec</td><td>Projection apply duration (labelled per projection)</td><td><code>src/metrics.rs</code></td></tr>
-<tr><td><code>veld_projection_apply_total</code></td><td>IntGauge</td><td>Total projection apply operations</td><td><code>src/metrics.rs</code></td></tr>
+<tr><td><code>veld_projection_apply_total</code></td><td>IntCounterVec</td><td>Total projection apply operations</td><td><code>src/metrics.rs</code></td></tr>
 <tr><td><code>veld_projection_checkpoint_lsn</code></td><td>IntGaugeVec</td><td>Last persisted checkpoint LSN per projection</td><td><code>src/metrics.rs</code></td></tr>
 <tr><td><code>veld_projection_lag_records</code></td><td>IntGaugeVec</td><td>How far a projection lags the head of the intent log, in records</td><td><code>src/metrics.rs</code></td></tr>
 <tr><td><code>veld_projection_replay_records_total</code></td><td>IntCounterVec</td><td>Total records applied to a projection during replay</td><td><code>src/metrics.rs</code></td></tr>
+<tr><td><code>veld_recall_date_window_candidates_total</code></td><td>IntCounter</td><td>Candidates the date window leg handed to RRF fusion</td><td><code>src/metrics.rs</code></td></tr>
+<tr><td><code>veld_recall_date_window_queries_total</code></td><td>IntCounter</td><td>Queries that named a calendar day or month-year and ran the date window candidate leg</td><td><code>src/metrics.rs</code></td></tr>
 <tr><td><code>veld_recall_neighbour_candidates_total</code></td><td>IntCounterVec</td><td>Conversation turns neighbour expansion handed to the pre-rerank pool, by direction</td><td><code>src/metrics.rs</code></td></tr>
+<tr><td><code>veld_reconsolidation_total</code></td><td>IntCounter</td><td>Memories reconsolidated (importance updated on retrieval)</td><td><code>src/metrics.rs</code></td></tr>
+<tr><td><code>veld_request_queue_size</code></td><td>IntGauge</td><td>Number of queued requests</td><td><code>src/metrics.rs</code></td></tr>
 <tr><td><code>veld_resource_limit_rejections</code></td><td>IntCounterVec</td><td>Requests rejected due to resource limits</td><td><code>src/metrics.rs</code></td></tr>
 <tr><td><code>veld_retrieval_variance_graph</code></td><td>Histogram</td><td>Average graph signal contribution to final retrieval score</td><td><code>src/metrics.rs</code></td></tr>
 <tr><td><code>veld_retrieval_variance_linguistic</code></td><td>Histogram</td><td>Average linguistic signal contribution to final retrieval score</td><td><code>src/metrics.rs</code></td></tr>
-<tr><td><code>veld_retrieval_variance_semantic</code></td><td>IntGauge</td><td>Average semantic signal contribution to final retrieval score</td><td><code>src/metrics.rs</code></td></tr>
+<tr><td><code>veld_retrieval_variance_semantic</code></td><td>Histogram</td><td>Average semantic signal contribution to final retrieval score</td><td><code>src/metrics.rs</code></td></tr>
 <tr><td><code>veld_retrieve_duration_seconds</code></td><td>HistogramVec</td><td>Memory retrieve operation duration</td><td><code>src/metrics.rs</code></td></tr>
 <tr><td><code>veld_retrieve_results</code></td><td>HistogramVec</td><td>Number of results returned per query</td><td><code>src/metrics.rs</code></td></tr>
 <tr><td><code>veld_retrieve_total</code></td><td>IntCounterVec</td><td>Total memory retrieve operations</td><td><code>src/metrics.rs</code></td></tr>
-<tr><td><code>veld_rocksdb_ops_total</code></td><td>Histogram</td><td>Total RocksDB operations</td><td><code>src/metrics.rs</code></td></tr>
+<tr><td><code>veld_rocksdb_ops_duration_seconds</code></td><td>HistogramVec</td><td>RocksDB operation duration</td><td><code>src/metrics.rs</code></td></tr>
+<tr><td><code>veld_rocksdb_ops_total</code></td><td>IntCounterVec</td><td>Total RocksDB operations</td><td><code>src/metrics.rs</code></td></tr>
 <tr><td><code>veld_similarity_bar_evaluated_total</code></td><td>IntCounterVec</td><td>Mapped-cosine comparisons against each similarity bar</td><td><code>src/metrics.rs</code></td></tr>
 <tr><td><code>veld_similarity_bar_fired_total</code></td><td>IntCounterVec</td><td>Mapped-cosine comparisons that crossed each similarity bar</td><td><code>src/metrics.rs</code></td></tr>
 <tr><td><code>veld_store_duration_seconds</code></td><td>Histogram</td><td>Memory store operation duration</td><td><code>src/metrics.rs</code></td></tr>
 <tr><td><code>veld_store_total</code></td><td>IntCounterVec</td><td>Total memory store operations</td><td><code>src/metrics.rs</code></td></tr>
+<tr><td><code>veld_suppressor_detections_total</code></td><td>IntCounter</td><td>Total suppressor events where multi-signal competition removed or demoted a candidate</td><td><code>src/metrics.rs</code></td></tr>
 <tr><td><code>veld_turn_context_total</code></td><td>IntCounterVec</td><td>Conversation turns contextualised at ingest, by prior-turn source</td><td><code>src/metrics.rs</code></td></tr>
 <tr><td><code>veld_turn_derived_total</code></td><td>IntCounterVec</td><td>Episode links derived into linked memories at ingest, by field</td><td><code>src/metrics.rs</code></td></tr>
-<tr><td><code>veld_vector_search_total</code></td><td>IntGauge</td><td>Total vector search operations</td><td><code>src/metrics.rs</code></td></tr>
-<tr><td><code>veld_write_gate_duplicates_total</code></td><td>IntCounter</td><td>Memories kept and tagged as duplicates by the write gate, by kind</td><td><code>src/metrics.rs</code></td></tr>
+<tr><td><code>veld_vector_index_size_total</code></td><td>IntGauge</td><td>Total number of vectors in all indices</td><td><code>src/metrics.rs</code></td></tr>
+<tr><td><code>veld_vector_search_duration_seconds</code></td><td>Histogram</td><td>Vector search duration</td><td><code>src/metrics.rs</code></td></tr>
+<tr><td><code>veld_vector_search_total</code></td><td>IntCounterVec</td><td>Total vector search operations</td><td><code>src/metrics.rs</code></td></tr>
+<tr><td><code>veld_write_gate_absorbed_total</code></td><td>IntCounter</td><td>Memories absorbed by the write gate because their text exactly repeats another</td><td><code>src/metrics.rs</code></td></tr>
+<tr><td><code>veld_write_gate_duplicates_total</code></td><td>IntCounterVec</td><td>Memories kept and tagged as duplicates by the write gate, by kind</td><td><code>src/metrics.rs</code></td></tr>
 <tr><td><code>veld_write_stage_duration_seconds</code></td><td>HistogramVec</td><td>Duration of each stage of the memory write path</td><td><code>src/metrics.rs</code></td></tr>
 <tr><td><code>veld_write_stage_timeouts_total</code></td><td>IntCounterVec</td><td>Write-path stages that exceeded 30 seconds</td><td><code>src/metrics.rs</code></td></tr>
 </tbody></table>
@@ -10414,6 +10447,15 @@ llama-server divides <code>-c</code> among its slots, and <code>-b</code>/<code>
 input must fit in one micro-batch. With llama-server's defaults any input over 512 tokens is
 refused. <code>packaging/macos/net.portll.veld-embedder.plist</code> runs it under launchd; then set
 <code>VELD_EMBEDDING_API_URL=http://127.0.0.1:8095</code>.</p>
+<h3 id="nv-embed-v2-on-its-own-server"><a class="header" href="#nv-embed-v2-on-its-own-server">NV-Embed-v2 on its own server</a></h3>
+<p>llama.cpp cannot serve NV-Embed-v2, so <code>scripts/nvembed-server.py</code> runs it under transformers,
+started by <code>scripts/nvembed-server.sh</code> and configured by <code>~/.config/veld/nvembed.env</code>; the keys are
+listed at the top of the script. Its FP8 weights hold about 9 GB of GPU memory whether or not
+anything is embedding. <code>NVEMBED_IDLE_UNLOAD_SECS=1800</code> frees them after 30 minutes without an
+embedding request, and the next request waits while they load again, 7 to 15 s for the FP8
+checkpoint. The server's own limits outlast that (<code>VELD_EMBEDDING_API_TIMEOUT_MS</code>, default 30 s;
+60 s for an API request), but the Claude Code hook's do not (4 s on tool events, 8 s on a prompt), so
+the first prompt after an unload usually gets no recalled context. It is off by default for that reason.</p>
 <p><strong>Switching embedders re-embeds the store, in the background.</strong> The embedder id and
 dimension are recorded in <code>.veld_embedder</code> / <code>.veld_embedding_dim</code> beside each tenant's storage,
 and every stored vector records its own <a href="guides/../architecture/embedding-spaces.html">embedding space</a>.
@@ -12545,6 +12587,7 @@ Eclipse Foundation's protocol for distributed edge systems. ROS2-native pub/sub 
 <li>chore: raise the Node floor to 26 in the MCP server and integrations (8fccde40)</li>
 <li>chore(deps): bump cookie from 0.18.2 to 0.18.4 in /monitor/src-tauri (c3b96fd9)</li>
 <li>chore(deps-dev): bump vite in /integrations/vercel-ai (de508b2c)</li>
+<li>chore(scripts): the NV-Embed-v2 server as it runs today (0168feac)</li>
 <li>chore(ci): bump actions/setup-python (e4829ab4)</li>
 <li>chore(deps): bump cookie from 0.18.2 to 0.18.3 (de93d5f8)</li>
 <li>chore(deps): bump typescript from 5.9.3 to 7.0.2 in /veld-telegram (61153552)</li>
@@ -12556,6 +12599,12 @@ Eclipse Foundation's protocol for distributed edge systems. ROS2-native pub/sub 
 <li>chore(deps): update huggingface-hub requirement from &gt;=2.2.0 to &gt;=2.3.0 (f6348e95)</li>
 <li>chore(deps): update datasets requirement from &gt;=2.14.0 to &gt;=5.1.0 (b659a95d)</li>
 <li>chore(deps): bump mem0ai from 1.0.11 to 2.0.18 in /benchmarks (6f32bff4)</li>
+</ul>
+<h3 id="ci"><a class="header" href="#ci">ci</a></h3>
+<ul>
+<li>ci: the quick gate builds incrementally, leaves handler_tests to GitHub, and runs every handler test when the router changes (77c911ad)</li>
+<li>ci: the quick gate runs the tests that read all of src, and starts sccache outside the sandbox (16d858cf)</li>
+<li>ci: quick pull request gate, and no zenoh clippy leg in the full local run (a1951890)</li>
 </ul>
 <h3 id="docs"><a class="header" href="#docs">docs</a></h3>
 <ul>
@@ -12580,6 +12629,8 @@ Eclipse Foundation's protocol for distributed edge systems. ROS2-native pub/sub 
 <li>feat(recall): objective lensing, a soft field over the graph walk for what the caller is working on (b50542fe)</li>
 <li>feat(memory): write paths record the branch beside the repository (4ecc5e25)</li>
 <li>feat(recall): scope preference, a soft boost for the repository and branch a question is asked from (0d5f45e4)</li>
+<li>feat(scripts): veld-memory-sample.sh records each server's footprint (275eb493)</li>
+<li>feat(scripts): NVEMBED_IDLE_UNLOAD_SECS frees NV-Embed's weights when idle (ef5e82bc)</li>
 <li>feat(memory): VELD_ORPHAN_REPAIR = on | off | pause, settable from loopback (529109e9)</li>
 <li>feat(recall): score neighbour turns per leg, lower the predecessor without rerank (79f10e67)</li>
 <li>feat(recall): AND tag recall, and a fast recall with a score floor for prompt hooks (bce031a0)</li>
@@ -12589,7 +12640,9 @@ Eclipse Foundation's protocol for distributed edge systems. ROS2-native pub/sub 
 <h3 id="fix"><a class="header" href="#fix">fix</a></h3>
 <ul>
 <li>fix(docs): leave veld-py out of rustdoc, its library shares veld's name (8a2e82d6)</li>
+<li>fix(facts): stored fact vectors name their embedding space, so dedup never compares across an embedder swap (b161c86d)</li>
 <li>fix(docs): resolve mirrored links and let the docs job deploy to Pages (f0ecb06b)</li>
+<li>fix(facts): a failed encode no longer ungates every fact, and a dead embedder ends the pass (e8e59a75)</li>
 <li>fix(replica): classify the embedder swap routes for a follower (6130031e)</li>
 <li>fix(clients): send an invalid repository as given so the server refuses it (161e3ce1)</li>
 <li>fix(recall): memories recorded in different repositories or branches do not compete (59448719)</li>
@@ -12608,9 +12661,19 @@ Eclipse Foundation's protocol for distributed edge systems. ROS2-native pub/sub 
 </ul>
 <h3 id="misc"><a class="header" href="#misc">misc</a></h3>
 <ul>
+<li>Merge land/n15-lane-async (c1030395)</li>
+<li>Merge land/n15-quick-gate (22f535c3)</li>
+<li>Merge land/n15-embed-drain (d29ef180)</li>
+<li>Merge land/n15-embedder-facts (82bbba7b)</li>
+<li>Merge refactor/lane-lmstudio-naming-20261208: an upsert create leaves entity-name embeddings to the embed queue; lane homes named for the host kind (00e62c42)</li>
+<li>Merge perf/quick-gate-20261217: quick pull request gate (5d69e319)</li>
+<li>Merge fix/embed-drain-20261219: one embed drain per tenant, idle sessions ingest and pause for queries (3b708f35)</li>
+<li>Merge fix/fact-embedding-embedder-key-20261219: stored fact vectors name their embedding space (3acc772f)</li>
+<li>Merge land/embedder-trio-20261219: NV-Embed idle unload, the fact gate keeps text vectors, a failed encode ends the pass (48c339bb)</li>
 <li>Merge pull request #127 from Portll/perf/recall-latency-20261203 (e8a04063)</li>
 <li>Merge pull request #108 from Portll/dependabot/pip/llama-index-core-gte-0.14.25 (53fb9881)</li>
 <li>Merge pull request #113 from Portll/dependabot/npm_and_yarn/veld-telegram/typescript-7.0.2 (aa2da5fb)</li>
+<li>Merge origin/main into land/embedder-trio-20261219 (54e88edc)</li>
 <li>Merge remote-tracking branch 'origin/main' into p127 (13b3c8be)</li>
 <li>Merge remote-tracking branch 'origin/main' into fix108 (9260f287)</li>
 <li>Merge pull request #102 from Portll/dependabot/pip/benchmarks/mem0ai-2.0.18 (850b8962)</li>
@@ -12619,7 +12682,12 @@ Eclipse Foundation's protocol for distributed edge systems. ROS2-native pub/sub 
 <li>Merge pull request #111 from Portll/dependabot/pip/langchain-core-gte-1.7.0 (330c20cc)</li>
 <li>Merge pull request #112 from Portll/dependabot/npm_and_yarn/veld-telegram/node-telegram-bot-api-2.1.0 (0bf14d5e)</li>
 <li>Merge pull request #114 from Portll/dependabot/npm_and_yarn/veld-todoist/doist/todoist-api-typescript-7.10.0 (919e57ae)</li>
+<li>Merge origin/main into land/embedder-trio-20261219 (25359517)</li>
+<li>Merge origin/main into land/embedder-trio-20261219 (6ef284c9)</li>
+<li>Merge origin/main into perf/quick-gate-20261217 (71075d57)</li>
 <li>Merge main: the TLS formatting fix (8a120b72)</li>
+<li>Merge perf/nvembed-idle-unload-20261217: NV-Embed frees its weights when idle (09f574e6)</li>
+<li>Merge perf/heavy-cycle-embedder-20261217: the fact gate keeps text vectors across heavy cycles (edcf9a6b)</li>
 <li>Merge main with the swap route and docs fixes (9006db8b)</li>
 <li>Merge #138 fix/replica-embedder-swap-routes (6130031e) onto main (f02ff6bd)</li>
 <li>Merge remote-tracking branch 'origin/main' into feat/pqc-default (2cbc8f09)</li>
@@ -12649,9 +12717,16 @@ Eclipse Foundation's protocol for distributed edge systems. ROS2-native pub/sub 
 </ul>
 <h3 id="perf"><a class="header" href="#perf">perf</a></h3>
 <ul>
+<li>perf(embed): use every idle session for ingestion and pause it while a query runs (3b4cb6cb)</li>
+<li>perf(embed): run one drain per tenant and keep a model session free for queries (9392a43a)</li>
+<li>perf(facts): the quality gate keeps text vectors across heavy cycles (422f65d0)</li>
 <li>perf(config): lower the VELD_REDB_CACHE_BYTES default to 64 MiB (df0f0b46)</li>
 <li>perf(memory): skip saving a vector index unchanged since its last save or load (767b984c)</li>
 <li>perf(vector_db): serve Vamana vectors from the index file, save without a copy (a3ba3b27)</li>
+</ul>
+<h3 id="refactor"><a class="header" href="#refactor">refactor</a></h3>
+<ul>
+<li>refactor(loops): lane homes, lock and model are named for the host kind, not one model (c8e26bca)</li>
 </ul>
 <h3 id="replica"><a class="header" href="#replica">replica</a></h3>
 <ul>
@@ -12664,16 +12739,23 @@ Eclipse Foundation's protocol for distributed edge systems. ROS2-native pub/sub 
 </ul>
 <h3 id="style"><a class="header" href="#style">style</a></h3>
 <ul>
+<li>style(tls): format the hybrid key-exchange code (f1d0023e)</li>
 <li>style(tls): rustfmt the hybrid key exchange code (cffeb11a)</li>
 </ul>
 <h3 id="test"><a class="header" href="#test">test</a></h3>
 <ul>
+<li>test(facts): re-extraction after an embedder swap must store no fact twice (55ac2112)</li>
+<li>test(ingest): the history test ignores an exported Git identity (3613f628)</li>
 <li>test(recall): the scope agreement test names the types it uses (007df43d)</li>
 <li>test(recall): recall-eval --suite scoped, with a category per kind (660bfee6)</li>
 <li>test(recall): scoped suite fixtures, where only the asking project or branch separates a gold from its twins (fe5449e7)</li>
 <li>test(layout): accept ExperienceType::Episodic, appended last in 68d19092 (fcf7feba)</li>
 <li>test(ner): double the long-text extraction bound to 10ms for loaded machines (c1502bc4)</li>
 <li>test: a prior turn naming no stored memory is replaced by the conversation's (125dfdba)</li>
+</ul>
+<h3 id="upsert-2"><a class="header" href="#upsert-2">upsert</a></h3>
+<ul>
+<li>upsert: a create leaves entity-name embeddings to the embed queue (12bff18f)</li>
 </ul>
 <h2 id="v082"><a class="header" href="#v082">v0.8.2</a></h2>
 <h3 id="acl"><a class="header" href="#acl">acl</a></h3>
@@ -12767,7 +12849,7 @@ Eclipse Foundation's protocol for distributed edge systems. ROS2-native pub/sub 
 <li>chore(locomo): warm-veld result snapshot (MRR 0.917) (b9d2b920)</li>
 <li>chore(carry): include llm_reranker.rs to unblock compile (8579177e)</li>
 </ul>
-<h3 id="ci"><a class="header" href="#ci">ci</a></h3>
+<h3 id="ci-1"><a class="header" href="#ci-1">ci</a></h3>
 <ul>
 <li>ci(docs): the generated-reference artifact carries every page the generators write (5e3dfa1a)</li>
 <li>ci(nextest): the engine-parity binary gets thirty minutes per test, not fifteen (bff68abf)</li>
@@ -13759,7 +13841,7 @@ Eclipse Foundation's protocol for distributed edge systems. ROS2-native pub/sub 
 <li>redb: seven more PrimaryMemoryStore methods — 22/33 to 29/33 (1fdd41b1)</li>
 <li>redb: six PrimaryMemoryStore methods, matching rocksdb's semantics not just its signatures (66c59222)</li>
 </ul>
-<h3 id="refactor"><a class="header" href="#refactor">refactor</a></h3>
+<h3 id="refactor-1"><a class="header" href="#refactor-1">refactor</a></h3>
 <ul>
 <li>refactor(loops): code runs from the repo, data stays where it is (f1905965)</li>
 <li>refactor: the user auth store reads and writes through ColumnStore (0816f58d)</li>
@@ -13899,7 +13981,7 @@ Eclipse Foundation's protocol for distributed edge systems. ROS2-native pub/sub 
 <li>Versions: mcp-server/package.json and pyproject.toml to 0.7.39, matching Cargo.toml (2342c715)</li>
 </ul>
 <h2 id="v0718"><a class="header" href="#v0718">v0.7.18</a></h2>
-<h3 id="ci-1"><a class="header" href="#ci-1">ci</a></h3>
+<h3 id="ci-2"><a class="header" href="#ci-2">ci</a></h3>
 <ul>
 <li>ci: install NSIS via choco before makensis-action (07343231)</li>
 </ul>

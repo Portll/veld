@@ -198,6 +198,7 @@
 <li>chore: raise the Node floor to 26 in the MCP server and integrations (8fccde40)</li>
 <li>chore(deps): bump cookie from 0.18.2 to 0.18.4 in /monitor/src-tauri (c3b96fd9)</li>
 <li>chore(deps-dev): bump vite in /integrations/vercel-ai (de508b2c)</li>
+<li>chore(scripts): the NV-Embed-v2 server as it runs today (0168feac)</li>
 <li>chore(ci): bump actions/setup-python (e4829ab4)</li>
 <li>chore(deps): bump cookie from 0.18.2 to 0.18.3 (de93d5f8)</li>
 <li>chore(deps): bump typescript from 5.9.3 to 7.0.2 in /veld-telegram (61153552)</li>
@@ -209,6 +210,12 @@
 <li>chore(deps): update huggingface-hub requirement from &gt;=2.2.0 to &gt;=2.3.0 (f6348e95)</li>
 <li>chore(deps): update datasets requirement from &gt;=2.14.0 to &gt;=5.1.0 (b659a95d)</li>
 <li>chore(deps): bump mem0ai from 1.0.11 to 2.0.18 in /benchmarks (6f32bff4)</li>
+</ul>
+<h3 id="ci"><a class="header" href="#ci">ci</a></h3>
+<ul>
+<li>ci: the quick gate builds incrementally, leaves handler_tests to GitHub, and runs every handler test when the router changes (77c911ad)</li>
+<li>ci: the quick gate runs the tests that read all of src, and starts sccache outside the sandbox (16d858cf)</li>
+<li>ci: quick pull request gate, and no zenoh clippy leg in the full local run (a1951890)</li>
 </ul>
 <h3 id="docs"><a class="header" href="#docs">docs</a></h3>
 <ul>
@@ -233,6 +240,8 @@
 <li>feat(recall): objective lensing, a soft field over the graph walk for what the caller is working on (b50542fe)</li>
 <li>feat(memory): write paths record the branch beside the repository (4ecc5e25)</li>
 <li>feat(recall): scope preference, a soft boost for the repository and branch a question is asked from (0d5f45e4)</li>
+<li>feat(scripts): veld-memory-sample.sh records each server's footprint (275eb493)</li>
+<li>feat(scripts): NVEMBED_IDLE_UNLOAD_SECS frees NV-Embed's weights when idle (ef5e82bc)</li>
 <li>feat(memory): VELD_ORPHAN_REPAIR = on | off | pause, settable from loopback (529109e9)</li>
 <li>feat(recall): score neighbour turns per leg, lower the predecessor without rerank (79f10e67)</li>
 <li>feat(recall): AND tag recall, and a fast recall with a score floor for prompt hooks (bce031a0)</li>
@@ -242,7 +251,9 @@
 <h3 id="fix"><a class="header" href="#fix">fix</a></h3>
 <ul>
 <li>fix(docs): leave veld-py out of rustdoc, its library shares veld's name (8a2e82d6)</li>
+<li>fix(facts): stored fact vectors name their embedding space, so dedup never compares across an embedder swap (b161c86d)</li>
 <li>fix(docs): resolve mirrored links and let the docs job deploy to Pages (f0ecb06b)</li>
+<li>fix(facts): a failed encode no longer ungates every fact, and a dead embedder ends the pass (e8e59a75)</li>
 <li>fix(replica): classify the embedder swap routes for a follower (6130031e)</li>
 <li>fix(clients): send an invalid repository as given so the server refuses it (161e3ce1)</li>
 <li>fix(recall): memories recorded in different repositories or branches do not compete (59448719)</li>
@@ -261,9 +272,19 @@
 </ul>
 <h3 id="misc"><a class="header" href="#misc">misc</a></h3>
 <ul>
+<li>Merge land/n15-lane-async (c1030395)</li>
+<li>Merge land/n15-quick-gate (22f535c3)</li>
+<li>Merge land/n15-embed-drain (d29ef180)</li>
+<li>Merge land/n15-embedder-facts (82bbba7b)</li>
+<li>Merge refactor/lane-lmstudio-naming-20261208: an upsert create leaves entity-name embeddings to the embed queue; lane homes named for the host kind (00e62c42)</li>
+<li>Merge perf/quick-gate-20261217: quick pull request gate (5d69e319)</li>
+<li>Merge fix/embed-drain-20261219: one embed drain per tenant, idle sessions ingest and pause for queries (3b708f35)</li>
+<li>Merge fix/fact-embedding-embedder-key-20261219: stored fact vectors name their embedding space (3acc772f)</li>
+<li>Merge land/embedder-trio-20261219: NV-Embed idle unload, the fact gate keeps text vectors, a failed encode ends the pass (48c339bb)</li>
 <li>Merge pull request #127 from Portll/perf/recall-latency-20261203 (e8a04063)</li>
 <li>Merge pull request #108 from Portll/dependabot/pip/llama-index-core-gte-0.14.25 (53fb9881)</li>
 <li>Merge pull request #113 from Portll/dependabot/npm_and_yarn/veld-telegram/typescript-7.0.2 (aa2da5fb)</li>
+<li>Merge origin/main into land/embedder-trio-20261219 (54e88edc)</li>
 <li>Merge remote-tracking branch 'origin/main' into p127 (13b3c8be)</li>
 <li>Merge remote-tracking branch 'origin/main' into fix108 (9260f287)</li>
 <li>Merge pull request #102 from Portll/dependabot/pip/benchmarks/mem0ai-2.0.18 (850b8962)</li>
@@ -272,7 +293,12 @@
 <li>Merge pull request #111 from Portll/dependabot/pip/langchain-core-gte-1.7.0 (330c20cc)</li>
 <li>Merge pull request #112 from Portll/dependabot/npm_and_yarn/veld-telegram/node-telegram-bot-api-2.1.0 (0bf14d5e)</li>
 <li>Merge pull request #114 from Portll/dependabot/npm_and_yarn/veld-todoist/doist/todoist-api-typescript-7.10.0 (919e57ae)</li>
+<li>Merge origin/main into land/embedder-trio-20261219 (25359517)</li>
+<li>Merge origin/main into land/embedder-trio-20261219 (6ef284c9)</li>
+<li>Merge origin/main into perf/quick-gate-20261217 (71075d57)</li>
 <li>Merge main: the TLS formatting fix (8a120b72)</li>
+<li>Merge perf/nvembed-idle-unload-20261217: NV-Embed frees its weights when idle (09f574e6)</li>
+<li>Merge perf/heavy-cycle-embedder-20261217: the fact gate keeps text vectors across heavy cycles (edcf9a6b)</li>
 <li>Merge main with the swap route and docs fixes (9006db8b)</li>
 <li>Merge #138 fix/replica-embedder-swap-routes (6130031e) onto main (f02ff6bd)</li>
 <li>Merge remote-tracking branch 'origin/main' into feat/pqc-default (2cbc8f09)</li>
@@ -302,9 +328,16 @@
 </ul>
 <h3 id="perf"><a class="header" href="#perf">perf</a></h3>
 <ul>
+<li>perf(embed): use every idle session for ingestion and pause it while a query runs (3b4cb6cb)</li>
+<li>perf(embed): run one drain per tenant and keep a model session free for queries (9392a43a)</li>
+<li>perf(facts): the quality gate keeps text vectors across heavy cycles (422f65d0)</li>
 <li>perf(config): lower the VELD_REDB_CACHE_BYTES default to 64 MiB (df0f0b46)</li>
 <li>perf(memory): skip saving a vector index unchanged since its last save or load (767b984c)</li>
 <li>perf(vector_db): serve Vamana vectors from the index file, save without a copy (a3ba3b27)</li>
+</ul>
+<h3 id="refactor"><a class="header" href="#refactor">refactor</a></h3>
+<ul>
+<li>refactor(loops): lane homes, lock and model are named for the host kind, not one model (c8e26bca)</li>
 </ul>
 <h3 id="replica"><a class="header" href="#replica">replica</a></h3>
 <ul>
@@ -317,16 +350,23 @@
 </ul>
 <h3 id="style"><a class="header" href="#style">style</a></h3>
 <ul>
+<li>style(tls): format the hybrid key-exchange code (f1d0023e)</li>
 <li>style(tls): rustfmt the hybrid key exchange code (cffeb11a)</li>
 </ul>
 <h3 id="test"><a class="header" href="#test">test</a></h3>
 <ul>
+<li>test(facts): re-extraction after an embedder swap must store no fact twice (55ac2112)</li>
+<li>test(ingest): the history test ignores an exported Git identity (3613f628)</li>
 <li>test(recall): the scope agreement test names the types it uses (007df43d)</li>
 <li>test(recall): recall-eval --suite scoped, with a category per kind (660bfee6)</li>
 <li>test(recall): scoped suite fixtures, where only the asking project or branch separates a gold from its twins (fe5449e7)</li>
 <li>test(layout): accept ExperienceType::Episodic, appended last in 68d19092 (fcf7feba)</li>
 <li>test(ner): double the long-text extraction bound to 10ms for loaded machines (c1502bc4)</li>
 <li>test: a prior turn naming no stored memory is replaced by the conversation's (125dfdba)</li>
+</ul>
+<h3 id="upsert"><a class="header" href="#upsert">upsert</a></h3>
+<ul>
+<li>upsert: a create leaves entity-name embeddings to the embed queue (12bff18f)</li>
 </ul>
 <h2 id="v082"><a class="header" href="#v082">v0.8.2</a></h2>
 <h3 id="acl"><a class="header" href="#acl">acl</a></h3>
@@ -420,7 +460,7 @@
 <li>chore(locomo): warm-veld result snapshot (MRR 0.917) (b9d2b920)</li>
 <li>chore(carry): include llm_reranker.rs to unblock compile (8579177e)</li>
 </ul>
-<h3 id="ci"><a class="header" href="#ci">ci</a></h3>
+<h3 id="ci-1"><a class="header" href="#ci-1">ci</a></h3>
 <ul>
 <li>ci(docs): the generated-reference artifact carries every page the generators write (5e3dfa1a)</li>
 <li>ci(nextest): the engine-parity binary gets thirty minutes per test, not fifteen (bff68abf)</li>
@@ -1412,7 +1452,7 @@
 <li>redb: seven more PrimaryMemoryStore methods — 22/33 to 29/33 (1fdd41b1)</li>
 <li>redb: six PrimaryMemoryStore methods, matching rocksdb's semantics not just its signatures (66c59222)</li>
 </ul>
-<h3 id="refactor"><a class="header" href="#refactor">refactor</a></h3>
+<h3 id="refactor-1"><a class="header" href="#refactor-1">refactor</a></h3>
 <ul>
 <li>refactor(loops): code runs from the repo, data stays where it is (f1905965)</li>
 <li>refactor: the user auth store reads and writes through ColumnStore (0816f58d)</li>
@@ -1552,7 +1592,7 @@
 <li>Versions: mcp-server/package.json and pyproject.toml to 0.7.39, matching Cargo.toml (2342c715)</li>
 </ul>
 <h2 id="v0718"><a class="header" href="#v0718">v0.7.18</a></h2>
-<h3 id="ci-1"><a class="header" href="#ci-1">ci</a></h3>
+<h3 id="ci-2"><a class="header" href="#ci-2">ci</a></h3>
 <ul>
 <li>ci: install NSIS via choco before makensis-action (07343231)</li>
 </ul>

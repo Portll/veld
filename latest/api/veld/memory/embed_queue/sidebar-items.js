@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"enum":["EmbedPurpose"],"struct":["EmbedQueue"]};
+window.SIDEBAR_ITEMS = {"enum":["EmbedPurpose"],"struct":["DrainClaim","DrainSlot","EmbedQueue"]};

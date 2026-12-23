@@ -42,7 +42,7 @@
 <a href=#42 id=42 data-nosnippet>42</a><span class="kw">use </span>std::sync::{Arc, OnceLock};
 <a href=#43 id=43 data-nosnippet>43</a><span class="kw">use </span>tokenizers::Tokenizer;
 <a href=#44 id=44 data-nosnippet>44</a>
-<a href=#45 id=45 data-nosnippet>45</a><span class="kw">use </span><span class="kw">super</span>::minilm::{OrtThreading, SessionPool};
+<a href=#45 id=45 data-nosnippet>45</a><span class="kw">use </span><span class="kw">super</span>::minilm::{encode_each, OrtThreading, SessionPool};
 <a href=#46 id=46 data-nosnippet>46</a><span class="kw">use </span><span class="kw">super</span>::Embedder;
 <a href=#47 id=47 data-nosnippet>47</a>
 <a href=#48 id=48 data-nosnippet>48</a><span class="doccomment">/// `VELD_NOMIC_POOL_SIZE` when set to at least 1, else the shared default.
@@ -564,7 +564,7 @@
 <a href=#564 id=564 data-nosnippet>564</a>    <span class="doccomment">/// [`Self::encode_document`] for each text, one inference apiece (see
 <a href=#565 id=565 data-nosnippet>565</a>    /// [`Embedder::encode_batch`] for why not one batched run).
 <a href=#566 id=566 data-nosnippet>566</a>    </span><span class="kw">pub fn </span>encode_documents(<span class="kw-2">&amp;</span><span class="self">self</span>, texts: <span class="kw-2">&amp;</span>[<span class="kw-2">&amp;</span>str]) -&gt; <span class="prelude-ty">Result</span>&lt;Vec&lt;Vec&lt;f32&gt;&gt;&gt; {
-<a href=#567 id=567 data-nosnippet>567</a>        texts.iter().map(|t| <span class="self">self</span>.encode_document(t)).collect()
+<a href=#567 id=567 data-nosnippet>567</a>        encode_each(<span class="self">self</span>.pool_size, texts, |text| <span class="self">self</span>.encode_document(text))
 <a href=#568 id=568 data-nosnippet>568</a>    }
 <a href=#569 id=569 data-nosnippet>569</a>
 <a href=#570 id=570 data-nosnippet>570</a>    <span class="doccomment">/// [`Self::encode_query`] for each text, one inference apiece.

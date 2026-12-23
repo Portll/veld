@@ -297,7 +297,8 @@ drainer ticks every 250 ms (<code>VELD_EMBED_QUEUE_INTERVAL_MS</code>). A drain 
 write gate. A chunked memory's chunk vectors come from one call too. Concurrent writes coalesce:
 a drain that finds the queue already taken returns at once.</p>
 <p><code>encode_batch</code> gives each text exactly the vector <code>encode</code> gives it alone. The local models
-and the HTTP embedder therefore run one text at a time. In a batched run, the quantized ONNX
+and the HTTP embedder therefore run one text per inference; the local models run as many
+inferences at once as they have sessions. In a batched run, the quantized ONNX
 models scale their activations over the whole batch, and an OpenAI-compatible server moved a
 vector by up to 5.9e-5, so a stored vector depended on the texts beside it.</p>
 <p>An upsert that changes content drops the old vectors and leaves the vector indexes until its new

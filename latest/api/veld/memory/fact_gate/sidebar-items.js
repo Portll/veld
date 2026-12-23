@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["TEXT_VECTOR_PREFIX"],"fn":["quality_gate"],"struct":["GateStats","TextVectors"]};
