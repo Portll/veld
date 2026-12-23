@@ -5,6 +5,7 @@
 // and is fed its rejections back. Every attempt and verdict is a loop event, and each knowledge base
 // keeps a snapshot in ~/.config/veld/loops for veld-desktop and `veld tui`.
 import * as PATHS from '../paths.mjs';
+import { laneModel } from '../model.mjs';
 import { readFileSync, readdirSync, writeFileSync, mkdirSync, existsSync, appendFileSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -282,7 +283,7 @@ export const KBS = Object.fromEntries([utility, ...Object.keys(REPOS).map(projec
 
 function chat(host, system, user, schema) {
   const body = JSON.stringify({
-    model: 'qwen/qwen3.8-27b', temperature: 0.3, max_tokens: 2400, reasoning_effort: 'none',
+    model: laneModel(), temperature: 0.3, max_tokens: 2400, reasoning_effort: 'none',
     response_format: { type: 'json_schema', json_schema: { name: 'kb_answer', strict: true, schema } },
     messages: [{ role: 'system', content: system }, { role: 'user', content: user }],
   });
