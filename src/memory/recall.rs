@@ -10,6 +10,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use crate::constants::{HEBBIAN_BOOST_HELPFUL, HEBBIAN_DECAY_MISLEADING};
+use crate::contention::lane::{with_lane, Lane};
 use crate::embeddings::Embedder;
 use crate::memory::dials::FusionMode;
 use crate::memory::graph_retrieval::calculate_density_weights;
@@ -55,8 +56,7 @@ impl super::MemorySystem {
     /// Embed `text` as a query in the primary space and cache it under `query_hash`.
     fn embed_query(&self, text: &str, query_hash: [u8; 32]) -> Result<Vec<f32>> {
         let embedder = self.embedder();
-        let embedding = embedder
-            .encode_for_query(text)
+        let embedding = with_lane(Lane::Query, || embedder.encode_for_query(text))
             .context("Failed to generate query embedding")?;
         self.query_cache.insert(
             &embedder.primary_space_for(&embedding),
@@ -5233,7 +5233,9 @@ impl super::MemorySystem {
 
         let embed_primary = || self.embed_query(query_text, query_hash);
         let embed_secondary = |space: &SpaceId| -> Option<Vec<f32>> {
-            match self.embedder().encode_secondary_query(query_text) {
+            match with_lane(Lane::Query, || {
+                self.embedder().encode_secondary_query(query_text)
+            }) {
                 Ok(Some(vector)) => {
                     self.query_cache
                         .insert_in(space, query_hash, vector.clone());

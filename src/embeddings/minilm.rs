@@ -23,10 +23,13 @@ use parking_lot::{Mutex, MutexGuard};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokenizers::Tokenizer;
 
 use super::Embedder;
+use crate::contention::lane::{self, Lane};
+use crate::contention::permits::{Permit, PermitPool};
+use crate::contention::queries::QUERIES;
 
 /// Threading for every ONNX session veld builds: both embedders, the cross-encoder and NER.
 ///
@@ -122,12 +125,93 @@ pub(crate) fn default_session_pool_size() -> usize {
     }
 }
 
+/// How long one background inference holds off for queries in flight before it runs anyway.
+const GIVE_WAY: Duration = Duration::from_millis(250);
+
+/// Sessions bulk work may hold at once in a pool of `sessions` while a query is in flight: all
+/// but one, and at least one.
+fn bulk_sessions(sessions: usize) -> usize {
+    sessions.saturating_sub(1).max(1)
+}
+
+/// `encode` over `texts`, on as many threads as the model has `sessions`, in the order given.
+/// Each text is still encoded alone, so its vector does not depend on the texts beside it.
+pub(crate) fn encode_each<T: AsRef<str> + Sync>(
+    sessions: usize,
+    texts: &[T],
+    encode: impl Fn(&str) -> Result<Vec<f32>> + Sync,
+) -> Result<Vec<Vec<f32>>> {
+    let workers = sessions.min(texts.len());
+    // A tape is recorded and replayed in call order.
+    if workers < 2 || super::model_tape::active() {
+        return texts.iter().map(|text| encode(text.as_ref())).collect();
+    }
+    let lane = lane::current();
+    let next = AtomicUsize::new(0);
+    let work = || {
+        let mut done = Vec::new();
+        loop {
+            let i = next.fetch_add(1, Ordering::Relaxed);
+            let Some(text) = texts.get(i) else { break };
+            let vector = encode(text.as_ref());
+            let failed = vector.is_err();
+            done.push((i, vector));
+            if failed {
+                next.store(texts.len(), Ordering::Relaxed);
+            }
+        }
+        done
+    };
+    let mut done: Vec<(usize, Result<Vec<f32>>)> = std::thread::scope(|scope| {
+        let spawned: Vec<_> = (1..workers)
+            .map(|_| {
+                scope.spawn(|| match lane {
+                    Some(lane) => lane::with_lane(lane, work),
+                    None => work(),
+                })
+            })
+            .collect();
+        let mut done = work();
+        for worker in spawned {
+            match worker.join() {
+                Ok(part) => done.extend(part),
+                Err(panic) => std::panic::resume_unwind(panic),
+            }
+        }
+        done
+    });
+    done.sort_by_key(|(i, _)| *i);
+    done.into_iter().map(|(_, vector)| vector).collect()
+}
+
 /// Independently lockable sessions for one model.
 ///
 /// `Session::run` takes `&mut self`, so a session runs one inference at a time; N sessions run N.
+/// Work outside the query lane may use them all while no query is in flight and N-1 while one is,
+/// so a query waits for at most the one inference it finds running.
 pub(crate) struct SessionPool {
     sessions: Vec<Mutex<Session>>,
     next: AtomicUsize,
+    bulk: PermitPool,
+}
+
+/// A session held for one inference. Fields drop in order: the session frees before its permit.
+pub(crate) struct SessionLease<'a> {
+    session: MutexGuard<'a, Session>,
+    _bulk: Option<Permit<'a>>,
+}
+
+impl std::ops::Deref for SessionLease<'_> {
+    type Target = Session;
+    fn deref(&self) -> &Session {
+        &self.session
+    }
+}
+
+impl std::ops::DerefMut for SessionLease<'_> {
+    fn deref_mut(&mut self) -> &mut Session {
+        &mut self.session
+    }
 }
 
 impl SessionPool {
@@ -139,9 +223,11 @@ impl SessionPool {
         let sessions = (0..size.max(1))
             .map(|slot| build(slot).map(Mutex::new))
             .collect::<Result<Vec<_>>>()?;
+        let bulk = PermitPool::new("onnx_bulk", sessions.len());
         Ok(Self {
             sessions,
             next: AtomicUsize::new(0),
+            bulk,
         })
     }
 
@@ -150,7 +236,35 @@ impl SessionPool {
     }
 
     /// A free session if one is free, else the next in turn once it frees within `timeout`.
-    pub(crate) fn acquire(&self, timeout: Duration) -> Option<MutexGuard<'_, Session>> {
+    /// Outside the query lane the call first waits its turn among bulk work, also in `timeout`,
+    /// and work labelled bulk gives way to queries in flight before that.
+    pub(crate) fn acquire(&self, timeout: Duration) -> Option<SessionLease<'_>> {
+        let deadline = Instant::now() + timeout;
+        let lane = lane::current();
+        if lane == Some(Lane::Bulk) {
+            QUERIES.wait_idle(GIVE_WAY.min(timeout));
+        }
+        let bulk = match lane {
+            Some(Lane::Query) => None,
+            _ => Some(self.bulk.acquire_under(
+                deadline.saturating_duration_since(Instant::now()),
+                || {
+                    if QUERIES.any() {
+                        bulk_sessions(self.len())
+                    } else {
+                        self.len()
+                    }
+                },
+            )?),
+        };
+        let session = self.lock_session(deadline.saturating_duration_since(Instant::now()))?;
+        Some(SessionLease {
+            session,
+            _bulk: bulk,
+        })
+    }
+
+    fn lock_session(&self, timeout: Duration) -> Option<MutexGuard<'_, Session>> {
         let start = self.next.fetch_add(1, Ordering::Relaxed);
         let n = self.sessions.len();
         (0..n)
@@ -934,6 +1048,10 @@ impl MiniLMEmbedder {
 pub const MODEL_ID: &str = "minilm-l6-v2";
 
 impl Embedder for MiniLMEmbedder {
+    fn encode_batch(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
+        encode_each(self.pool_size, texts, |text| self.encode(text))
+    }
+
     fn id(&self) -> &str {
         "minilm"
     }
@@ -1034,6 +1152,36 @@ mod tests {
         }
         assert_eq!(OrtThreading::with_pin(wide, Some(1)).intra, 1);
         assert_eq!(OrtThreading::with_pin(wide, None), wide);
+    }
+
+    #[test]
+    fn bulk_work_leaves_a_session_for_queries() {
+        assert_eq!(bulk_sessions(1), 1);
+        assert_eq!(bulk_sessions(2), 1);
+        assert_eq!(bulk_sessions(4), 3);
+    }
+
+    #[test]
+    fn texts_encoded_in_parallel_keep_their_order_and_lane() {
+        let texts: Vec<String> = (0..50).map(|i| i.to_string()).collect();
+        let vectors = lane::with_lane(Lane::Bulk, || {
+            encode_each(4, &texts, |text| {
+                assert_eq!(lane::current(), Some(Lane::Bulk));
+                Ok(vec![text.parse::<f32>()?])
+            })
+        })
+        .expect("vectors");
+        assert_eq!(vectors, (0..50).map(|i| vec![i as f32]).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn one_failed_text_fails_the_batch() {
+        let texts: Vec<String> = (0..50).map(|i| i.to_string()).collect();
+        let result = encode_each(4, &texts, |text| {
+            anyhow::ensure!(text != "20", "refused");
+            Ok(vec![0.0])
+        });
+        assert!(result.is_err());
     }
 
     #[test]

@@ -379,23 +379,30 @@ fn queue_journaled_embed(
 }
 
 /// Drain the tenant's embed queue in the background, one embedder call per batch, journaling
-/// the records the write gate changed. Concurrent writes coalesce: a drain that finds the queue
-/// taken returns at once.
+/// the records the write gate changed. Concurrent writes coalesce: one drain runs per tenant, and
+/// it looks at the queue again after giving up its claim, so a write that found it running is
+/// never left behind.
 fn spawn_embed_queue_drain(state: &AppState, memory: &SharedUserMemory, user_id: &str) {
     let state = state.clone();
     let memory = memory.clone();
     let user_id = user_id.to_string();
-    state.clone().task_tracker.spawn_blocking(move || loop {
-        let drained = memory.read().drain_embed_queue_journaled(64);
-        journal_stored(
-            &state,
-            &memory,
-            &user_id,
-            &drained.rewritten,
-            SnapshotKind::Update,
-        );
-        if drained.taken == 0 {
-            break;
+    state.clone().task_tracker.spawn_blocking(move || {
+        while memory.read().embed_queue_len() > 0 {
+            let claim = memory.read().claim_embed_drain();
+            let Some(_claim) = claim else { return };
+            loop {
+                let drained = memory.read().drain_embed_queue_journaled(64);
+                journal_stored(
+                    &state,
+                    &memory,
+                    &user_id,
+                    &drained.rewritten,
+                    SnapshotKind::Update,
+                );
+                if drained.taken == 0 {
+                    break;
+                }
+            }
         }
     });
 }

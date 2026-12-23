@@ -311,7 +311,9 @@ The 20-memory recall guard (`bench/recall_latency_guard.py`) cannot see store-si
 | `GET /api/users/{id}/stats` | 0.2 s |
 | `GET /api/health/index` (per tenant) and `GET /health/index` (public) | 0.2 s |
 
-The job fails when any large-tenant p95 exceeds its limit, when the large/fresh p95 ratio exceeds 5 (`--max-ratio`; fresh p95 is floored at 50 ms in the ratio), or when any call errors or hits the 60 s timeout. A failed call is charged at 60 s in the percentiles, never dropped. Limits can be overridden with `--thresholds <json>`. The JSON result records the commit sha, store size and timestamps and is uploaded as the `store-size-latency` artifact.
+A write returns before its memory is embedded, so seeding leaves a queue of embedding work. `recall` and `relevant` are measured twice: in a burst phase while that queue drains, then in a settled phase, with every other route, once each tenant's index holds every stored memory. The result records how many memories were waiting at the start and end of the burst phase. The same limits apply to both phases; the ratio is judged in the settled phase only.
+
+The job fails when any large-tenant p95 exceeds its limit, when a tenant does not settle within `--settle-timeout` (default 1800 s), when the large/fresh p95 ratio exceeds 5 (`--max-ratio`; fresh p95 is floored at 50 ms in the ratio), or when any call errors or hits the 60 s timeout. A failed call is charged at 60 s in the percentiles, never dropped. Limits can be overridden with `--thresholds <json>`. The JSON result records the commit sha, store size and timestamps and is uploaded as the `store-size-latency` artifact.
 
 Reference point: a 15.6k-memory tenant measured `POST /api/remember` timing out at 60 s and `POST /api/recall` at 8-10 s, against 1.1 s for a write on a fresh tenant.
 
