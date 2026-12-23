@@ -1,5 +1,5 @@
 // Writes audit jobs: batches of corpus statements the reader parses, each with the node it built, for
-// Qwen to check against PL/I, pin what is right as tests, and name what is wrong. Coverage counts
+// the lane model to check against PL/I, pin what is right as tests, and name what is wrong. Coverage counts
 // tokens consumed; an audit asks whether they were consumed into the right fields.
 //
 //   node gen-audit.mjs [--per-batch 12] [--max-jobs 20] [--kinds A,B]
