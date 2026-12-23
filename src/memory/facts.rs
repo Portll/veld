@@ -7,7 +7,7 @@
 //! - `facts:{user_id}:{fact_id}` - Primary fact storage
 //! - `facts_by_entity:{user_id}:{entity}:{fact_id}` - Entity index for fast lookup
 //! - `facts_by_type:{user_id}:{type}:{fact_id}` - Type index
-//! - `facts_embedding:{user_id}:{fact_id}` - Pre-computed embedding vector (384-dim)
+//! - `facts_embedding:{user_id}:{fact_id}` - Embedding vector, then the [`SpaceId`] it is in
 
 use anyhow::Result;
 #[cfg(feature = "rocksdb")]
@@ -16,7 +16,9 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
 use super::compression::{FactType, PurgeReason, SemanticFact};
+use super::fact_gate::TextVectors;
 use super::types::MemoryId;
+use crate::embeddings::space::SpaceId;
 use crate::similarity::bars::SimilarityBar;
 
 /// Response for fact queries
@@ -407,13 +409,18 @@ impl SemanticFactStore {
         Ok((key.into_bytes(), value))
     }
 
+    /// The space follows the vector, so a build that knows only the vector still reads the row,
+    /// and a row such a build writes names no space.
     fn embedding_pair(
         user_id: &str,
         fact_id: &str,
         embedding: &[f32],
+        space: &SpaceId,
     ) -> Result<(Vec<u8>, Vec<u8>)> {
         let key = format!("facts_embedding:{user_id}:{fact_id}");
-        let value = bincode::serde::encode_to_vec(embedding, bincode::config::standard())?;
+        let config = bincode::config::standard();
+        let mut value = bincode::serde::encode_to_vec(embedding, config)?;
+        value.extend(bincode::serde::encode_to_vec(space, config)?);
         Ok((key.into_bytes(), value))
     }
 
@@ -841,8 +848,9 @@ impl SemanticFactStore {
     /// Multi-gate pipeline when embedding is provided:
     /// 1. Entity gate: at least 1 shared entity, OR both have zero entities
     /// 2. Polarity gate: same negation polarity (prevents merging contradictions)
-    /// 3. Cosine gate: embedding similarity >= FACT_DEDUP_COSINE_THRESHOLD
-    /// 4. Jaccard floor: word overlap >= FACT_DEDUP_JACCARD_FLOOR
+    /// 3. Jaccard floor: word overlap >= FACT_DEDUP_JACCARD_FLOOR
+    /// 4. Cosine gate: embedding similarity >= FACT_DEDUP_COSINE_THRESHOLD, between vectors of
+    ///    one space ([`Self::embedding_in`])
     ///
     /// Falls back to pure Jaccard (`FACT_DEDUP_JACCARD_FALLBACK`) if no embedding is provided.
     pub fn find_similar(
@@ -851,6 +859,7 @@ impl SemanticFactStore {
         fact_content: &str,
         fact_entities: &[String],
         new_embedding: Option<&[f32]>,
+        vectors: &mut TextVectors<'_>,
     ) -> Result<Option<SemanticFact>> {
         use crate::constants::{
             FACT_DEDUP_COSINE_THRESHOLD, FACT_DEDUP_JACCARD_FALLBACK, FACT_DEDUP_JACCARD_FLOOR,
@@ -864,7 +873,7 @@ impl SemanticFactStore {
         let new_entity_set: std::collections::HashSet<&str> =
             fact_entities.iter().map(|s| s.as_str()).collect();
 
-        let use_hybrid = new_embedding.is_some();
+        let new_vector = new_embedding.map(|emb| (emb, vectors.space_of(emb)));
         let mut best_match: Option<(f32, SemanticFact)> = None;
 
         for fact in facts {
@@ -881,7 +890,7 @@ impl SemanticFactStore {
                 0.0
             };
 
-            if use_hybrid {
+            if let Some((new_emb, space)) = &new_vector {
                 // Gate 1: Entity overlap — at least 1 shared entity, or both empty
                 let existing_entity_set: std::collections::HashSet<&str> =
                     fact.related_entities.iter().map(|s| s.as_str()).collect();
@@ -897,10 +906,14 @@ impl SemanticFactStore {
                     continue;
                 }
 
-                // Gate 3: Cosine similarity
-                let new_emb = new_embedding.unwrap();
-                match self.get_embedding(user_id, &fact.id) {
-                    Ok(Some(existing_emb)) => {
+                // Gate 3: Jaccard sanity floor, ahead of the cosine because it costs no encode
+                if jaccard < FACT_DEDUP_JACCARD_FLOOR {
+                    continue;
+                }
+
+                // Gate 4: Cosine similarity
+                match self.embedding_in(space, user_id, &fact, vectors) {
+                    Some(existing_emb) => {
                         let cosine = crate::similarity::scale::to_reference(cosine_similarity(
                             new_emb,
                             &existing_emb,
@@ -911,18 +924,13 @@ impl SemanticFactStore {
                             continue;
                         }
 
-                        // Gate 4: Jaccard sanity floor
-                        if jaccard < FACT_DEDUP_JACCARD_FLOOR {
-                            continue;
-                        }
-
                         // Passed all gates — rank by cosine
                         if best_match.as_ref().is_none_or(|(s, _)| cosine > *s) {
                             best_match = Some((cosine, fact));
                         }
                     }
-                    _ => {
-                        // No stored embedding — fall back to Jaccard-only for this candidate
+                    None => {
+                        // No comparable embedding — fall back to Jaccard-only for this candidate
                         if jaccard >= FACT_DEDUP_JACCARD_FALLBACK
                             && best_match.as_ref().is_none_or(|(s, _)| jaccard > *s)
                         {
@@ -953,6 +961,7 @@ impl SemanticFactStore {
         fact_content: &str,
         fact_entities: &[String],
         new_embedding: Option<&[f32]>,
+        vectors: &mut TextVectors<'_>,
     ) -> Result<Option<SemanticFact>> {
         use crate::constants::{FACT_DEDUP_COSINE_THRESHOLD, FACT_DEDUP_JACCARD_FLOOR};
         use crate::similarity::cosine_similarity;
@@ -960,6 +969,7 @@ impl SemanticFactStore {
         let Some(new_emb) = new_embedding else {
             return Ok(None);
         };
+        let space = vectors.space_of(new_emb);
 
         let query_lower = fact_content.to_lowercase();
         let query_words: std::collections::HashSet<&str> = query_lower.split_whitespace().collect();
@@ -994,7 +1004,7 @@ impl SemanticFactStore {
                 continue;
             }
 
-            let Ok(Some(existing_emb)) = self.get_embedding(user_id, &fact.id) else {
+            let Some(existing_emb) = self.embedding_in(&space, user_id, &fact, vectors) else {
                 continue;
             };
             let cosine =
@@ -1029,19 +1039,21 @@ impl SemanticFactStore {
     ///
     /// Each outcome is one atomic write, so no crash leaves two active contradicting facts or
     /// a superseded fact without its winner. `now` lets a batch stamp one instant on every
-    /// decision.
+    /// decision. `vectors` is the embedder `embedding` came from.
     pub fn ingest_candidate(
         &self,
         user_id: &str,
         candidate: &SemanticFact,
         embedding: Option<&[f32]>,
+        vectors: &mut TextVectors<'_>,
         now: chrono::DateTime<chrono::Utc>,
     ) -> Result<FactIngestOutcome> {
         use crate::constants::FACT_REINFORCEMENT_BOOST;
 
+        let space = embedding.map(|emb| vectors.space_of(emb));
         let with_embedding = |mut pairs: Vec<(Vec<u8>, Vec<u8>)>, fact_id: &str| {
-            if let Some(emb) = embedding {
-                pairs.push(Self::embedding_pair(user_id, fact_id, emb)?);
+            if let (Some(emb), Some(space)) = (embedding, &space) {
+                pairs.push(Self::embedding_pair(user_id, fact_id, emb, space)?);
             }
             Ok::<_, anyhow::Error>(pairs)
         };
@@ -1051,6 +1063,7 @@ impl SemanticFactStore {
             &candidate.fact,
             &candidate.related_entities,
             embedding,
+            vectors,
         )? {
             if !fact_is_active(&existing, now) {
                 return Ok(FactIngestOutcome::MatchedInactive {
@@ -1083,8 +1096,6 @@ impl SemanticFactStore {
                     existing.related_entities.push(entity.clone());
                 }
             }
-            // The latest encoding replaces the stored one, so dedup and contradiction compare
-            // against the embedder in use now.
             let pairs = with_embedding(Self::record_pairs(user_id, &existing)?, &existing.id)?;
             self.store.put_many(&pairs)?;
             return Ok(FactIngestOutcome::Reinforced {
@@ -1098,6 +1109,7 @@ impl SemanticFactStore {
             &candidate.fact,
             &candidate.related_entities,
             embedding,
+            vectors,
         )? {
             if candidate.support_count >= existing.support_count {
                 let mut winner = candidate.clone();
@@ -1312,10 +1324,13 @@ impl SemanticFactStore {
     // EMBEDDING PERSISTENCE
     // =========================================================================
 
-    /// Store pre-computed embedding vector for a fact
-    ///
-    /// Key format: `facts_embedding:{user_id}:{fact_id}` → bincode Vec<f32>
-    /// Stored separately from SemanticFact struct for backward compatibility.
+    /// The keyspace the facts live in, shared with the quality gate's text vectors.
+    pub(crate) fn key_value_store(&self) -> &dyn crate::storage::KeyValueStore {
+        self.store.as_ref()
+    }
+
+    /// Store a vector for a fact whose embedder the caller does not name, so dedup re-encodes
+    /// the fact rather than compare it.
     pub fn store_embedding(&self, user_id: &str, fact_id: &str, embedding: &[f32]) -> Result<()> {
         let key = format!("facts_embedding:{user_id}:{fact_id}");
         let value = bincode::serde::encode_to_vec(embedding, bincode::config::standard())?;
@@ -1325,15 +1340,55 @@ impl SemanticFactStore {
 
     /// Get pre-computed embedding vector for a fact
     pub fn get_embedding(&self, user_id: &str, fact_id: &str) -> Result<Option<Vec<f32>>> {
+        Ok(self
+            .stored_embedding(user_id, fact_id)?
+            .map(|(embedding, _)| embedding))
+    }
+
+    /// The stored vector and its space, `None` for rows written before spaces were recorded.
+    fn stored_embedding(
+        &self,
+        user_id: &str,
+        fact_id: &str,
+    ) -> Result<Option<(Vec<f32>, Option<SpaceId>)>> {
         let key = format!("facts_embedding:{user_id}:{fact_id}");
-        match self.store.get_bytes(key.as_bytes())? {
-            Some(data) => {
-                let (embedding, _): (Vec<f32>, _) =
-                    bincode::serde::decode_from_slice(&data, bincode::config::standard())?;
-                Ok(Some(embedding))
+        let Some(data) = self.store.get_bytes(key.as_bytes())? else {
+            return Ok(None);
+        };
+        let config = bincode::config::standard();
+        let (embedding, read): (Vec<f32>, usize) =
+            bincode::serde::decode_from_slice(&data, config)?;
+        let space = bincode::serde::decode_from_slice::<SpaceId, _>(&data[read..], config)
+            .ok()
+            .map(|(space, _)| space);
+        Ok(Some((embedding, space)))
+    }
+
+    /// The fact's vector in `space`, the only one a vector of that space may be compared with.
+    /// A fact stored without one is encoded once and keeps the result. `None` when it cannot be
+    /// encoded now.
+    fn embedding_in(
+        &self,
+        space: &SpaceId,
+        user_id: &str,
+        fact: &SemanticFact,
+        vectors: &mut TextVectors<'_>,
+    ) -> Option<Vec<f32>> {
+        if let Ok(Some((embedding, Some(stored)))) = self.stored_embedding(user_id, &fact.id) {
+            if stored == *space {
+                return Some(embedding);
             }
-            None => Ok(None),
         }
+        let embedding = vectors.get(&fact.fact)?;
+        if vectors.space_of(&embedding) != *space {
+            return None;
+        }
+        let kept = Self::embedding_pair(user_id, &fact.id, &embedding, space)
+            .and_then(|(key, value)| self.store.put_bytes(&key, &value));
+        if let Err(e) = kept {
+            tracing::debug!(fact_id = %fact.id, error = %e, "fact vector not stored");
+        }
+        Some(embedding)
     }
 
     /// Delete embedding for a fact (called during fact deletion)
@@ -1405,6 +1460,45 @@ mod tests {
         }
     }
 
+    /// Gives every text the same vector, counting the encodes; a model named "down" fails.
+    struct Fixed {
+        id: &'static str,
+        encodes: std::sync::atomic::AtomicUsize,
+    }
+
+    impl Fixed {
+        fn new(id: &'static str) -> Self {
+            Self {
+                id,
+                encodes: Default::default(),
+            }
+        }
+        fn vectors(store: &SemanticFactStore) -> TextVectors<'_> {
+            TextVectors::new(
+                store.key_value_store(),
+                Box::leak(Box::new(Self::new("model-a"))),
+            )
+        }
+        fn encodes(&self) -> usize {
+            self.encodes.load(std::sync::atomic::Ordering::Relaxed)
+        }
+    }
+
+    impl crate::embeddings::Embedder for Fixed {
+        fn encode(&self, _: &str) -> Result<Vec<f32>> {
+            self.encodes
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            anyhow::ensure!(self.id != "down", "embedder down");
+            Ok(EMB.to_vec())
+        }
+        fn dimension(&self) -> usize {
+            EMB.len()
+        }
+        fn id(&self) -> &str {
+            self.id
+        }
+    }
+
     fn create_test_fact(id: &str, content: &str) -> SemanticFact {
         SemanticFact {
             id: id.to_string(),
@@ -1445,6 +1539,70 @@ mod tests {
     }
 
     #[test]
+    fn a_vector_of_no_recorded_or_another_space_is_replaced_once_before_dedup_compares_it() {
+        on_both_backends(|store| {
+            let claim = create_test_fact("c1", "four crew were injured in the incident");
+            let paraphrase = "four crew were injured in the accident yesterday";
+            store.store("u", &claim).unwrap();
+            // What another model made of the claim: orthogonal to this one's vector.
+            let foreign = [0.5, -0.5, 0.5, -0.5, 0.5, -0.5, 0.5, -0.5];
+            let find = |model: &Fixed| {
+                let mut vectors = TextVectors::new(store.key_value_store(), model);
+                store
+                    .find_similar("u", paraphrase, &["rust".into()], Some(EMB), &mut vectors)
+                    .unwrap()
+                    .map(|f| f.id)
+            };
+
+            store.store_embedding("u", "c1", &foreign).unwrap();
+            let a = Fixed::new("model-a");
+            assert_eq!(find(&a).as_deref(), Some("c1"), "no recorded space");
+            assert_eq!(find(&a).as_deref(), Some("c1"));
+            assert_eq!(a.encodes(), 1, "the new vector is kept");
+
+            let b = Fixed::new("model-b");
+            assert_eq!(find(&b).as_deref(), Some("c1"), "another space");
+            assert_eq!(find(&b).as_deref(), Some("c1"));
+            assert_eq!(b.encodes(), 1);
+            let (_, space) = store.stored_embedding("u", "c1").unwrap().unwrap();
+            assert_eq!(space, Some(SpaceId::new("model-b", EMB.len())));
+        });
+    }
+
+    #[test]
+    fn a_fact_that_cannot_be_re_encoded_dedups_by_words_alone() {
+        on_both_backends(|store| {
+            let claim = create_test_fact("c1", "four crew were injured in the incident");
+            store.store("u", &claim).unwrap();
+            store.store_embedding("u", "c1", EMB).unwrap();
+            let down = Fixed::new("down");
+            let mut vectors = TextVectors::new(store.key_value_store(), &down);
+            let mut find = |text: &str| {
+                store
+                    .find_similar("u", text, &["rust".into()], Some(EMB), &mut vectors)
+                    .unwrap()
+                    .map(|f| f.id)
+            };
+            assert_eq!(find(&claim.fact).as_deref(), Some("c1"));
+            assert_eq!(
+                find("four crew were injured in the accident yesterday"),
+                None
+            );
+            let (kept, space) = store.stored_embedding("u", "c1").unwrap().unwrap();
+            assert_eq!((kept.as_slice(), space), (EMB, None));
+        });
+    }
+
+    #[test]
+    fn a_reader_that_knows_only_the_vector_still_reads_the_row() {
+        let space = SpaceId::new("model-a", EMB.len());
+        let (_, row) = SemanticFactStore::embedding_pair("u", "c1", EMB, &space).unwrap();
+        let (vector, _): (Vec<f32>, usize) =
+            bincode::serde::decode_from_slice(&row, bincode::config::standard()).unwrap();
+        assert_eq!(vector, EMB);
+    }
+
+    #[test]
     fn find_contradiction_requires_an_embedding() {
         on_both_backends(find_contradiction_requires_an_embedding_body);
     }
@@ -1459,6 +1617,7 @@ mod tests {
                 "four crew were not injured in the incident",
                 &["rust".into()],
                 None,
+                &mut Fixed::vectors(&store),
             )
             .unwrap();
         assert!(found.is_none(), "no embedding, no arbitration");
@@ -1482,6 +1641,7 @@ mod tests {
                 "four crew were not injured in the incident",
                 &["rust".into()],
                 Some(&emb),
+                &mut Fixed::vectors(&store),
             )
             .unwrap();
         assert_eq!(hit.map(|f| f.id), Some("c1".to_string()));
@@ -1492,6 +1652,7 @@ mod tests {
                 "four crew were injured in the incident today",
                 &["rust".into()],
                 Some(&emb),
+                &mut Fixed::vectors(&store),
             )
             .unwrap();
         assert!(miss.is_none(), "same polarity is dedup's case");
@@ -1519,6 +1680,7 @@ mod tests {
                 "four crew were not injured in the incident",
                 &["rust".into()],
                 Some(&emb),
+                &mut Fixed::vectors(&store),
             )
             .unwrap();
         assert!(contradiction.is_none(), "a retired fact cannot win or lose");
@@ -1529,6 +1691,7 @@ mod tests {
                 "four crew were injured in the incident",
                 &["rust".into()],
                 Some(&emb),
+                &mut Fixed::vectors(&store),
             )
             .unwrap();
         assert_eq!(restated.map(|f| f.id), Some("dead".to_string()));
@@ -1568,7 +1731,13 @@ mod tests {
         let user = "arb";
         let claim = candidate("claim", "four crew were injured in the incident", 1, 1);
         store
-            .ingest_candidate(user, &claim, Some(EMB), chrono::Utc::now())
+            .ingest_candidate(
+                user,
+                &claim,
+                Some(EMB),
+                &mut Fixed::vectors(&store),
+                chrono::Utc::now(),
+            )
             .unwrap();
         let correction = candidate(
             "correction",
@@ -1577,7 +1746,13 @@ mod tests {
             1,
         );
         let outcome = store
-            .ingest_candidate(user, &correction, Some(EMB), chrono::Utc::now())
+            .ingest_candidate(
+                user,
+                &correction,
+                Some(EMB),
+                &mut Fixed::vectors(&store),
+                chrono::Utc::now(),
+            )
             .unwrap();
         match &outcome {
             FactIngestOutcome::Superseded { winner, loser_id } => {
@@ -1614,11 +1789,23 @@ mod tests {
             5,
         );
         store
-            .ingest_candidate(user, &established, Some(EMB), chrono::Utc::now())
+            .ingest_candidate(
+                user,
+                &established,
+                Some(EMB),
+                &mut Fixed::vectors(&store),
+                chrono::Utc::now(),
+            )
             .unwrap();
         let stray = candidate("stray", "four crew were not injured in the incident", 1, 1);
         let outcome = store
-            .ingest_candidate(user, &stray, Some(EMB), chrono::Utc::now())
+            .ingest_candidate(
+                user,
+                &stray,
+                Some(EMB),
+                &mut Fixed::vectors(&store),
+                chrono::Utc::now(),
+            )
             .unwrap();
         match &outcome {
             FactIngestOutcome::Rejected { loser, winner_id } => {
@@ -1647,7 +1834,13 @@ mod tests {
         let user = "flipflop";
         let claim = candidate("claim", "four crew were injured in the incident", 1, 1);
         store
-            .ingest_candidate(user, &claim, Some(EMB), chrono::Utc::now())
+            .ingest_candidate(
+                user,
+                &claim,
+                Some(EMB),
+                &mut Fixed::vectors(&store),
+                chrono::Utc::now(),
+            )
             .unwrap();
         let correction = candidate(
             "correction",
@@ -1656,7 +1849,13 @@ mod tests {
             1,
         );
         store
-            .ingest_candidate(user, &correction, Some(EMB), chrono::Utc::now())
+            .ingest_candidate(
+                user,
+                &correction,
+                Some(EMB),
+                &mut Fixed::vectors(&store),
+                chrono::Utc::now(),
+            )
             .unwrap();
         let retired_before = store.get(user, "claim").unwrap().unwrap();
 
@@ -1668,7 +1867,13 @@ mod tests {
                 1,
             );
             let outcome = store
-                .ingest_candidate(user, &redo, Some(EMB), chrono::Utc::now())
+                .ingest_candidate(
+                    user,
+                    &redo,
+                    Some(EMB),
+                    &mut Fixed::vectors(&store),
+                    chrono::Utc::now(),
+                )
                 .unwrap();
             match &outcome {
                 FactIngestOutcome::MatchedInactive { fact_id, .. } => {
@@ -1703,7 +1908,13 @@ mod tests {
         let user = "idem";
         let first = candidate("f1", "the reactor was scrammed at 04:12", 1, 1);
         store
-            .ingest_candidate(user, &first, Some(EMB), chrono::Utc::now())
+            .ingest_candidate(
+                user,
+                &first,
+                Some(EMB),
+                &mut Fixed::vectors(&store),
+                chrono::Utc::now(),
+            )
             .unwrap();
         let stored = store.get(user, "f1").unwrap().unwrap();
 
@@ -1717,7 +1928,7 @@ mod tests {
             redo.source_memories = stored.source_memories.clone();
             let later = chrono::Utc::now() + chrono::Duration::days(cycle + 1);
             let outcome = store
-                .ingest_candidate(user, &redo, Some(EMB), later)
+                .ingest_candidate(user, &redo, Some(EMB), &mut Fixed::vectors(&store), later)
                 .unwrap();
             assert!(
                 matches!(outcome, FactIngestOutcome::AlreadyAttested { .. }),
@@ -1740,14 +1951,26 @@ mod tests {
         let user = "reinforce";
         let first = candidate("f1", "the reactor was scrammed at 04:12", 1, 1);
         store
-            .ingest_candidate(user, &first, Some(EMB), chrono::Utc::now())
+            .ingest_candidate(
+                user,
+                &first,
+                Some(EMB),
+                &mut Fixed::vectors(&store),
+                chrono::Utc::now(),
+            )
             .unwrap();
         let before = store.get(user, "f1").unwrap().unwrap();
 
         let mut corroboration = candidate("f2", "the reactor was scrammed at 04:12", 1, 1);
         corroboration.related_entities.push("reactor".to_string());
         let outcome = store
-            .ingest_candidate(user, &corroboration, Some(EMB), chrono::Utc::now())
+            .ingest_candidate(
+                user,
+                &corroboration,
+                Some(EMB),
+                &mut Fixed::vectors(&store),
+                chrono::Utc::now(),
+            )
             .unwrap();
         let (fact, confidence_before) = outcome
             .reinforced_fact()

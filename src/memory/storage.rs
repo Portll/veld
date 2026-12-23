@@ -54,6 +54,7 @@ pub(crate) const NON_MEMORY_PREFIXES: &[&[u8]] = &[
     b"facts_by_entity:",
     b"facts_by_type:",
     b"facts_embedding:",
+    b"facts_text_vector:",
     b"temporal_facts:",
     b"temporal_by_time:",
     b"temporal_by_entity:",
