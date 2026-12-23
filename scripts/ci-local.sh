@@ -27,7 +27,13 @@ if [ ! -x scripts/test-local.sh ]; then
   echo "scripts/test-local.sh is missing or not executable; it runs the format, clippy, test and bench legs" >&2
   exit 1
 fi
-if [ "${1:-}" = "--rebase" ]; then
+target_name=veld-verdict
+if [ "${1:-}" = "--quick" ]; then
+  step "format, default-feature clippy, the tests the change touches"
+  mode=--quick
+  # Its own target dir: cargo would otherwise wait for the length of a running full matrix.
+  target_name=veld-verdict-quick
+elif [ "${1:-}" = "--rebase" ]; then
   step "format, clippy, every test and bench target built on every engine set, the handler suite"
   mode=--rebase
 else
@@ -36,13 +42,13 @@ else
 fi
 # Under ci-verdict every run uses one scratch checkout, so one target dir keeps its builds
 # incremental; test-local.sh's per-checkout default would otherwise be shared with a working tree
-# of the same name. Its --full lock serialises the runs that write it.
+# of the same name. Its --full and --quick locks serialise the runs that write each one.
 if [ -n "${CI_VERDICT_SHA:-}" ]; then
-  export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$HOME/.cargo-target-internal/veld-verdict}"
+  export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$HOME/.cargo-target-internal/$target_name}"
 fi
 status=0
 scripts/test-local.sh "$mode" || status=$?
-# test-local.sh exits 3 when another full matrix holds the machine. That is not a verdict:
+# test-local.sh exits 3 when another run of the same mode holds its lock. That is not a verdict:
 # ci-verdict reads 75 (EX_TEMPFAIL) as busy, records nothing, and with --wait tries again.
 if [ "$status" -eq 3 ]; then exit 75; fi
 exit "$status"
