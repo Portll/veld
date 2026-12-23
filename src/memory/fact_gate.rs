@@ -14,6 +14,7 @@ use std::collections::{HashMap, HashSet};
 use anyhow::Result;
 use sha2::{Digest, Sha256};
 
+use crate::embeddings::space::SpaceId;
 use crate::embeddings::Embedder;
 use crate::memory::compression::SemanticFact;
 use crate::memory::types::{Memory, MemoryId};
@@ -93,6 +94,11 @@ impl<'a> TextVectors<'a> {
                 None
             }
         }
+    }
+
+    /// The space a vector from this embedder is in.
+    pub fn space_of(&self, vector: &[f32]) -> SpaceId {
+        SpaceId::for_vector(self.embedder, vector)
     }
 
     /// Each text's vector, `None` for those [`Self::get`] could not give, so one failed request
