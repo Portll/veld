@@ -9,7 +9,7 @@
   "dependencies": {
     "node-telegram-bot-api": "^2.1.0",
     "screenshot-desktop": "^1.15.0",
-    "systeminformation": "^5.23.5",
+    "systeminformation": "^6.0.4",
     "open": "^11.0.4"
   },
   "devDependencies": {
