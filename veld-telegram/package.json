@@ -13,7 +13,7 @@
     "open": "^11.0.4"
   },
   "devDependencies": {
-    "@types/node-telegram-bot-api": "^0.64.7",
+    "@types/node-telegram-bot-api": "^2.2.0",
     "@types/bun": "latest",
     "typescript": "^7.0.2"
   }
