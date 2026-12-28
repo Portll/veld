@@ -1,123 +1,197 @@
-<!-- This page is hand-authored. It will be replaced by `gen-cli-ref` once
-     that generator is implemented (decision 0004). Source: src/cli.rs. -->
+<!-- GENERATED FILE — do not edit by hand.
+     Source: `veld --help` (runtime)
+     Generator: docs/generators/src/bin/gen-cli-ref.rs
+     Regenerate: bash docs/regenerate.sh
+     (or, inside docs/generators/, run `cargo run --bin gen-cli-ref`) -->
 
 # CLI reference
 
-Veld ships a single binary, `veld`, with multiple subcommands. Each subcommand
-has its own flags (with both long-form and corresponding `VELD_*` env-var
-overrides). For the canonical source, see [src/cli.rs](https://github.com/Portll/veld/blob/main/src/cli.rs).
+Generated from the live output of `veld --help` and `veld <subcommand> --help`. Binary used: `/home/runner/work/veld/veld/target/release/veld`.
 
-## Subcommands
+## `veld --help`
 
-| Command | Purpose | Common flags |
-|---|---|---|
-| `veld server` | Start the HTTP API server | `--host`, `--port`, `--storage`, `--storage-backend`, `--production`, `--rate-limit`, `--max-concurrent` |
-| `veld tui` | Launch the terminal dashboard | `--api-url`, `--api-key` |
-| `veld serve` | Run as MCP server (stdio transport) | `--api-url`, `--api-key`, `--user-id`, `--mcp-enabled` |
-| `veld init` | First-time setup — config, API key, ONNX runtime | — |
-| `veld status` | Check server health and status | `--api-url`, `--api-key` |
-| `veld doctor` | Diagnose common issues (storage, ONNX, port, server health) | — |
-| `veld restart` | Stop a server gracefully and bring it back the way the monitor does | `--port` |
-| `veld hook session-start \| prompt \| commit` | Output Claude Code hook JSON | (per subcommand) |
-| `veld claude [args...]` | Launch Claude Code with the Veld proxy wired up | `--port`, plus trailing args forwarded to `claude` |
-| `veld version` | Print version and build information | — |
+```text
+Veld - Agentic Memory.
 
-## `veld server` — HTTP daemon
+One binary for everything: run the server, launch the TUI, serve MCP tools,
+manage configuration, and diagnose issues.
 
-The most common subcommand. Starts the HTTP API on `127.0.0.1:3030` by
-default.
+Getting started:
+  veld init        Set up storage directory, API key, and ONNX runtime
+  veld server      Start the HTTP API server on localhost:3030
+  veld tui         Launch the terminal dashboard
+  veld status      Check if the server is running
 
-```sh
-veld server                                  # defaults: localhost:3030, redb backend
-veld server --host 0.0.0.0 --port 8080       # bind to a different address
-veld server --storage-backend rocksdb        # force the legacy backend
-veld server --production                     # deny-all CORS fallback, backup auto-enable, safety warnings
-veld server --rate-limit 0                   # disable rate limiting
+Usage: veld <COMMAND>
+
+Commands:
+  server          Start the HTTP API server
+  tui             Launch the TUI dashboard
+  serve           Run as MCP server (stdio transport)
+  init            First-time setup — create config, generate API key, download models
+  status          Check server health and status
+  doctor          Diagnose common issues (storage, ONNX, port, server health)
+  spaces          Embedding spaces of one user's corpus, through the running server
+  commits         Version-control history as memories, through the running server
+  stop            Stop a running veld server by its port
+  restart         Restart a veld server the way the monitor does: stop it gracefully, then let its launchd job or supervisor bring it back, else relaunch it from its recipe
+  hook            Output Claude Code hook JSON
+  claude          Launch Claude Code with the Veld proxy
+  version         Print version and build information
+  export          Export one user's stores, or every store, to a directory of verified dumps
+  import          Import a dump file or export directory into empty targets, verifying each against its trailer
+  reseal-journal  One-off: seal intent-log frames and slow-store payloads written before they were encrypted. Stop the server first
+  keys            Manage the keyring: recovery codes, device factors, passphrase and key rotation
+  migrate         Copy stores from one backend to the other in the same data directory, verified; the source is never modified
+  help            Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help
+          Print help (see a summary with '-h')
+
+  -V, --version
+          Print version
 ```
 
-All flags also accept env-var equivalents — see [config reference](config.md)
-for the full list (`VELD_HOST`, `VELD_PORT`, `VELD_MEMORY_PATH`,
-`VELD_STORAGE_BACKEND`, `VELD_ENV`, `VELD_RATE_LIMIT`, `VELD_MAX_CONCURRENT`).
+## `veld server`
 
-## `veld serve` — MCP stdio transport
+```text
+Start the HTTP API server
 
-Not the HTTP daemon; this is the MCP transport for Claude Code / Cursor /
-VS Code Copilot. Runs as a child process of the MCP client over stdio.
+Usage: veld server [OPTIONS]
 
-```sh
-veld serve                                   # defaults to claude-code user_id
-veld serve --user-id vscode-copilot          # different user id
+Options:
+  -H, --host <HOST>
+          Bind address (use 0.0.0.0 for network access) [env: VELD_HOST=] [default: 127.0.0.1]
+  -p, --port <PORT>
+          Port number to listen on [env: VELD_PORT=] [default: 3030]
+  -s, --storage <STORAGE_PATH>
+          Storage directory for the selected backend data [env: VELD_MEMORY_PATH=] [default: /home/runner/.local/share/veld]
+      --storage-backend <STORAGE_BACKEND>
+          Storage engine: `rocksdb` (the default when built in) or `redb` [env: VELD_STORAGE_BACKEND=] [default: rocksdb]
+      --production
+          Production mode: deny-all CORS fallback, backup auto-enable, and startup safety warnings [env: VELD_ENV=]
+      --rate-limit <RATE_LIMIT>
+          Rate limit: max requests per second per client (0 = disabled) [env: VELD_RATE_LIMIT=] [default: 4000]
+      --max-concurrent <MAX_CONCURRENT>
+          Maximum concurrent requests before load shedding [env: VELD_MAX_CONCURRENT=] [default: 200]
+      --tls-cert <TLS_CERT>
+          PEM certificate chain for the HTTPS listener (with --tls-key and --tls-port) [env: VELD_TLS_CERT=]
+      --tls-key <TLS_KEY>
+          PEM private key for the HTTPS listener: PKCS#8, RSA or SEC1 [env: VELD_TLS_KEY=]
+      --tls-port <TLS_PORT>
+          Port of an HTTPS listener serving the same API beside the plain one [env: VELD_TLS_PORT=]
+      --tls-host <TLS_HOST>
+          Bind address of the HTTPS listener [default: 0.0.0.0] [env: VELD_TLS_HOST=]
+      --tls-client-ca <TLS_CLIENT_CA>
+          CA a client certificate must chain to on the HTTPS listener (mTLS) [env: VELD_TLS_CLIENT_CA=]
+  -h, --help
+          Print help
 ```
 
-## `veld claude` — launch Claude Code with veld wired
+## `veld tui`
 
-Launches Claude Code with the Veld proxy already in place. Easiest path for
-one-off sessions:
+```text
+Launch the TUI dashboard
 
-```sh
-veld claude                  # default port 3030
-veld claude --port 3031      # custom veld port
-veld claude --version        # forwards to claude --version
-veld claude [-- any args here]  # all trailing args go to claude
+Usage: veld tui [OPTIONS]
+
+Options:
+      --api-url <API_URL>  API URL for the Veld server [env: VELD_SERVER_URL=] [default: http://127.0.0.1:3030]
+      --api-key <API_KEY>  API key for authentication [env: VELD_API_KEY] [default: sk-veld-dev-local-testing-key]
+  -h, --help               Print help
 ```
 
-## `veld init` and `veld doctor`
+## `veld serve`
 
-`veld init` runs the first-time setup wizard: creates `~/.veld/config.toml`,
-generates an API key, downloads the ONNX MiniLM runtime. Idempotent — safe
-to re-run.
+```text
+Run as MCP server (stdio transport)
 
-`veld doctor` diagnoses common issues:
+Usage: veld serve [OPTIONS]
 
-- Storage directory exists and is writable
-- ONNX runtime is installed
-- Port 3030 is available
-- Server is reachable
-
-Run it when something feels broken before opening an issue.
-
-## `veld restart` — restart a server without killing its pid
-
-```sh
-veld restart                 # the configured port: VELD_PORT, else config.toml's `port`, else 3030
-veld restart --port 3031     # another instance
+Options:
+      --api-url <API_URL>          API URL for the Veld server [env: VELD_API_URL=] [default: http://127.0.0.1:3030]
+      --api-key <API_KEY>          API key for authentication [env: VELD_API_KEY] [default: sk-veld-dev-local-testing-key]
+      --user-id <USER_ID>          User ID for Veld operations [env: VELD_USER_ID=] [default: claude-code]
+      --mcp-enabled <MCP_ENABLED>  Whether the MCP component is enabled. Set to false to disable `veld serve` centrally (config.toml `mcp = false`, or VELD_MCP_ENABLED=false) [env: VELD_MCP_ENABLED=] [default: true] [possible values: true, false]
+  -h, --help                       Print help
 ```
 
-`veld restart` finds the instance registered on the port in the
-[instance registry](../architecture/instance-registry.md) and restarts it
-through the code the monitor's **Restart server** uses (`restart_instance` in
-`status-core`):
+## `veld init`
 
-1. It stops the server with SIGTERM (forced on Windows) and waits up to 120 s
-   for the graceful shutdown to finish.
-2. If launchd names the process as a job's main process, it starts that job
-   again with `launchctl kickstart` (never `-k`, which would kill it mid-flush).
-3. Otherwise, if a supervisor such as Veld Desktop brings the server back
-   within 10 s, it leaves the server to that supervisor.
-4. Otherwise it relaunches the server from the launch recipe saved for it in
-   the monitor (`launch-recipes.json` under `<config>/veld/monitor/`), else from
-   the registry's recipe. The new process's environment is layered, later
-   layers winning: `~/.config/veld/server.env`, the stopped process's own
-   `VELD_*` variables, the recipe's variables, then the registry's host, port
-   and data path. Its output is appended to `<config>/veld/logs/veld-<port>.log`.
+```text
+First-time setup — create config, generate API key, download models
 
-`<config>/veld` is the directory that holds `config.toml`. The values the
-command itself read from `config.toml` are not passed to the new process, which
-reads the file itself; variables exported in the calling shell are inherited.
+Usage: veld init
 
-If nothing is registered on the port but a launch recipe is saved for it, the
-server is started from that recipe. A server that answers `/health` without
-being registered (one too old to register) is refused; stop it with
-`veld stop --port N` first.
+Options:
+  -h, --help  Print help
+```
 
-On success it prints one paragraph: what brought the server back (the launchd
-job, a supervisor, or the new pid), where the output goes, and any `VELD_*`
-variable the old process was started with that the new one could not be given.
-If the server is not answering `/health` again within 90 s, it exits non-zero
-with the error chain.
+## `veld status`
 
-## See also
+```text
+Check server health and status
 
-- [Configuration reference](config.md) — all env vars
-- [Quickstart](../quickstart.md) — first-time setup
-- [Deploying](../guides/deploying.md) — running as a service
+Usage: veld status [OPTIONS]
+
+Options:
+      --api-url <API_URL>  API URL for the Veld server [env: VELD_API_URL=] [default: http://127.0.0.1:3030]
+      --api-key <API_KEY>  API key for authentication [env: VELD_API_KEY] [default: sk-veld-dev-local-testing-key]
+  -h, --help               Print help
+```
+
+## `veld doctor`
+
+```text
+Diagnose common issues (storage, ONNX, port, server health)
+
+Usage: veld doctor
+
+Options:
+  -h, --help  Print help
+```
+
+## `veld hook`
+
+```text
+Output Claude Code hook JSON
+
+Usage: veld hook <COMMAND>
+
+Commands:
+  session-start  Session start hook - restore context
+  prompt         User prompt submit hook - inject relevant context
+  commit         Git post-commit hook — store HEAD as a change record (one memory per commit)
+  help           Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help  Print help
+```
+
+## `veld claude`
+
+```text
+Launch Claude Code with the Veld proxy
+
+Usage: veld claude [OPTIONS] [ARGS]...
+
+Arguments:
+  [ARGS]...  Additional arguments to pass to claude
+
+Options:
+      --port <PORT>  Port for the Veld server [default: 3030]
+  -h, --help         Print help
+```
+
+## `veld version`
+
+```text
+Print version and build information
+
+Usage: veld version
+
+Options:
+  -h, --help  Print help
+```
+

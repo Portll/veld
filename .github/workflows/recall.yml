@@ -31,11 +31,18 @@ on:
           gate is too coarse to settle: whole-case metrics move in steps of 1/n, 0.01 overall and
           0.04 on multi_hop at n=100, both above a 2% allowance. locomo contains the gate's
           conversation; locomo-holdout leaves it out, and every case someone has examined, and
-          is the number to report. Neither is gated.
+          is the number to report. Neither is gated. smoke is the 108-case set over hand-written
+          engineering memories, no dialogue: the check that a ranking change made for LoCoMo
+          does not cost non-conversational recall. agent-episodes is agent sessions shaped the
+          way the Claude Code hook writes them (tasks, errors and fixes threaded by episode)
+          among unthreaded project notes. directional asks who did what to whom over
+          role-swapped twin memories made of the same words (chance is 50% p@1). scoped asks
+          questions whose gold has twins in other projects or on another branch that differ only
+          in their value (scope-blind p@1 is 1/6 and 1/2; the scope_boost input is its dial). All four are diagnostic and ungated.
         required: false
         default: 'locomo-gate'
         type: choice
-        options: ['locomo-gate', 'locomo', 'locomo-holdout']
+        options: ['locomo-gate', 'locomo', 'locomo-holdout', 'smoke', 'agent-episodes', 'directional', 'scoped']
       record:
         description: 'Record a new baseline: run ungated and upload the reports'
         required: false
@@ -68,20 +75,34 @@ on:
         default: ''
       rerank_count:
         description: >-
-          Cross-encoder budget for the rerank_count dial; empty keeps the shipped default (20).
+          Cross-encoder budget for the rerank_count dial; empty keeps the shipped default (30).
           As with rerank_model, a different cap is not gated: pair it with record=true.
         required: false
         default: ''
       rerank_pool:
         description: >-
           Fused candidates kept for the cross-encoder (rerank_pool dial); empty keeps the shipped
-          30, or 50 for a decomposed query. Not gated: pair it with record=true.
+          50. Not gated: pair it with record=true.
         required: false
         default: ''
       ce_blend:
         description: >-
           Cross-encoder share of the final blend for every query shape (ce_blend dial, 0..1);
           empty keeps each shape's own share. Not gated: pair it with record=true.
+        required: false
+        default: ''
+      scope_boost:
+        description: >-
+          Layer 5.375 scope preference weight (scope_boost dial, 0..1); empty keeps the shipped
+          0, which is off. It acts only on cases that carry a scope, which today is the scoped
+          suite, and the report does not record it: read it from this run's inputs.
+        required: false
+        default: ''
+      objective_kappa:
+        description: >-
+          Graph-walk objective lensing weight (objective_kappa dial, 0..2); empty keeps the
+          shipped 0, which is off. It acts only on cases that carry an objective, which no suite
+          sets yet, and the report does not record it: read it from this run's inputs.
         required: false
         default: ''
       fusion:
@@ -100,11 +121,28 @@ on:
         default: ''
       disable_signals:
         description: >-
-          Comma-separated recall signal ids for the disabled_signals dial (the ids listed on
-          CognitiveDials::disabled_signals), for a leave-one-out arm. Empty runs every signal.
-          Recorded as an override like fusion: pair it with record=true.
+          Comma-separated recall signals to switch off for this run (CognitiveDials
+          disabled_signals, VELD_DIALS_DISABLE_SIGNALS), for an ablation arm on one build: e.g.
+          turn_context,neighbour_expansion. A signal is a [signal: id] marker in
+          src/memory/recall.rs. Not gated: pair it with record=true.
         required: false
         default: ''
+      enable_signals:
+        description: >-
+          Comma-separated opt-in recall signals to switch on for this run (CognitiveDials
+          enabled_signals, VELD_DIALS_ENABLE_SIGNALS): ranking changes that did not earn a
+          default, e.g. rerank_context. Not gated: pair it with record=true.
+        required: false
+        default: ''
+      stage_trace:
+        description: >-
+          true adds, per case, gold's rank and the leading memory at every recall stage to the
+          per-case output, naming the stage at which another memory took rank 1. Diagnostic: it
+          sorts inside the timed recall, so latency is not comparable with a run without it.
+        required: false
+        default: 'false'
+        type: choice
+        options: ['false', 'true']
       embedder:
         description: >-
           Primary embedder. minilm-l6-v2 is what the baseline measures. arctic-embed-xs
@@ -116,6 +154,33 @@ on:
         default: 'minilm-l6-v2'
         type: choice
         options: ['minilm-l6-v2', 'arctic-embed-xs', 'nomic-embed-text-v1.5']
+      ingest:
+        description: >-
+          Write path the harness ingests through: sync stores with MemorySystem::remember (the
+          baseline's path); deferred takes the remember handler's journaled path, so the write
+          gate, deferred interference and the journaled BM25 projection run. recall-eval refuses
+          to gate across paths, so dispatch deferred with record=true.
+        required: false
+        default: 'sync'
+        type: choice
+        options: ['sync', 'deferred']
+      similarity_scale:
+        description: >-
+          on maps every similarity bar's cosine onto MiniLM's scale (the shipped behaviour);
+          off reads raw cosines (VELD_SIMILARITY_SCALE=off). Only changes an arm whose embedder
+          is not MiniLM.
+        required: false
+        default: 'on'
+        type: choice
+        options: ['on', 'off']
+      dials:
+        description: >-
+          Space-separated VELD_DIALS_<NAME>=<value> overrides for an ablation arm, e.g.
+          VELD_DIALS_USE_RERANKING=true VELD_DIALS_NEIGHBOUR_EXPANSION_PREDECESSOR_DECAY=0.3.
+          Each is read by CognitiveDials::from_env; a name must match ^VELD_DIALS_[A-Z_]+$ and a
+          value ^[A-Za-z0-9_.,-]*$. Not gated: pair it with record=true.
+        required: false
+        default: ''
 
 permissions:
   contents: read
@@ -257,6 +322,22 @@ jobs:
       - name: Build recall-eval
         run: cargo build --release --bin recall-eval ${{ matrix.features }}
 
+      - name: Apply dial overrides
+        if: github.event.inputs.dials != ''
+        env:
+          DIALS: ${{ github.event.inputs.dials }}
+        run: |
+          set -euo pipefail
+          set -f
+          for pair in $DIALS; do
+            if ! [[ "$pair" =~ ^VELD_DIALS_[A-Z_]+=[A-Za-z0-9_.,-]*$ ]]; then
+              echo "::error::dials: '$pair' is not VELD_DIALS_<NAME>=<value>"
+              exit 1
+            fi
+            echo "$pair" >> "$GITHUB_ENV"
+            echo "dial override: $pair"
+          done
+
       - name: Run the LoCoMo gate
         id: run
         env:
@@ -268,15 +349,24 @@ jobs:
           # can be read as rank-low (gold in 11..100) or never retrieved. The headline metrics come
           # from the production-depth query alone (src/recall_harness/runner.rs, diag_k).
           RECALL_DIAG_K: '100'
+          # Gold's rank and the leading memory at every recall stage, per case, in the per-case
+          # output (memory::gold_funnel). It sorts inside the timed recall, so it is off unless
+          # dispatched with stage_trace=true.
+          RECALL_STAGE_TRACE: ${{ github.event.inputs.stage_trace == 'true' && '1' || '' }}
           # The reranker dials. Empty is unset: CognitiveDials::from_env keeps None for an
           # empty model id (sanitized away) and an unparsable count.
           VELD_DIALS_RERANK_MODEL: ${{ github.event.inputs.rerank_model || '' }}
           VELD_DIALS_RERANK_COUNT: ${{ github.event.inputs.rerank_count || '' }}
           VELD_DIALS_RERANK_POOL: ${{ github.event.inputs.rerank_pool || '' }}
           VELD_TUNE_CE_BLEND: ${{ github.event.inputs.ce_blend || '' }}
+          VELD_TUNE_SCOPE_BOOST: ${{ github.event.inputs.scope_boost || '' }}
+          VELD_TUNE_OBJECTIVE_KAPPA: ${{ github.event.inputs.objective_kappa || '' }}
           VELD_DIALS_FUSION: ${{ github.event.inputs.fusion || '' }}
           VELD_DIALS_GRAPH_CANDIDATES_ONLY: ${{ github.event.inputs.graph_candidates_only || '' }}
           VELD_DIALS_DISABLE_SIGNALS: ${{ github.event.inputs.disable_signals || '' }}
+          VELD_DIALS_ENABLE_SIGNALS: ${{ github.event.inputs.enable_signals || '' }}
+          SHODH_EVAL_INGEST: ${{ github.event.inputs.ingest || 'sync' }}
+          VELD_SIMILARITY_SCALE: ${{ github.event.inputs.similarity_scale || 'on' }}
           VELD_MODEL_TAPE_RECORD: ${{ env.MODEL_TAPE == 'record' && format('model-tape-{0}.jsonl.gz', matrix.engine) || '' }}
           VELD_MODEL_TAPE_REPLAY: ${{ env.TAPE_PATH }}
           # minilm-l6-v2 is VELD_EMBEDDER=minilm, nomic-embed-text-v1.5 is VELD_EMBEDDER=nomic;
@@ -303,6 +393,11 @@ jobs:
         if: always()
         working-directory: scripts
         run: python3 test_recall_diff.py
+
+      - name: Test the paired comparison
+        if: always()
+        working-directory: scripts
+        run: python3 test_recall_compare.py
 
       - name: Render the diff table
         if: always() && env.SUITE == 'locomo-gate' && hashFiles(format('current-{0}.json', matrix.engine)) != ''

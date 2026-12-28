@@ -422,7 +422,7 @@ impl LinearClient {
         Self {
             api_key,
             api_url,
-            client: reqwest::Client::new(),
+            client: crate::tls::http_client(),
         }
     }
 

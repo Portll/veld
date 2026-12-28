@@ -52,6 +52,7 @@ fn memory_record_enums_keep_their_positions() {
         ExperienceType::Command,
         ExperienceType::Observation,
         ExperienceType::Intention,
+        ExperienceType::Episodic,
     );
     pinned!(
         MediaType::Image,

@@ -9,7 +9,7 @@ memories.
 |---|---|
 | `POST /api/remember` | Single agent-driven `remember` call |
 | `POST /api/remember/batch` | Bulk agent-driven `remember` |
-| `POST /api/upsert` | Idempotent create-or-update by content hash |
+| `POST /api/upsert` | Create-or-update keyed by `external_id`; an update adds a revision |
 | `POST /api/ingest` | Multi-format text extraction → bulk `remember` |
 | `POST /api/seed` | Cold-start project seeding |
 | `POST /webhook/linear` | Linear issue updates |

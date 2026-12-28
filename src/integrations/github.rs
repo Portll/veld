@@ -638,7 +638,7 @@ impl GitHubClient {
         Self {
             token,
             api_url,
-            client: reqwest::Client::new(),
+            client: crate::tls::http_client(),
         }
     }
 

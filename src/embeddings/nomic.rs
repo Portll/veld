@@ -42,7 +42,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use tokenizers::Tokenizer;
 
-use super::minilm::{OrtThreading, SessionPool};
+use super::minilm::{encode_each, OrtThreading, SessionPool};
 use super::Embedder;
 
 /// `VELD_NOMIC_POOL_SIZE` when set to at least 1, else the shared default.
@@ -564,7 +564,7 @@ impl NomicEmbedder {
     /// [`Self::encode_document`] for each text, one inference apiece (see
     /// [`Embedder::encode_batch`] for why not one batched run).
     pub fn encode_documents(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
-        texts.iter().map(|t| self.encode_document(t)).collect()
+        encode_each(self.pool_size, texts, |text| self.encode_document(text))
     }
 
     /// [`Self::encode_query`] for each text, one inference apiece.

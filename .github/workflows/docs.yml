@@ -16,11 +16,14 @@ on:
       - 'src/**'
       - 'mcp-server/**'
       - 'CLAUDE.md'
+      - '.github/workflows/docs.yml'
   workflow_dispatch:
 
 jobs:
   build:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write # the deploy step pushes gh-pages
     steps:
       - uses: actions/checkout@v7
         with:
@@ -47,7 +50,15 @@ jobs:
       - name: Install mdBook and preprocessors
         run: |
           cargo install --locked mdbook --version "^0.4"
-          cargo install --locked mdbook-mermaid mdbook-toc
+          # The next minor of each speaks mdBook 0.5's preprocessor format, which 0.4 cannot read.
+          cargo install --locked mdbook-mermaid --version "^0.16"
+          cargo install --locked mdbook-toc --version "^0.14"
+
+      # bindgen (via librocksdb-sys) needs libclang, which the runner image does not carry.
+      - name: Install LLVM
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y llvm-dev libclang-dev clang
 
       - name: Build veld (for gen-cli-ref + smoke test)
         # Builds the main binary so gen-cli-ref can `veld --help` it.
@@ -81,8 +92,8 @@ jobs:
         with:
           name: generated-reference
           path: |
-            docs/src/reference/schemas.md
-            docs/src/reference/schemas.json
+            docs/src/
+            CLAUDE.md
           retention-days: 7
           if-no-files-found: error
 
@@ -102,7 +113,9 @@ jobs:
 
       - name: Build mdBook
         working-directory: docs
-        run: mdbook build
+        run: |
+          mdbook-mermaid install .
+          mdbook build
 
       - name: Inject version banner (tagged release only)
         # Tagged-version pages get a banner at the top of every <body>
@@ -125,11 +138,13 @@ jobs:
         # separate scheduled workflow.
         uses: lycheeverse/lychee-action@v2
         with:
-          args: --offline --base ./docs/book './docs/book/**/*.html'
+          # 404.html carries <base href="/veld/">, which resolves only on the deployed site.
+          args: --offline --exclude-path '404\.html$' './docs/book/**/*.html'
           fail: true
 
       - name: Build rustdoc
-        run: cargo doc --no-deps --workspace
+        # veld-py's library is also named `veld`, so both would be written to the same path.
+        run: cargo doc --no-deps --workspace --exclude veld-py
 
       - name: Stitch rustdoc into the book
         run: |

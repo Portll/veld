@@ -40,6 +40,16 @@ pub struct Report {
     /// [`compare_to_baseline`] refuses them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_tape: Option<String>,
+    /// The write path ingest took. A report written before this field existed ingested
+    /// synchronously, which is what the default reads it as; [`compare_to_baseline`] refuses
+    /// two paths.
+    #[serde(default)]
+    pub ingest: IngestPath,
+    /// Comparisons and fires per similarity bar (see `crate::similarity::bars`) across every
+    /// repeat's ingest and queries, keyed by bar label. Empty on reports written before this
+    /// field existed.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub similarity_bars: BTreeMap<String, BarCount>,
     /// Git SHA of the working tree the run was produced from.
     pub git_sha: String,
     /// RFC3339 timestamp at the start of the run.
@@ -67,9 +77,48 @@ fn default_repeats() -> usize {
     1
 }
 
-/// Layer 5.3's cross-encoder budget for an undecomposed query when the `rerank_count` dial is
-/// unset (`memory/recall.rs`).
-pub const DEFAULT_RERANK_CAP: usize = 20;
+/// The write path the harness ingests through (`SHODH_EVAL_INGEST`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum IngestPath {
+    /// `MemorySystem::remember`: embeds inline and indexes BM25 directly, so the write gate,
+    /// the deferred interference check and the journaled BM25 projection never run.
+    #[default]
+    Synchronous,
+    /// The remember handler's path: a deferred, journaled write whose embedding, write gate
+    /// and interference run after its `Remember` frame, with BM25 fed by the journal.
+    Deferred,
+}
+
+impl IngestPath {
+    /// `SHODH_EVAL_INGEST`: unset or `sync` ingests synchronously, `deferred` as the handler
+    /// does. Any other value is refused, so a typo cannot measure the wrong pipeline.
+    pub fn from_env() -> anyhow::Result<Self> {
+        match std::env::var("SHODH_EVAL_INGEST") {
+            Ok(value) => Self::parse(&value),
+            Err(std::env::VarError::NotPresent) => Ok(Self::Synchronous),
+            Err(e) => anyhow::bail!("SHODH_EVAL_INGEST: {e}"),
+        }
+    }
+
+    pub fn parse(value: &str) -> anyhow::Result<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "" | "sync" | "synchronous" => Ok(Self::Synchronous),
+            "deferred" => Ok(Self::Deferred),
+            other => anyhow::bail!("SHODH_EVAL_INGEST={other:?}: expected sync or deferred"),
+        }
+    }
+}
+
+/// One similarity bar's comparisons over a run.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BarCount {
+    pub evaluated: u64,
+    pub fired: u64,
+}
+
+/// Layer 5.3's cross-encoder budget when the `rerank_count` dial is unset (`memory/recall.rs`).
+pub const DEFAULT_RERANK_CAP: usize = crate::constants::RERANK_COUNT_DEFAULT;
 
 /// The cross-encoder setting a run measured under.
 ///
@@ -78,7 +127,8 @@ pub const DEFAULT_RERANK_CAP: usize = 20;
 /// baseline would read as a regression no code caused.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct RerankSetting {
-    /// Whether recall reranks: the `use_reranking` dial is not off and a reranker is configured.
+    /// Whether recall reranks: the `use_reranking` dial, or its default
+    /// ([`crate::constants::RERANK_ENABLED_DEFAULT`]), is on and a reranker is configured.
     pub enabled: bool,
     /// The cross-encoder that loaded, by registry id. `None` when reranking is off.
     pub model: Option<String>,
@@ -99,7 +149,10 @@ impl RerankSetting {
     /// The setting `system` recalls under, given the cross-encoder that loaded for it.
     pub fn of(system: &crate::memory::MemorySystem, model: Option<String>) -> Self {
         let dials = system.cognitive_dials();
-        let enabled = dials.use_reranking != Some(false) && model.is_some();
+        let enabled = dials
+            .use_reranking
+            .unwrap_or(crate::constants::RERANK_ENABLED_DEFAULT)
+            && model.is_some();
         Self {
             enabled,
             model: if enabled { model } else { None },
@@ -146,7 +199,7 @@ impl RerankSetting {
 /// default at that run's `git_sha`, so a code change to a default is measured by the gate as
 /// code, and only an operator override is refused across. A report written before this
 /// field existed is read as no overrides: the gate workflow has never set one.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct RetrievalDials {
     /// The `date_window_leg` dial: `None` is the engine default (on).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -160,6 +213,42 @@ pub struct RetrievalDials {
     /// The `disabled_signals` dial, sorted: empty is every signal on.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub disabled_signals: Vec<String>,
+    /// The `enabled_signals` dial, sorted: empty is no opt-in signal on.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub enabled_signals: Vec<String>,
+    /// The `turn_context` dial: `None` is the engine default (on).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_context: Option<bool>,
+    /// The `turn_context_embedding` dial: `None` is the engine default (off).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_context_embedding: Option<bool>,
+    /// The `turn_derivation` dial: `None` is the engine default (on).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_derivation: Option<bool>,
+    /// The `neighbour_expansion` dial: `None` is the engine default (on).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub neighbour_expansion: Option<bool>,
+    /// The `neighbour_expansion_top` dial: `None` is the engine default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub neighbour_expansion_top: Option<usize>,
+    /// The `neighbour_expansion_predecessor` dial: `None` is the engine default (on).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub neighbour_expansion_predecessor: Option<bool>,
+    /// The `neighbour_expansion_decay` dial: `None` is the engine default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub neighbour_expansion_decay: Option<f32>,
+    /// The `neighbour_expansion_predecessor_decay` dial: `None` follows the rerank dial.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub neighbour_expansion_predecessor_decay: Option<f32>,
+    /// The `neighbour_expansion_predecessor_lift_only` dial: `None` is the engine default (off).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub neighbour_expansion_predecessor_lift_only: Option<bool>,
+}
+
+fn sorted(ids: &std::collections::HashSet<String>) -> Vec<String> {
+    let mut ids: Vec<String> = ids.iter().cloned().collect();
+    ids.sort();
+    ids
 }
 
 impl RetrievalDials {
@@ -169,11 +258,18 @@ impl RetrievalDials {
             date_window_leg: dials.date_window_leg,
             fusion: dials.fusion,
             graph_candidates_only: dials.graph_candidates_only,
-            disabled_signals: {
-                let mut ids: Vec<String> = dials.disabled_signals.iter().cloned().collect();
-                ids.sort();
-                ids
-            },
+            disabled_signals: sorted(&dials.disabled_signals),
+            enabled_signals: sorted(&dials.enabled_signals),
+            turn_context: dials.turn_context,
+            turn_context_embedding: dials.turn_context_embedding,
+            turn_derivation: dials.turn_derivation,
+            neighbour_expansion: dials.neighbour_expansion,
+            neighbour_expansion_top: dials.neighbour_expansion_top,
+            neighbour_expansion_predecessor: dials.neighbour_expansion_predecessor,
+            neighbour_expansion_decay: dials.neighbour_expansion_decay,
+            neighbour_expansion_predecessor_decay: dials.neighbour_expansion_predecessor_decay,
+            neighbour_expansion_predecessor_lift_only: dials
+                .neighbour_expansion_predecessor_lift_only,
         }
     }
 
@@ -193,6 +289,39 @@ impl RetrievalDials {
                 "disabled_signals={}",
                 self.disabled_signals.join(",")
             ));
+        }
+        if !self.enabled_signals.is_empty() {
+            set.push(format!(
+                "enabled_signals={}",
+                self.enabled_signals.join(",")
+            ));
+        }
+        if let Some(v) = self.turn_context {
+            set.push(format!("turn_context={v}"));
+        }
+        if let Some(v) = self.turn_context_embedding {
+            set.push(format!("turn_context_embedding={v}"));
+        }
+        if let Some(v) = self.turn_derivation {
+            set.push(format!("turn_derivation={v}"));
+        }
+        if let Some(v) = self.neighbour_expansion {
+            set.push(format!("neighbour_expansion={v}"));
+        }
+        if let Some(v) = self.neighbour_expansion_top {
+            set.push(format!("neighbour_expansion_top={v}"));
+        }
+        if let Some(v) = self.neighbour_expansion_predecessor {
+            set.push(format!("neighbour_expansion_predecessor={v}"));
+        }
+        if let Some(v) = self.neighbour_expansion_decay {
+            set.push(format!("neighbour_expansion_decay={v}"));
+        }
+        if let Some(v) = self.neighbour_expansion_predecessor_decay {
+            set.push(format!("neighbour_expansion_predecessor_decay={v}"));
+        }
+        if let Some(v) = self.neighbour_expansion_predecessor_lift_only {
+            set.push(format!("neighbour_expansion_predecessor_lift_only={v}"));
         }
         if set.is_empty() {
             "engine defaults".to_string()
@@ -237,6 +366,41 @@ pub struct PerCaseRecord {
     pub recall_at_50: f64,
     #[serde(default)]
     pub recall_at_100: f64,
+    /// The top results of the production list plus the best-ranked gold below them, with the
+    /// signal attribution recall recorded for each. Says what took rank 1 when gold did not.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub top: Vec<RankedResult>,
+    /// Gold's rank and the leading memory at each recall stage boundary, from
+    /// `memory::gold_funnel`. Present only under `RECALL_STAGE_TRACE=1`. Says which stage put the
+    /// leader above gold.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stages: Vec<StageTrace>,
+}
+
+/// One result of a case's production list. `rank` is 1-based. The signal fields copy
+/// `SignalAttribution`; zero and false where recall recorded nothing for the memory.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct RankedResult {
+    pub rank: usize,
+    pub id: String,
+    pub gold: bool,
+    pub score: f32,
+    pub bm25: f32,
+    pub vector: f32,
+    pub graph: f32,
+    pub cross_encoder: f32,
+    pub recency: f32,
+    pub temporal_match: bool,
+    pub entity_overlap: bool,
+}
+
+/// One recall stage boundary for one case. `gold_rank` is 1-based, None when no gold memory is
+/// in the stage's list; `leader` is the corpus id at rank 1 there.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct StageTrace {
+    pub stage: String,
+    pub gold_rank: Option<usize>,
+    pub leader: Option<String>,
 }
 
 /// One arm of the E6c planted-repetition study. `recall@10` / `ndcg@10` / `mrr`
@@ -802,6 +966,18 @@ pub fn compare_to_baseline(
             ),
         }];
     }
+    if baseline.ingest != current.ingest {
+        return vec![Failure {
+            kind: "infrastructure".to_string(),
+            detail: format!(
+                "ingest path differs: baseline {:?}, current {:?}. Only the deferred path runs \
+                 the write gate, the deferred interference check and the journaled BM25 \
+                 projection, so the difference is not a change in the code. Compare against a \
+                 baseline recorded under the same SHODH_EVAL_INGEST",
+                baseline.ingest, current.ingest
+            ),
+        }];
+    }
     let (base_rerank, cur_rerank) = match (&baseline.rerank, &current.rerank) {
         (Some(b), Some(c)) => (b, c),
         (b, _) => {
@@ -1277,6 +1453,8 @@ mod tests {
             }),
             retrieval_dials: Some(RetrievalDials::default()),
             model_tape: None,
+            ingest: IngestPath::Synchronous,
+            similarity_bars: BTreeMap::new(),
             git_sha: "deadbeef".to_string(),
             timestamp: chrono::Utc::now(),
             layers,
@@ -1366,6 +1544,31 @@ mod tests {
         v.as_object_mut().unwrap().remove("model_tape");
         let parsed: Report = serde_json::from_value(v).expect("old report must parse");
         assert_eq!(parsed.model_tape, None);
+    }
+
+    #[test]
+    fn report_without_ingest_key_parses_as_synchronous_and_a_deferred_run_is_refused() {
+        let mut v = serde_json::to_value(report_with_full(0.6, 0.7, 0.5, 0.4)).unwrap();
+        v.as_object_mut().unwrap().remove("ingest");
+        let baseline: Report = serde_json::from_value(v).expect("old report must parse");
+        assert_eq!(baseline.ingest, IngestPath::Synchronous);
+        assert!(baseline.similarity_bars.is_empty());
+
+        let mut current = report_with_full(0.6, 0.7, 0.5, 0.4);
+        assert!(compare_to_baseline(&baseline, &current, 0.0).is_empty());
+        current.ingest = IngestPath::Deferred;
+        let failures = compare_to_baseline(&baseline, &current, 0.0);
+        assert_eq!(failures.len(), 1, "{failures:?}");
+        assert!(failures[0].detail.contains("ingest path differs"));
+    }
+
+    #[test]
+    fn ingest_path_parses_sync_and_deferred_and_refuses_anything_else() {
+        for value in ["", "sync", "Synchronous", " sync "] {
+            assert_eq!(IngestPath::parse(value).unwrap(), IngestPath::Synchronous);
+        }
+        assert_eq!(IngestPath::parse("deferred").unwrap(), IngestPath::Deferred);
+        assert!(IngestPath::parse("defered").is_err());
     }
 
     /// A run with reranking off against the reranked baseline is two pipelines, not a
@@ -1496,6 +1699,14 @@ mod tests {
             disabled_signals: vec!["temporal_fact_untimed_fallback".to_string()],
             ..Default::default()
         };
+        let rerank_context = RetrievalDials {
+            enabled_signals: vec!["rerank_context".to_string()],
+            ..Default::default()
+        };
+        let no_expansion = RetrievalDials {
+            neighbour_expansion: Some(false),
+            ..Default::default()
+        };
         for (set, named) in [
             (off, "date_window_leg=false"),
             (flat, "fusion=flat"),
@@ -1504,6 +1715,8 @@ mod tests {
                 untimed_off,
                 "disabled_signals=temporal_fact_untimed_fallback",
             ),
+            (rerank_context, "enabled_signals=rerank_context"),
+            (no_expansion, "neighbour_expansion=false"),
         ] {
             let set = Some(set);
             let defaults = Some(RetrievalDials::default());

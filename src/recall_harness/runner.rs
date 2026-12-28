@@ -16,12 +16,14 @@ use anyhow::{Context, Result};
 use uuid::Uuid;
 
 use crate::config::ServerConfig;
+use crate::embeddings::Embedder;
 use crate::handlers::remember::{assemble_tags, AssembledTags, TagInputs};
 use crate::handlers::MultiUserMemoryManager;
 use crate::memory::retrieval::RetrievalOutcome;
 use crate::memory::types::MemoryId;
 use crate::memory::types::{ExperienceType, LayerMode, NerEntityRecord};
 use crate::memory::{Experience, Query};
+use crate::similarity::bars::SimilarityBar;
 
 use super::fixtures::{
     self, CorpusItem, SmokeCase, SmokeCategory, SMOKE_CASES_PATH, SMOKE_CORPUS_PATH,
@@ -29,9 +31,10 @@ use super::fixtures::{
 use super::metrics::{paired_bootstrap_ci, Metrics};
 use super::report::{
     aggregate_category, aggregate_layer, median, AblationCaseRow, AblationReport, AblationRow,
-    CategoryReport, DeltaCi, Failure, FunnelReport, FunnelStageRow, GraphStructure, LayerReport,
-    LearningCurveArm, LearningCurveReport, LinkingReport, LinkingRow, PerCaseRecord,
-    ReachabilityCategory, ReachabilityReport, Report, RerankSetting, RetrievalDials, SMOKE_K,
+    BarCount, CategoryReport, DeltaCi, Failure, FunnelReport, FunnelStageRow, GraphStructure,
+    IngestPath, LayerReport, LearningCurveArm, LearningCurveReport, LinkingReport, LinkingRow,
+    PerCaseRecord, RankedResult, ReachabilityCategory, ReachabilityReport, Report, RerankSetting,
+    RetrievalDials, StageTrace, SMOKE_K,
 };
 
 /// Embedder identifier emitted in the report. Matches the model wired into
@@ -293,6 +296,10 @@ pub fn run_smoke_suite_with_ranks(inputs: &RunInputs) -> Result<ReportWithRanks>
     //
     // RH-8: within each pass, ingest happens once and the case loop runs
     // once per `LayerMode`. Determinism check is per-mode.
+    let ingest = IngestPath::from_env()?;
+    // The counters are process-wide and recall-eval runs one suite per process, so the
+    // difference across the passes is this run's.
+    let bars_before = SimilarityBar::ALL.map(SimilarityBar::totals);
     let mut passes: Vec<OnePassResult> = Vec::with_capacity(repeats);
     // Model tape coverage: inputs the models were first asked for in each repeat.
     let mut tape_growth: Vec<(usize, usize)> = Vec::new();
@@ -311,6 +318,7 @@ pub fn run_smoke_suite_with_ranks(inputs: &RunInputs) -> Result<ReportWithRanks>
             &cases,
             &layer_modes,
             inputs.age_days,
+            ingest,
         )
         .with_context(|| format!("repeat {i} of {repeats}"))?;
         passes.push(pass);
@@ -451,6 +459,21 @@ pub fn run_smoke_suite_with_ranks(inputs: &RunInputs) -> Result<ReportWithRanks>
         rerank: Some(passes[0].rerank.clone()),
         retrieval_dials: Some(passes[0].retrieval_dials.clone()),
         model_tape: crate::embeddings::model_tape::replay_digest(),
+        ingest,
+        similarity_bars: SimilarityBar::ALL
+            .iter()
+            .zip(bars_before)
+            .map(|(bar, (evaluated_before, fired_before))| {
+                let (evaluated, fired) = bar.totals();
+                (
+                    bar.label().to_string(),
+                    BarCount {
+                        evaluated: evaluated - evaluated_before,
+                        fired: fired - fired_before,
+                    },
+                )
+            })
+            .collect(),
         git_sha: inputs.git_sha.clone(),
         timestamp: chrono::Utc::now(),
         layers,
@@ -472,7 +495,7 @@ pub fn run_smoke_suite_with_ranks(inputs: &RunInputs) -> Result<ReportWithRanks>
                 .expect("repeat 0 must have mode");
             (
                 mode.report_key().to_string(),
-                build_per_case_records(&cases, &mp.per_case, &mp.ranks, &mp.deep_ranks),
+                build_per_case_records(&cases, &mp.per_case, &mp.ranks, &mp.deep_ranks, &mp.traces),
             )
         })
         .collect();
@@ -510,6 +533,7 @@ fn build_per_case_records(
     metrics: &[Metrics],
     ranks: &[CaseRankList],
     deep_ranks: &[CaseRankList],
+    traces: &[CaseTrace],
 ) -> Vec<PerCaseRecord> {
     cases
         .iter()
@@ -565,9 +589,73 @@ fn build_per_case_records(
                 missed,
                 recall_at_50: recall_at(50),
                 recall_at_100: recall_at(100),
+                top: traces[i].top.clone(),
+                stages: traces[i].stages.clone(),
             }
         })
         .collect()
+}
+
+/// How many leading results each case's trace keeps; the best-ranked gold below them is added.
+const TRACE_TOP: usize = 3;
+
+/// One case's trace: its leading results with attribution and, under `RECALL_STAGE_TRACE=1`,
+/// gold's rank and the leader at each recall stage.
+#[derive(Default)]
+struct CaseTrace {
+    top: Vec<RankedResult>,
+    stages: Vec<StageTrace>,
+}
+
+fn case_trace(
+    scored: &[(Uuid, f32)],
+    relevance: &HashMap<Uuid, f32>,
+    attributions: &HashMap<MemoryId, crate::memory::types::SignalAttribution>,
+    stages: Vec<crate::memory::gold_funnel::FunnelStage>,
+    uuid_to_corpus_id: &HashMap<Uuid, String>,
+) -> CaseTrace {
+    let corpus_id = |u: &Uuid| {
+        uuid_to_corpus_id
+            .get(u)
+            .cloned()
+            .unwrap_or_else(|| format!("<unknown:{u}>"))
+    };
+    let first_gold_below = scored
+        .iter()
+        .position(|(u, _)| relevance.contains_key(u))
+        .filter(|i| *i >= TRACE_TOP);
+    let top = (0..scored.len().min(TRACE_TOP))
+        .chain(first_gold_below)
+        .map(|i| {
+            let (uuid, score) = scored[i];
+            let attr = attributions
+                .get(&MemoryId(uuid))
+                .cloned()
+                .unwrap_or_default();
+            RankedResult {
+                rank: i + 1,
+                id: corpus_id(&uuid),
+                gold: relevance.contains_key(&uuid),
+                score,
+                bm25: attr.bm25_contribution,
+                vector: attr.vector_contribution,
+                graph: attr.graph_contribution,
+                cross_encoder: attr.cross_encoder_contribution,
+                recency: attr.recency_contribution,
+                temporal_match: attr.temporal_match,
+                entity_overlap: attr.entity_overlap,
+            }
+        })
+        .collect();
+    let stages = stages
+        .into_iter()
+        .map(|s| StageTrace {
+            stage: s.stage,
+            gold_rank: s.gold_rank.map(|r| r + 1),
+            leader: s.leader.map(|id| corpus_id(&id.0)),
+        })
+        .collect();
+    CaseTrace { top, stages }
 }
 
 /// Per-case results for one `LayerMode` within a single ingest+query pass.
@@ -583,6 +671,8 @@ struct ModePassResult {
     /// diagnostic is off this is a copy of `ranks`. Diagnostic side channel
     /// only — never folded into gated aggregates or the determinism check.
     deep_ranks: Vec<CaseRankList>,
+    /// Per-case traces aligned with `ranks`; diagnostic only, like `deep_ranks`.
+    traces: Vec<CaseTrace>,
 }
 
 /// Output of one ingest pass plus N mode-keyed query passes over the
@@ -611,6 +701,7 @@ fn run_one_pass(
     cases: &[SmokeCase],
     layer_modes: &[LayerMode],
     age_days: f64,
+    ingest: IngestPath,
 ) -> Result<OnePassResult> {
     // Ingest through the production manager so the graph/lineage/ontology layer
     // is actually built, then query the per-user `MemorySystem` (which now has a
@@ -620,7 +711,7 @@ fn run_one_pass(
 
     // The NER-backend gate now lives in `ingest_corpus`, so every measurement
     // path is covered rather than only the two that remembered to ask.
-    let id_map = ingest_corpus(&manager, corpus)?;
+    let id_map = ingest_corpus_with(&manager, corpus, ingest)?;
     let system = manager.get_user_memory(EVAL_USER)?;
 
     // Typed-fraction scoreboard: the substrate's creation metric, printed once
@@ -736,18 +827,35 @@ fn run_one_pass(
         .map(std::path::PathBuf::from);
     let mut pool_lines: Vec<String> = Vec::new();
 
+    // Per-stage trace (`RECALL_STAGE_TRACE=1`): arms `memory::gold_funnel` around each production
+    // recall, so the per-case output names the stage at which a non-gold memory took rank 1. The
+    // armed funnel sorts two candidate lists per query inside the timed call; off by default so
+    // the gated latency of a run that does not ask for it is untouched.
+    let stage_trace = std::env::var("RECALL_STAGE_TRACE")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+
     for mode in layer_modes {
         let mut per_case = Vec::with_capacity(cases.len());
         let mut latencies_ms = Vec::with_capacity(cases.len());
         let mut by_category_cases: HashMap<SmokeCategory, Vec<Metrics>> = HashMap::new();
         let mut ranks: Vec<CaseRankList> = Vec::with_capacity(cases.len());
         let mut deep_ranks: Vec<CaseRankList> = Vec::with_capacity(cases.len());
+        let mut traces: Vec<CaseTrace> = Vec::with_capacity(cases.len());
 
         for case in cases {
             let mut query = Query {
                 query_text: Some(case.query.clone()),
                 max_results: SMOKE_K,
                 layers: Some(*mode),
+                scope: case
+                    .scope
+                    .as_ref()
+                    .map(|scope| crate::memory::types::RecallScope {
+                        repo: scope.repo.clone(),
+                        branch: scope.branch.clone(),
+                    }),
+                objective: case.objective.clone(),
                 ..Default::default()
             };
             // SHODH_QUERY_NER A/B lever: neural-NER graph seeding (no-op when unset).
@@ -764,11 +872,15 @@ fn run_one_pass(
                         .collect(),
                 );
             }
+            if stage_trace {
+                crate::memory::gold_funnel::begin(relevance.keys().map(|u| MemoryId(*u)).collect());
+            }
 
             let started = Instant::now();
             let result = system.read().recall(&query);
             let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
             latencies_ms.push(elapsed_ms);
+            let funnel = crate::memory::gold_funnel::take().unwrap_or_default();
 
             let memories = match result {
                 Ok(m) => m,
@@ -787,6 +899,17 @@ fn run_one_pass(
             };
 
             let retrieved_uuids: Vec<Uuid> = memories.iter().map(|m| m.id.0).collect();
+            let scored: Vec<(Uuid, f32)> = memories
+                .iter()
+                .map(|m| (m.id.0, m.score.unwrap_or(0.0)))
+                .collect();
+            traces.push(case_trace(
+                &scored,
+                &relevance,
+                &system.read().last_signal_attributions(),
+                funnel,
+                &uuid_to_corpus_id,
+            ));
             let retrieved_corpus_ids: Vec<String> = retrieved_uuids
                 .iter()
                 .map(|u| {
@@ -929,6 +1052,7 @@ fn run_one_pass(
                 latencies_ms,
                 ranks,
                 deep_ranks,
+                traces,
             },
         );
     }
@@ -1236,12 +1360,23 @@ pub(crate) fn guard_ner_backend(manager: &MultiUserMemoryManager) -> Result<()> 
     Ok(())
 }
 
+/// [`ingest_corpus_with`] on the path `SHODH_EVAL_INGEST` names.
 pub fn ingest_corpus(
     manager: &MultiUserMemoryManager,
     corpus: &[CorpusItem],
 ) -> Result<HashMap<String, Uuid>> {
+    ingest_corpus_with(manager, corpus, IngestPath::from_env()?)
+}
+
+/// Ingest `corpus` for [`EVAL_USER`] through `path`, then build each memory's graph with the
+/// tag provenance remember records.
+pub fn ingest_corpus_with(
+    manager: &MultiUserMemoryManager,
+    corpus: &[CorpusItem],
+    path: IngestPath,
+) -> Result<HashMap<String, Uuid>> {
     guard_ner_backend(manager)?;
-    let mut map = HashMap::with_capacity(corpus.len());
+    let mut map: HashMap<String, Uuid> = HashMap::with_capacity(corpus.len());
     let ner = manager.get_neural_ner();
     let keyword_extractor = manager.get_keyword_extractor();
     let user_mem = manager.get_user_memory(EVAL_USER)?;
@@ -1302,19 +1437,56 @@ pub fn ingest_corpus(
                 None
             };
 
+        // A threaded item carries what the hook sends: the session's episode id, the memory's
+        // sequence number in it, and the id of the memory it follows.
+        let context = item.episode.as_ref().map(|episode| {
+            let mut ctx = crate::memory::index_text::threaded_context(item.created_at);
+            ctx.episode.episode_id = Some(episode.id.clone());
+            ctx.episode.sequence_number = Some(episode.sequence);
+            ctx.episode.preceding_memory_id = episode
+                .follows
+                .as_ref()
+                .and_then(|follows| map.get(follows))
+                .map(|uuid| uuid.to_string());
+            ctx
+        });
+        // A memory whose tags place it in a repository carries that place, as one written
+        // with `repo` does; the `scoped` suite's questions are asked from such places.
+        let context = match super::fixtures::scope_of_tags(&item.tags) {
+            Some(scope) => {
+                let mut ctx = context.unwrap_or_else(|| {
+                    crate::memory::index_text::threaded_context(item.created_at)
+                });
+                ctx.set_repo_on_branch(scope.repo, scope.branch);
+                Some(ctx)
+            }
+            None => context,
+        };
         let experience = Experience {
             experience_type: experience_type_for(&item.memory_type),
             content: item.content.clone(),
             entities: merged.clone(),
             tags: merged,
             ner_entities,
+            context,
             ..Default::default()
         };
 
-        let memory_id = user_mem
-            .read()
-            .remember(experience.clone(), Some(item.created_at))
-            .with_context(|| format!("remembering corpus item {}", item.id))?;
+        let memory_id = match path {
+            IngestPath::Synchronous => user_mem
+                .read()
+                .remember(experience.clone(), Some(item.created_at)),
+            IngestPath::Deferred => crate::handlers::remember::remember_journaled(
+                manager,
+                &user_mem,
+                EVAL_USER,
+                experience.clone(),
+                Some(item.created_at),
+                crate::handlers::remember::WriteOrigin::default(),
+            )
+            .map(|outcome| outcome.id),
+        }
+        .with_context(|| format!("remembering corpus item {}", item.id))?;
 
         // Pass 2: build the entity graph from this memory (the step the bare
         // MemorySystem path skipped entirely), with the tag provenance remember
@@ -1346,6 +1518,27 @@ pub fn ingest_corpus(
             .with_context(|| format!("storing temporal facts for corpus item {}", item.id))?;
 
         map.insert(item.id.clone(), memory_id.0);
+    }
+
+    if path == IngestPath::Deferred {
+        // A write whose inline embed failed waits in the backlog, which the server's drain
+        // finishes before anyone reads; querying first would measure a store it never serves.
+        let (drain, rewritten) = user_mem
+            .read()
+            .drain_embedding_backlog_journaled(corpus.len().max(1))?;
+        crate::handlers::remember::journal_stored(
+            manager,
+            &user_mem,
+            EVAL_USER,
+            &rewritten,
+            crate::handlers::remember::SnapshotKind::Update,
+        );
+        anyhow::ensure!(
+            drain.remaining == 0,
+            "deferred ingest left {} memories unembedded ({:?})",
+            drain.remaining,
+            drain.stopped
+        );
     }
 
     // Consolidation fidelity (SHODH_EVAL_CONSOLIDATE): production runs a periodic
@@ -1728,17 +1921,17 @@ const ABLATION_BOOTSTRAP_RESAMPLES: usize = 2000;
 /// Fixed so a report regenerated from the same per-case data carries the same
 /// intervals.
 const ABLATION_BOOTSTRAP_SEED: u64 = 0x5EED_AB1A;
-/// How a row names the dial the `-ce` arm turns.
-pub(crate) const RERANK_OFF_FLAG: &str = "dials.use_reranking=false";
+/// How a row names the dial the `+ce` arm turns.
+pub(crate) const RERANK_ON_FLAG: &str = "dials.use_reranking=true";
 
 /// One arm of the ablation matrix: the env overrides it applies, whether it turns
-/// the cross-encoder rerank off, and the arm it is measured against.
+/// the cross-encoder rerank on, and the arm it is measured against.
 pub(crate) struct AblationConfig {
     pub(crate) name: &'static str,
     pub(crate) env: Vec<(&'static str, &'static str)>,
-    /// Runs the arm with the `use_reranking` dial off. A dial, not an env flag:
+    /// Runs the arm with the `use_reranking` dial on. A dial, not an env flag:
     /// the dials read the environment once, when the memory system is built.
-    pub(crate) rerank_off: bool,
+    pub(crate) rerank_on: bool,
     /// `None` only for the baseline. Every other arm is its reference plus what it
     /// adds, so its delta is attributable to exactly that.
     pub(crate) reference: Option<&'static str>,
@@ -1752,8 +1945,8 @@ impl AblationConfig {
 
     fn flags(&self) -> Vec<String> {
         let mut flags: Vec<String> = self.env.iter().map(|(k, v)| format!("{k}={v}")).collect();
-        if self.rerank_off {
-            flags.push(RERANK_OFF_FLAG.to_string());
+        if self.rerank_on {
+            flags.push(RERANK_ON_FLAG.to_string());
         }
         flags
     }
@@ -1768,9 +1961,10 @@ impl AblationConfig {
 /// [`UNAVAILABLE_IN_VELD`]. The guard test
 /// `every_ablation_arm_flag_is_read_in_src_or_declared_unavailable` enforces this.
 ///
-/// The baseline is the pipeline as veld ships it, cross-encoder rerank included,
-/// so the leave-one-out arms read each component's marginal contribution at the
-/// operating point users get, and `-ce` reads the reranker's.
+/// The baseline is the pipeline as veld ships it, cross-encoder rerank off
+/// ([`crate::constants::RERANK_ENABLED_DEFAULT`]), so the leave-one-out arms read
+/// each component's marginal contribution at the operating point users get, and
+/// `+ce` reads what the reranker would add.
 ///
 /// Setting `SHODH_DISABLE_BOOSTS` replaces its default-disabled set, so every arm
 /// that sets it names `hebbian` and `graph_strength` (or `all`) to keep those terms
@@ -1781,7 +1975,7 @@ pub(crate) fn ablation_configs() -> Vec<AblationConfig> {
         AblationConfig {
             name,
             env: env.to_vec(),
-            rerank_off: false,
+            rerank_on: false,
             reference: Some(ABLATION_BASELINE),
         }
     }
@@ -1789,7 +1983,7 @@ pub(crate) fn ablation_configs() -> Vec<AblationConfig> {
         AblationConfig {
             name: ABLATION_BASELINE,
             env: vec![],
-            rerank_off: false,
+            rerank_on: false,
             reference: None,
         },
         arm(
@@ -1847,9 +2041,9 @@ pub(crate) fn ablation_configs() -> Vec<AblationConfig> {
         arm("leg=bm25", &[("SHODH_LEG", "bm25")]),
         arm("leg=graph", &[("SHODH_LEG", "graph")]),
         AblationConfig {
-            name: "-ce",
+            name: "+ce",
             env: vec![],
-            rerank_off: true,
+            rerank_on: true,
             reference: Some(ABLATION_BASELINE),
         },
     ]
@@ -1995,7 +2189,8 @@ fn preflight_ablation_env(configs: &[AblationConfig]) -> Result<()> {
 /// `CrossEncoderReranker::rerank` falls back to bi-encoder scores when the model
 /// is missing, so without this a run would report the unreranked pipeline under
 /// the shipped one's name. Loads the model now and scores one pair. Nothing is
-/// checked when the `use_reranking` dial is off, since then no reranker runs.
+/// checked when reranking is off (the `use_reranking` dial, or its default
+/// [`crate::constants::RERANK_ENABLED_DEFAULT`]), since then no reranker runs.
 /// `cfg!(test)` is exempt, as in [`guard_ner_backend`]: lib tests exercise the
 /// harness machinery on machines that may lack the model. Returns the id of the
 /// cross-encoder that loaded, `None` when none was checked.
@@ -2005,8 +2200,12 @@ pub(crate) fn guard_cross_encoder(manager: &MultiUserMemoryManager) -> Result<Op
     }
     let system = manager.get_user_memory(EVAL_USER)?;
     let system = system.read();
-    if system.cognitive_dials().use_reranking == Some(false) {
-        eprintln!("CROSS_ENCODER=off (use_reranking dial)");
+    if !system
+        .cognitive_dials()
+        .use_reranking
+        .unwrap_or(crate::constants::RERANK_ENABLED_DEFAULT)
+    {
+        eprintln!("CROSS_ENCODER=off (use_reranking dial or its default)");
         return Ok(None);
     }
     match system.probe_cross_encoder() {
@@ -2021,8 +2220,8 @@ pub(crate) fn guard_cross_encoder(manager: &MultiUserMemoryManager) -> Result<Op
         Some(Err(e)) => anyhow::bail!(
             "recall harness refusing to run: the cross-encoder did not load ({e:#}), so \
              reranking would fall back to bi-encoder scores and the run would measure a \
-             pipeline veld does not ship. Provide the model, or switch reranking off with \
-             VELD_DIALS_USE_RERANKING=false to measure without it."
+             pipeline it names. Provide the model, or leave VELD_DIALS_USE_RERANKING unset \
+             to measure without it."
         ),
     }
 }
@@ -2096,12 +2295,12 @@ pub fn analyze_ablation(inputs: &RunInputs) -> Result<AblationReport> {
                 std::env::set_var(k, v);
             }
         }
-        let dials_before = config.rerank_off.then(|| {
+        let dials_before = config.rerank_on.then(|| {
             let guard = system.read();
             let before = guard.cognitive_dials();
-            let mut off = before.clone();
-            off.use_reranking = Some(false);
-            guard.set_cognitive_dials(off);
+            let mut on = before.clone();
+            on.use_reranking = Some(true);
+            guard.set_cognitive_dials(on);
             before
         });
 
@@ -2303,7 +2502,7 @@ mod ablation_config_tests {
         assert_eq!(roots.len(), 1, "exactly one arm may be unreferenced");
         assert_eq!(roots[0].name, ABLATION_BASELINE);
         assert!(
-            roots[0].env.is_empty() && !roots[0].rerank_off,
+            roots[0].env.is_empty() && !roots[0].rerank_on,
             "the baseline must be the pipeline as it ships"
         );
     }
@@ -2329,8 +2528,8 @@ mod ablation_config_tests {
                 );
             }
             assert!(
-                !r.rerank_off || c.rerank_off,
-                "`{}` turns the reranker back on against `{reference}`",
+                !r.rerank_on || c.rerank_on,
+                "`{}` turns the reranker back off against `{reference}`",
                 c.name
             );
             assert!(
@@ -2342,13 +2541,13 @@ mod ablation_config_tests {
     }
 
     #[test]
-    fn the_rerank_off_arm_names_its_dial_in_its_flags() {
+    fn the_rerank_on_arm_names_its_dial_in_its_flags() {
         let configs = ablation_configs();
         let ce = configs
             .iter()
-            .find(|c| c.rerank_off)
+            .find(|c| c.rerank_on)
             .expect("an arm measures the cross-encoder");
-        assert_eq!(ce.flags(), vec![RERANK_OFF_FLAG.to_string()]);
+        assert_eq!(ce.flags(), vec![RERANK_ON_FLAG.to_string()]);
         assert_eq!(ce.reference, Some(ABLATION_BASELINE));
     }
 
@@ -2785,7 +2984,25 @@ pub fn analyze_funnel(inputs: &RunInputs) -> Result<FunnelReport> {
         .filter(|k| *k >= SMOKE_K)
         .unwrap_or(SMOKE_K);
 
-    const STAGES: [&str; 5] = ["graph", "vector", "hybrid", "fusion", "final"];
+    const STAGES: [&str; 17] = [
+        "graph",
+        "vector",
+        "hybrid",
+        "date_window",
+        "rrf",
+        "boosts",
+        "fusion",
+        "unified",
+        "cross_encoder",
+        "fragment_demotion",
+        "coverage_people",
+        "derank_mmr",
+        "answer_type_linguistic",
+        "temporal_range",
+        "ordinal_abstention",
+        "sufficiency",
+        "final",
+    ];
 
     #[derive(Default, Clone)]
     struct Acc {
@@ -2835,14 +3052,17 @@ pub fn analyze_funnel(inputs: &RunInputs) -> Result<FunnelReport> {
         let _ = system.read().recall(&query);
         let funnel = crate::memory::gold_funnel::take().unwrap_or_default();
 
-        for (stage, rank) in &funnel {
-            overall.entry(stage.clone()).or_default().record(*rank);
+        for s in &funnel {
+            overall
+                .entry(s.stage.clone())
+                .or_default()
+                .record(s.gold_rank);
             by_cat
                 .entry(cat.clone())
                 .or_default()
-                .entry(stage.clone())
+                .entry(s.stage.clone())
                 .or_default()
-                .record(*rank);
+                .record(s.gold_rank);
         }
     }
 
@@ -3534,6 +3754,12 @@ fn category_name(c: SmokeCategory) -> &'static str {
         SmokeCategory::Negation => "negation",
         SmokeCategory::SingleHop => "single_hop",
         SmokeCategory::OpenDomain => "open_domain",
+        SmokeCategory::DirObject => "dir_object",
+        SmokeCategory::DirSubject => "dir_subject",
+        SmokeCategory::DirPassive => "dir_passive",
+        SmokeCategory::ScopeProject => "scope_project",
+        SmokeCategory::ScopeBranch => "scope_branch",
+        SmokeCategory::ScopeCross => "scope_cross",
     }
 }
 
@@ -3689,6 +3915,7 @@ mod tests {
                 memory_type: "fact".into(),
                 tags: vec![a.to_string(), b.to_string()],
                 created_at: base + chrono::Duration::minutes(k as i64),
+                episode: None,
             })
             .collect();
         ingest_corpus(&manager, &corpus).expect("ingest");
@@ -3884,6 +4111,7 @@ mod tests {
             memory_type: "fact".into(),
             tags: vec![],
             created_at: base,
+            episode: None,
         });
         // Lexical crowd: many Caroline memories so the gold has competition.
         for i in 0..20 {
@@ -3893,6 +4121,7 @@ mod tests {
                 memory_type: "fact".into(),
                 tags: vec![],
                 created_at: base + chrono::Duration::minutes(i as i64 + 1),
+                episode: None,
             });
         }
         let id_map = ingest_corpus(&manager, &corpus).expect("ingest");
@@ -4091,6 +4320,64 @@ mod tests {
         assert_eq!(
             root_top1, n,
             "a chain's true root is no longer the strongest-scored origin"
+        );
+    }
+
+    /// Only the deferred path runs the write gate. A copy that differs from an earlier memory
+    /// only in whitespace has different bytes, so both paths store it as its own record; the
+    /// handler's path then absorbs it into the earlier one and the synchronous path keeps it.
+    #[test]
+    fn a_planted_exact_copy_is_absorbed_only_on_the_deferred_path() {
+        let base = chrono::Utc::now() - chrono::Duration::days(1);
+        let corpus: Vec<CorpusItem> = [
+            ("filler", "Station 4 logged 12 litres of rain on Tuesday."),
+            (
+                "original",
+                "Caroline adopted a grey cat named Pepper from the Boston shelter last spring.",
+            ),
+            (
+                "copy",
+                "Caroline adopted a grey cat named  Pepper\nfrom the Boston shelter last spring.",
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(k, (id, content))| CorpusItem {
+            id: id.into(),
+            content: content.into(),
+            memory_type: "fact".into(),
+            tags: Vec::new(),
+            created_at: base + chrono::Duration::minutes(k as i64),
+            episode: None,
+        })
+        .collect();
+
+        let absorbed_on = |path: IngestPath| {
+            let dir = unique_storage_dir("write-gate-path");
+            let manager = build_manager(&dir).expect("manager");
+            let id_map = ingest_corpus_with(&manager, &corpus, path).expect("ingest");
+            assert_ne!(
+                id_map["copy"], id_map["original"],
+                "{path:?}: the bytes differ, so remember keeps both"
+            );
+            let system = manager.get_user_memory(EVAL_USER).expect("system");
+            let copy = system
+                .read()
+                .get_memory(&MemoryId(id_map["copy"]))
+                .expect("copy stored");
+            let absorbed_by = copy.experience.metadata.get("absorbed_by").cloned();
+            let original = id_map["original"].to_string();
+            let _ = std::fs::remove_dir_all(&dir);
+            absorbed_by == Some(original)
+        };
+
+        assert!(
+            absorbed_on(IngestPath::Deferred),
+            "the deferred path must absorb the copy into the original"
+        );
+        assert!(
+            !absorbed_on(IngestPath::Synchronous),
+            "the synchronous path has no write gate"
         );
     }
 
@@ -4461,6 +4748,8 @@ mod tests {
                         grade: 1,
                     },
                 ],
+                scope: None,
+                objective: None,
             },
             SmokeCase {
                 id: "smoke-002".into(),
@@ -4471,6 +4760,8 @@ mod tests {
                     corpus_item_id: "ssm-010".into(),
                     grade: 3,
                 }],
+                scope: None,
+                objective: None,
             },
         ];
         let metrics = vec![
@@ -4501,10 +4792,11 @@ mod tests {
                 retrieved: vec!["ssm-010".into()],
             },
         ];
+        let traces = vec![CaseTrace::default(), CaseTrace::default()];
 
         // Diagnostic off: the deep list is a copy of the production list, so
         // the depth fields degrade to plain wider cutoffs of the same list.
-        let recs = build_per_case_records(&cases, &metrics, &ranks, &ranks);
+        let recs = build_per_case_records(&cases, &metrics, &ranks, &ranks, &traces);
         assert_eq!(recs.len(), 2);
 
         let r0 = &recs[0];
@@ -4543,13 +4835,107 @@ mod tests {
                 retrieved: vec!["ssm-010".into()],
             },
         ];
-        let recs = build_per_case_records(&cases, &metrics, &ranks, &deep_ranks);
+        let recs = build_per_case_records(&cases, &metrics, &ranks, &deep_ranks, &traces);
         let r0 = &recs[0];
         assert_eq!(r0.missed, vec!["ssm-002".to_string()]);
         assert_eq!(r0.relevant_found, 1);
         assert_eq!(r0.recall_at_k, 0.5);
         assert_eq!(r0.recall_at_50, 1.0);
         assert_eq!(r0.recall_at_100, 1.0);
+        assert!(r0.top.is_empty() && r0.stages.is_empty());
+    }
+
+    #[test]
+    fn case_trace_keeps_the_leaders_and_the_gold_below_them() {
+        let ids: Vec<Uuid> = (1..=6).map(Uuid::from_u128).collect();
+        let uuid_to_corpus_id: HashMap<Uuid, String> = ids
+            .iter()
+            .enumerate()
+            .map(|(i, u)| (*u, format!("t{}", i + 1)))
+            .collect();
+        let scored: Vec<(Uuid, f32)> = ids
+            .iter()
+            .enumerate()
+            .map(|(i, u)| (*u, 1.0 - i as f32 * 0.1))
+            .collect();
+        let relevance = HashMap::from([(ids[4], 1.0)]);
+        let attributions = HashMap::from([(
+            MemoryId(ids[0]),
+            crate::memory::types::SignalAttribution {
+                bm25_contribution: 0.4,
+                cross_encoder_contribution: 0.7,
+                entity_overlap: true,
+                ..Default::default()
+            },
+        )]);
+        let stages = vec![
+            crate::memory::gold_funnel::FunnelStage {
+                stage: "rrf".into(),
+                gold_rank: Some(0),
+                leader: Some(MemoryId(ids[4])),
+            },
+            crate::memory::gold_funnel::FunnelStage {
+                stage: "final".into(),
+                gold_rank: Some(4),
+                leader: Some(MemoryId(ids[0])),
+            },
+        ];
+
+        let trace = case_trace(
+            &scored,
+            &relevance,
+            &attributions,
+            stages,
+            &uuid_to_corpus_id,
+        );
+
+        let ranks: Vec<(usize, &str, bool)> = trace
+            .top
+            .iter()
+            .map(|r| (r.rank, r.id.as_str(), r.gold))
+            .collect();
+        assert_eq!(
+            ranks,
+            vec![
+                (1, "t1", false),
+                (2, "t2", false),
+                (3, "t3", false),
+                (5, "t5", true)
+            ]
+        );
+        assert_eq!(trace.top[0].bm25, 0.4);
+        assert_eq!(trace.top[0].cross_encoder, 0.7);
+        assert!(trace.top[0].entity_overlap);
+        assert_eq!(trace.top[3].bm25, 0.0);
+        assert_eq!(
+            trace.stages,
+            vec![
+                StageTrace {
+                    stage: "rrf".into(),
+                    gold_rank: Some(1),
+                    leader: Some("t5".into()),
+                },
+                StageTrace {
+                    stage: "final".into(),
+                    gold_rank: Some(5),
+                    leader: Some("t1".into()),
+                },
+            ]
+        );
+
+        let gold_on_top = HashMap::from([(ids[1], 1.0)]);
+        let trace = case_trace(
+            &scored,
+            &gold_on_top,
+            &attributions,
+            Vec::new(),
+            &uuid_to_corpus_id,
+        );
+        assert_eq!(
+            trace.top.len(),
+            TRACE_TOP,
+            "gold inside the top adds no row"
+        );
     }
 
     /// Smoke test the full runner end-to-end against the canonical fixtures.
@@ -4626,6 +5012,7 @@ mod tests {
             memory_type: "fact".to_string(),
             tags: vec![],
             created_at: base + Duration::minutes(i),
+            episode: None,
         };
         let mut corpus = vec![
             mk(
@@ -4723,6 +5110,7 @@ mod tests {
             memory_type: "fact".to_string(),
             tags: vec![],
             created_at: base + Duration::minutes(i),
+            episode: None,
         };
         let corpus = vec![
             mk("person", frame("Alice"), 0),
@@ -5306,7 +5694,7 @@ mod tests {
             &AblationConfig {
                 name: "+x",
                 env: vec![("SHODH_GRAPH_TRAVERSE", "1")],
-                rerank_off: false,
+                rerank_on: false,
                 reference: Some(ABLATION_BASELINE),
             },
             "why".into(),
@@ -5344,6 +5732,7 @@ mod tests {
             memory_type: "fact".to_string(),
             tags: vec![],
             created_at: base + chrono::Duration::minutes(i),
+            episode: None,
         };
         let gold_text = "Melanie ran a marathon yesterday.";
         let corpus = vec![

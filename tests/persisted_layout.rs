@@ -342,3 +342,50 @@ fn persisted_memory_layout_is_unchanged() {
 fn every_persisted_root_layout_is_unchanged() {
     assert_layout_unchanged("roots", &trace_all_roots());
 }
+
+/// The shape every record before `Episodic` was written with. The variant was appended, so
+/// each old position still names the variant it always did and needs no legacy arm.
+#[derive(serde::Serialize)]
+enum ExperienceTypeBeforeEpisodic {
+    Conversation,
+    Decision,
+    Error,
+    Learning,
+    Discovery,
+    Pattern,
+    Context,
+    Task,
+    CodeEdit,
+    FileAccess,
+    Search,
+    Command,
+    Observation,
+    Intention,
+}
+
+#[test]
+fn an_experience_type_written_before_episodic_decodes_unchanged() {
+    use ExperienceTypeBeforeEpisodic as Old;
+    let written = [
+        (Old::Conversation, ExperienceType::Conversation),
+        (Old::Decision, ExperienceType::Decision),
+        (Old::Error, ExperienceType::Error),
+        (Old::Learning, ExperienceType::Learning),
+        (Old::Discovery, ExperienceType::Discovery),
+        (Old::Pattern, ExperienceType::Pattern),
+        (Old::Context, ExperienceType::Context),
+        (Old::Task, ExperienceType::Task),
+        (Old::CodeEdit, ExperienceType::CodeEdit),
+        (Old::FileAccess, ExperienceType::FileAccess),
+        (Old::Search, ExperienceType::Search),
+        (Old::Command, ExperienceType::Command),
+        (Old::Observation, ExperienceType::Observation),
+        (Old::Intention, ExperienceType::Intention),
+    ];
+    for (old, expected) in written {
+        let bytes = bincode::serde::encode_to_vec(&old, bincode::config::standard()).unwrap();
+        let (decoded, _): (ExperienceType, usize) =
+            bincode::serde::decode_from_slice(&bytes, bincode::config::standard()).unwrap();
+        assert_eq!(decoded, expected);
+    }
+}

@@ -647,7 +647,7 @@ pub async fn update_memory(
 
     let content_preview: String = req.content.chars().take(50).collect();
 
-    current_memory.experience.content = req.content;
+    current_memory.experience.replace_content(req.content);
     if let Some(emb) = req.embeddings {
         // A supplied vector is in this corpus's space at its width, else its width alone.
         let space =
@@ -937,7 +937,9 @@ pub async fn patch_memory(
     // Update content if provided
     if let Some(ref new_content) = req.content {
         validation::validate_content(new_content, false).map_validation_err("content")?;
-        current_memory.experience.content = new_content.clone();
+        current_memory
+            .experience
+            .replace_content(new_content.clone());
         current_memory.experience.clear_primary_vector();
         changes.push("content");
     }

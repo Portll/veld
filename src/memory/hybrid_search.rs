@@ -1158,7 +1158,10 @@ impl CrossEncoderReranker {
         }
 
         // Query side uses encode_for_query so asymmetric models apply the query prefix.
-        let query_embedding = self.embedder.encode_for_query(query)?;
+        let query_embedding =
+            crate::contention::lane::with_lane(crate::contention::lane::Lane::Query, || {
+                self.embedder.encode_for_query(query)
+            })?;
         let query_dim = query_embedding.len();
         let mut bi_scores: Vec<f32> = Vec::with_capacity(candidates.len());
         for (_, content, _, stored) in &candidates {

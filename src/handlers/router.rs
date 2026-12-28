@@ -13,10 +13,10 @@ use std::sync::Arc;
 use super::state::MultiUserMemoryManager;
 use super::{
     ab_testing, admin, compression, consolidation, context_blocks, crud, datasets, dials, docs,
-    external_dimensions, facts, files, gap_analysis, graph, health, ingest, integrations, keys,
-    lineage, memory_ops, mif, prompt_gen, query, recall, remember, replica, replication, search,
-    seed, sessions, sleep_time, spaces, storage_migration, todos, ui, user_admin, user_auth, users,
-    visualization, webhooks,
+    embedder_swap, external_dimensions, facts, files, gap_analysis, graph, health, ingest,
+    integrations, keys, lineage, memory_ops, mif, prompt_gen, query, recall, remember, replica,
+    replication, search, seed, sessions, sleep_time, spaces, storage_migration, todos, ui,
+    user_admin, user_auth, users, visualization, webhooks,
 };
 
 /// Application state type alias
@@ -410,6 +410,17 @@ pub fn build_protected_routes(state: AppState, metrics_public: bool) -> Router {
             post(storage_migration::migrate),
         )
         // =================================================================
+        // PRIMARY EMBEDDER SWAP — admin key checked in-handler
+        // =================================================================
+        .route(
+            "/api/admin/embedder/swap",
+            get(embedder_swap::status).post(embedder_swap::begin),
+        )
+        .route(
+            "/api/admin/embedder/swap/cancel",
+            post(embedder_swap::cancel),
+        )
+        // =================================================================
         // LIVE REPLICATION — admin key checked in-handler
         // =================================================================
         .route("/api/admin/replication/status", get(replication::status))
@@ -436,6 +447,10 @@ pub fn build_protected_routes(state: AppState, metrics_public: bool) -> Router {
         .route(
             "/api/index/repair",
             post(consolidation::repair_vector_index),
+        )
+        .route(
+            "/api/index/repair/mode",
+            get(consolidation::get_repair_mode).post(consolidation::set_repair_mode),
         )
         .route("/api/index/rebuild", post(consolidation::rebuild_index))
         .route("/api/index/reembed", post(consolidation::reembed_all))

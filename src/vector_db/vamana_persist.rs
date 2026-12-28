@@ -35,16 +35,18 @@
 
 use anyhow::{anyhow, Result};
 use dashmap::DashMap;
-use memmap2::{Mmap, MmapMut};
+use memmap2::Mmap;
 use parking_lot::Mutex;
 use std::collections::HashSet;
 use std::fs::{File, OpenOptions};
-use std::io::{BufReader, Read};
+use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
-use tracing::info;
+use tracing::{info, warn};
 
-use super::vamana::{DistanceMetric, VamanaConfig, VamanaIndex, VamanaNode, VectorStorage};
+use super::vamana::{DistanceMetric, VamanaConfig, VamanaIndex, VamanaNode};
+use super::vamana_storage::{write_f32s, VectorStorage, CAN_MAP_ROWS};
 
 const MAGIC: [u8; 4] = *b"VAMA";
 const VERSION: u32 = 1;
@@ -155,15 +157,48 @@ impl VamanaHeader {
     }
 }
 
-/// Compute checksum for data integrity
+/// FNV-1a over everything after the header.
 fn compute_checksum(data: &[u8]) -> u64 {
-    // Simple xxhash-style checksum
-    let mut hash: u64 = 0xcbf29ce484222325; // FNV offset basis
-    for byte in data {
-        hash ^= *byte as u64;
-        hash = hash.wrapping_mul(0x100000001b3); // FNV prime
+    let mut hash = Fnv::default();
+    hash.update(data);
+    hash.0
+}
+
+struct Fnv(u64);
+
+impl Default for Fnv {
+    fn default() -> Self {
+        Self(0xcbf29ce484222325)
     }
-    hash
+}
+
+impl Fnv {
+    fn update(&mut self, data: &[u8]) {
+        for byte in data {
+            self.0 ^= *byte as u64;
+            self.0 = self.0.wrapping_mul(0x100000001b3);
+        }
+    }
+}
+
+/// Writes the bytes after the header, hashing them as they pass.
+struct HashingWriter<W: Write> {
+    inner: W,
+    hash: Fnv,
+    written: usize,
+}
+
+impl<W: Write> Write for HashingWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        self.hash.update(&buf[..n]);
+        self.written += n;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
 }
 
 /// Sibling temp file a save writes before renaming it over `path`.
@@ -179,7 +214,7 @@ fn saving_path(path: &Path) -> PathBuf {
 /// shutdown fallback saved the indices a timed-out flush was still saving.
 static SAVE_LOCKS: LazyLock<DashMap<PathBuf, Arc<Mutex<()>>>> = LazyLock::new(DashMap::new);
 
-fn save_lock(path: &Path) -> Arc<Mutex<()>> {
+pub(crate) fn save_lock(path: &Path) -> Arc<Mutex<()>> {
     SAVE_LOCKS.entry(path.to_path_buf()).or_default().clone()
 }
 
@@ -304,60 +339,69 @@ impl VamanaIndex {
     /// Serializes the entire index (graph + vectors) to a binary file.
     /// Can be loaded back with `load_from_file()`.
     ///
-    /// The index is copied out under its locks and written without them: writing a
-    /// large index takes tens of seconds (77.7 s measured), and every insert waits on
-    /// these locks. The bytes go to a sibling temp file that is synced, then renamed
-    /// over `path` and the directory synced, so a crash or SIGKILL mid-save leaves the
-    /// previous file whole instead of a truncated one that forces a rebuild on open.
-    /// Saves to one path run one at a time, each copying the index when its turn
-    /// comes, so the last to finish writes the newest state.
+    /// The graph is copied out under the index locks and the vectors are snapshotted (rows
+    /// never change once stored, so the snapshot shares them), then the file is written
+    /// without the locks: writing a large index takes tens of seconds (77.7 s measured), and
+    /// every insert waits on these locks. The bytes stream from the stored rows, never a
+    /// flattened copy, to a sibling temp file that is synced, then renamed over `path` and
+    /// the directory synced, so a crash or SIGKILL mid-save leaves the previous file whole
+    /// instead of a truncated one that forces a rebuild on open. The rows written are then
+    /// read from a mapping of the new file instead of the heap. Saves to one path run one at
+    /// a time, each snapshotting the index when its turn comes, so the last to finish writes
+    /// the newest state.
     pub fn save_to_file(&self, path: &Path) -> Result<()> {
         let lock = save_lock(path);
         let _saving = lock.lock();
         let start = std::time::Instant::now();
 
-        let (vector_data, neighbor_counts, neighbors, deleted, medoid, num_vectors, inserts) = {
+        let (rows, neighbor_counts, neighbors, deleted, medoid, inserts, generation) = {
             let graph = self.graph.read();
             let vectors = self.vectors.read();
             let deleted_ids = self.deleted_ids.read();
-            let vector_data: Vec<f32> = match &*vectors {
-                VectorStorage::Memory(vecs) => vecs.iter().flatten().copied().collect(),
-                VectorStorage::Mmap {
-                    mmap,
-                    dimension,
-                    num_vectors,
-                } => {
-                    let total_floats = dimension * num_vectors;
-                    mmap[..total_floats * 4]
-                        .chunks_exact(4)
-                        .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
-                        .collect()
-                }
-            };
-            let neighbor_counts: Vec<u16> = graph
+            // Read before any state: a change bumps the generation after it lands, so every
+            // change up to this generation is in what is read below.
+            let generation = self.generation.load(Ordering::Acquire);
+            let num_vectors = self.num_vectors.load(Ordering::Acquire);
+            let nodes = graph.get(..num_vectors).ok_or_else(|| {
+                anyhow!(
+                    "Vamana graph holds {} nodes for {num_vectors} vectors",
+                    graph.len()
+                )
+            })?;
+            if vectors.dimension() != self.config.dimension {
+                return Err(anyhow!(
+                    "Vamana storage is {}d, the index {}d",
+                    vectors.dimension(),
+                    self.config.dimension
+                ));
+            }
+            let rows = vectors.snapshot(num_vectors)?;
+            let neighbor_counts: Vec<u16> = nodes
                 .iter()
                 .map(|node| node.neighbors.len() as u16)
                 .collect();
-            let neighbors: Vec<u32> = graph
+            let neighbors: Vec<u32> = nodes
                 .iter()
                 .flat_map(|node| node.neighbors.iter().copied())
                 .collect();
-            let deleted: Vec<u32> = deleted_ids.iter().copied().collect();
+            let mut deleted: Vec<u32> = deleted_ids.iter().copied().collect();
+            deleted.sort_unstable();
             (
-                vector_data,
+                rows,
                 neighbor_counts,
                 neighbors,
                 deleted,
                 *self.medoid.read(),
-                self.num_vectors.load(std::sync::atomic::Ordering::Acquire),
-                self.incremental_inserts
-                    .load(std::sync::atomic::Ordering::Acquire),
+                self.incremental_inserts.load(Ordering::Acquire),
+                generation,
             )
         };
+        let num_vectors = rows.len();
+        let dimension = self.config.dimension;
 
         let mut header = VamanaHeader::new(
             num_vectors,
-            self.config.dimension,
+            dimension,
             self.config.max_degree,
             medoid,
             self.config.distance_metric,
@@ -371,7 +415,7 @@ impl VamanaIndex {
             HEADER_SIZE + deleted_section_size + graph_section_size,
             ALIGNMENT,
         );
-        let total_size = vectors_offset + vector_data.len() * 4;
+        let total_size = vectors_offset + num_vectors * dimension * 4;
 
         let tmp_path = saving_path(path);
         let file = OpenOptions::new()
@@ -381,44 +425,72 @@ impl VamanaIndex {
             .truncate(true)
             .open(&tmp_path)?;
         let written = (|| -> Result<()> {
-            file.set_len(total_size as u64)?;
-            let mut mmap = unsafe { MmapMut::map_mut(&file)? };
-
-            let mut offset = HEADER_SIZE;
+            let mut buffered = BufWriter::with_capacity(1 << 20, &file);
+            buffered.write_all(&[0u8; HEADER_SIZE])?;
+            let mut out = HashingWriter {
+                inner: buffered,
+                hash: Fnv::default(),
+                written: HEADER_SIZE,
+            };
             for &id in &deleted {
-                mmap[offset..offset + 4].copy_from_slice(&id.to_le_bytes());
-                offset += 4;
+                out.write_all(&id.to_le_bytes())?;
             }
             let mut next = 0usize;
             for &count in &neighbor_counts {
-                mmap[offset..offset + 2].copy_from_slice(&count.to_le_bytes());
-                offset += 2;
+                out.write_all(&count.to_le_bytes())?;
                 for &neighbor in &neighbors[next..next + count as usize] {
-                    mmap[offset..offset + 4].copy_from_slice(&neighbor.to_le_bytes());
-                    offset += 4;
+                    out.write_all(&neighbor.to_le_bytes())?;
                 }
                 next += count as usize;
             }
-            offset = vectors_offset;
-            for val in &vector_data {
-                mmap[offset..offset + 4].copy_from_slice(&val.to_le_bytes());
-                offset += 4;
+            out.write_all(&vec![0u8; vectors_offset - out.written])?;
+            for segment in rows.segments() {
+                write_f32s(&mut out, segment)?;
             }
-
-            header.checksum = compute_checksum(&mmap[HEADER_SIZE..]);
-            mmap[..HEADER_SIZE].copy_from_slice(&header.to_bytes());
-            mmap.flush()?;
-            drop(mmap);
+            if out.written != total_size {
+                return Err(anyhow!(
+                    "Vamana save wrote {} bytes, the layout needs {total_size}",
+                    out.written
+                ));
+            }
+            header.checksum = out.hash.0;
+            let mut buffered = out.inner;
+            buffered.seek(SeekFrom::Start(0))?;
+            buffered.write_all(&header.to_bytes())?;
+            buffered.flush()?;
+            drop(buffered);
             file.sync_all()?;
             Ok(())
         })();
-        drop(file);
         if let Err(e) = written.and_then(|()| {
             std::fs::rename(&tmp_path, path)?;
             sync_parent_dir(path)
         }) {
+            drop(file);
             let _ = std::fs::remove_file(&tmp_path);
             return Err(e);
+        }
+        self.saved_generation.store(generation, Ordering::Release);
+
+        if CAN_MAP_ROWS && num_vectors > 0 {
+            // SAFETY: the file was written and synced above, and is only ever replaced by a
+            // rename, never rewritten in place.
+            let remapped = unsafe { Mmap::map(&file) }
+                .map_err(anyhow::Error::from)
+                .and_then(|map| {
+                    self.vectors
+                        .write()
+                        .rebase(&rows, Arc::new(map), vectors_offset)
+                });
+            match remapped {
+                Ok(true) => {}
+                Ok(false) => {
+                    info!("Vamana vectors were replaced during the save; they stay where they are")
+                }
+                Err(e) => {
+                    warn!("Vamana vectors stay on the heap: mapping the saved file failed: {e:#}")
+                }
+            }
         }
 
         info!(
@@ -433,8 +505,8 @@ impl VamanaIndex {
 
     /// Load index from file
     ///
-    /// Uses mmap for zero-copy access to vectors.
-    /// Returns immediately - vectors are demand-paged by OS.
+    /// The vectors are read in place from a read-only mapping of the file, so they cost page
+    /// cache the OS can drop rather than heap; vectors added later go to the heap.
     pub fn load_from_file(path: &Path) -> Result<Self> {
         let start = std::time::Instant::now();
 
@@ -517,40 +589,30 @@ impl VamanaIndex {
             "vector section",
         )?;
 
-        // Read vectors into memory (could also keep mmap'd)
-        let vectors_bytes = &mmap[vectors_offset..vectors_offset + vector_section_size];
-        let mut vectors = Vec::with_capacity(num_vectors);
-        for i in 0..num_vectors {
-            let start = checked_mul(
-                checked_mul(i, dimension, "vector row offset")?,
-                4,
-                "vector row byte offset",
-            )?;
-            let end = checked_add(
-                start,
-                checked_mul(dimension, 4, "vector row byte length")?,
-                "vector row end",
-            )?;
-            let vec: Vec<f32> = vectors_bytes[start..end]
-                .chunks_exact(4)
-                .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
-                .collect();
-            vectors.push(vec);
-        }
+        let map = Arc::new(mmap);
+        let vectors = if CAN_MAP_ROWS {
+            VectorStorage::mapped(dimension, map, vectors_offset, num_vectors)?
+        } else {
+            VectorStorage::from_le_bytes(
+                dimension,
+                &map[vectors_offset..vectors_offset + vector_section_size],
+                num_vectors,
+            )?
+        };
 
         let config = VamanaConfig {
             max_degree: header.max_degree as usize,
             search_list_size: 75, // Default, not persisted
             alpha: 1.2,           // Default, not persisted
             dimension,
-            use_mmap: false, // Loaded into memory
+            use_mmap: false,
             distance_metric: header.distance_metric_enum(),
         };
 
         let index = VamanaIndex {
             config,
             graph: std::sync::Arc::new(parking_lot::RwLock::new(graph)),
-            vectors: std::sync::Arc::new(parking_lot::RwLock::new(VectorStorage::Memory(vectors))),
+            vectors: std::sync::Arc::new(parking_lot::RwLock::new(vectors)),
             medoid: std::sync::Arc::new(parking_lot::RwLock::new(header.medoid)),
             num_vectors: std::sync::atomic::AtomicUsize::new(num_vectors),
             storage_path: Some(path.to_path_buf()),
@@ -560,6 +622,8 @@ impl VamanaIndex {
             rebuilding: std::sync::atomic::AtomicBool::new(false),
             deleted_ids: std::sync::Arc::new(parking_lot::RwLock::new(deleted_ids)),
             exact_search_max: super::vamana::EXACT_SEARCH_MAX_VECTORS,
+            generation: AtomicU64::new(0),
+            saved_generation: AtomicU64::new(0),
         };
 
         info!(
@@ -611,6 +675,7 @@ impl VamanaIndex {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use memmap2::MmapMut;
     use tempfile::tempdir;
 
     #[test]
@@ -817,5 +882,218 @@ mod tests {
         assert!(VamanaIndex::verify_index_file(&path).unwrap());
         assert_eq!(VamanaIndex::load_from_file(&path).unwrap().len(), 1_000);
         assert!(!saving_path(&path).exists());
+    }
+
+    fn spread(n: usize, dimension: usize, seed: usize) -> Vec<Vec<f32>> {
+        (0..n)
+            .map(|i| {
+                let v: Vec<f32> = (0..dimension)
+                    .map(|j| (((i + seed) * 31 + j * 17) % 97) as f32 / 97.0 + 0.01)
+                    .collect();
+                let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+                v.into_iter().map(|x| x / norm).collect()
+            })
+            .collect()
+    }
+
+    fn built(n: usize, dimension: usize) -> VamanaIndex {
+        let mut index = VamanaIndex::new(VamanaConfig {
+            dimension,
+            max_degree: 8,
+            use_mmap: false,
+            ..Default::default()
+        })
+        .unwrap();
+        index.build(spread(n, dimension, 0)).unwrap();
+        index
+    }
+
+    #[test]
+    fn a_loaded_index_reads_its_vectors_from_the_file_not_the_heap() {
+        let temp_dir = tempdir().unwrap();
+        let path = temp_dir.path().join("index.vamana");
+        let index = built(40, 8);
+        index.save_to_file(&path).unwrap();
+
+        let loaded = VamanaIndex::load_from_file(&path).unwrap();
+        let expected = if CAN_MAP_ROWS { 40 } else { 0 };
+        assert_eq!(loaded.vectors.read().mapped_rows(), expected);
+        assert_eq!(loaded.extract_all_vectors(), index.extract_all_vectors());
+        let query = index.vector(7).unwrap();
+        assert_eq!(loaded.search(&query, 1).unwrap()[0].0, 7);
+    }
+
+    #[test]
+    fn vectors_added_after_a_load_go_to_the_heap_behind_the_mapped_ones() {
+        let temp_dir = tempdir().unwrap();
+        let path = temp_dir.path().join("index.vamana");
+        built(30, 8).save_to_file(&path).unwrap();
+
+        let mut loaded = VamanaIndex::load_from_file(&path).unwrap();
+        let added = spread(5, 8, 1_000);
+        for vector in &added {
+            loaded.add_vector(vector.clone()).unwrap();
+        }
+        let storage = loaded.vectors.read();
+        assert_eq!(storage.len(), 35);
+        assert_eq!(storage.mapped_rows(), if CAN_MAP_ROWS { 30 } else { 0 });
+        assert_eq!(storage.row(32).unwrap(), added[2].as_slice());
+    }
+
+    #[test]
+    fn a_save_from_mapped_and_heap_rows_round_trips_byte_for_byte_and_maps_what_it_wrote() {
+        let temp_dir = tempdir().unwrap();
+        let first = temp_dir.path().join("first.vamana");
+        let second = temp_dir.path().join("second.vamana");
+        let third = temp_dir.path().join("third.vamana");
+        built(50, 8).save_to_file(&first).unwrap();
+
+        let mut index = VamanaIndex::load_from_file(&first).unwrap();
+        for vector in spread(1_100, 8, 500) {
+            index.add_vector(vector).unwrap();
+        }
+        for id in [3, 17, 1_040] {
+            index.mark_deleted(id);
+        }
+        let expected = index.extract_all_vectors();
+        index.save_to_file(&second).unwrap();
+        assert!(VamanaIndex::verify_index_file(&second).unwrap());
+        if CAN_MAP_ROWS {
+            assert_eq!(
+                index.vectors.read().mapped_rows(),
+                1_150,
+                "every row saved is read from the new file"
+            );
+        }
+        assert_eq!(index.extract_all_vectors(), expected);
+
+        let reloaded = VamanaIndex::load_from_file(&second).unwrap();
+        assert_eq!(reloaded.extract_all_vectors(), expected);
+        assert_eq!(reloaded.deleted_count(), 3);
+        reloaded.save_to_file(&third).unwrap();
+        assert_eq!(
+            std::fs::read(&second).unwrap(),
+            std::fs::read(&third).unwrap(),
+            "a loaded index saves the bytes it was loaded from"
+        );
+    }
+
+    #[test]
+    fn a_mapping_of_a_replaced_file_keeps_reading_its_rows() {
+        let temp_dir = tempdir().unwrap();
+        let path = temp_dir.path().join("index.vamana");
+        built(20, 8).save_to_file(&path).unwrap();
+        let mapped = VamanaIndex::load_from_file(&path).unwrap();
+        let before = mapped.extract_all_vectors();
+
+        built(60, 8).save_to_file(&path).unwrap();
+        assert_eq!(mapped.extract_all_vectors(), before);
+        assert_eq!(VamanaIndex::load_from_file(&path).unwrap().len(), 60);
+    }
+
+    #[test]
+    fn only_a_change_since_the_last_save_or_load_leaves_unsaved_changes() {
+        let temp_dir = tempdir().unwrap();
+        let path = temp_dir.path().join("index.vamana");
+        let mut index = built(20, 8);
+        assert!(index.has_unsaved_changes(), "a built index was never saved");
+        index.save_to_file(&path).unwrap();
+        assert!(!index.has_unsaved_changes());
+
+        index.mark_deleted(4);
+        assert!(index.has_unsaved_changes(), "a delete is a change");
+        index.save_to_file(&path).unwrap();
+        index.mark_deleted(4);
+        assert!(
+            !index.has_unsaved_changes(),
+            "deleting a deleted id changes nothing"
+        );
+        index.add_vector(spread(1, 8, 99).remove(0)).unwrap();
+        assert!(index.has_unsaved_changes(), "an insert is a change");
+
+        let loaded = VamanaIndex::load_from_file(&path).unwrap();
+        assert!(
+            !loaded.has_unsaved_changes(),
+            "a loaded index matches its file"
+        );
+        loaded.reset_incremental_counter();
+        assert!(
+            loaded.has_unsaved_changes(),
+            "the insert counter is saved too"
+        );
+    }
+
+    /// A version 1 file written field by field from the layout in this module's docs, as
+    /// every release before mapped loads wrote it.
+    fn hand_written_v1(path: &Path) -> (Vec<Vec<f32>>, Vec<Vec<u32>>, Vec<u32>) {
+        let dimension = 3usize;
+        let vectors: Vec<Vec<f32>> = (0..4)
+            .map(|i| (0..dimension).map(|j| (i * 10 + j) as f32 + 0.5).collect())
+            .collect();
+        let neighbors: Vec<Vec<u32>> = vec![vec![1, 2], vec![0], vec![3, 0, 1], vec![]];
+        let deleted = vec![1u32, 3];
+
+        let mut body = Vec::new();
+        for id in &deleted {
+            body.extend_from_slice(&id.to_le_bytes());
+        }
+        for node in &neighbors {
+            body.extend_from_slice(&(node.len() as u16).to_le_bytes());
+            for n in node {
+                body.extend_from_slice(&n.to_le_bytes());
+            }
+        }
+        let vectors_offset = align_to(HEADER_SIZE + body.len(), ALIGNMENT);
+        body.resize(vectors_offset - HEADER_SIZE, 0);
+        for v in &vectors {
+            for x in v {
+                body.extend_from_slice(&x.to_le_bytes());
+            }
+        }
+        let mut header = VamanaHeader::new(
+            vectors.len(),
+            dimension,
+            8,
+            2,
+            DistanceMetric::Euclidean,
+            deleted.len(),
+            7,
+        );
+        header.checksum = compute_checksum(&body);
+        let mut file = header.to_bytes().to_vec();
+        file.extend_from_slice(&body);
+        std::fs::write(path, file).unwrap();
+        (vectors, neighbors, deleted)
+    }
+
+    #[test]
+    fn a_version_1_file_loads_and_saves_back_to_the_same_bytes() {
+        let temp_dir = tempdir().unwrap();
+        let old = temp_dir.path().join("old.vamana");
+        let resaved = temp_dir.path().join("resaved.vamana");
+        let (vectors, neighbors, deleted) = hand_written_v1(&old);
+
+        assert!(VamanaIndex::verify_index_file(&old).unwrap());
+        let index = VamanaIndex::load_from_file(&old).unwrap();
+        assert_eq!(index.extract_all_vectors(), vectors);
+        let graph: Vec<Vec<u32>> = index
+            .graph
+            .read()
+            .iter()
+            .map(|node| node.neighbors.clone())
+            .collect();
+        assert_eq!(graph, neighbors);
+        let mut loaded_deleted: Vec<u32> = index.deleted_ids.read().iter().copied().collect();
+        loaded_deleted.sort_unstable();
+        assert_eq!(loaded_deleted, deleted);
+        assert_eq!(*index.medoid.read(), 2);
+        assert_eq!(index.incremental_insert_count(), 7);
+        assert_eq!(index.config.distance_metric, DistanceMetric::Euclidean);
+
+        index.save_to_file(&resaved).unwrap();
+        assert_eq!(
+            std::fs::read(&old).unwrap(),
+            std::fs::read(&resaved).unwrap()
+        );
     }
 }
