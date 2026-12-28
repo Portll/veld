@@ -111,7 +111,7 @@ fn batch_mode() -> BatchMode {
 
 fn build_session(model_path: &std::path::Path, threading: OrtThreading) -> Result<Session> {
     threading
-        .apply(Session::builder().context("Failed to create session builder")?)?
+        .session_builder()?
         .commit_from_file(model_path)
         .context("Failed to load ONNX model")
 }

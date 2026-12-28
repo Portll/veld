@@ -211,8 +211,8 @@ impl LazyNerModel {
         );
 
         let session = threading
-            .apply(Session::builder().context("Failed to create NER session builder")?)
-            .context("Failed to configure NER session threading")?
+            .session_builder()
+            .context("Failed to configure the NER session")?
             .commit_from_file(&config.model_path)
             .context("Failed to load NER ONNX model")?;
 
