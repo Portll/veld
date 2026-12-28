@@ -51,8 +51,8 @@ echo "==> Smoke-testing $BASE"
 # 1. Root index loads.
 check_url "$BASE/" "Veld"
 
-# 2. Search index is reachable (mdBook serves it as searchindex.json).
-check_status "$BASE/searchindex.json"
+# 2. Search index is reachable and holds this book. mdBook 0.4.52 writes searchindex.js only.
+check_url "$BASE/searchindex.js" "reference/http-api.html"
 
 # 3. A known reference page exists and lists a known route.
 check_url "$BASE/reference/http-api.html" "/api/remember"

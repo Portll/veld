@@ -2,7 +2,8 @@ name: Recall Gate
 
 # Measures retrieval quality on the 100-case LoCoMo gate with `recall-eval`, once per storage engine.
 # Each engine's run is gated against tests/recall/locomo-gate-baseline.json, and the two engines'
-# scores must be equal. Weekly and on demand, not per push: the Actions budget (2026-09-27 ruling
+# scores must be equal. Both engines run on one runner: ONNX Runtime picks its kernels by CPU, so
+# engines measured on two runner classes embed the same text differently. Weekly and on demand, not per push: the Actions budget (2026-09-27 ruling
 # in ci.yml) cannot carry two release builds on every commit. A retrieval, graph or NER port runs
 # it by dispatch before it lands (docs/upstream/PLAN.md, 1.5).
 
@@ -214,30 +215,21 @@ env:
 
 jobs:
   gate:
-    name: Recall gate (${{ matrix.engine }})
+    name: Recall gate (rocksdb and redb)
     runs-on: ubuntu-latest
     # A recording runs every model live on every call, then scores the rest of the 100 x 629
     # cross-encoder table, so it gets longer. The full and held-out suites (5,882 and 5,253
     # turns, over a thousand questions each, reranked) get the job maximum: upstream's runs of
     # the full suite were cancelled at 60 minutes.
     timeout-minutes: ${{ (github.event.inputs.suite == 'locomo' || github.event.inputs.suite == 'locomo-holdout') && 360 || github.event.inputs.model_tape == 'record' && 180 || 90 }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - engine: rocksdb
-            features: ''
-          - engine: redb
-            features: '--no-default-features --features storage-redb'
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: recall-eval-${{ matrix.engine }}
+          shared-key: recall-eval-both
 
       - name: Install LLVM
-        if: matrix.engine == 'rocksdb'
         run: |
           sudo apt-get update
           sudo apt-get install -y llvm-dev libclang-dev clang
@@ -253,7 +245,7 @@ jobs:
       - name: Fetch the ONNX runtime and the embedder
         if: steps.models.outputs.cache-hit != 'true'
         run: >-
-          cargo run --release --quiet --bin model-fetch ${{ matrix.features }} -- --onnxruntime
+          cargo run --release --quiet --bin model-fetch -- --onnxruntime
           ${{ env.EMBEDDER == 'arctic-embed-xs' && '--arctic-xs' || env.EMBEDDER == 'nomic-embed-text-v1.5' && '--nomic' || '--minilm' }}
 
       # The cross-encoder downloads itself on first use; the models cache above is saved only on
@@ -319,8 +311,17 @@ jobs:
           echo "Model tape: mode=$MODEL_TAPE path=${TAPE_PATH:-<none, models run live>}"
           echo "TAPE_PATH=$TAPE_PATH" >> "$GITHUB_ENV"
 
-      - name: Build recall-eval
-        run: cargo build --release --bin recall-eval ${{ matrix.features }}
+      - name: Build recall-eval for each engine
+        run: |
+          set -euo pipefail
+          mkdir -p engines
+          cargo build --release --bin recall-eval
+          cp target/release/recall-eval engines/recall-eval-rocksdb
+          cargo build --release --bin recall-eval --no-default-features --features storage-redb
+          cp target/release/recall-eval engines/recall-eval-redb
+
+      - name: Name the CPU the models run on
+        run: grep -m1 'model name' /proc/cpuinfo
 
       - name: Apply dial overrides
         if: github.event.inputs.dials != ''
@@ -367,7 +368,6 @@ jobs:
           VELD_DIALS_ENABLE_SIGNALS: ${{ github.event.inputs.enable_signals || '' }}
           SHODH_EVAL_INGEST: ${{ github.event.inputs.ingest || 'sync' }}
           VELD_SIMILARITY_SCALE: ${{ github.event.inputs.similarity_scale || 'on' }}
-          VELD_MODEL_TAPE_RECORD: ${{ env.MODEL_TAPE == 'record' && format('model-tape-{0}.jsonl.gz', matrix.engine) || '' }}
           VELD_MODEL_TAPE_REPLAY: ${{ env.TAPE_PATH }}
           # minilm-l6-v2 is VELD_EMBEDDER=minilm, nomic-embed-text-v1.5 is VELD_EMBEDDER=nomic;
           # arctic-embed-xs is its own id.
@@ -379,15 +379,30 @@ jobs:
           if [ "$RECORD" != "true" ] && [ "$SUITE" = "locomo-gate" ]; then
             gate_args=(--baseline tests/recall/locomo-gate-baseline.json --tolerance "$TOLERANCE")
           fi
-          ./target/release/recall-eval \
-            --suite "$SUITE" \
-            --layer "$LAYER" \
-            --repeats "$REPEATS" \
-            --output "current-${{ matrix.engine }}.json" \
-            --per-case-output "per-case-${{ matrix.engine }}.json" \
-            "${gate_args[@]}" \
-            --storage ./recall-storage 2>&1 | tee "recall-eval-${{ matrix.engine }}.log"
-          echo "exit_code=$?" >> "$GITHUB_OUTPUT"
+          run_engine() {
+            local engine="$1"
+            if [ "$MODEL_TAPE" = "record" ]; then
+              export VELD_MODEL_TAPE_RECORD="model-tape-$engine.jsonl.gz"
+            fi
+            "./engines/recall-eval-$engine" \
+              --suite "$SUITE" \
+              --layer "$LAYER" \
+              --repeats "$REPEATS" \
+              --output "current-$engine.json" \
+              --per-case-output "per-case-$engine.json" \
+              "${gate_args[@]}" \
+              --storage "./recall-storage-$engine" 2>&1 \
+              | tee "recall-eval-$engine.log" | sed -u "s/^/[$engine] /"
+          }
+          # The harness pins ONNX and rayon to one thread each, so the two runs share four cores.
+          run_engine rocksdb &
+          rocksdb_pid=$!
+          run_engine redb &
+          redb_pid=$!
+          wait "$rocksdb_pid"
+          echo "exit_rocksdb=$?" >> "$GITHUB_OUTPUT"
+          wait "$redb_pid"
+          echo "exit_redb=$?" >> "$GITHUB_OUTPUT"
 
       - name: Test the diff renderer
         if: always()
@@ -399,35 +414,67 @@ jobs:
         working-directory: scripts
         run: python3 test_recall_compare.py
 
-      - name: Render the diff table
-        if: always() && env.SUITE == 'locomo-gate' && hashFiles(format('current-{0}.json', matrix.engine)) != ''
+      - name: Render the diff table (rocksdb)
+        if: always() && env.SUITE == 'locomo-gate' && hashFiles('current-rocksdb.json') != ''
         run: |
           # The per-case pair names the cases that moved; without it a red gate names a metric
           # but not the query that paid for it.
           python3 scripts/recall_diff.py tests/recall/locomo-gate-baseline.json \
-            "current-${{ matrix.engine }}.json" --tolerance "$TOLERANCE" \
+            current-rocksdb.json --tolerance "$TOLERANCE" \
             --baseline-per-case tests/recall/locomo-gate-baseline.per-case.json \
-            --current-per-case "per-case-${{ matrix.engine }}.json" > "recall-diff-${{ matrix.engine }}.md"
-          cat "recall-diff-${{ matrix.engine }}.md" >> "$GITHUB_STEP_SUMMARY"
+            --current-per-case per-case-rocksdb.json > recall-diff-rocksdb.md
+          cat recall-diff-rocksdb.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Render the diff table (redb)
+        if: always() && env.SUITE == 'locomo-gate' && hashFiles('current-redb.json') != ''
+        run: |
+          # The per-case pair names the cases that moved; without it a red gate names a metric
+          # but not the query that paid for it.
+          python3 scripts/recall_diff.py tests/recall/locomo-gate-baseline.json \
+            current-redb.json --tolerance "$TOLERANCE" \
+            --baseline-per-case tests/recall/locomo-gate-baseline.per-case.json \
+            --current-per-case per-case-redb.json > recall-diff-redb.md
+          cat recall-diff-redb.md >> "$GITHUB_STEP_SUMMARY"
 
       - uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: recall-${{ matrix.engine }}
+          name: recall-rocksdb
           path: |
-            current-${{ matrix.engine }}.json
-            per-case-${{ matrix.engine }}.json
-            recall-eval-${{ matrix.engine }}.log
-            recall-diff-${{ matrix.engine }}.md
+            current-rocksdb.json
+            per-case-rocksdb.json
+            recall-eval-rocksdb.log
+            recall-diff-rocksdb.md
           if-no-files-found: warn
           retention-days: 30
 
-      - name: Upload the model tape
-        if: always() && env.MODEL_TAPE == 'record' && hashFiles(format('model-tape-{0}.jsonl.gz', matrix.engine)) != ''
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: recall-redb
+          path: |
+            current-redb.json
+            per-case-redb.json
+            recall-eval-redb.log
+            recall-diff-redb.md
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: Upload the model tape (rocksdb)
+        if: always() && env.MODEL_TAPE == 'record' && hashFiles('model-tape-rocksdb.jsonl.gz') != ''
         uses: actions/upload-artifact@v7
         with:
-          name: model-tape-${{ matrix.engine }}
-          path: model-tape-${{ matrix.engine }}.jsonl.gz
+          name: model-tape-rocksdb
+          path: model-tape-rocksdb.jsonl.gz
+          if-no-files-found: error
+          retention-days: 90
+
+      - name: Upload the model tape (redb)
+        if: always() && env.MODEL_TAPE == 'record' && hashFiles('model-tape-redb.jsonl.gz') != ''
+        uses: actions/upload-artifact@v7
+        with:
+          name: model-tape-redb
+          path: model-tape-redb.jsonl.gz
           if-no-files-found: error
           retention-days: 90
 
@@ -436,14 +483,21 @@ jobs:
       - name: Enforce the gate
         if: always() && steps.run.conclusion == 'success'
         env:
-          EXIT: ${{ steps.run.outputs.exit_code }}
+          EXIT_ROCKSDB: ${{ steps.run.outputs.exit_rocksdb }}
+          EXIT_REDB: ${{ steps.run.outputs.exit_redb }}
         run: |
-          case "$EXIT" in
-            0) echo "::notice::recall gate passed (${{ matrix.engine }}, record=$RECORD)" ;;
-            1) echo "::error::recall regression beyond ${TOLERANCE}% on ${{ matrix.engine }}"; exit 1 ;;
-            2) echo "::error::recall harness infrastructure failure on ${{ matrix.engine }}"; exit 1 ;;
-            *) echo "::error::recall-eval exited with '$EXIT' on ${{ matrix.engine }}"; exit 1 ;;
-          esac
+          failed=0
+          enforce() {
+            case "$2" in
+              0) echo "::notice::recall gate passed ($1, record=$RECORD)" ;;
+              1) echo "::error::recall regression beyond ${TOLERANCE}% on $1"; failed=1 ;;
+              2) echo "::error::recall harness infrastructure failure on $1"; failed=1 ;;
+              *) echo "::error::recall-eval exited with '$2' on $1"; failed=1 ;;
+            esac
+          }
+          enforce rocksdb "$EXIT_ROCKSDB"
+          enforce redb "$EXIT_REDB"
+          exit "$failed"
 
   engines-equal:
     name: Engines score equal

@@ -9,7 +9,7 @@ This directory holds the fixtures, ground truth, and frozen baselines for the re
 | --- | --- |
 | `src/recall_harness/` library (`run_smoke_suite`, `run_longmemeval`) | wired, unit-tested |
 | `recall-eval` binary (`src/bin/recall_eval.rs`, `--suite`, `--layer`, `--baseline`) | ported from upstream `20de49c3`, the revision veld's harness tracks |
-| `.github/workflows/recall.yml` | the recall gate: weekly and on dispatch, once per storage engine |
+| `.github/workflows/recall.yml` | the recall gate: weekly and on dispatch, once per storage engine, both on one runner |
 | `scripts/recall_diff.py`, `scripts/recall_engines_equal.py` | the diff table, and the check that both engines score the same |
 | Smoke corpus + `smoke_cases.jsonl` + `baseline.json` | present, consumed by the library |
 | LOCOMO gate fixtures, `locomo-gate-baseline.json`, `locomo-gate-baseline.per-case.json` | read by the gate |
@@ -88,7 +88,9 @@ moved quality:
 ## Model tapes
 
 ONNX Runtime chooses its kernels by CPU, so the embedder and the cross-encoder return different low
-bits on different runner classes and near-ties flip. A model tape (`src/embeddings/model_tape.rs`)
+bits on different runner classes and near-ties flip. The gate therefore runs both engines on one
+runner, so `Engines score equal` compares storage and not CPUs; the comparison with the baseline
+still crosses runner classes until a tape is pinned. A model tape (`src/embeddings/model_tape.rs`)
 takes the models out of the measurement: `VELD_MODEL_TAPE_RECORD=<path>` records every output the
 MiniLM embedder, the cross-encoder and, when it loads, the neural NER give, keyed by the exact input;
 `VELD_MODEL_TAPE_REPLAY=<path>` answers every call from the tape and runs no model arithmetic. A
