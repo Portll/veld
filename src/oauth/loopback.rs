@@ -71,8 +71,14 @@ pub struct CallbackResult {
 ///   an [`OauthError`] if the request was malformed or the timeout fired.
 pub async fn run_loopback_once(
     timeout: Duration,
-) -> Result<(SocketAddr, String, oneshot::Receiver<Result<CallbackResult, OauthError>>), OauthError>
-{
+) -> Result<
+    (
+        SocketAddr,
+        String,
+        oneshot::Receiver<Result<CallbackResult, OauthError>>,
+    ),
+    OauthError,
+> {
     // Try the bind up to three times — the kernel can hand back a port
     // a firewall has already reserved on certain Windows configs.
     let mut last_err: Option<std::io::Error> = None;
@@ -145,9 +151,7 @@ pub(crate) fn parse_callback_query(target: &str) -> Option<CallbackResult> {
     let mut code: Option<String> = None;
     let mut state: Option<String> = None;
     for pair in query.split('&') {
-        let mut it = pair.splitn(2, '=');
-        let k = it.next()?;
-        let v = it.next()?;
+        let (k, v) = pair.split_once('=')?;
         let v_decoded = percent_decode(v);
         match k {
             "code" => code = Some(v_decoded),

@@ -1,11 +1,12 @@
-//! RocksDB-backed token persistence with entry-atomic refresh dedup.
+//! Token persistence over any [`ColumnStore`], with entry-atomic refresh dedup.
 //!
 //! Records live in the `cf_oauth_tokens` column family (see
 //! [`super::cf_descriptor`]) under the `token:<user_id>:<provider>`
 //! prefix. On-disk tokens are encrypted via
-//! [`crate::encryption::FieldEncryptor`]; in-memory plaintext is held by
-//! [`super::DecryptedOauthRecord`] which uses
-//! [`secrecy::SecretBox<String>`] for redaction.
+//! [`crate::keystore::SecretCryptor`], each bound to its user, provider and
+//! field, so a ciphertext moved to another row or field does not open.
+//! In-memory plaintext is held by [`super::DecryptedOauthRecord`] which
+//! uses [`secrecy::SecretBox<String>`] for redaction.
 //!
 //! # Concurrent refresh
 //!
@@ -19,12 +20,12 @@
 
 use chrono::{Duration as ChronoDuration, Utc};
 use dashmap::DashMap;
-use rocksdb::{ColumnFamily, DB};
 use secrecy::{ExposeSecret, SecretBox};
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
-use crate::encryption::FieldEncryptor;
+use crate::keystore::SecretCryptor;
+use crate::storage::{ColumnStore, FamilyKeyValueStore, KeyValueStore};
 
 use super::{
     decode_oauth_record_with_fallback, DecryptedOauthRecord, OauthError, OauthProvider,
@@ -37,6 +38,9 @@ pub const CF_OAUTH_TOKENS: &str = "oauth_tokens";
 /// Storage-key prefix for per-user, per-provider records.
 pub const KEY_PREFIX_TOKEN: &[u8] = b"token:";
 
+const FIELD_ACCESS: &str = "access";
+const FIELD_REFRESH: &str = "refresh";
+
 /// How close to expiry a token must be before `bearer_for` triggers a
 /// proactive refresh. Tightened from a 5-minute buffer (r2) to 60s
 /// after analysis — most session lifetimes are short, so a longer buffer
@@ -45,44 +49,65 @@ pub const PROACTIVE_REFRESH_BUFFER_SECS: i64 = 60;
 
 /// Persistence + refresh-dedup substrate for OAuth tokens.
 pub struct TokenStore {
-    db: Arc<DB>,
-    encryptor: Arc<FieldEncryptor>,
+    kv: FamilyKeyValueStore,
+    cryptor: SecretCryptor,
     /// Per-(user, provider) refresh mutexes. Entry-atomic via DashMap.
     refresh_locks: DashMap<(String, String), Arc<Mutex<()>>>,
 }
 
 impl TokenStore {
-    /// Wrap a shared DB + encryptor handle. Verifies the
-    /// [`CF_OAUTH_TOKENS`] CF is registered so misconfiguration shows
-    /// up at construction time, not on the first put.
-    pub fn new(db: Arc<DB>, encryptor: Arc<FieldEncryptor>) -> Result<Self, OauthError> {
-        if db.cf_handle(CF_OAUTH_TOKENS).is_none() {
-            return Err(OauthError::Rocksdb(format!(
-                "shared DB is missing the '{}' column family",
-                CF_OAUTH_TOKENS
-            )));
-        }
+    /// Bind to the [`CF_OAUTH_TOKENS`] family of a shared store. On RocksDB
+    /// the family must have been declared when the DB was opened, and a
+    /// missing one fails here rather than on the first put; on redb the
+    /// table is created.
+    pub fn new(store: Arc<dyn ColumnStore>, cryptor: SecretCryptor) -> Result<Self, OauthError> {
+        let kv = FamilyKeyValueStore::new(store, CF_OAUTH_TOKENS).map_err(storage_err)?;
         Ok(Self {
-            db,
-            encryptor,
+            kv,
+            cryptor,
             refresh_locks: DashMap::new(),
         })
     }
 
-    fn cf(&self) -> Result<&ColumnFamily, OauthError> {
-        self.db
-            .cf_handle(CF_OAUTH_TOKENS)
-            .ok_or_else(|| OauthError::Rocksdb(format!("'{CF_OAUTH_TOKENS}' CF disappeared")))
-    }
-
     fn key(user_id: &str, provider: &str) -> Vec<u8> {
-        let mut k =
-            Vec::with_capacity(KEY_PREFIX_TOKEN.len() + user_id.len() + 1 + provider.len());
+        let mut k = Vec::with_capacity(KEY_PREFIX_TOKEN.len() + user_id.len() + 1 + provider.len());
         k.extend_from_slice(KEY_PREFIX_TOKEN);
         k.extend_from_slice(user_id.as_bytes());
         k.push(b':');
         k.extend_from_slice(provider.as_bytes());
         k
+    }
+
+    /// What a sealed token is bound to: its storage key and its field.
+    fn aad(user_id: &str, provider: &str, field: &str) -> Vec<u8> {
+        let mut aad = Self::key(user_id, provider);
+        aad.push(b':');
+        aad.extend_from_slice(field.as_bytes());
+        aad
+    }
+
+    fn seal(
+        &self,
+        rec: &DecryptedOauthRecord,
+        field: &str,
+        plain: &str,
+    ) -> Result<Vec<u8>, OauthError> {
+        self.cryptor
+            .encrypt_content(plain, &Self::aad(&rec.veld_user_id, &rec.provider, field))
+            .map_err(encryption_err)
+    }
+
+    fn open(
+        &self,
+        user_id: &str,
+        provider: &str,
+        field: &str,
+        sealed: &[u8],
+    ) -> Result<SecretBox<String>, OauthError> {
+        self.cryptor
+            .decrypt_content(sealed, &Self::aad(user_id, provider, field))
+            .map(|plain| SecretBox::new(Box::new(plain)))
+            .map_err(encryption_err)
     }
 
     /// Read the on-disk record and decrypt the token fields. Returns
@@ -94,22 +119,22 @@ impl TokenStore {
         user_id: &str,
         provider: &str,
     ) -> Result<DecryptedOauthRecord, OauthError> {
-        let cf = self.cf()?;
         let bytes = self
-            .db
-            .get_cf(cf, Self::key(user_id, provider))?
+            .kv
+            .get_bytes(&Self::key(user_id, provider))
+            .map_err(storage_err)?
             .ok_or(OauthError::NoRecord)?;
         let (rec, _is_legacy) = decode_oauth_record_with_fallback(&bytes)?;
         if rec.access_token_ct.is_empty() || rec.refresh_token_ct.is_empty() {
             return Err(OauthError::MalformedRecord);
         }
-        let access_plain = self.encryptor.decrypt_content(&rec.access_token_ct)?;
-        let refresh_plain = self.encryptor.decrypt_content(&rec.refresh_token_ct)?;
+        let access_token = self.open(user_id, provider, FIELD_ACCESS, &rec.access_token_ct)?;
+        let refresh_token = self.open(user_id, provider, FIELD_REFRESH, &rec.refresh_token_ct)?;
         Ok(DecryptedOauthRecord {
             veld_user_id: rec.veld_user_id,
             provider: rec.provider,
-            access_token: SecretBox::new(Box::new(access_plain)),
-            refresh_token: SecretBox::new(Box::new(refresh_plain)),
+            access_token,
+            refresh_token,
             expires_at: rec.expires_at,
             scopes: rec.scopes,
             obtained_at: rec.obtained_at,
@@ -119,13 +144,8 @@ impl TokenStore {
     /// Encrypt the token fields and persist the record under
     /// `token:<user_id>:<provider>` in [`CF_OAUTH_TOKENS`].
     pub fn write_encrypted(&self, rec: &DecryptedOauthRecord) -> Result<(), OauthError> {
-        let cf = self.cf()?;
-        let access_ct = self
-            .encryptor
-            .encrypt_content(rec.access_token.expose_secret())?;
-        let refresh_ct = self
-            .encryptor
-            .encrypt_content(rec.refresh_token.expose_secret())?;
+        let access_ct = self.seal(rec, FIELD_ACCESS, rec.access_token.expose_secret())?;
+        let refresh_ct = self.seal(rec, FIELD_REFRESH, rec.refresh_token.expose_secret())?;
         let on_disk = OauthRecord {
             veld_user_id: rec.veld_user_id.clone(),
             provider: rec.provider.clone(),
@@ -136,16 +156,17 @@ impl TokenStore {
             obtained_at: rec.obtained_at,
         };
         let bytes = bincode::serde::encode_to_vec(&on_disk, bincode::config::standard())?;
-        self.db
-            .put_cf(cf, Self::key(&rec.veld_user_id, &rec.provider), &bytes)?;
-        Ok(())
+        self.kv
+            .put_bytes(&Self::key(&rec.veld_user_id, &rec.provider), &bytes)
+            .map_err(storage_err)
     }
 
     /// Delete the stored record for `(user_id, provider)`. Used by the
     /// CLI `logout` flow after a successful provider-side revoke.
     pub fn delete(&self, user_id: &str, provider: &str) -> Result<(), OauthError> {
-        let cf = self.cf()?;
-        self.db.delete_cf(cf, Self::key(user_id, provider))?;
+        self.kv
+            .delete_bytes(&Self::key(user_id, provider))
+            .map_err(storage_err)?;
         // Drop the refresh-mutex entry too; it's a slow-growing leak otherwise.
         self.refresh_locks
             .remove(&(user_id.to_string(), provider.to_string()));
@@ -234,6 +255,14 @@ impl TokenStore {
     }
 }
 
+fn storage_err(e: anyhow::Error) -> OauthError {
+    OauthError::Storage(format!("{e:#}"))
+}
+
+fn encryption_err(e: anyhow::Error) -> OauthError {
+    OauthError::Encryption(format!("{e:#}"))
+}
+
 fn needs_refresh(rec: &DecryptedOauthRecord) -> bool {
     let remaining = rec.expires_at - Utc::now();
     remaining <= ChronoDuration::seconds(PROACTIVE_REFRESH_BUFFER_SECS)
@@ -242,21 +271,20 @@ fn needs_refresh(rec: &DecryptedOauthRecord) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
+    use crate::config::StorageBackend;
+    use crate::storage::test_support::{assert_both_backends, column_stores};
     use tempfile::TempDir;
 
-    fn make_store() -> (TokenStore, TempDir) {
-        let dir = TempDir::new().expect("tempdir");
-        let mut opts = rocksdb::Options::default();
-        opts.create_if_missing(true);
-        opts.create_missing_column_families(true);
-        let descriptors = vec![super::super::cf_descriptor()];
-        let db = DB::open_cf_descriptors(&opts, dir.path(), descriptors).expect("open DB");
-        // Fixed-bytes test key — never used outside this module.
-        let key: [u8; 32] = *b"01234567890123456789012345678901";
-        let encryptor = FieldEncryptor::new(&key);
-        let store = TokenStore::new(Arc::new(db), Arc::new(encryptor)).expect("token store");
-        (store, dir)
+    fn stores() -> Vec<(StorageBackend, TokenStore, TempDir)> {
+        let stores: Vec<_> = column_stores(&[CF_OAUTH_TOKENS])
+            .into_iter()
+            .map(|(backend, columns, tmp)| {
+                let cryptor = SecretCryptor::new(zeroize::Zeroizing::new([7u8; 32]));
+                (backend, TokenStore::new(columns, cryptor).unwrap(), tmp)
+            })
+            .collect();
+        assert_both_backends(&stores);
+        stores
     }
 
     fn sample_record(user_id: &str, provider: &str) -> DecryptedOauthRecord {
@@ -271,89 +299,123 @@ mod tests {
         }
     }
 
+    fn raw_record(store: &TokenStore, user_id: &str) -> Vec<u8> {
+        store
+            .kv
+            .get_bytes(&TokenStore::key(user_id, "gdrive"))
+            .unwrap()
+            .unwrap()
+    }
+
     #[test]
-    fn round_trip_record_via_field_encryptor() {
-        let (store, _dir) = make_store();
-        let rec = sample_record("alice", "gdrive");
-        store.write_encrypted(&rec).unwrap();
-        let got = store.read_decrypted("alice", "gdrive").unwrap();
-        assert_eq!(got.veld_user_id, "alice");
-        assert_eq!(got.provider, "gdrive");
-        assert_eq!(got.access_token.expose_secret(), "access-XYZ");
-        assert_eq!(got.refresh_token.expose_secret(), "refresh-XYZ");
-        assert_eq!(got.scopes, vec!["drive.readonly".to_string()]);
+    fn a_sealed_record_reads_back() {
+        for (backend, store, _tmp) in stores() {
+            store
+                .write_encrypted(&sample_record("alice", "gdrive"))
+                .unwrap();
+            let got = store.read_decrypted("alice", "gdrive").unwrap();
+            assert_eq!(got.veld_user_id, "alice", "{backend:?}");
+            assert_eq!(got.provider, "gdrive", "{backend:?}");
+            assert_eq!(got.access_token.expose_secret(), "access-XYZ");
+            assert_eq!(got.refresh_token.expose_secret(), "refresh-XYZ");
+            assert_eq!(got.scopes, vec!["drive.readonly".to_string()]);
+        }
     }
 
     #[test]
     fn no_record_returns_no_record_error() {
-        let (store, _dir) = make_store();
-        let err = store.read_decrypted("bob", "gdrive").unwrap_err();
-        assert!(
-            matches!(err, OauthError::NoRecord),
-            "expected NoRecord, got {err:?}"
-        );
+        for (backend, store, _tmp) in stores() {
+            let err = store.read_decrypted("bob", "gdrive").unwrap_err();
+            assert!(
+                matches!(err, OauthError::NoRecord),
+                "{backend:?}: expected NoRecord, got {err:?}"
+            );
+        }
     }
 
     #[test]
-    fn ciphertext_not_present_in_raw_bytes() {
-        let (store, _dir) = make_store();
-        let rec = sample_record("alice", "gdrive");
-        store.write_encrypted(&rec).unwrap();
-        let cf = store.cf().unwrap();
-        let raw = store
-            .db
-            .get_cf(cf, TokenStore::key("alice", "gdrive"))
-            .unwrap()
-            .unwrap();
-        let raw_str = String::from_utf8_lossy(&raw);
-        assert!(
-            !raw_str.contains("access-XYZ"),
-            "access-XYZ plaintext leaked into RocksDB bytes"
-        );
-        assert!(
-            !raw_str.contains("refresh-XYZ"),
-            "refresh-XYZ plaintext leaked into RocksDB bytes"
-        );
+    fn plaintext_tokens_are_not_in_the_stored_bytes() {
+        for (backend, store, _tmp) in stores() {
+            store
+                .write_encrypted(&sample_record("alice", "gdrive"))
+                .unwrap();
+            let raw = raw_record(&store, "alice");
+            let raw = String::from_utf8_lossy(&raw);
+            assert!(!raw.contains("access-XYZ"), "{backend:?}");
+            assert!(!raw.contains("refresh-XYZ"), "{backend:?}");
+        }
+    }
+
+    #[test]
+    fn a_record_copied_to_another_user_does_not_open() {
+        for (backend, store, _tmp) in stores() {
+            store
+                .write_encrypted(&sample_record("alice", "gdrive"))
+                .unwrap();
+            store
+                .kv
+                .put_bytes(
+                    &TokenStore::key("mallory", "gdrive"),
+                    &raw_record(&store, "alice"),
+                )
+                .unwrap();
+            assert!(
+                matches!(
+                    store.read_decrypted("mallory", "gdrive"),
+                    Err(OauthError::Encryption(_))
+                ),
+                "{backend:?}"
+            );
+        }
     }
 
     #[test]
     fn delete_removes_record_and_refresh_lock() {
-        let (store, _dir) = make_store();
-        let rec = sample_record("alice", "gdrive");
-        store.write_encrypted(&rec).unwrap();
-        store
-            .refresh_locks
-            .insert(("alice".into(), "gdrive".into()), Arc::new(Mutex::new(())));
-        store.delete("alice", "gdrive").unwrap();
-        assert!(matches!(
-            store.read_decrypted("alice", "gdrive"),
-            Err(OauthError::NoRecord)
-        ));
-        assert!(!store
-            .refresh_locks
-            .contains_key(&("alice".into(), "gdrive".into())));
+        for (backend, store, _tmp) in stores() {
+            store
+                .write_encrypted(&sample_record("alice", "gdrive"))
+                .unwrap();
+            store
+                .refresh_locks
+                .insert(("alice".into(), "gdrive".into()), Arc::new(Mutex::new(())));
+            store.delete("alice", "gdrive").unwrap();
+            assert!(
+                matches!(
+                    store.read_decrypted("alice", "gdrive"),
+                    Err(OauthError::NoRecord)
+                ),
+                "{backend:?}"
+            );
+            assert!(!store
+                .refresh_locks
+                .contains_key(&("alice".into(), "gdrive".into())));
+        }
     }
 
     #[test]
     fn malformed_record_when_ciphertext_empty() {
-        let (store, _dir) = make_store();
-        // Hand-craft a record with empty ciphertext and put it directly.
-        let bad = OauthRecord {
-            veld_user_id: "alice".into(),
-            provider: "gdrive".into(),
-            access_token_ct: Vec::new(),
-            refresh_token_ct: Vec::new(),
-            expires_at: Utc::now() + ChronoDuration::hours(1),
-            scopes: vec![],
-            obtained_at: Utc::now(),
-        };
-        let bytes =
-            bincode::serde::encode_to_vec(&bad, bincode::config::standard()).unwrap();
-        store
-            .db
-            .put_cf(store.cf().unwrap(), TokenStore::key("alice", "gdrive"), &bytes)
-            .unwrap();
-        let err = store.read_decrypted("alice", "gdrive").unwrap_err();
-        assert!(matches!(err, OauthError::MalformedRecord));
+        for (backend, store, _tmp) in stores() {
+            let bad = OauthRecord {
+                veld_user_id: "alice".into(),
+                provider: "gdrive".into(),
+                access_token_ct: Vec::new(),
+                refresh_token_ct: Vec::new(),
+                expires_at: Utc::now() + ChronoDuration::hours(1),
+                scopes: vec![],
+                obtained_at: Utc::now(),
+            };
+            let bytes = bincode::serde::encode_to_vec(&bad, bincode::config::standard()).unwrap();
+            store
+                .kv
+                .put_bytes(&TokenStore::key("alice", "gdrive"), &bytes)
+                .unwrap();
+            assert!(
+                matches!(
+                    store.read_decrypted("alice", "gdrive"),
+                    Err(OauthError::MalformedRecord)
+                ),
+                "{backend:?}"
+            );
+        }
     }
 }

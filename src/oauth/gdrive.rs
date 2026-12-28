@@ -35,6 +35,20 @@ const REVOKE_URL: &str = "https://oauth2.googleapis.com/revoke";
 /// Backoff steps used on transient (5xx) refresh failures.
 const BACKOFF_STEPS_SECS: &[u64] = &[1, 2, 4];
 
+/// The oauth2 client with its authorize and token endpoints set.
+type ConfiguredClient = oauth2::Client<
+    oauth2::basic::BasicErrorResponse,
+    oauth2::basic::BasicTokenResponse,
+    oauth2::basic::BasicTokenIntrospectionResponse,
+    oauth2::StandardRevocableToken,
+    oauth2::basic::BasicRevocationErrorResponse,
+    oauth2::EndpointSet,
+    oauth2::EndpointNotSet,
+    oauth2::EndpointNotSet,
+    oauth2::EndpointNotSet,
+    oauth2::EndpointSet,
+>;
+
 /// Provider impl. The `oauth2 v5` typestate makes `BasicClient`
 /// expensive to spell out in type signatures, so we recreate it per
 /// call from the env-sourced credentials and a caller-supplied
@@ -51,15 +65,18 @@ pub struct GDriveOauthProvider {
 
 impl GDriveOauthProvider {
     pub fn new() -> Result<Self, OauthError> {
-        let http = reqwest::Client::builder()
+        let http = crate::tls::http_client_builder()
             .user_agent("veld-oauth/0.1")
             .timeout(Duration::from_secs(30))
             .build()?;
-        let blocking_http = reqwest::blocking::Client::builder()
+        let blocking_http = crate::tls::blocking_http_client_builder()
             .user_agent("veld-oauth/0.1")
             .timeout(Duration::from_secs(30))
             .build()?;
-        Ok(Self { http, blocking_http })
+        Ok(Self {
+            http,
+            blocking_http,
+        })
     }
 
     fn credentials() -> Result<(String, String), OauthError> {
@@ -76,23 +93,7 @@ impl GDriveOauthProvider {
     /// Build the typed oauth2 v5 client for a given redirect URI. The
     /// returned client has `Configured`-state endpoint typestates so
     /// `exchange_code` / `exchange_refresh_token` accept it cleanly.
-    fn build_oauth_client(
-        redirect_uri: &str,
-    ) -> Result<
-        oauth2::Client<
-            oauth2::basic::BasicErrorResponse,
-            oauth2::basic::BasicTokenResponse,
-            oauth2::basic::BasicTokenIntrospectionResponse,
-            oauth2::StandardRevocableToken,
-            oauth2::basic::BasicRevocationErrorResponse,
-            oauth2::EndpointSet,
-            oauth2::EndpointNotSet,
-            oauth2::EndpointNotSet,
-            oauth2::EndpointNotSet,
-            oauth2::EndpointSet,
-        >,
-        OauthError,
-    > {
+    fn build_oauth_client(redirect_uri: &str) -> Result<ConfiguredClient, OauthError> {
         let (id, secret) = Self::credentials()?;
         let auth = AuthUrl::new(AUTH_URL.to_string())
             .map_err(|e| OauthError::InvalidUrl(e.to_string()))?;
@@ -128,7 +129,14 @@ impl GDriveOauthProvider {
         Ok((url, csrf, verifier))
     }
 
-    fn map_token_response(t: oauth2::basic::BasicTokenResponse) -> (SecretBox<String>, Option<SecretBox<String>>, DateTime<Utc>, Vec<String>) {
+    fn map_token_response(
+        t: oauth2::basic::BasicTokenResponse,
+    ) -> (
+        SecretBox<String>,
+        Option<SecretBox<String>>,
+        DateTime<Utc>,
+        Vec<String>,
+    ) {
         let access = SecretBox::new(Box::new(t.access_token().secret().to_string()));
         let refresh = t
             .refresh_token()
@@ -184,15 +192,16 @@ impl OauthProvider for GDriveOauthProvider {
         })
     }
 
-    async fn refresh(
-        &self,
-        refresh_token: &SecretBox<String>,
-    ) -> Result<TokenSet, OauthError> {
+    async fn refresh(&self, refresh_token: &SecretBox<String>) -> Result<TokenSet, OauthError> {
         // The refresh path doesn't need a real redirect URI but the
         // typed client requires one. Use the registered base.
         let client = Self::build_oauth_client("http://127.0.0.1")?;
         let mut last_fatal: Option<OauthError> = None;
-        for (attempt, secs) in BACKOFF_STEPS_SECS.iter().chain(std::iter::once(&0u64)).enumerate() {
+        for (attempt, secs) in BACKOFF_STEPS_SECS
+            .iter()
+            .chain(std::iter::once(&0u64))
+            .enumerate()
+        {
             if attempt > 0 {
                 let jitter_ms: u64 = rand::random::<u64>() % 500;
                 tokio::time::sleep(Duration::from_secs(*secs) + Duration::from_millis(jitter_ms))
@@ -202,16 +211,13 @@ impl OauthProvider for GDriveOauthProvider {
             let http = self.blocking_http.clone();
             let client_clone = client.clone();
             let result = tokio::task::spawn_blocking(move || {
-                client_clone
-                    .exchange_refresh_token(&token)
-                    .request(&http)
+                client_clone.exchange_refresh_token(&token).request(&http)
             })
             .await
             .map_err(|e| OauthError::Oauth2(format!("spawn_blocking join: {e}")))?;
             match result {
                 Ok(t) => {
-                    let (access, refresh, expires_at, scopes) =
-                        Self::map_token_response(t);
+                    let (access, refresh, expires_at, scopes) = Self::map_token_response(t);
                     return Ok(TokenSet {
                         access_token: access,
                         refresh_token: refresh,

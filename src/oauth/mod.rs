@@ -9,7 +9,7 @@
 //! # Storage layout
 //!
 //! All persisted state lives under the [`CF_OAUTH_TOKENS`] column family
-//! in the shared RocksDB instance, mirroring the
+//! of the shared store, on either engine, mirroring the
 //! [`crate::user_auth::store`] pattern:
 //!
 //! | Key shape                          | Value                         |
@@ -17,8 +17,8 @@
 //! | `token:<user_id>:<provider>`       | bincode [`OauthRecord`]       |
 //!
 //! Token plaintext is never written — `access_token_ct` and
-//! `refresh_token_ct` are AES-256-GCM ciphertext from
-//! [`crate::encryption::FieldEncryptor`]. In-memory plaintext is wrapped
+//! `refresh_token_ct` are ciphertext from
+//! [`crate::keystore::SecretCryptor`]. In-memory plaintext is wrapped
 //! in [`secrecy::SecretBox<String>`], whose `Debug` / `Display` impls
 //! print `[REDACTED]`; plaintext extraction requires the explicit
 //! `.expose_secret()` call.
@@ -32,6 +32,7 @@
 //! [`decode_oauth_record_with_fallback`].
 
 use chrono::{DateTime, Utc};
+#[cfg(feature = "rocksdb")]
 use rocksdb::{ColumnFamilyDescriptor, Options};
 use secrecy::SecretBox;
 use serde::{Deserialize, Serialize};
@@ -50,6 +51,7 @@ pub use token_store::{TokenStore, CF_OAUTH_TOKENS, KEY_PREFIX_TOKEN};
 /// Build the column-family descriptor for `cf_oauth_tokens`. Caller is
 /// responsible for handing this to `DB::open_cf_descriptors(...)` at
 /// shared-DB bootstrap time (mirrors [`crate::user_auth::store::cf_descriptor`]).
+#[cfg(feature = "rocksdb")]
 pub fn cf_descriptor() -> ColumnFamilyDescriptor {
     let mut opts = Options::default();
     opts.create_if_missing(true);
@@ -66,9 +68,9 @@ pub struct OauthRecord {
     pub veld_user_id: String,
     /// Lower-case provider identifier, e.g. `"gdrive"`.
     pub provider: String,
-    /// `FieldEncryptor::encrypt_content(access_token_plaintext)`.
+    /// The sealed access token.
     pub access_token_ct: Vec<u8>,
-    /// `FieldEncryptor::encrypt_content(refresh_token_plaintext)`.
+    /// The sealed refresh token.
     pub refresh_token_ct: Vec<u8>,
     /// Wall-clock expiry of the access token.
     pub expires_at: DateTime<Utc>,
@@ -138,25 +140,18 @@ impl LegacyOauthRecordV1 {
     }
 }
 
-/// Decode an `OauthRecord` from RocksDB bytes with the legacy-v1
+/// Decode an `OauthRecord` from stored bytes with the legacy-v1
 /// fallback chain. Returns `(record, is_legacy)` — when `is_legacy` is
 /// true, the on-disk bytes were promoted from an older shape and the
 /// caller may opt to re-write under the current schema to amortize
 /// future reads.
-pub fn decode_oauth_record_with_fallback(
-    bytes: &[u8],
-) -> Result<(OauthRecord, bool), OauthError> {
-    match bincode::serde::decode_from_slice::<OauthRecord, _>(
-        bytes,
-        bincode::config::standard(),
-    ) {
+pub fn decode_oauth_record_with_fallback(bytes: &[u8]) -> Result<(OauthRecord, bool), OauthError> {
+    match bincode::serde::decode_from_slice::<OauthRecord, _>(bytes, bincode::config::standard()) {
         Ok((rec, _)) => Ok((rec, false)),
         Err(_) => {
-            let (legacy, _): (LegacyOauthRecordV1, _) = bincode::serde::decode_from_slice(
-                bytes,
-                bincode::config::standard(),
-            )
-            .map_err(|e| OauthError::Bincode(e.to_string()))?;
+            let (legacy, _): (LegacyOauthRecordV1, _) =
+                bincode::serde::decode_from_slice(bytes, bincode::config::standard())
+                    .map_err(|e| OauthError::Bincode(e.to_string()))?;
             tracing::debug!("Migrated OauthRecord from v1 shape");
             Ok((legacy.upgrade(), true))
         }
@@ -168,7 +163,7 @@ pub fn decode_oauth_record_with_fallback(
 /// dragging in provider-specific dependencies.
 #[derive(thiserror::Error, Debug)]
 pub enum OauthError {
-    #[error("VELD_ENCRYPTION_KEY missing in production environment")]
+    #[error("VELD_KEYSTORE_PATH and VELD_MASTER_PASSPHRASE missing in production environment")]
     EncryptionKeyMissing,
     #[error("VELD_GDRIVE_CLIENT_ID or VELD_GDRIVE_CLIENT_SECRET missing")]
     MissingClientCredentials,
@@ -190,8 +185,8 @@ pub enum OauthError {
     NoRecord,
     #[error("Malformed OAuth record (empty ciphertext or corrupt header)")]
     MalformedRecord,
-    #[error("rocksdb: {0}")]
-    Rocksdb(String),
+    #[error("storage: {0}")]
+    Storage(String),
     #[error("bincode: {0}")]
     Bincode(String),
     #[error("encryption: {0}")]
@@ -204,12 +199,6 @@ pub enum OauthError {
     InvalidUrl(String),
     #[error("io: {0}")]
     Io(String),
-}
-
-impl From<rocksdb::Error> for OauthError {
-    fn from(e: rocksdb::Error) -> Self {
-        OauthError::Rocksdb(e.to_string())
-    }
 }
 
 impl From<bincode::error::EncodeError> for OauthError {
@@ -233,12 +222,6 @@ impl From<reqwest::Error> for OauthError {
 impl From<std::io::Error> for OauthError {
     fn from(e: std::io::Error) -> Self {
         OauthError::Io(e.to_string())
-    }
-}
-
-impl From<anyhow::Error> for OauthError {
-    fn from(e: anyhow::Error) -> Self {
-        OauthError::Encryption(e.to_string())
     }
 }
 
@@ -269,10 +252,7 @@ pub trait OauthProvider: Send + Sync {
     ) -> Result<TokenSet, OauthError>;
 
     /// Use a stored refresh token to obtain a fresh access token.
-    async fn refresh(
-        &self,
-        refresh_token: &SecretBox<String>,
-    ) -> Result<TokenSet, OauthError>;
+    async fn refresh(&self, refresh_token: &SecretBox<String>) -> Result<TokenSet, OauthError>;
 
     /// Tell the provider to invalidate the access token.
     async fn revoke(&self, access_token: &SecretBox<String>) -> Result<(), OauthError>;

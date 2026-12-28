@@ -165,7 +165,7 @@ thiserror = "2.0"
 dotenvy = "0.15"  # Load .env files
 
 # OAuth2 (GDrive connector, Phase-1 provider). v5 typestate.
-oauth2 = { version = "5", default-features = false, features = ["reqwest-blocking", "rustls-tls"] }
+oauth2 = { version = "5", default-features = false, features = ["reqwest-blocking"] }  # TLS comes from the reqwest line below
 secrecy = "0.10"  # SecretBox<String> wrapper for in-memory tokens; type-system enforces no log leak
 open = "5"        # Cross-platform browser opener for `veld oauth login`
 toml = { version = "0.8", default-features = false, features = ["parse"] }  # Parse veld init's config.toml

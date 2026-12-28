@@ -1,10 +1,10 @@
 //! OAuth security-policy gate.
 //!
 //! Currently a single predicate: is this process running in a
-//! production-like environment? Used by `TokenStore::new` to hard-refuse
-//! startup when `VELD_ENCRYPTION_KEY` is unset in production — the
-//! `FieldEncryptor` dev-fallback (plaintext-with-warning) is acceptable
-//! for unit tests but never for tokens.
+//! production-like environment? A caller that finds no keystore configured
+//! uses it to refuse with [`super::OauthError::EncryptionKeyMissing`].
+//! [`super::TokenStore`] itself always needs a cryptor, so a token is never
+//! stored as plaintext in any environment.
 
 /// True iff `VELD_ENV` names a production-class environment. The
 /// predicate is liberal on the "production-strict" side so that an
