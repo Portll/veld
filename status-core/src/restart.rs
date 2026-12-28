@@ -584,6 +584,7 @@ fn request_with_env_file(
 /// `/health` answers again or with the reason it did not.
 pub async fn restart_instance(req: RestartRequest) -> Result<RestartOutcome> {
     let base_url = req.base_url.trim_end_matches('/').to_string();
+    crate::client::install_crypto_provider();
     let http = reqwest::Client::builder()
         .timeout(Duration::from_secs(2))
         .build()?;
@@ -837,6 +838,7 @@ mod tests {
     fn instance_on(port: u16) -> DiscoveredInstance {
         DiscoveredInstance {
             base_url: format!("http://127.0.0.1:{port}"),
+            tls_url: None,
             label: String::new(),
             pid: 4242,
             host: "127.0.0.1".into(),

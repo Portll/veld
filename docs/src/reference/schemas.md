@@ -6,14 +6,11 @@
 
 # HTTP API schemas
 
-The request and response shape of every HTTP route, read from the handler signatures and the types they name: **273** routes over **487** types. `schemas.json` beside this page holds the same facts for tools and tests.
+The request and response shape of every HTTP route, read from the handler signatures and the types they name: **282** routes over **597** types. `schemas.json` beside this page holds the same facts for tools and tests.
 
 **How to read a type.** *Required* means the field has no `Option` and no serde default, so a request without it is rejected and a response always carries it. A field marked *omitted when empty* is left out of a response when it has no value. Enum variants are listed in wire form. `DateTime<Utc>` is an RFC 3339 string, `Uuid` and `MemoryId` are UUID strings, and `Value` is any JSON. A response shown as *opaque* is built by hand in the handler; read the handler for it.
 
 > 1 route registration(s) use a non-literal path or an unrecognised method chain and are not listed; see src/handlers/router.rs.
-
-> Names defined more than once that no `use` line disambiguated, left unlinked:
->   `LearnedWeights`: src/memory/hybrid_search.rs, src/relevance.rs
 
 ## Routes
 
@@ -21,24 +18,27 @@ The request and response shape of every HTTP route, read from the handler signat
 
 | Method | Path | Request | Response |
 |---|---|---|---|
-| `GET` | `/api/ab/summary` | none | `serde_json::Value` |
-| `GET` | `/api/ab/tests` | none | `serde_json::Value` |
+| `GET` | `/api/ab/summary` | none | [`AbSummaryResponse`](#absummaryresponse) |
+| `GET` | `/api/ab/tests` | none | [`AbTestListResponse`](#abtestlistresponse) |
 | `POST` | `/api/ab/tests` | body [`CreateABTestRequest`](#createabtestrequest) | [`ABTestResponse`](#abtestresponse) |
-| `DELETE` | `/api/ab/tests/{test_id}` | path `String` | [`ABTestResponse`](#abtestresponse) |
-| `GET` | `/api/ab/tests/{test_id}` | path `String` | `serde_json::Value` |
-| `GET` | `/api/ab/tests/{test_id}/analyze` | path `String` | `serde_json::Value` |
-| `POST` | `/api/ab/tests/{test_id}/click` | body [`RecordClickRequest`](#recordclickrequest); path `String` | `serde_json::Value` |
-| `POST` | `/api/ab/tests/{test_id}/complete` | path `String` | `serde_json::Value` |
-| `POST` | `/api/ab/tests/{test_id}/feedback` | body [`RecordFeedbackRequest`](#recordfeedbackrequest); path `String` | `serde_json::Value` |
-| `POST` | `/api/ab/tests/{test_id}/impression` | body [`RecordImpressionRequest`](#recordimpressionrequest); path `String` | `serde_json::Value` |
-| `POST` | `/api/ab/tests/{test_id}/pause` | path `String` | [`ABTestResponse`](#abtestresponse) |
-| `POST` | `/api/ab/tests/{test_id}/resume` | path `String` | [`ABTestResponse`](#abtestresponse) |
-| `POST` | `/api/ab/tests/{test_id}/start` | path `String` | [`ABTestResponse`](#abtestresponse) |
+| `DELETE` | `/api/ab/tests/{test_id}` | path `{test_id: String}` | [`ABTestResponse`](#abtestresponse) |
+| `GET` | `/api/ab/tests/{test_id}` | path `{test_id: String}` | [`AbTestDetailResponse`](#abtestdetailresponse) |
+| `GET` | `/api/ab/tests/{test_id}/analyze` | path `{test_id: String}` | [`AbTestAnalysisResponse`](#abtestanalysisresponse) |
+| `POST` | `/api/ab/tests/{test_id}/click` | body [`RecordClickRequest`](#recordclickrequest); path `{test_id: String}` | [`AbRecordResponse`](#abrecordresponse) |
+| `POST` | `/api/ab/tests/{test_id}/complete` | path `{test_id: String}` | [`AbTestCompleteResponse`](#abtestcompleteresponse) |
+| `POST` | `/api/ab/tests/{test_id}/feedback` | body [`RecordFeedbackRequest`](#recordfeedbackrequest); path `{test_id: String}` | [`AbRecordResponse`](#abrecordresponse) |
+| `POST` | `/api/ab/tests/{test_id}/impression` | body [`RecordImpressionRequest`](#recordimpressionrequest); path `{test_id: String}` | [`AbImpressionResponse`](#abimpressionresponse) |
+| `POST` | `/api/ab/tests/{test_id}/pause` | path `{test_id: String}` | [`ABTestResponse`](#abtestresponse) |
+| `POST` | `/api/ab/tests/{test_id}/resume` | path `{test_id: String}` | [`ABTestResponse`](#abtestresponse) |
+| `POST` | `/api/ab/tests/{test_id}/start` | path `{test_id: String}` | [`ABTestResponse`](#abtestresponse) |
 
 ### /admin
 
 | Method | Path | Request | Response |
 |---|---|---|---|
+| `GET` | `/api/admin/embedder/swap` | none | `opaque` |
+| `POST` | `/api/admin/embedder/swap` | body [`StartRequest`](#startrequest) | `opaque` |
+| `POST` | `/api/admin/embedder/swap/cancel` | none | `opaque` |
 | `POST` | `/api/admin/replication/follow` | none | `opaque` |
 | `GET` | `/api/admin/replication/records` | query [`RecordsQuery`](#recordsquery) | `opaque` |
 | `GET` | `/api/admin/replication/status` | none | `opaque` |
@@ -52,7 +52,7 @@ The request and response shape of every HTTP route, read from the handler signat
 
 | Method | Path | Request | Response |
 |---|---|---|---|
-| `POST` | `/api/anchor` | body [`AnchorRequest`](#anchorrequest-handlers-crud) | [`AnchorResponse`](#anchorresponse-handlers-crud) |
+| `POST` | `/api/anchor` | body [`AnchorRequest`](#anchorrequest) | [`AnchorResponse`](#anchorresponse) |
 
 ### /backup
 
@@ -75,13 +75,13 @@ The request and response shape of every HTTP route, read from the handler signat
 
 | Method | Path | Request | Response |
 |---|---|---|---|
-| `POST` | `/api/batch_remember` | body [`BatchRememberRequest`](#batchrememberrequest-handlers-remember) | [`BatchRememberResponse`](#batchrememberresponse-handlers-remember) |
+| `POST` | `/api/batch_remember` | body [`BatchRememberRequest`](#batchrememberrequest) | [`BatchRememberResponse`](#batchrememberresponse) |
 
 ### /brain
 
 | Method | Path | Request | Response |
 |---|---|---|---|
-| `GET` | `/api/brain/{user_id}` | path `String` | [`BrainStateResponse`](#brainstateresponse-handlers-visualization) |
+| `GET` | `/api/brain/{user_id}` | path `{user_id: String}` | [`BrainStateResponse`](#brainstateresponse) |
 
 ### /consolidate
 
@@ -101,22 +101,22 @@ The request and response shape of every HTTP route, read from the handler signat
 
 | Method | Path | Request | Response |
 |---|---|---|---|
-| `POST` | `/api/context` | body [`ProactiveContextRequest`](#proactivecontextrequest-handlers-recall) | [`ProactiveContextResponse`](#proactivecontextresponse-handlers-recall) |
+| `POST` | `/api/context` | body [`ProactiveContextRequest`](#proactivecontextrequest) | [`ProactiveContextResponse`](#proactivecontextresponse) |
 | `GET` | `/api/context/blocks` | query [`BlockQuery`](#blockquery) | [`BlockListResponse`](#blocklistresponse) |
-| `DELETE` | `/api/context/blocks/{key}` | query [`BlockQuery`](#blockquery); path `String` | [`BlockDeleteResponse`](#blockdeleteresponse) |
-| `GET` | `/api/context/blocks/{key}` | query [`BlockQuery`](#blockquery); path `String` | [`BlockResponse`](#blockresponse) |
-| `PUT` | `/api/context/blocks/{key}` | body [`SetBlockRequest`](#setblockrequest); path `String` | [`BlockResponse`](#blockresponse) |
+| `DELETE` | `/api/context/blocks/{key}` | query [`BlockQuery`](#blockquery); path `{key: String}` | [`BlockDeleteResponse`](#blockdeleteresponse) |
+| `GET` | `/api/context/blocks/{key}` | query [`BlockQuery`](#blockquery); path `{key: String}` | [`BlockResponse`](#blockresponse) |
+| `PUT` | `/api/context/blocks/{key}` | body [`SetBlockRequest`](#setblockrequest); path `{key: String}` | [`BlockResponse`](#blockresponse) |
 | `GET` | `/api/context/monitor` | none | `opaque` |
 | `GET` | `/api/context/sse` | none | `Sse<impl futures::Stream<Item = Result<Event, Infallible>>>` |
 | `GET` | `/api/context/status` | none | Vec&lt;[`ContextStatus`](#contextstatus)&gt; |
-| `POST` | `/api/context/status` | body [`ContextStatusRequest`](#contextstatusrequest-handlers-health) | `serde_json::Value` |
+| `POST` | `/api/context/status` | body [`ContextStatusRequest`](#contextstatusrequest) | [`ContextStatusUpdateResponse`](#contextstatusupdateresponse) |
 
 ### /context_status
 
 | Method | Path | Request | Response |
 |---|---|---|---|
 | `GET` | `/api/context_status` | none | Vec&lt;[`ContextStatus`](#contextstatus)&gt; |
-| `POST` | `/api/context_status` | body [`ContextStatusRequest`](#contextstatusrequest-handlers-health) | `serde_json::Value` |
+| `POST` | `/api/context_status` | body [`ContextStatusRequest`](#contextstatusrequest) | [`ContextStatusUpdateResponse`](#contextstatusupdateresponse) |
 
 ### /context_summary
 
@@ -130,11 +130,11 @@ The request and response shape of every HTTP route, read from the handler signat
 |---|---|---|---|
 | `GET` | `/api/datasets` | query [`DatasetUserQuery`](#datasetuserquery) | [`ListDatasetsResponse`](#listdatasetsresponse) |
 | `POST` | `/api/datasets` | body [`CreateDatasetRequest`](#createdatasetrequest) | [`CreateDatasetResponse`](#createdatasetresponse) |
-| `DELETE` | `/api/datasets/{name}` | query [`DatasetUserQuery`](#datasetuserquery); path `String` | [`DropDatasetResponse`](#dropdatasetresponse) |
-| `GET` | `/api/datasets/{name}` | query [`DatasetUserQuery`](#datasetuserquery); path `String` | [`DatasetMetadataResponse`](#datasetmetadataresponse) |
-| `POST` | `/api/datasets/{name}/link` | body [`LinkRequest`](#linkrequest); path `String` | [`LinkResponse`](#linkresponse) |
-| `POST` | `/api/datasets/{name}/query` | body [`QueryRequest`](#queryrequest); path `String` | `opaque` |
-| `POST` | `/api/datasets/{name}/rows` | body [`InsertRowsRequest`](#insertrowsrequest); path `String` | [`InsertRowsResponse`](#insertrowsresponse) |
+| `DELETE` | `/api/datasets/{name}` | query [`DatasetUserQuery`](#datasetuserquery); path `{name: String}` | [`DropDatasetResponse`](#dropdatasetresponse) |
+| `GET` | `/api/datasets/{name}` | query [`DatasetUserQuery`](#datasetuserquery); path `{name: String}` | [`DatasetMetadataResponse`](#datasetmetadataresponse) |
+| `POST` | `/api/datasets/{name}/link` | body [`LinkRequest`](#linkrequest); path `{name: String}` | [`LinkResponse`](#linkresponse) |
+| `POST` | `/api/datasets/{name}/query` | body [`QueryRequest`](#queryrequest); path `{name: String}` | `opaque` |
+| `POST` | `/api/datasets/{name}/rows` | body [`InsertRowsRequest`](#insertrowsrequest); path `{name: String}` | [`InsertRowsResponse`](#insertrowsresponse) |
 
 ### /dials
 
@@ -142,22 +142,22 @@ The request and response shape of every HTTP route, read from the handler signat
 |---|---|---|---|
 | `GET` | `/api/dials` | query [`DialsQuery`](#dialsquery) | [`CognitiveDials`](#cognitivedials) |
 | `PUT` | `/api/dials` | body [`SetDialsRequest`](#setdialsrequest) | [`CognitiveDials`](#cognitivedials) |
-| `GET` | `/api/dials/schema` | none | `serde_json::Value` |
+| `GET` | `/api/dials/schema` | none | [`DialsSchemaResponse`](#dialsschemaresponse) |
 
 ### /embeddings
 
 | Method | Path | Request | Response |
 |---|---|---|---|
 | `GET` | `/api/embeddings/backlog` | query [`EmbeddingBacklogQuery`](#embeddingbacklogquery) | crate::memory::embedding_backlog::[`BacklogReport`](#backlogreport) |
-| `POST` | `/api/embeddings/backlog/drain` | body [`DrainEmbeddingBacklogRequest`](#drainembeddingbacklogrequest) | `serde_json::Value` |
+| `POST` | `/api/embeddings/backlog/drain` | body [`DrainEmbeddingBacklogRequest`](#drainembeddingbacklogrequest) | [`DrainBacklogResponse`](#drainbacklogresponse) |
 
 ### /entity
 
 | Method | Path | Request | Response |
 |---|---|---|---|
-| `POST` | `/api/entity/alias` | body [`AddAliasRequest`](#addaliasrequest) | `serde_json::Value` |
-| `POST` | `/api/entity/attribute` | body [`SetAttributeRequest`](#setattributerequest) | `serde_json::Value` |
-| `POST` | `/api/entity/merge` | body [`MergeEntitiesRequest`](#mergeentitiesrequest) | `serde_json::Value` |
+| `POST` | `/api/entity/alias` | body [`AddAliasRequest`](#addaliasrequest) | [`AddAliasResponse`](#addaliasresponse) |
+| `POST` | `/api/entity/attribute` | body [`SetAttributeRequest`](#setattributerequest) | [`SetAttributeResponse`](#setattributeresponse) |
+| `POST` | `/api/entity/merge` | body [`MergeEntitiesRequest`](#mergeentitiesrequest) | [`MergeEntitiesResponse`](#mergeentitiesresponse) |
 | `POST` | `/api/entity/resolve` | body [`EntityResolveRequest`](#entityresolverequest) | [`EntityResolveResponse`](#entityresolveresponse) |
 
 ### /events
@@ -171,7 +171,7 @@ The request and response shape of every HTTP route, read from the handler signat
 
 | Method | Path | Request | Response |
 |---|---|---|---|
-| `POST` | `/api/export/mif` | body [`MifExportRequest`](#mifexportrequest) | `serde_json::Value` |
+| `POST` | `/api/export/mif` | body [`MifExportRequest`](#mifexportrequest) | [`ExportMifResponse`](#exportmifresponse) |
 
 ### /external
 
@@ -197,7 +197,7 @@ The request and response shape of every HTTP route, read from the handler signat
 
 | Method | Path | Request | Response |
 |---|---|---|---|
-| `POST` | `/api/file_answer` | body [`FileAnswerRequest`](#fileanswerrequest) | `serde_json::Value` |
+| `POST` | `/api/file_answer` | body [`FileAnswerRequest`](#fileanswerrequest) | [`FileAnswerResponse`](#fileanswerresponse) |
 
 ### /files
 
@@ -210,12 +210,12 @@ The request and response shape of every HTTP route, read from the handler signat
 | Method | Path | Request | Response |
 |---|---|---|---|
 | `POST` | `/api/forget` | body [`ForgetByIdRequest`](#forgetbyidrequest) | [`DeleteMemoryResponse`](#deletememoryresponse) |
-| `POST` | `/api/forget/age` | body [`ForgetByAgeRequest`](#forgetbyagerequest-handlers-crud) | `serde_json::Value` |
-| `POST` | `/api/forget/date` | body [`ForgetByDateRequest`](#forgetbydaterequest-handlers-crud) | `serde_json::Value` |
-| `POST` | `/api/forget/importance` | body [`ForgetByImportanceRequest`](#forgetbyimportancerequest-handlers-crud) | `serde_json::Value` |
-| `POST` | `/api/forget/pattern` | body [`ForgetByPatternRequest`](#forgetbypatternrequest-handlers-crud) | `serde_json::Value` |
-| `POST` | `/api/forget/tags` | body [`ForgetByTagsRequest`](#forgetbytagsrequest-handlers-crud) | `serde_json::Value` |
-| `DELETE` | `/api/forget/{memory_id}` | query `HashMap<String, String>`; path `String` | [`DeleteMemoryResponse`](#deletememoryresponse) |
+| `POST` | `/api/forget/age` | body [`ForgetByAgeRequest`](#forgetbyagerequest) | [`ForgetByCriteriaResponse`](#forgetbycriteriaresponse) |
+| `POST` | `/api/forget/date` | body [`ForgetByDateRequest`](#forgetbydaterequest) | [`ForgetByDateResponse`](#forgetbydateresponse) |
+| `POST` | `/api/forget/importance` | body [`ForgetByImportanceRequest`](#forgetbyimportancerequest) | [`ForgetByCriteriaResponse`](#forgetbycriteriaresponse) |
+| `POST` | `/api/forget/pattern` | body [`ForgetByPatternRequest`](#forgetbypatternrequest) | [`ForgetByPatternResponse`](#forgetbypatternresponse) |
+| `POST` | `/api/forget/tags` | body [`ForgetByTagsRequest`](#forgetbytagsrequest) | [`ForgetByTagsResponse`](#forgetbytagsresponse) |
+| `DELETE` | `/api/forget/{memory_id}` | query `HashMap<String, String>`; path `{memory_id: String}` | [`DeleteMemoryResponse`](#deletememoryresponse) |
 
 ### /gap
 
@@ -231,33 +231,33 @@ The request and response shape of every HTTP route, read from the handler signat
 
 | Method | Path | Request | Response |
 |---|---|---|---|
-| `GET` | `/api/graph/data/{user_id}` | path `String` | [`GraphDataResponse`](#graphdataresponse) |
-| `POST` | `/api/graph/entities/all` | body [`GetAllEntitiesRequest`](#getallentitiesrequest-handlers-graph) | `serde_json::Value` |
+| `GET` | `/api/graph/data/{user_id}` | path `{user_id: String}` | [`GraphDataResponse`](#graphdataresponse) |
+| `POST` | `/api/graph/entities/all` | body [`GetAllEntitiesRequest`](#getallentitiesrequest) | [`GraphEntitiesResponse`](#graphentitiesresponse) |
 | `POST` | `/api/graph/entities/frequency` | body [`EntityFrequencyRequest`](#entityfrequencyrequest) | [`Frequency`](#frequency) |
-| `POST` | `/api/graph/entity/add` | body [`AddEntityRequest`](#addentityrequest-handlers-mif) | `serde_json::Value` |
-| `DELETE` | `/api/graph/entity/delete` | body [`DeleteEntityRequest`](#deleteentityrequest) | `serde_json::Value` |
+| `POST` | `/api/graph/entity/add` | body [`AddEntityRequest`](#addentityrequest) | [`AddEntityResponse`](#addentityresponse) |
+| `DELETE` | `/api/graph/entity/delete` | body [`DeleteEntityRequest`](#deleteentityrequest) | [`DeleteEntityResponse`](#deleteentityresponse) |
 | `POST` | `/api/graph/entity/find` | body [`FindEntityRequest`](#findentityrequest) | Option&lt;[`EntityNode`](#entitynode)&gt; |
 | `POST` | `/api/graph/episode/get` | body [`GetEpisodeRequest`](#getepisoderequest) | Option&lt;[`EpisodicNode`](#episodicnode)&gt; |
-| `POST` | `/api/graph/relationship/add` | body [`AddRelationshipRequest`](#addrelationshiprequest-handlers-mif) | `serde_json::Value` |
-| `POST` | `/api/graph/relationship/invalidate` | body [`InvalidateRelationshipRequest`](#invalidaterelationshiprequest) | `serde_json::Value` |
+| `POST` | `/api/graph/relationship/add` | body [`AddRelationshipRequest`](#addrelationshiprequest) | [`AddRelationshipResponse`](#addrelationshipresponse) |
+| `POST` | `/api/graph/relationship/invalidate` | body [`InvalidateRelationshipRequest`](#invalidaterelationshiprequest) | [`InvalidateRelationshipResponse`](#invalidaterelationshipresponse) |
 | `POST` | `/api/graph/tags/stamped-cores` | body [`StampedCoresRequest`](#stampedcoresrequest) | [`StampedCores`](#stampedcores) |
 | `POST` | `/api/graph/traverse` | body [`TraverseGraphRequest`](#traversegraphrequest) | [`GraphTraversal`](#graphtraversal) |
-| `DELETE` | `/api/graph/{user_id}/clear` | path `String` | `serde_json::Value` |
-| `POST` | `/api/graph/{user_id}/rebuild` | path `String` | `serde_json::Value` |
-| `GET` | `/api/graph/{user_id}/stats` | path `String` | [`GraphStats`](#graphstats-graph-memory) |
-| `GET` | `/api/graph/{user_id}/universe` | path `String` | [`MemoryUniverse`](#memoryuniverse) |
+| `DELETE` | `/api/graph/{user_id}/clear` | path `{user_id: String}` | [`ClearGraphResponse`](#cleargraphresponse) |
+| `POST` | `/api/graph/{user_id}/rebuild` | path `{user_id: String}` | [`RebuildGraphResponse`](#rebuildgraphresponse) |
+| `GET` | `/api/graph/{user_id}/stats` | path `{user_id: String}` | [`GraphStats`](#graphstats) |
+| `GET` | `/api/graph/{user_id}/universe` | path `{user_id: String}` | [`MemoryUniverse`](#memoryuniverse) |
 | `GET` | `/graph/view` | query [`GraphViewParams`](#graphviewparams) | `opaque` |
 
 ### /health
 
 | Method | Path | Request | Response |
 |---|---|---|---|
-| `GET` | `/api/health/index` | query `HashMap<String, String>` | `serde_json::Value` |
-| `GET` | `/api/health/ready` | query `HashMap<String, String>` | `serde_json::Value` |
-| `GET` | `/health` | none | [`HealthResponse`](#healthresponse-handlers-health) |
-| `GET` | `/health/index` | none | `serde_json::Value` |
-| `GET` | `/health/live` | none | `serde_json::Value` |
-| `GET` | `/health/ready` | none | `serde_json::Value` |
+| `GET` | `/api/health/index` | query `HashMap<String, String>` | [`UserIndexHealthResponse`](#userindexhealthresponse) |
+| `GET` | `/api/health/ready` | query `HashMap<String, String>` | [`UserReadyResponse`](#userreadyresponse) |
+| `GET` | `/health` | none | [`HealthResponse`](#healthresponse) |
+| `GET` | `/health/index` | none | [`IndexHealthResponse`](#indexhealthresponse) |
+| `GET` | `/health/live` | none | [`LiveResponse`](#liveresponse) |
+| `GET` | `/health/ready` | none | [`ReadyResponse`](#readyresponse) |
 
 ### /import
 
@@ -270,8 +270,10 @@ The request and response shape of every HTTP route, read from the handler signat
 | Method | Path | Request | Response |
 |---|---|---|---|
 | `POST` | `/api/index/rebuild` | body [`RebuildIndexRequest`](#rebuildindexrequest) | [`RebuildIndexResponse`](#rebuildindexresponse) |
-| `POST` | `/api/index/reembed` | body [`RebuildIndexRequest`](#rebuildindexrequest) | `serde_json::Value` |
+| `POST` | `/api/index/reembed` | body [`RebuildIndexRequest`](#rebuildindexrequest) | [`ReembedResponse`](#reembedresponse) |
 | `POST` | `/api/index/repair` | body [`RepairIndexRequest`](#repairindexrequest) | [`RepairIndexResponse`](#repairindexresponse) |
+| `GET` | `/api/index/repair/mode` | none | [`RepairModeResponse`](#repairmoderesponse) |
+| `POST` | `/api/index/repair/mode` | body [`RepairModeRequest`](#repairmoderequest) | [`RepairModeResponse`](#repairmoderesponse) |
 | `POST` | `/api/index/verify` | body [`VerifyIndexRequest`](#verifyindexrequest) | memory::[`IndexIntegrityReport`](#indexintegrityreport) |
 
 ### /ingest
@@ -286,18 +288,18 @@ The request and response shape of every HTTP route, read from the handler signat
 |---|---|---|---|
 | `POST` | `/api/lineage/branch` | body [`LineageCreateBranchRequest`](#lineagecreatebranchrequest) | [`LineageBranch`](#lineagebranch) |
 | `POST` | `/api/lineage/branches` | body [`LineageListRequest`](#lineagelistrequest) | [`LineageBranchesResponse`](#lineagebranchesresponse) |
-| `POST` | `/api/lineage/confirm` | body [`LineageEdgeRequest`](#lineageedgerequest-handlers-lineage) | `serde_json::Value` |
+| `POST` | `/api/lineage/confirm` | body [`LineageEdgeRequest`](#lineageedgerequest) | [`LineageConfirmResponse`](#lineageconfirmresponse) |
 | `POST` | `/api/lineage/edges` | body [`LineageListRequest`](#lineagelistrequest) | [`LineageEdgesResponse`](#lineageedgesresponse) |
-| `POST` | `/api/lineage/link` | body [`LineageAddEdgeRequest`](#lineageaddedgerequest-handlers-lineage) | [`LineageEdge`](#lineageedge) |
-| `POST` | `/api/lineage/reject` | body [`LineageEdgeRequest`](#lineageedgerequest-handlers-lineage) | `serde_json::Value` |
+| `POST` | `/api/lineage/link` | body [`LineageAddEdgeRequest`](#lineageaddedgerequest) | [`LineageEdge`](#lineageedge) |
+| `POST` | `/api/lineage/reject` | body [`LineageEdgeRequest`](#lineageedgerequest) | [`LineageRejectResponse`](#lineagerejectresponse) |
 | `POST` | `/api/lineage/stats` | body [`LineageListRequest`](#lineagelistrequest) | [`LineageStats`](#lineagestats) |
-| `POST` | `/api/lineage/trace` | body [`LineageTraceRequest`](#lineagetracerequest-handlers-lineage) | [`LineageTraceResponse`](#lineagetraceresponse-handlers-lineage) |
+| `POST` | `/api/lineage/trace` | body [`LineageTraceRequest`](#lineagetracerequest) | [`LineageTraceResponse`](#lineagetraceresponse) |
 
 ### /list
 
 | Method | Path | Request | Response |
 |---|---|---|---|
-| `GET` | `/api/list/{user_id}` | query [`ListQuery`](#listquery); path `String` | [`ListResponse`](#listresponse) |
+| `GET` | `/api/list/{user_id}` | query [`ListQuery`](#listquery); path `{user_id: String}` | [`ListResponse`](#listresponse) |
 
 ### /memories
 
@@ -305,25 +307,25 @@ The request and response shape of every HTTP route, read from the handler signat
 |---|---|---|---|
 | `GET` | `/api/memories` | query [`ListMemoriesQuery`](#listmemoriesquery) | [`ListResponse`](#listresponse) |
 | `POST` | `/api/memories` | body [`ListMemoriesRequest`](#listmemoriesrequest) | [`ListResponse`](#listresponse) |
-| `POST` | `/api/memories/bulk` | body [`BulkDeleteRequest`](#bulkdeleterequest-handlers-crud) | `serde_json::Value` |
-| `POST` | `/api/memories/clear` | body [`ClearAllRequest`](#clearallrequest-handlers-crud) | `serde_json::Value` |
+| `POST` | `/api/memories/bulk` | body [`BulkDeleteRequest`](#bulkdeleterequest) | [`BulkDeleteResponse`](#bulkdeleteresponse) |
+| `POST` | `/api/memories/clear` | body [`ClearAllRequest`](#clearallrequest) | [`ClearAllResponse`](#clearallresponse) |
 | `GET` | `/api/memories/count` | query [`CountMemoriesQuery`](#countmemoriesquery) | [`CountResponse`](#countresponse) |
-| `GET` | `/api/memories/{memory_id}` | query `HashMap<String, String>`; path `String` | [`MemoryWithHierarchy`](#memorywithhierarchy) |
+| `GET` | `/api/memories/{memory_id}` | query `HashMap<String, String>`; path `{memory_id: String}` | [`MemoryWithHierarchy`](#memorywithhierarchy) |
 
 ### /memory
 
 | Method | Path | Request | Response |
 |---|---|---|---|
 | `GET` | `/api/memory/by-external-id` | query `HashMap<String, String>` | [`ExternalIdRecord`](#externalidrecord) |
-| `POST` | `/api/memory/compress` | body [`CompressMemoryRequest`](#compressmemoryrequest) | `serde_json::Value` |
-| `POST` | `/api/memory/decompress` | body [`DecompressMemoryRequest`](#decompressmemoryrequest) | `serde_json::Value` |
-| `POST` | `/api/memory/merge` | body [`MergeRequest`](#mergerequest) | `serde_json::Value` |
-| `POST` | `/api/memory/split` | body [`SplitRequest`](#splitrequest) | `serde_json::Value` |
-| `POST` | `/api/memory/tier` | body [`TierMoveRequest`](#tiermoverequest-handlers-crud) | [`TierMoveResponse`](#tiermoveresponse-handlers-crud) |
-| `DELETE` | `/api/memory/{memory_id}` | query `HashMap<String, String>`; path `String` | [`DeleteMemoryResponse`](#deletememoryresponse) |
-| `GET` | `/api/memory/{memory_id}` | query `HashMap<String, String>`; path `String` | [`MemoryWithHierarchy`](#memorywithhierarchy) |
-| `PUT` | `/api/memory/{memory_id}` | body [`UpdateMemoryRequest`](#updatememoryrequest); path `String` | [`UpdateMemoryResponse`](#updatememoryresponse) |
-| `GET` | `/api/memory/{memory_id}/health` | query `HashMap<String, String>`; path `String` | [`MemoryHealthResponse`](#memoryhealthresponse) |
+| `POST` | `/api/memory/compress` | body [`CompressMemoryRequest`](#compressmemoryrequest) | [`CompressMemoryResponse`](#compressmemoryresponse) |
+| `POST` | `/api/memory/decompress` | body [`DecompressMemoryRequest`](#decompressmemoryrequest) | [`DecompressMemoryResponse`](#decompressmemoryresponse) |
+| `POST` | `/api/memory/merge` | body [`MergeRequest`](#mergerequest) | [`MergeMemoriesResponse`](#mergememoriesresponse) |
+| `POST` | `/api/memory/split` | body [`SplitRequest`](#splitrequest) | [`SplitMemoryResponse`](#splitmemoryresponse) |
+| `POST` | `/api/memory/tier` | body [`TierMoveRequest`](#tiermoverequest) | [`TierMoveResponse`](#tiermoveresponse) |
+| `DELETE` | `/api/memory/{memory_id}` | query `HashMap<String, String>`; path `{memory_id: String}` | [`DeleteMemoryResponse`](#deletememoryresponse) |
+| `GET` | `/api/memory/{memory_id}` | query `HashMap<String, String>`; path `{memory_id: String}` | [`MemoryWithHierarchy`](#memorywithhierarchy) |
+| `PUT` | `/api/memory/{memory_id}` | body [`UpdateMemoryRequest`](#updatememoryrequest); path `{memory_id: String}` | [`UpdateMemoryResponse`](#updatememoryresponse) |
+| `GET` | `/api/memory/{memory_id}/health` | query `HashMap<String, String>`; path `{memory_id: String}` | [`MemoryHealthResponse`](#memoryhealthresponse) |
 
 ### /metrics
 
@@ -335,13 +337,13 @@ The request and response shape of every HTTP route, read from the handler signat
 
 | Method | Path | Request | Response |
 |---|---|---|---|
-| `GET` | `/api/mif/adapters` | none | `serde_json::Value` |
+| `GET` | `/api/mif/adapters` | none | [`MifAdaptersResponse`](#mifadaptersresponse) |
 
 ### /proactive_context
 
 | Method | Path | Request | Response |
 |---|---|---|---|
-| `POST` | `/api/proactive_context` | body [`ProactiveContextRequest`](#proactivecontextrequest-handlers-recall) | [`ProactiveContextResponse`](#proactivecontextresponse-handlers-recall) |
+| `POST` | `/api/proactive_context` | body [`ProactiveContextRequest`](#proactivecontextrequest) | [`ProactiveContextResponse`](#proactivecontextresponse) |
 
 ### /projects
 
@@ -350,14 +352,14 @@ The request and response shape of every HTTP route, read from the handler signat
 | `POST` | `/api/projects` | body [`CreateProjectRequest`](#createprojectrequest) | [`ProjectResponse`](#projectresponse) |
 | `POST` | `/api/projects/add` | body [`CreateProjectRequest`](#createprojectrequest) | [`ProjectResponse`](#projectresponse) |
 | `POST` | `/api/projects/list` | body [`ListProjectsRequest`](#listprojectsrequest) | [`ProjectListResponse`](#projectlistresponse) |
-| `DELETE` | `/api/projects/{project_id}` | body [`DeleteProjectRequest`](#deleteprojectrequest); path `String` | [`ProjectResponse`](#projectresponse) |
-| `GET` | `/api/projects/{project_id}` | query [`TodoQuery`](#todoquery); path `String` | [`ProjectResponse`](#projectresponse) |
-| `POST` | `/api/projects/{project_id}/delete` | body [`DeleteProjectRequest`](#deleteprojectrequest); path `String` | [`ProjectResponse`](#projectresponse) |
-| `POST` | `/api/projects/{project_id}/files` | body [`ListFilesRequest`](#listfilesrequest); path `String` | [`FileListResponse`](#filelistresponse) |
-| `POST` | `/api/projects/{project_id}/files/search` | body [`SearchFilesRequest`](#searchfilesrequest); path `String` | [`FileListResponse`](#filelistresponse) |
-| `POST` | `/api/projects/{project_id}/index` | body [`IndexCodebaseRequest`](#indexcodebaserequest); path `String` | [`IndexResponse`](#indexresponse) |
-| `POST` | `/api/projects/{project_id}/scan` | body [`IndexCodebaseRequest`](#indexcodebaserequest); path `String` | [`ScanResponse`](#scanresponse) |
-| `POST` | `/api/projects/{project_id}/update` | body [`UpdateProjectRequest`](#updateprojectrequest); path `String` | [`ProjectResponse`](#projectresponse) |
+| `DELETE` | `/api/projects/{project_id}` | body [`DeleteProjectRequest`](#deleteprojectrequest); path `{project_id: String}` | [`ProjectResponse`](#projectresponse) |
+| `GET` | `/api/projects/{project_id}` | query [`TodoQuery`](#todoquery); path `{project_id: String}` | [`ProjectResponse`](#projectresponse) |
+| `POST` | `/api/projects/{project_id}/delete` | body [`DeleteProjectRequest`](#deleteprojectrequest); path `{project_id: String}` | [`ProjectResponse`](#projectresponse) |
+| `POST` | `/api/projects/{project_id}/files` | body [`ListFilesRequest`](#listfilesrequest); path `{project_id: String}` | [`FileListResponse`](#filelistresponse) |
+| `POST` | `/api/projects/{project_id}/files/search` | body [`SearchFilesRequest`](#searchfilesrequest); path `{project_id: String}` | [`FileListResponse`](#filelistresponse) |
+| `POST` | `/api/projects/{project_id}/index` | body [`IndexCodebaseRequest`](#indexcodebaserequest); path `{project_id: String}` | [`IndexResponse`](#indexresponse) |
+| `POST` | `/api/projects/{project_id}/scan` | body [`IndexCodebaseRequest`](#indexcodebaserequest); path `{project_id: String}` | [`ScanResponse`](#scanresponse) |
+| `POST` | `/api/projects/{project_id}/update` | body [`UpdateProjectRequest`](#updateprojectrequest); path `{project_id: String}` | [`ProjectResponse`](#projectresponse) |
 
 ### /prompt
 
@@ -370,17 +372,17 @@ The request and response shape of every HTTP route, read from the handler signat
 
 | Method | Path | Request | Response |
 |---|---|---|---|
-| `POST` | `/api/query/execute` | body [`Query`](#query-query-planner-predicate) | [`ExecuteResponse`](#executeresponse) |
-| `POST` | `/api/query/plan` | body [`Query`](#query-query-planner-predicate) | [`PlanResponse`](#planresponse) |
+| `POST` | `/api/query/execute` | body [`Query`](#query) | [`ExecuteResponse`](#executeresponse) |
+| `POST` | `/api/query/plan` | body [`Query`](#query) | [`PlanResponse`](#planresponse) |
 
 ### /recall
 
 | Method | Path | Request | Response |
 |---|---|---|---|
-| `POST` | `/api/recall` | body [`RecallRequest`](#recallrequest-handlers-types) | [`RecallResponse`](#recallresponse-handlers-types) |
-| `POST` | `/api/recall/by-tags` | body [`RecallByTagsRequest`](#recallbytagsrequest-handlers-recall) | [`RetrieveResponse`](#retrieveresponse) |
-| `POST` | `/api/recall/date` | body [`RecallByDateRequest`](#recallbydaterequest-handlers-recall) | [`RetrieveResponse`](#retrieveresponse) |
-| `POST` | `/api/recall/tags` | body [`RecallByTagsRequest`](#recallbytagsrequest-handlers-recall) | [`RetrieveResponse`](#retrieveresponse) |
+| `POST` | `/api/recall` | body [`RecallRequest`](#recallrequest) | [`RecallResponse`](#recallresponse) |
+| `POST` | `/api/recall/by-tags` | body [`RecallByTagsRequest`](#recallbytagsrequest) | [`RetrieveResponse`](#retrieveresponse) |
+| `POST` | `/api/recall/date` | body [`RecallByDateRequest`](#recallbydaterequest) | [`RetrieveResponse`](#retrieveresponse) |
+| `POST` | `/api/recall/tags` | body [`RecallByTagsRequest`](#recallbytagsrequest) | [`RetrieveResponse`](#retrieveresponse) |
 | `POST` | `/api/recall/tracked` | body [`TrackedRetrieveRequest`](#trackedretrieverequest) | [`TrackedRetrieveResponse`](#trackedretrieveresponse) |
 
 ### /reinforce
@@ -399,8 +401,8 @@ The request and response shape of every HTTP route, read from the handler signat
 
 | Method | Path | Request | Response |
 |---|---|---|---|
-| `POST` | `/api/remember` | none | [`RememberResponse`](#rememberresponse-handlers-remember) |
-| `POST` | `/api/remember/batch` | body [`BatchRememberRequest`](#batchrememberrequest-handlers-remember) | [`BatchRememberResponse`](#batchrememberresponse-handlers-remember) |
+| `POST` | `/api/remember` | body [`RememberRequest`](#rememberrequest) | [`RememberResponse`](#rememberresponse) |
+| `POST` | `/api/remember/batch` | body [`BatchRememberRequest`](#batchrememberrequest) | [`BatchRememberResponse`](#batchrememberresponse) |
 
 ### /remind
 
@@ -417,16 +419,22 @@ The request and response shape of every HTTP route, read from the handler signat
 | `POST` | `/api/reminders/context` | body [`CheckContextRemindersRequest`](#checkcontextremindersrequest) | [`DueRemindersResponse`](#dueremindersresponse) |
 | `POST` | `/api/reminders/due` | body [`GetDueRemindersRequest`](#getdueremindersrequest) | [`DueRemindersResponse`](#dueremindersresponse) |
 | `POST` | `/api/reminders/set` | body [`CreateReminderRequest`](#createreminderrequest) | [`CreateReminderResponse`](#createreminderresponse) |
-| `POST` | `/api/reminders/{reminder_id}/delete` | query [`DeleteReminderQuery`](#deletereminderquery); path `String` | [`ReminderActionResponse`](#reminderactionresponse) |
-| `POST` | `/api/reminders/{reminder_id}/dismiss` | body [`DismissReminderRequest`](#dismissreminderrequest); path `String` | [`ReminderActionResponse`](#reminderactionresponse) |
+| `POST` | `/api/reminders/{reminder_id}/delete` | query [`DeleteReminderQuery`](#deletereminderquery); path `{reminder_id: String}` | [`ReminderActionResponse`](#reminderactionresponse) |
+| `POST` | `/api/reminders/{reminder_id}/dismiss` | body [`DismissReminderRequest`](#dismissreminderrequest); path `{reminder_id: String}` | [`ReminderActionResponse`](#reminderactionresponse) |
+
+### /replication
+
+| Method | Path | Request | Response |
+|---|---|---|---|
+| `GET` | `/api/replication/role` | none | [`RoleReport`](#rolereport) |
 
 ### /search
 
 | Method | Path | Request | Response |
 |---|---|---|---|
 | `POST` | `/api/search/advanced` | body [`AdvancedSearchRequest`](#advancedsearchrequest) | [`RetrieveResponse`](#retrieveresponse) |
-| `POST` | `/api/search/multimodal` | body [`MultiModalSearchRequest`](#multimodalsearchrequest-handlers-search) | [`RetrieveResponse`](#retrieveresponse) |
-| `POST` | `/api/search/robotics` | body [`RoboticsSearchRequest`](#roboticssearchrequest-handlers-search) | [`RetrieveResponse`](#retrieveresponse) |
+| `POST` | `/api/search/multimodal` | body [`MultiModalSearchRequest`](#multimodalsearchrequest) | [`RetrieveResponse`](#retrieveresponse) |
+| `POST` | `/api/search/robotics` | body [`RoboticsSearchRequest`](#roboticssearchrequest) | [`RetrieveResponse`](#retrieveresponse) |
 
 ### /seed
 
@@ -441,7 +449,7 @@ The request and response shape of every HTTP route, read from the handler signat
 | `POST` | `/api/sessions` | body [`ListSessionsRequest`](#listsessionsrequest) | [`ListSessionsResponse`](#listsessionsresponse) |
 | `POST` | `/api/sessions/end` | body [`EndSessionRequest`](#endsessionrequest) | [`EndSessionResponse`](#endsessionresponse) |
 | `GET` | `/api/sessions/stats` | none | [`SessionStoreStatsResponse`](#sessionstorestatsresponse) |
-| `GET` | `/api/sessions/{session_id}` | query [`GetSessionRequest`](#getsessionrequest); path `String` | [`GetSessionResponse`](#getsessionresponse) |
+| `GET` | `/api/sessions/{session_id}` | query [`GetSessionRequest`](#getsessionrequest); path `{session_id: String}` | [`GetSessionResponse`](#getsessionresponse) |
 
 ### /sleep_time
 
@@ -450,13 +458,21 @@ The request and response shape of every HTTP route, read from the handler signat
 | `POST` | `/api/sleep_time/enqueue` | body [`EnqueueRequest`](#enqueuerequest) | `opaque` |
 | `POST` | `/api/sleep_time/lock_block` | body [`LockBlockRequest`](#lockblockrequest) | `opaque` |
 | `GET` | `/api/sleep_time/status` | none | `opaque` |
-| `GET` | `/api/sleep_time/status/{user_id}` | path `String` | `opaque` |
+| `GET` | `/api/sleep_time/status/{user_id}` | path `{user_id: String}` | `opaque` |
 
 ### /sleight
 
 | Method | Path | Request | Response |
 |---|---|---|---|
 | `POST` | `/api/sleight/dimensions` | body [`SleightDimensionsRequest`](#sleightdimensionsrequest) | [`SleightDimensionsResponse`](#sleightdimensionsresponse) |
+
+### /spaces
+
+| Method | Path | Request | Response |
+|---|---|---|---|
+| `GET` | `/api/spaces` | query [`SpacesQuery`](#spacesquery) | [`SpacesResponse`](#spacesresponse) |
+| `POST` | `/api/spaces/align` | body [`AlignRequest`](#alignrequest) | [`BridgeReport`](#bridgereport) |
+| `POST` | `/api/spaces/retire` | body [`RetireRequest`](#retirerequest) | crate::memory::retrieval::[`RetireReport`](#retirereport) |
 
 ### /spine
 
@@ -477,7 +493,7 @@ The request and response shape of every HTTP route, read from the handler signat
 | `POST` | `/api/storage/cleanup` | body [`CleanupCorruptedRequest`](#cleanupcorruptedrequest) | [`CleanupCorruptedResponse`](#cleanupcorruptedresponse) |
 | `POST` | `/api/storage/migrate` | body [`MigrateLegacyRequest`](#migratelegacyrequest) | [`MigrateLegacyResponse`](#migratelegacyresponse) |
 | `GET` | `/api/storage/stats` | query [`StorageStatsRequest`](#storagestatsrequest) | memory::storage::[`StorageStats`](#storagestats) |
-| `POST` | `/api/storage/uncompressed` | body [`GetUncompressedRequest`](#getuncompressedrequest-handlers-mif) | [`RetrieveResponse`](#retrieveresponse) |
+| `POST` | `/api/storage/uncompressed` | body [`GetUncompressedRequest`](#getuncompressedrequest) | [`RetrieveResponse`](#retrieveresponse) |
 
 ### /stream
 
@@ -496,29 +512,29 @@ The request and response shape of every HTTP route, read from the handler signat
 
 | Method | Path | Request | Response |
 |---|---|---|---|
-| `POST` | `/api/todos` | body [`ListTodosRequest`](#listtodosrequest-handlers-todos) | [`TodoListResponse`](#todolistresponse) |
+| `POST` | `/api/todos` | body [`ListTodosRequest`](#listtodosrequest) | [`TodoListResponse`](#todolistresponse) |
 | `POST` | `/api/todos/add` | body [`CreateTodoRequest`](#createtodorequest) | [`TodoResponse`](#todoresponse) |
 | `POST` | `/api/todos/complete` | body [`FlatTodoRequest`](#flattodorequest) | [`TodoCompleteResponse`](#todocompleteresponse) |
 | `POST` | `/api/todos/delete` | body [`FlatTodoRequest`](#flattodorequest) | [`TodoResponse`](#todoresponse) |
 | `POST` | `/api/todos/due` | body [`DueTodosRequest`](#duetodosrequest) | [`TodoListResponse`](#todolistresponse) |
-| `POST` | `/api/todos/list` | body [`ListTodosRequest`](#listtodosrequest-handlers-todos) | [`TodoListResponse`](#todolistresponse) |
-| `POST` | `/api/todos/ready` | body [`ListTodosRequest`](#listtodosrequest-handlers-todos) | [`TodoListResponse`](#todolistresponse) |
+| `POST` | `/api/todos/list` | body [`ListTodosRequest`](#listtodosrequest) | [`TodoListResponse`](#todolistresponse) |
+| `POST` | `/api/todos/ready` | body [`ListTodosRequest`](#listtodosrequest) | [`TodoListResponse`](#todolistresponse) |
 | `POST` | `/api/todos/reorder` | body [`ReorderTodoRequest`](#reordertodorequest) | [`TodoResponse`](#todoresponse) |
 | `POST` | `/api/todos/stats` | body [`TodoStatsRequest`](#todostatsrequest) | [`TodoStatsResponse`](#todostatsresponse) |
 | `POST` | `/api/todos/update` | body [`UpdateTodoRequest`](#updatetodorequest) | [`TodoResponse`](#todoresponse) |
-| `DELETE` | `/api/todos/{todo_id}` | query [`TodoQuery`](#todoquery); path `String` | [`TodoResponse`](#todoresponse) |
-| `GET` | `/api/todos/{todo_id}` | query [`TodoQuery`](#todoquery); path `String` | [`TodoResponse`](#todoresponse) |
-| `GET` | `/api/todos/{todo_id}/comments` | query [`TodoQuery`](#todoquery); path `String` | [`CommentListResponse`](#commentlistresponse) |
-| `POST` | `/api/todos/{todo_id}/comments` | body [`AddCommentRequest`](#addcommentrequest); path `String` | [`CommentResponse`](#commentresponse) |
-| `DELETE` | `/api/todos/{todo_id}/comments/{comment_id}` | query [`TodoQuery`](#todoquery); path `(String, String)` | [`CommentResponse`](#commentresponse) |
-| `PUT` | `/api/todos/{todo_id}/comments/{comment_id}` | body [`UpdateCommentRequest`](#updatecommentrequest); path `(String, String)` | [`CommentResponse`](#commentresponse) |
-| `POST` | `/api/todos/{todo_id}/comments/{comment_id}/update` | body [`UpdateCommentRequest`](#updatecommentrequest); path `(String, String)` | [`CommentResponse`](#commentresponse) |
-| `POST` | `/api/todos/{todo_id}/complete` | body [`TodoQuery`](#todoquery); path `String` | [`TodoCompleteResponse`](#todocompleteresponse) |
-| `GET` | `/api/todos/{todo_id}/dependency_chain` | query [`DependencyChainQuery`](#dependencychainquery); path `String` | [`TodoListResponse`](#todolistresponse) |
-| `GET` | `/api/todos/{todo_id}/dependents` | query [`TodoQuery`](#todoquery); path `String` | [`TodoListResponse`](#todolistresponse) |
-| `POST` | `/api/todos/{todo_id}/reorder` | body [`ReorderTodoRequest`](#reordertodorequest); path `String` | [`TodoResponse`](#todoresponse) |
-| `GET` | `/api/todos/{todo_id}/subtasks` | query [`TodoQuery`](#todoquery); path `String` | [`TodoListResponse`](#todolistresponse) |
-| `POST` | `/api/todos/{todo_id}/update` | body [`UpdateTodoRequest`](#updatetodorequest); path `String` | [`TodoResponse`](#todoresponse) |
+| `DELETE` | `/api/todos/{todo_id}` | query [`TodoQuery`](#todoquery); path `{todo_id: String}` | [`TodoResponse`](#todoresponse) |
+| `GET` | `/api/todos/{todo_id}` | query [`TodoQuery`](#todoquery); path `{todo_id: String}` | [`TodoResponse`](#todoresponse) |
+| `GET` | `/api/todos/{todo_id}/comments` | query [`TodoQuery`](#todoquery); path `{todo_id: String}` | [`CommentListResponse`](#commentlistresponse) |
+| `POST` | `/api/todos/{todo_id}/comments` | body [`AddCommentRequest`](#addcommentrequest); path `{todo_id: String}` | [`CommentResponse`](#commentresponse) |
+| `DELETE` | `/api/todos/{todo_id}/comments/{comment_id}` | query [`TodoQuery`](#todoquery); path `{todo_id: String, comment_id: String}` | [`CommentResponse`](#commentresponse) |
+| `PUT` | `/api/todos/{todo_id}/comments/{comment_id}` | body [`UpdateCommentRequest`](#updatecommentrequest); path `{todo_id: String, comment_id: String}` | [`CommentResponse`](#commentresponse) |
+| `POST` | `/api/todos/{todo_id}/comments/{comment_id}/update` | body [`UpdateCommentRequest`](#updatecommentrequest); path `{todo_id: String, comment_id: String}` | [`CommentResponse`](#commentresponse) |
+| `POST` | `/api/todos/{todo_id}/complete` | body [`TodoQuery`](#todoquery); path `{todo_id: String}` | [`TodoCompleteResponse`](#todocompleteresponse) |
+| `GET` | `/api/todos/{todo_id}/dependency_chain` | query [`DependencyChainQuery`](#dependencychainquery); path `{todo_id: String}` | [`TodoListResponse`](#todolistresponse) |
+| `GET` | `/api/todos/{todo_id}/dependents` | query [`TodoQuery`](#todoquery); path `{todo_id: String}` | [`TodoListResponse`](#todolistresponse) |
+| `POST` | `/api/todos/{todo_id}/reorder` | body [`ReorderTodoRequest`](#reordertodorequest); path `{todo_id: String}` | [`TodoResponse`](#todoresponse) |
+| `GET` | `/api/todos/{todo_id}/subtasks` | query [`TodoQuery`](#todoquery); path `{todo_id: String}` | [`TodoListResponse`](#todolistresponse) |
+| `POST` | `/api/todos/{todo_id}/update` | body [`UpdateTodoRequest`](#updatetodorequest); path `{todo_id: String}` | [`TodoResponse`](#todoresponse) |
 
 ### /ui
 
@@ -532,7 +548,7 @@ The request and response shape of every HTTP route, read from the handler signat
 
 | Method | Path | Request | Response |
 |---|---|---|---|
-| `POST` | `/api/upsert` | body [`UpsertRequest`](#upsertrequest-handlers-remember) | [`UpsertResponse`](#upsertresponse-handlers-remember) |
+| `POST` | `/api/upsert` | body [`UpsertRequest`](#upsertrequest) | [`UpsertResponse`](#upsertresponse) |
 
 ### /user_auth
 
@@ -580,29 +596,29 @@ The request and response shape of every HTTP route, read from the handler signat
 | Method | Path | Request | Response |
 |---|---|---|---|
 | `GET` | `/api/users` | none | `Vec<String>` |
-| `DELETE` | `/api/users/{user_id}` | path `String` | [`DeleteUserResponse`](#deleteuserresponse) |
-| `GET` | `/api/users/{user_id}/stats` | path `String` | [`MemoryStats`](#memorystats) |
+| `DELETE` | `/api/users/{user_id}` | path `{user_id: String}` | [`DeleteUserResponse`](#deleteuserresponse) |
+| `GET` | `/api/users/{user_id}/stats` | path `{user_id: String}` | [`MemoryStats`](#memorystats) |
 
 ### /visualization
 
 | Method | Path | Request | Response |
 |---|---|---|---|
-| `POST` | `/api/visualization/build` | body [`BuildVisualizationRequest`](#buildvisualizationrequest-handlers-visualization) | `VisualizationStats` |
-| `GET` | `/api/visualization/{user_id}/dot` | path `String` | `String` |
-| `GET` | `/api/visualization/{user_id}/stats` | path `String` | `VisualizationStats` |
+| `POST` | `/api/visualization/build` | body [`BuildVisualizationRequest`](#buildvisualizationrequest) | `VisualizationStats` |
+| `GET` | `/api/visualization/{user_id}/dot` | path `{user_id: String}` | `String` |
+| `GET` | `/api/visualization/{user_id}/stats` | path `{user_id: String}` | `VisualizationStats` |
 
 ### /webhook
 
 | Method | Path | Request | Response |
 |---|---|---|---|
-| `POST` | `/webhook/github` | none | `serde_json::Value` |
-| `POST` | `/webhook/linear` | none | `serde_json::Value` |
+| `POST` | `/webhook/github` | none | [`WebhookResponse`](#webhookresponse) |
+| `POST` | `/webhook/linear` | none | [`WebhookResponse`](#webhookresponse) |
 
 ### /wiki
 
 | Method | Path | Request | Response |
 |---|---|---|---|
-| `POST` | `/api/wiki/render` | query `HashMap<String, String>` | `serde_json::Value` |
+| `POST` | `/api/wiki/render` | query `HashMap<String, String>` | [`WikiRenderResponse`](#wikirenderresponse) |
 
 ### /wintermute
 
@@ -611,6 +627,19 @@ The request and response shape of every HTTP route, read from the handler signat
 | `POST` | `/api/wintermute/dimensions` | body [`SleightDimensionsRequest`](#sleightdimensionsrequest) | [`SleightDimensionsResponse`](#sleightdimensionsresponse) |
 
 ## Types
+
+### ABTestManagerSummary
+
+Defined in `src/ab_testing.rs`. Summary of test manager state
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `total_active` | `usize` | yes |  |
+| `draft` | `usize` | yes |  |
+| `running` | `usize` | yes |  |
+| `paused` | `usize` | yes |  |
+| `completed` | `usize` | yes |  |
+| `archived` | `usize` | yes |  |
 
 ### ABTestResponse
 
@@ -622,6 +651,142 @@ Defined in `src/handlers/ab_testing.rs`. Response for A/B test operations
 | `test_id` | `Option<String>` | no |  |
 | `message` | `String` | yes |  |
 
+### AbImpressionResponse
+
+Defined in `src/handlers/ab_testing.rs`. Reply of `POST /api/ab/tests/{test_id}/impression`: `variant` on success (`null` when the user has no assignment), else `message`.
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `success` | `bool` | yes |  |
+| `variant` | `Option<Option<String>>` | no | omitted when empty; `Control` or `Treatment`. |
+| `message` | `Option<String>` | no | omitted when empty |
+
+### AbRecordResponse
+
+Defined in `src/handlers/ab_testing.rs`. Reply of `POST /api/ab/tests/{test_id}/click` and `.../feedback`: `message` only on failure.
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `success` | `bool` | yes |  |
+| `message` | `Option<String>` | no | omitted when empty |
+
+### AbSummaryResponse
+
+Defined in `src/handlers/ab_testing.rs`. Reply of `GET /api/ab/summary`.
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `success` | `bool` | yes |  |
+| `summary` | ab_testing::[`ABTestManagerSummary`](#abtestmanagersummary) | yes |  |
+| `expired_tests` | `Vec<String>` | yes | Tests this call archived for running past `max_duration_hours`. |
+
+### AbTestAnalysis
+
+Defined in `src/handlers/ab_testing.rs`. The statistics of one test, as `analyze` and `complete` report them.
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `is_significant` | `bool` | yes |  |
+| `confidence_level` | `f64` | yes |  |
+| `chi_squared` | `f64` | yes |  |
+| `p_value` | `f64` | yes |  |
+| `winner` | `Option<String>` | no | `Control` or `Treatment`; absent while neither arm is ahead significantly. |
+| `relative_improvement` | `f64` | yes |  |
+| `control_ctr` | `f64` | yes |  |
+| `treatment_ctr` | `f64` | yes |  |
+| `confidence_interval` | `(f64, f64)` | yes |  |
+| `recommendations` | `Vec<String>` | yes |  |
+
+### AbTestAnalysisResponse
+
+Defined in `src/handlers/ab_testing.rs`. Reply of `GET /api/ab/tests/{test_id}/analyze`: `test_id` and `analysis` on success, else `message`.
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `success` | `bool` | yes |  |
+| `test_id` | `Option<String>` | no | omitted when empty |
+| `analysis` | Option&lt;[`AbTestAnalysis`](#abtestanalysis)&gt; | no | omitted when empty |
+| `message` | `Option<String>` | no | omitted when empty |
+
+### AbTestCompleteResponse
+
+Defined in `src/handlers/ab_testing.rs`. Reply of `POST /api/ab/tests/{test_id}/complete`: `test_id` and `results` on success, else `message`.
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `success` | `bool` | yes |  |
+| `test_id` | `Option<String>` | no | omitted when empty |
+| `results` | Option&lt;[`AbTestAnalysis`](#abtestanalysis)&gt; | no | omitted when empty |
+| `message` | `Option<String>` | no | omitted when empty |
+
+### AbTestDetail
+
+Defined in `src/handlers/ab_testing.rs`. A test as `GET /api/ab/tests/{test_id}` reports it.
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `id` | `String` | yes |  |
+| `name` | `String` | yes |  |
+| `description` | `String` | yes |  |
+| `status` | `String` | yes | `Draft`, `Running`, `Paused`, `Completed` or `Archived`. |
+| `traffic_split` | `f32` | yes |  |
+| `min_impressions` | `u64` | yes |  |
+| `max_duration_hours` | `Option<u64>` | no |  |
+| `control_weights` | relevance::[`LearnedSignalWeights`](#learnedsignalweights) | yes |  |
+| `treatment_weights` | relevance::[`LearnedSignalWeights`](#learnedsignalweights) | yes |  |
+| `control_metrics` | [`AbVariantMetrics`](#abvariantmetrics) | yes |  |
+| `treatment_metrics` | [`AbVariantMetrics`](#abvariantmetrics) | yes |  |
+| `created_at` | `String` | yes | RFC 3339. |
+| `started_at` | `Option<String>` | no | RFC 3339. |
+| `completed_at` | `Option<String>` | no | RFC 3339. |
+
+### AbTestDetailResponse
+
+Defined in `src/handlers/ab_testing.rs`. Reply of `GET /api/ab/tests/{test_id}`: `test` when it exists, else `message`.
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `success` | `bool` | yes |  |
+| `test` | Option&lt;[`AbTestDetail`](#abtestdetail)&gt; | no | omitted when empty |
+| `message` | `Option<String>` | no | omitted when empty |
+
+### AbTestListItem
+
+Defined in `src/handlers/ab_testing.rs`. One test of a `GET /api/ab/tests` reply.
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `id` | `String` | yes |  |
+| `name` | `String` | yes |  |
+| `description` | `String` | yes |  |
+| `status` | `String` | yes | `Draft`, `Running`, `Paused`, `Completed` or `Archived`. |
+| `traffic_split` | `f32` | yes |  |
+| `control_impressions` | `u64` | yes |  |
+| `treatment_impressions` | `u64` | yes |  |
+| `created_at` | `String` | yes | RFC 3339. |
+
+### AbTestListResponse
+
+Defined in `src/handlers/ab_testing.rs`. Reply of `GET /api/ab/tests`.
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `success` | `bool` | yes |  |
+| `tests` | Vec&lt;[`AbTestListItem`](#abtestlistitem)&gt; | yes |  |
+| `summary` | ab_testing::[`ABTestManagerSummary`](#abtestmanagersummary) | yes |  |
+
+### AbVariantMetrics
+
+Defined in `src/handlers/ab_testing.rs`. One arm's counters, with its click-through rate.
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `impressions` | `u64` | yes |  |
+| `clicks` | `u64` | yes |  |
+| `ctr` | `f64` | yes | `clicks / impressions`, 0 when there were no impressions. |
+| `positive_feedback` | `u64` | yes |  |
+| `negative_feedback` | `u64` | yes |  |
+
 ### AddAliasRequest
 
 Defined in `src/handlers/prompt_gen.rs`.
@@ -631,6 +796,16 @@ Defined in `src/handlers/prompt_gen.rs`.
 | `user_id` | `String` | yes |  |
 | `entity_name` | `String` | yes |  |
 | `alias` | `String` | yes |  |
+
+### AddAliasResponse
+
+Defined in `src/handlers/prompt_gen.rs`. Reply of `POST /api/entity/alias`.
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `entity` | `String` | yes | The canonical entity name the alias now resolves to. |
+| `alias` | `String` | yes |  |
+| `status` | `String` | yes | Always `added`. |
 
 ### AddCommentRequest
 
@@ -643,7 +818,7 @@ Defined in `src/handlers/todos.rs`. Request to add a comment to a todo
 | `author` | `Option<String>` | no | default when absent |
 | `comment_type` | `Option<String>` | no | default when absent |
 
-### AddEntityRequest (handlers/mif)
+### AddEntityRequest
 
 Defined in `src/handlers/mif.rs`.
 
@@ -654,7 +829,17 @@ Defined in `src/handlers/mif.rs`.
 | `label` | `String` | yes |  |
 | `attributes` | `Option<HashMap<String, String>>` | no |  |
 
-### AddRelationshipRequest (handlers/mif)
+### AddEntityResponse
+
+Defined in `src/handlers/mif.rs`. Reply of `POST /api/graph/entity/add`.
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `success` | `bool` | yes |  |
+| `entity` | `String` | yes | The entity name, as sent. |
+| `label` | `String` | yes | The label applied, as its variant name. |
+
+### AddRelationshipRequest
 
 Defined in `src/handlers/mif.rs`.
 
@@ -666,6 +851,18 @@ Defined in `src/handlers/mif.rs`.
 | `relation_type` | `String` | yes |  |
 | `strength` | `Option<f32>` | no |  |
 
+### AddRelationshipResponse
+
+Defined in `src/handlers/mif.rs`. Reply of `POST /api/graph/relationship/add`.
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `success` | `bool` | yes |  |
+| `from` | `String` | yes |  |
+| `to` | `String` | yes |  |
+| `type` | `String` | yes | The relation type applied, as its variant name. |
+| `strength` | `f32` | yes |  |
+
 ### AdvancedSearchRequest
 
 Defined in `src/handlers/search.rs`. Request for advanced search
@@ -676,8 +873,8 @@ Defined in `src/handlers/search.rs`. Request for advanced search
 | `entity_name` | `Option<String>` | no |  |
 | `start_date` | `Option<String>` | no |  |
 | `end_date` | `Option<String>` | no |  |
-| `min_importance` | `Option<f32>` | no |  |
-| `max_importance` | `Option<f32>` | no |  |
+| `min_importance` | `Option<f32>` | no | score |
+| `max_importance` | `Option<f32>` | no | score |
 
 ### AgentRef
 
@@ -718,7 +915,17 @@ Defined in `src/memory/facets.rs`. Records which agent was operating from which 
 | `declared` | [`DeclaredWriter`](#declaredwriter) | no | default when absent; What the CALLER said about itself — see [`DeclaredWriter`]. |
 | `verified` | [`VerifiedWriter`](#verifiedwriter) | no | default when absent; What the SERVER established — see [`VerifiedWriter`]. |
 
-### AnchorRequest (handlers/crud)
+### AlignRequest
+
+Defined in `src/handlers/spaces.rs`.
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `user_id` | `Option<String>` | no |  |
+| `from` | `String` | yes | The space queries or foreign vectors arrive in. |
+| `to` | `String` | yes | The space they are searched in. |
+
+### AnchorRequest
 
 Defined in `src/handlers/crud.rs`. Request to anchor or unanchor a memory
 
@@ -728,7 +935,7 @@ Defined in `src/handlers/crud.rs`. Request to anchor or unanchor a memory
 | `memory_id` | `String` | yes |  |
 | `anchor` | `bool` | no | default when absent; true to anchor, false to unanchor |
 
-### AnchorResponse (handlers/crud)
+### AnchorResponse
 
 Defined in `src/handlers/crud.rs`. Response for anchor operations
 
@@ -772,16 +979,6 @@ Defined in `src/handlers/user_admin.rs`.
 |---|---|---|---|
 | `limit` | `Option<usize>` | no |  |
 
-### BackendCensus
-
-Defined in `src/storage/boot_guard.rs`. Tenants holding at least one memory, per backend, measured at boot.
-
-| Field | Type | Required | Notes |
-|---|---|---|---|
-| `rocksdb` | `usize` | yes |  |
-| `redb` | `Option<usize>` | no | `None` when this build cannot read redb, which is unknown rather than zero. |
-| `measured_at` | `chrono::DateTime<chrono::Utc>` | yes |  |
-
 ### BacklogReport
 
 Defined in `src/memory/embedding_backlog.rs`.
@@ -794,6 +991,8 @@ Defined in `src/memory/embedding_backlog.rs`.
 | `max_attempts` | `u32` | yes |  |
 | `by_reason` | `BTreeMap<String, usize>` | yes |  |
 | `last_error` | `Option<String>` | no |  |
+| `by_target_space` | `BTreeMap<String, usize>` | yes | Rows by the space they wait for; `primary` for rows that name none. |
+| `space_mismatches` | `usize` | yes | Rows whose memory stores a vector in another space than the index that refused it. |
 
 ### BackupMetadata
 
@@ -836,7 +1035,7 @@ Enum, externally tagged: a bare string for a unit variant, `{"<variant>": <paylo
 | `Full` | none |  |
 | `Incremental` | none |  |
 
-### BatchErrorItem (handlers/remember)
+### BatchErrorItem
 
 Defined in `src/handlers/remember.rs`. Error detail for batch item
 
@@ -845,7 +1044,7 @@ Defined in `src/handlers/remember.rs`. Error detail for batch item
 | `index` | `usize` | yes |  |
 | `error` | `String` | yes |  |
 
-### BatchMemoryItem (handlers/remember)
+### BatchMemoryItem
 
 Defined in `src/handlers/remember.rs`. Single item in batch remember
 
@@ -867,8 +1066,9 @@ Defined in `src/handlers/remember.rs`. Single item in batch remember
 | `writer` | Option&lt;crate::memory::facets::[`DeclaredWriter`](#declaredwriter)&gt; | no | default when absent; Per-item writer identity — see [`RememberRequest::writer`]. Declared per ITEM rather than per batch: a batch is a transport convenience, and nothing guarantees every item in one came from the same session or the same model. |
 | `entities` | Vec&lt;[`DeclaredEntityInput`](#declaredentityinput)&gt; | no | default when absent; Per-item declared entities — see [`RememberRequest::entities`]. An invalid declaration fails its item, as an unknown memory type does. |
 | `repo` | `Option<String>` | no | default when absent; Per-item repository — see [`RememberRequest::repo`]. An invalid one fails its item. |
+| `branch` | `Option<String>` | no | default when absent; Per-item branch — see [`RememberRequest::branch`]. An invalid one, or one without `repo`, fails its item. |
 
-### BatchRememberOptions (handlers/remember)
+### BatchRememberOptions
 
 Defined in `src/handlers/remember.rs`. Options for batch remember
 
@@ -877,17 +1077,17 @@ Defined in `src/handlers/remember.rs`. Options for batch remember
 | `extract_entities` | `bool` | no | default when absent |
 | `create_edges` | `bool` | no | default when absent |
 
-### BatchRememberRequest (handlers/remember)
+### BatchRememberRequest
 
 Defined in `src/handlers/remember.rs`. Batch remember request
 
 | Field | Type | Required | Notes |
 |---|---|---|---|
 | `user_id` | `String` | yes |  |
-| `memories` | Vec&lt;[`BatchMemoryItem`](#batchmemoryitem-handlers-remember)&gt; | yes |  |
-| `options` | [`BatchRememberOptions`](#batchrememberoptions-handlers-remember) | no | default when absent |
+| `memories` | Vec&lt;[`BatchMemoryItem`](#batchmemoryitem)&gt; | yes |  |
+| `options` | [`BatchRememberOptions`](#batchrememberoptions) | no | default when absent |
 
-### BatchRememberResponse (handlers/remember)
+### BatchRememberResponse
 
 Defined in `src/handlers/remember.rs`. Batch remember response
 
@@ -896,7 +1096,7 @@ Defined in `src/handlers/remember.rs`. Batch remember response
 | `created` | `usize` | yes |  |
 | `failed` | `usize` | yes |  |
 | `memory_ids` | `Vec<String>` | yes |  |
-| `errors` | Vec&lt;[`BatchErrorItem`](#batcherroritem-handlers-remember)&gt; | yes |  |
+| `errors` | Vec&lt;[`BatchErrorItem`](#batcherroritem)&gt; | yes |  |
 
 ### BettiCurveSummary
 
@@ -972,18 +1172,18 @@ Enum, externally tagged: a bare string for a unit variant, `{"<variant>": <paylo
 | `agent_change` | none | WHO shifted. |
 | `temporal_gap` | none | A long idle gap. |
 
-### BrainStateResponse (handlers/visualization)
+### BrainStateResponse
 
 Defined in `src/handlers/visualization.rs`. Brain state response with memories organized by tier
 
 | Field | Type | Required | Notes |
 |---|---|---|---|
-| `working_memory` | Vec&lt;[`MemoryNeuron`](#memoryneuron-handlers-visualization)&gt; | yes |  |
-| `session_memory` | Vec&lt;[`MemoryNeuron`](#memoryneuron-handlers-visualization)&gt; | yes |  |
-| `longterm_memory` | Vec&lt;[`MemoryNeuron`](#memoryneuron-handlers-visualization)&gt; | yes |  |
-| `stats` | [`BrainStats`](#brainstats-handlers-visualization) | yes |  |
+| `working_memory` | Vec&lt;[`MemoryNeuron`](#memoryneuron)&gt; | yes |  |
+| `session_memory` | Vec&lt;[`MemoryNeuron`](#memoryneuron)&gt; | yes |  |
+| `longterm_memory` | Vec&lt;[`MemoryNeuron`](#memoryneuron)&gt; | yes |  |
+| `stats` | [`BrainStats`](#brainstats) | yes |  |
 
-### BrainStats (handlers/visualization)
+### BrainStats
 
 Defined in `src/handlers/visualization.rs`. Brain statistics
 
@@ -994,9 +1194,24 @@ Defined in `src/handlers/visualization.rs`. Brain statistics
 | `session_count` | `usize` | yes |  |
 | `longterm_count` | `usize` | yes |  |
 | `avg_activation` | `f32` | yes |  |
-| `avg_importance` | `f32` | yes |  |
+| `avg_importance` | `f32` | yes | score |
 
-### Bucket (entity_frequency)
+### BridgeReport
+
+Defined in `src/embeddings/alignment_spaces.rs`.
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `from` | [`SpaceId`](#spaceid) | yes |  |
+| `to` | [`SpaceId`](#spaceid) | yes |  |
+| `method` | `String` | yes |  |
+| `pairs` | `usize` | yes |  |
+| `held_out` | `usize` | yes |  |
+| `held_out_cosine` | `f32` | yes | Mean cosine between a held-out `from` vector, mapped, and its own `to` vector. The map's confidence. |
+| `held_out_recall_at_1` | `f32` | yes | Share of held-out mapped vectors whose nearest held-out `to` vector is their own pair. |
+| `held_out_csls_recall_at_1` | `f32` | yes | The same with CSLS hubness correction applied to the comparison. |
+
+### Bucket
 
 Defined in `src/entity_frequency.rs`.
 
@@ -1016,7 +1231,7 @@ Defined in `src/entity_frequency.rs`.
 | `start` | `DateTime<Utc>` | yes |  |
 | `counts` | `BTreeMap<String, usize>` | yes |  |
 
-### BuildVisualizationRequest (handlers/visualization)
+### BuildVisualizationRequest
 
 Defined in `src/handlers/visualization.rs`. Request to build visualization
 
@@ -1024,7 +1239,7 @@ Defined in `src/handlers/visualization.rs`. Request to build visualization
 |---|---|---|---|
 | `user_id` | `String` | yes |  |
 
-### BulkDeleteRequest (handlers/crud)
+### BulkDeleteRequest
 
 Defined in `src/handlers/crud.rs`. Bulk delete memories by filters
 
@@ -1035,6 +1250,15 @@ Defined in `src/handlers/crud.rs`. Bulk delete memories by filters
 | `memory_type` | `Option<String>` | no | Delete memories of this type |
 | `created_after` | `Option<chrono::DateTime<chrono::Utc>>` | no | Delete memories created after this timestamp |
 | `created_before` | `Option<chrono::DateTime<chrono::Utc>>` | no | Delete memories created before this timestamp |
+
+### BulkDeleteResponse
+
+Defined in `src/handlers/crud.rs`. Reply of `POST /api/memories/bulk`.
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `success` | `bool` | yes |  |
+| `deleted_count` | `usize` | yes |  |
 
 ### CausalFactLink
 
@@ -1048,18 +1272,7 @@ Defined in `src/memory/compression.rs`. A heuristic-detected causal relationship
 | `to_fact` | `String` | yes | The target fact statement (snapshot at detection time) |
 | `relation` | `String` | yes | Relationship type |
 
-### CausalLink
-
-Defined in `src/memory/facets.rs`. A typed causal link between this engram and another memory.
-
-| Field | Type | Required | Notes |
-|---|---|---|---|
-| `other` | [`MemoryId`](#memoryid) | yes | The other memory. |
-| `relation` | [`CausalRelation`](#causalrelation-memory-facets) | yes | The kind of causal relation. |
-| `confidence` | `f32` | yes | Confidence in this link, 0.0–1.0. |
-| `inferred` | `bool` | yes | Was this link observed or inferred? Inferred links are weaker evidence at retrieval — the source-monitoring discipline applied to Veld's own inferences. |
-
-### CausalRelation (memory/facets)
+### CausalKind
 
 Defined in `src/memory/facets.rs`. Kinds of causal relation between memories.
 
@@ -1073,7 +1286,18 @@ Enum, externally tagged: a bare string for a unit variant, `{"<variant>": <paylo
 | `prevented` | none | Prevented. |
 | `motivated` | none | Provided motivation. |
 
-### CausalRelation (memory/lineage)
+### CausalLink
+
+Defined in `src/memory/facets.rs`. A typed causal link between this engram and another memory.
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `other` | [`MemoryId`](#memoryid) | yes | The other memory. |
+| `relation` | [`CausalKind`](#causalkind) | yes | The kind of causal relation. |
+| `confidence` | `f32` | yes | score; Confidence in this link, 0.0–1.0. |
+| `inferred` | `bool` | yes | Was this link observed or inferred? Inferred links are weaker evidence at retrieval — the source-monitoring discipline applied to Veld's own inferences. |
+
+### CausalRelation
 
 Defined in `src/memory/lineage.rs`. Causal relationship types between memories
 
@@ -1122,6 +1346,16 @@ Defined in `src/handlers/todos.rs`. Request to check context-triggered reminders
 | `context` | `String` | yes |  |
 | `mark_triggered` | `bool` | no | default when absent |
 
+### Classification
+
+Defined in `src/entity_hygiene.rs`.
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `shelf` | [`Shelf`](#shelf) | yes |  |
+| `reason` | [`Reason`](#reason) | yes |  |
+| `proper_noun_hint` | `bool` | yes | veld's NER flag, carried for display. It decided nothing above. |
+
 ### CleanupCorruptedRequest
 
 Defined in `src/handlers/types.rs`.
@@ -1139,7 +1373,7 @@ Defined in `src/handlers/types.rs`.
 | `success` | `bool` | yes |  |
 | `deleted_count` | `usize` | yes |  |
 
-### ClearAllRequest (handlers/crud)
+### ClearAllRequest
 
 Defined in `src/handlers/crud.rs`. Clear ALL memories for a user (GDPR compliance)
 
@@ -1147,6 +1381,34 @@ Defined in `src/handlers/crud.rs`. Clear ALL memories for a user (GDPR complianc
 |---|---|---|---|
 | `user_id` | `String` | yes |  |
 | `confirm` | `String` | yes | Safety confirmation - must be "CONFIRM" to proceed |
+
+### ClearAllResponse
+
+Defined in `src/handlers/crud.rs`. Reply of `POST /api/memories/clear`.
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `success` | `bool` | yes |  |
+| `deleted_count` | `usize` | yes |  |
+| `message` | `String` | yes |  |
+
+### ClearGraphResponse
+
+Defined in `src/handlers/graph.rs`. Reply of `DELETE /api/graph/{user_id}/clear`.
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `cleared` | [`ClearedGraphCounts`](#clearedgraphcounts) | yes |  |
+
+### ClearedGraphCounts
+
+Defined in `src/handlers/graph.rs`. What `DELETE /api/graph/{user_id}/clear` removed.
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `entities` | `usize` | yes |  |
+| `relationships` | `usize` | yes |  |
+| `episodes` | `usize` | yes |  |
 
 ### Cluster
 
@@ -1199,24 +1461,37 @@ Defined in `src/memory/dials.rs`. Runtime-tunable cognitive parameters for a sin
 | `max_active_shadows` | `usize` | no | default when absent; Max simultaneous labile shadows before the oldest (expired-first) are evicted on the recall path. Caps memory + per-cycle re-encode work. |
 | `working_memory_threshold` | `u32` | no | default when absent; Consecutive-retrieval count at/above which a shadow is treated as *working memory* and kept labile (NOT drained at window close). Lower ⇒ drains sooner. |
 | `refiner_mode` | Option&lt;[`RefinerMode`](#refinermode)&gt; | no | default when absent; Override the post-fusion refiner stage. `None` keeps the engine default. |
-| `use_reranking` | `Option<bool>` | no | default when absent; Override whether the cross-encoder rerank runs. `None` keeps the engine default. |
+| `use_reranking` | `Option<bool>` | no | default when absent; Override whether the cross-encoder rerank runs. `None` keeps the engine default ([`crate::constants::RERANK_ENABLED_DEFAULT`], off). |
 | `use_mmr` | `Option<bool>` | no | default when absent; Override whether Layer 5.4 MMR diversification runs. `None` keeps the engine default ([`crate::constants::MMR_ENABLED_DEFAULT`], off). |
 | `candidate_count` | `Option<usize>` | no | default when absent; Override the initial candidate-pool size. `None` keeps the engine default. |
 | `rerank_count` | `Option<usize>` | no | default when absent; Override the rerank top-k. `None` keeps the engine default. |
+| `turn_context` | `Option<bool>` | no | default when absent; Override ingest-time contextualisation of linked memories (conversation turns and episode-threaded memories): the embedding and BM25 document carry the memory's date and the memory that preceded it (see `memory::index_text`). `None` keeps the engine default, which is on; `Some(false)` indexes the bare content. |
+| `turn_context_embedding` | `Option<bool>` | no | default when absent; Whether a contextualised turn's embedding also carries its date and the prior turn, on top of the BM25 document. `None` keeps the engine default, which is off: on the LoCoMo gate the prior turn's text pulled short turns' embeddings toward the turn they answered and cost more gold than it found. |
+| `turn_derivation` | `Option<bool>` | no | default when absent; Whether `remember` writes into a linked memory the episode links its writer left out: the conversation key as `episode_id`, the prior turn resolved from that key as `preceding_memory_id`, and the next `sequence_number` (see `memory::index_text::thread_links`). The successor index and neighbour expansion read those links from the record. `None` keeps the engine default, which is on; `Some(false)` stores the record as the writer sent it. |
+| `neighbour_expansion` | `Option<bool>` | no | default when absent; Whether recall runs neighbour expansion: for each of the top `neighbour_expansion_top` fused candidates that is a linked memory (a conversation turn or an episode-threaded memory), the memory recorded as following it (`memory::turn_successors`) joins the pre-rerank pool at the parent's fused score times a decay, so the cross-encoder judges it on its own text. `None` keeps the engine default, which is on. |
+| `neighbour_expansion_top` | `Option<usize>` | no | default when absent; How many of the top fused candidates neighbour expansion reads. `None` keeps the engine default, [`crate::constants::NEIGHBOUR_EXPANSION_TOP_DEFAULT`]; sanitised to `1..=NEIGHBOUR_EXPANSION_TOP_MAX`. |
+| `neighbour_expansion_predecessor` | `Option<bool>` | no | default when absent; Whether neighbour expansion also brings in the turn each ranked turn follows (its `preceding_memory_id`). `None` keeps the engine default, which is on: a question asked in the words of a reply reaches the turn that caused it. |
+| `neighbour_expansion_decay` | `Option<f32>` | no | default when absent; The fraction of its parent's fused score a successor joins the pool at. `None` keeps [`crate::constants::NEIGHBOUR_EXPANSION_SCORE_DECAY`]; sanitised to `0..=1`. |
+| `neighbour_expansion_predecessor_decay` | `Option<f32>` | no | default when absent; The fraction of its parent's fused score a predecessor joins the pool at. `None` keeps [`crate::constants::NEIGHBOUR_EXPANSION_SCORE_DECAY`] when the cross-encoder runs and [`crate::constants::NEIGHBOUR_EXPANSION_PREDECESSOR_DECAY_UNRERANKED`] when it does not: with nothing to re-sort the pool, a predecessor at 0.95 of the rank-1 hit takes rank 2 on no signal of its own. Sanitised to `0..=1`. |
+| `neighbour_expansion_predecessor_lift_only` | `Option<bool>` | no | default when absent; Whether a predecessor is only lifted, never added: it is returned only when it is already in the fused pool. `None` keeps the engine default, which is off. |
 | `rerank_pool` | `Option<usize>` | no | default when absent; Fused candidates kept for the cross-encoder layer (recall Layer 4's truncation). `None` keeps 30, or 50 for a decomposed query; the pool never drops below `rerank_count`. Raising `rerank_count` alone cannot reach gold that the truncation already cut. |
 | `rerank_model` | `Option<String>` | no | default when absent; Which cross-encoder reranks, by registry id (`crate::embeddings::cross_encoder::lookup`). `None` keeps the process-wide choice (`VELD_CROSS_ENCODER`, else mxbai-rerank-xsmall-v1). Set to `ms-marco-MiniLM-L-6-v2` for the recall gate's parity arm against upstream. [`CognitiveDials::sanitized`] drops an id the registry does not know, so what `GET /api/dials` returns is what reranks. |
 | `rrf_weights` | `Option<(f32, f32, f32)>` | no | default when absent; Override the RRF fusion weights `(bm25, vector, graph)`. `None` keeps the engine/learned weights. |
 | `date_window_leg` | `Option<bool>` | no | default when absent; Whether recall adds the date window candidate leg: when a query names a calendar day or month-year, memories whose `created_at` falls in that window enter RRF fusion as their own candidate list (recall.rs Layer 4). `None` and `Some(true)` run it; `Some(false)` leaves the window to the temporal boost only. |
-| `rrf_k_outer` | `Option<f32>` | no | default when absent; RRF k for the outer graph+hybrid fusion (recall.rs Layer 4). Default 20. |
+| `fusion` | Option&lt;[`FusionMode`](#fusionmode)&gt; | no | default when absent; How recall Layer 4 fuses its candidate lists. `None` is [`FusionMode::Rrf`] unless `SHODH_FUSION_FLAT` asks for FLAT ([`crate::memory::ablation`]); a set dial wins over that variable. |
+| `graph_candidates_only` | `Option<bool>` | no | default when absent; Whether the graph leg only admits candidates to recall Layer 4. A graph hit joins the pool, but its fused score comes from the vector and BM25 lists alone: a hit neither list returned is scored as the vector list would have scored it, its cosine over the list's best, and the graph's activation and hop weight add nothing anywhere. `None` and `Some(false)` score the graph leg. |
+| `rrf_k_outer` | `Option<f32>` | no | default when absent; RRF k for the outer graph+hybrid fusion (recall.rs Layer 4), read only under [`FusionMode::Rrf`]. Default 20. |
 | `rrf_k_decomp` | `Option<f32>` | no | default when absent; RRF k for the decomposed sub-query merge. Default 20. |
 | `rrf_k_inner` | `Option<f32>` | no | default when absent; RRF k for the inner BM25+vector fusion (hybrid_search). Default 45. |
 | `secondary_rrf_ratio` | `Option<f32>` | no | default when absent; Weight ratio of the secondary (768d) vector index signal. Default 0.5. |
-| `bm25_min_score` | `Option<f32>` | no | default when absent; BM25 minimum-score floor for lexical candidates. Default 0.1. |
-| `onto_rerank_boost` | `Option<f32>` | no | default when absent; Ontological rerank boost per entity-label match. Default 0.15. |
-| `onto_rerank_max` | `Option<f32>` | no | default when absent; Ontological rerank boost cap. Default 0.40. |
-| `onto_rerank_penalty` | `Option<f32>` | no | default when absent; Ontological rerank mismatch penalty (negative). Default -0.08. |
+| `space_weights` | `std::collections::BTreeMap<String, f32>` | no | default when absent; Per-space multiplier on a non-primary space's RRF contribution, keyed by space id (`<model>@<dimension>`); a space with no entry weighs 1.0. The primary space's vector weight is `rrf_weights`' second term. |
+| `space_candidates` | `std::collections::BTreeMap<String, f32>` | no | default when absent; Per-space candidate budget of a recall leg beyond the primary index, in multiples of the results asked for, keyed by space id. A space with no entry asks for what its own record of returned depth supports, 8 until it has one. The primary space's entry governs the leg through the secondary-to-primary map, not the primary search. |
+| `bm25_min_score` | `Option<f32>` | no | default when absent; score; BM25 minimum-score floor for lexical candidates. Default 0.1. |
+| `onto_rerank_boost` | `Option<f32>` | no | default when absent; Ontological rerank boost per entity-label match, as a share of the memory's fused score. Default 0.15. |
+| `onto_rerank_max` | `Option<f32>` | no | default when absent; Ontological rerank boost cap, as a share of the fused score. Default 0.40. |
+| `onto_rerank_penalty` | `Option<f32>` | no | default when absent; Ontological rerank mismatch penalty (negative), as a share of the fused score: -1 zeroes it. Default -0.08. |
 | `ce_blend` | `Option<f32>` | no | default when absent; Cross-encoder share of the Layer 5.3 blend for every query shape at once, except that Abstract (decomposed) never drops below its own share. `None` lets the per-shape dials and `constants::CE_BLEND_*` decide. See `ce_share`. |
-| `temporal_recall_boost` | `Option<f32>` | no | default when absent; Temporal-fact source-memory boost. Default 0.20. |
+| `temporal_recall_boost` | `Option<f32>` | no | default when absent; Temporal-fact source-memory boost, as a share of the memory's fused score. Default 0.20. |
 | `ce_blend_identifier` | `Option<f32>` | no | default when absent; Cross-encoder share for one query shape; each overrides its `constants::CE_BLEND_*` default and is itself overridden by `ce_blend`. See `ce_share`. |
 | `ce_blend_ordinal` | `Option<f32>` | no | default when absent |
 | `ce_blend_temporal` | `Option<f32>` | no | default when absent |
@@ -1226,18 +1501,22 @@ Defined in `src/memory/dials.rs`. Runtime-tunable cognitive parameters for a sin
 | `ce_blend_attribute` | `Option<f32>` | no | default when absent |
 | `ce_blend_relational` | `Option<f32>` | no | default when absent |
 | `ce_blend_abstract` | `Option<f32>` | no | default when absent |
-| `query_coverage_weight` | `Option<f32>` | no | default when absent; Layer 5.36 query-term coverage weight; `0` disables. Default `constants::QUERY_COVERAGE_WEIGHT`. |
+| `ce_top_margin` | `Option<f32>` | no | default when absent; Layer 5.97: a leading result within this fraction of rank 1's score joins the top `constants::CE_TOP_ORDER_COUNT` the cross-encoder orders; `0` leaves rank 1 alone. Default `constants::CE_TOP_MARGIN`. The `ce_top_order` signal switches the layer off. |
+| `query_coverage_weight` | `Option<f32>` | no | default when absent; score; Layer 5.36 query-term coverage weight; `0` disables. Default `constants::QUERY_COVERAGE_WEIGHT`. |
 | `people_boost_max` | `Option<f32>` | no | default when absent; Layer 5.37 person-density boost ceiling for people questions; `0` disables. Default `constants::PEOPLE_BOOST_MAX`. |
+| `scope_boost` | `Option<f32>` | no | default when absent; Layer 5.375 scope preference weight for memories from the repository and branch a question is asked from; `0` disables. Default `constants::SCOPE_BOOST`. |
+| `objective_kappa` | `Option<f32>` | no | default when absent; Objective lensing weight for the graph walk: an edge between entities the query's objective names conducts up to `1 + objective_kappa` times its weight; `0` disables. Default `constants::OBJECTIVE_KAPPA`. |
 | `use_prf` | `Option<bool>` | no | default when absent; Pseudo-relevance feedback leg. Default `constants::PRF_ENABLED_DEFAULT`. |
 | `prf_docs` | `Option<usize>` | no | default when absent; Top first-pass documents PRF reads terms from. Default `constants::PRF_DOCS`. |
 | `prf_terms` | `Option<usize>` | no | default when absent; Expansion terms PRF appends. Default `constants::PRF_TERMS`. |
-| `prf_weight` | `Option<f32>` | no | default when absent; PRF leg weight as a fraction of the hybrid weight. Default `constants::PRF_WEIGHT`. |
+| `prf_weight` | `Option<f32>` | no | default when absent; score; PRF leg weight as a fraction of the hybrid weight. Default `constants::PRF_WEIGHT`. |
 | `mmr_lambda_exploratory` | `Option<f32>` | no | default when absent; MMR diversity λ for exploratory queries. Default 0.6. |
 | `mmr_lambda_abstract` | `Option<f32>` | no | default when absent; MMR diversity λ for abstract queries. Default 0.5. |
 | `mmr_lambda_relationship` | `Option<f32>` | no | default when absent; MMR diversity λ for relationship queries. Default 0.7. |
 | `density_linguistic_w` | `Option<f32>` | no | default when absent; Linguistic weight in the density-adaptive fusion mix. Default 0.15. |
 | `updated_at` | `Option<DateTime<Utc>>` | no | default when absent; Last time these dials were set (set by the writer; informational). |
 | `disabled_signals` | `HashSet<String>` | no | default when absent; Set of signal IDs that are disabled at runtime. An empty set (the default) means every signal runs exactly as compiled — **no behaviour change**.  Populated from `VELD_DIALS_DISABLE_SIGNALS` (comma-separated IDs) at startup, or via the `PUT /api/dials` HTTP endpoint at runtime. |
+| `enabled_signals` | `HashSet<String>` | no | default when absent; Set of opt-in signal IDs switched on: ranking changes that did not earn a default but stay measurable on one build. Empty (the default) runs none of them. Populated from `VELD_DIALS_ENABLE_SIGNALS` (comma-separated IDs) or `PUT /api/dials`. |
 
 ### ColumnDef
 
@@ -1307,6 +1586,15 @@ Defined in `src/handlers/compression.rs`. Request for compressing a memory
 |---|---|---|---|
 | `user_id` | `String` | yes |  |
 | `id` | `String` | yes |  |
+
+### CompressMemoryResponse
+
+Defined in `src/handlers/compression.rs`. Reply of `POST /api/memory/compress`.
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `success` | `bool` | yes |  |
+| `message` | `String` | yes |  |
 
 ### ConceptRelationship
 
@@ -1403,6 +1691,18 @@ Defined in `src/handlers/consolidation.rs`. Request for consolidation events
 | `user_id` | `String` | yes |  |
 | `since` | `Option<String>` | no | default when absent |
 
+### ConsolidationInterference
+
+Defined in `src/memory/introspection.rs`. Interference event details (SHO-106)
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `new_memory_id` | `String` | yes |  |
+| `old_memory_id` | `String` | yes |  |
+| `similarity` | `f32` | yes | score |
+| `interference_type` | [`InterferenceType`](#interferencetype) | yes |  |
+| `timestamp` | `DateTime<Utc>` | yes |  |
+
 ### ConsolidationReport
 
 Defined in `src/memory/introspection.rs`. Aggregated consolidation report for a time period
@@ -1421,7 +1721,7 @@ Defined in `src/memory/introspection.rs`. Aggregated consolidation report for a 
 | `decayed_facts` | Vec&lt;[`FactChange`](#factchange)&gt; | yes | Facts that decayed due to lack of reinforcement |
 | `deleted_facts` | Vec&lt;[`FactChange`](#factchange)&gt; | yes | Facts that were deleted (confidence too low) |
 | `replayed_memories` | Vec&lt;[`ReplayEvent`](#replayevent)&gt; | yes | Memories that were replayed for consolidation |
-| `interference_events` | Vec&lt;[`InterferenceEvent`](#interferenceevent-memory-introspection)&gt; | yes | Interference events detected |
+| `interference_events` | Vec&lt;[`ConsolidationInterference`](#consolidationinterference)&gt; | yes | Interference events detected |
 | `weakened_memories` | Vec&lt;[`MemoryChange`](#memorychange)&gt; | yes | Memories weakened due to interference |
 | `statistics` | [`ConsolidationStats`](#consolidationstats) | yes | Aggregate statistics |
 
@@ -1500,7 +1800,7 @@ Defined in `src/handlers/types.rs`. Context status from Claude Code (MCP server 
 | `model` | `Option<String>` | no |  |
 | `updated_at` | `chrono::DateTime<chrono::Utc>` | yes |  |
 
-### ContextStatusRequest (handlers/health)
+### ContextStatusRequest
 
 Defined in `src/handlers/health.rs`. Context status request from Claude Code status line
 
@@ -1511,6 +1811,17 @@ Defined in `src/handlers/health.rs`. Context status request from Claude Code sta
 | `tokens_budget` | `u64` | yes |  |
 | `current_dir` | `Option<String>` | no |  |
 | `model` | `Option<String>` | no |  |
+
+### ContextStatusUpdateResponse
+
+Defined in `src/handlers/health.rs`. Reply of `POST /api/context/status`: `Updated` with 200, `Rejected` with 400 for a `session_id` over 128 characters or 503 when 10 000 sessions are already tracked.
+
+Enum, untagged: the variant's payload alone.
+
+| Variant | Payload | Notes |
+|---|---|---|
+| `Updated` | `{ success: bool, percent_used: u8 }` |  |
+| `Rejected` | `{ error: String }` |  |
 
 ### ContextSummaryRequest
 
@@ -1586,8 +1897,8 @@ Defined in `src/handlers/ab_testing.rs`. Request to create a new A/B test
 |---|---|---|---|
 | `name` | `String` | yes |  |
 | `description` | `Option<String>` | no | default when absent |
-| `control_weights` | `Option<relevance::LearnedWeights>` | no | default when absent |
-| `treatment_weights` | `Option<relevance::LearnedWeights>` | no | default when absent |
+| `control_weights` | Option&lt;relevance::[`LearnedSignalWeights`](#learnedsignalweights)&gt; | no | default when absent |
+| `treatment_weights` | Option&lt;relevance::[`LearnedSignalWeights`](#learnedsignalweights)&gt; | no | default when absent |
 | `traffic_split` | `f32` | no | default when absent |
 | `min_impressions` | `u64` | no | default when absent |
 | `max_duration_hours` | `Option<u64>` | no | default when absent |
@@ -1765,6 +2076,27 @@ Defined in `src/handlers/compression.rs`. Request for decompressing a memory
 | `user_id` | `String` | yes |  |
 | `id` | `String` | yes |  |
 
+### DecompressMemoryResponse
+
+Defined in `src/handlers/compression.rs`. Reply of `POST /api/memory/decompress`. `memory` is present only when a compressed record was decompressed.
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `success` | `bool` | yes |  |
+| `message` | `String` | yes |  |
+| `was_compressed` | `bool` | yes |  |
+| `memory` | Option&lt;[`DecompressedMemory`](#decompressedmemory)&gt; | no | omitted when empty |
+
+### DecompressedMemory
+
+Defined in `src/handlers/compression.rs`. The decompressed record of a `POST /api/memory/decompress` reply.
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `id` | `String` | yes |  |
+| `content` | `String` | yes |  |
+| `importance` | `f32` | yes | score |
+
 ### DeleteEntityRequest
 
 Defined in `src/handlers/graph.rs`. Request body for `DELETE /api/graph/entity`.
@@ -1773,6 +2105,17 @@ Defined in `src/handlers/graph.rs`. Request body for `DELETE /api/graph/entity`.
 |---|---|---|---|
 | `user_id` | `String` | yes | Owning tenant. Checked against the authenticated binding by `resolve_request_user_id`, which rejects and audits a mismatch. |
 | `entity_id` | `String` | yes | The entity's UUID. Deletion is by id, never by name: a name can collide across tenants and is user-controlled, an id cannot be guessed into. |
+
+### DeleteEntityResponse
+
+Defined in `src/handlers/graph.rs`. Reply of `DELETE /api/graph/entity/delete`.
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `success` | `bool` | yes |  |
+| `deleted` | `bool` | yes | False when no entity had that id. |
+| `entity_id` | `String` | yes |  |
+| `user_id` | `String` | yes |  |
 
 ### DeleteMemoryResponse
 
@@ -1832,7 +2175,7 @@ Defined in `src/handlers/temporal_derivation.rs`. A derived answer to a "when di
 | `supporting_facts` | Vec&lt;[`TemporalFactWire`](#temporalfactwire)&gt; | yes | Stored facts that justified the derived date (empty for pure query-computed anchor-relative answers). |
 | `source_memories` | `Vec<String>` | yes | Source memory ids backing the supporting facts. |
 
-### DetectedEntity (relevance)
+### DetectedEntity
 
 Defined in `src/relevance.rs`. Detected entity with confidence
 
@@ -1840,7 +2183,7 @@ Defined in `src/relevance.rs`. Detected entity with confidence
 |---|---|---|---|
 | `name` | `String` | yes | Entity name |
 | `entity_type` | `String` | yes | Entity type (Person, Organization, etc.) |
-| `confidence` | `f32` | yes | Detection confidence (0.0-1.0) |
+| `confidence` | `f32` | yes | score; Detection confidence (0.0-1.0) |
 
 ### DetectedEntityInfo
 
@@ -1851,6 +2194,20 @@ Defined in `src/handlers/recall.rs`. Entity detected in the query context
 | `name` | `String` | yes |  |
 | `entity_type` | `String` | yes |  |
 
+### DialSlider
+
+Defined in `src/handlers/dials.rs`. The ranges of one recall slider.
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `id` | `&'static str` | yes | The `CognitiveDials` field the slider sets. |
+| `group` | `&'static str` | yes |  |
+| `label` | `&'static str` | yes |  |
+| `default` | `f64` | yes |  |
+| `recommended` | `[f64; 2]` | yes | `[low, high]` of the recommended band. |
+| `absolute` | `[f64; 2]` | yes | `[low, high]` the slider track spans. |
+| `step` | `f64` | yes |  |
+
 ### DialsQuery
 
 Defined in `src/handlers/dials.rs`. Query for `GET /api/dials`.
@@ -1858,6 +2215,14 @@ Defined in `src/handlers/dials.rs`. Query for `GET /api/dials`.
 | Field | Type | Required | Notes |
 |---|---|---|---|
 | `user_id` | `String` | yes |  |
+
+### DialsSchemaResponse
+
+Defined in `src/handlers/dials.rs`. Reply of `GET /api/dials/schema`: one entry per recall slider.
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `sliders` | Vec&lt;[`DialSlider`](#dialslider)&gt; | yes |  |
 
 ### DismissReminderRequest
 
@@ -1880,6 +2245,15 @@ Defined in `src/memory/types.rs`. Document-specific context
 | `citations` | `Vec<String>` | yes | Citations/references |
 | `categories` | `Vec<String>` | yes | Document tags/categories |
 
+### DrainBacklogResponse
+
+Defined in `src/handlers/consolidation.rs`. Reply of `POST /api/embeddings/backlog/drain`. `reconciled` is `null` unless the request set `reconcile`.
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `reconciled` | Option&lt;crate::memory::embedding_backlog::[`ReconcileReport`](#reconcilereport)&gt; | no |  |
+| `drained` | crate::memory::embedding_backlog::[`DrainReport`](#drainreport) | yes |  |
+
 ### DrainEmbeddingBacklogRequest
 
 Defined in `src/handlers/consolidation.rs`.
@@ -1889,6 +2263,19 @@ Defined in `src/handlers/consolidation.rs`.
 | `user_id` | `String` | yes |  |
 | `limit` | `Option<usize>` | no |  |
 | `reconcile` | `bool` | no | default when absent |
+
+### DrainReport
+
+Defined in `src/memory/embedding_backlog.rs`.
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `attempted` | `usize` | yes |  |
+| `drained` | `usize` | yes |  |
+| `dropped` | `usize` | yes |  |
+| `failed` | `usize` | yes |  |
+| `remaining` | `usize` | yes |  |
+| `stopped` | `Option<String>` | no | omitted when empty |
 
 ### DropDatasetResponse
 
@@ -1904,7 +2291,7 @@ Defined in `src/handlers/todos.rs`. Response for due reminders
 
 | Field | Type | Required | Notes |
 |---|---|---|---|
-| `reminders` | Vec&lt;[`ReminderItem`](#reminderitem-handlers-recall)&gt; | yes |  |
+| `reminders` | Vec&lt;[`ReminderItem`](#reminderitem)&gt; | yes |  |
 | `count` | `usize` | yes |  |
 
 ### DueTodosRequest
@@ -1962,7 +2349,19 @@ Defined in `src/memory/types.rs`. Emotional context - captures affective state d
 | `arousal` | `f32` | no | default when absent; Arousal level: 0.0 (calm) to 1.0 (highly aroused/excited) |
 | `dominant_emotion` | `Option<String>` | no | default when absent; Dominant emotion label (optional, for categorical access) E.g., "joy", "frustration", "surprise", "satisfaction", "anxiety" |
 | `content_sentiment` | `Option<f32>` | no | default when absent; Sentiment of the content itself (not the user's reaction) Useful for distinguishing "user felt frustrated" vs "content describes frustration" |
-| `confidence` | `f32` | no | default when absent; Confidence in the emotional assessment (0.0 to 1.0) Lower if inferred from text, higher if explicitly stated |
+| `confidence` | `f32` | no | default when absent; score; Confidence in the emotional assessment (0.0 to 1.0) Lower if inferred from text, higher if explicitly stated |
+
+### EncodedExport
+
+Defined in `src/handlers/mif.rs`. A non-JSON export of `POST /api/export/mif`.
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `format` | `String` | yes |  |
+| `data` | `String` | yes | The adapter's output, as text. |
+| `memory_count` | `usize` | yes |  |
+| `todo_count` | `usize` | yes |  |
+| `not_replicated` | `Vec<String>` | no | default when absent; omitted when empty; As in [`ExportedDocument::not_replicated`]. |
 
 ### EndSessionRequest
 
@@ -2035,9 +2434,9 @@ Defined in `src/handlers/graph.rs`.
 | `user_id` | `String` | yes |  |
 | `since` | `Option<chrono::DateTime<chrono::Utc>>` | no |  |
 | `until` | `Option<chrono::DateTime<chrono::Utc>>` | no |  |
-| `bucket` | [`Bucket`](#bucket-entity-frequency) | no | default when absent |
+| `bucket` | [`Bucket`](#bucket) | no | default when absent |
 | `limit` | `Option<usize>` | no |  |
-| `shelf` | Option&lt;[`Shelf`](#shelf-entity-hygiene)&gt; | no | default when absent |
+| `shelf` | Option&lt;[`Shelf`](#shelf)&gt; | no | default when absent |
 
 ### EntityLabel
 
@@ -2097,6 +2496,16 @@ Defined in `src/graph_memory.rs`. Entity node in the knowledge graph
 | `salience` | `f32` | no | default when absent; Salience score (0.0 - 1.0): How important is this entity? Higher salience = larger gravitational well in the memory universe Factors: proper noun status, mention frequency, recency, user-defined importance |
 | `is_proper_noun` | `bool` | no | default when absent; Whether this is a proper noun (names, places, products) Proper nouns have higher base salience than common nouns |
 | `pii_classification` | [`PiiClassification`](#piiclassification) | no | default when absent; PII classification for cross-user safety. Derived from entity labels: Person → PersonalIdentity, Organization → OrganizationIdentity, otherwise Clean. |
+
+### EntityProvenance
+
+Defined in `src/handlers/graph.rs`. Per-tag provenance folded over every memory that stored the tag. Absent when no row names the tag: records written before the store existed are undetermined, not caller-authored.
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `memories` | `usize` | yes |  |
+| `redacted` | `usize` | yes |  |
+| `sources` | `std::collections::BTreeMap<&'static str, usize>` | yes |  |
 
 ### EntityRef
 
@@ -2247,7 +2656,7 @@ Defined in `src/memory/types.rs`.
 | `action_params` | `Option<HashMap<String, String>>` | no | default when absent; Action parameters: Specific parameters of the action taken E.g., {"speed": "0.5", "turn_angle": "45", "altitude_change": "-10"} |
 | `outcome_type` | `Option<String>` | no | default when absent; Outcome type: success, failure, partial, aborted, timeout |
 | `outcome_details` | `Option<String>` | no | default when absent; Outcome details: What specifically happened? |
-| `confidence` | `Option<f32>` | no | default when absent; Confidence score for this decision (0.0-1.0) How confident was the system when making this decision? |
+| `confidence` | `Option<f32>` | no | default when absent; score; Confidence score for this decision (0.0-1.0) How confident was the system when making this decision? |
 | `alternatives_considered` | `Vec<String>` | no | default when absent; Alternative actions considered but not taken For learning "what else could have been done" |
 | `weather` | `Option<HashMap<String, String>>` | no | default when absent; Weather conditions: {"wind_speed": "15", "visibility": "good", "precipitation": "none"} |
 | `terrain_type` | `Option<String>` | no | default when absent; Terrain type: indoor, outdoor, urban, rural, water, aerial |
@@ -2288,6 +2697,27 @@ Enum, externally tagged: a bare string for a unit variant, `{"<variant>": <paylo
 | `Command` | none |  |
 | `Observation` | none |  |
 | `Intention` | none | Prospective memory - future intention/reminder (SHO-116) Filtered from normal recall, surfaces via dedicated reminder queries or when context triggers via spreading activation |
+| `Episodic` | none | An episode: something that HAPPENED, in sequence, rather than a fact that is true. |
+
+### ExportMifResponse
+
+Defined in `src/handlers/mif.rs`. Reply of `POST /api/export/mif`: the MIF document itself for `format` `veld` or `json`, else the adapter's text output wrapped with its counts.
+
+Enum, untagged: the variant's payload alone.
+
+| Variant | Payload | Notes |
+|---|---|---|
+| `Document` | Box&lt;[`ExportedDocument`](#exporteddocument)&gt; |  |
+| `Encoded` | [`EncodedExport`](#encodedexport) |  |
+
+### ExportedDocument
+
+Defined in `src/handlers/mif.rs`. A `veld` or `json` export of `POST /api/export/mif`: the MIF document's own fields.
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `document` | [`MifDocument`](#mifdocument) | yes | flattened into the parent |
+| `not_replicated` | `Vec<String>` | no | default when absent; omitted when empty; On a follower, the exported stores replication does not carry: they hold this instance's own data, not its leader's. An import ignores the field. |
 
 ### ExternalIdRecord
 
@@ -2309,7 +2739,7 @@ Defined in `src/handlers/ui.rs`.
 |---|---|---|---|
 | `id` | `String` | yes |  |
 | `fact` | `String` | yes |  |
-| `confidence` | `f32` | yes |  |
+| `confidence` | `f32` | yes | score |
 | `support_count` | `usize` | yes |  |
 | `source_memories` | `Vec<String>` | yes |  |
 | `related_entities` | `Vec<String>` | yes |  |
@@ -2327,7 +2757,7 @@ Defined in `src/memory/introspection.rs`. Change in a semantic fact
 |---|---|---|---|
 | `fact_id` | `String` | yes |  |
 | `fact_content` | `String` | yes |  |
-| `confidence` | `f32` | yes |  |
+| `confidence` | `f32` | yes | score |
 | `support_count` | `usize` | yes |  |
 | `fact_type` | `String` | yes |  |
 | `timestamp` | `DateTime<Utc>` | yes |  |
@@ -2342,7 +2772,7 @@ Defined in `src/memory/compression.rs`. A cluster of related facts grouped by sh
 | `entities` | `Vec<String>` | yes | All entities appearing in the cluster's facts (sorted, deduped) |
 | `facts` | Vec&lt;[`SemanticFact`](#semanticfact)&gt; | yes | Facts in this cluster, sorted by created_at ascending |
 | `narrative` | `String` | yes | Template-generated narrative summary (no LLM required) |
-| `avg_confidence` | `f32` | yes | Average confidence across facts in the cluster |
+| `avg_confidence` | `f32` | yes | score; Average confidence across facts in the cluster |
 | `total_support` | `usize` | yes | Sum of support_count across all facts (drives cluster ranking) |
 | `causal_chains` | Vec&lt;[`CausalFactLink`](#causalfactlink)&gt; | yes | Detected causal relationships between facts in this cluster |
 
@@ -2375,7 +2805,7 @@ Defined in `src/memory/facts.rs`. Statistics about semantic facts
 |---|---|---|---|
 | `total_facts` | `usize` | yes |  |
 | `by_type` | `std::collections::HashMap<String, usize>` | yes |  |
-| `avg_confidence` | `f32` | yes |  |
+| `avg_confidence` | `f32` | yes | score |
 | `avg_support` | `f32` | yes |  |
 
 ### FactType
@@ -2532,6 +2962,17 @@ Defined in `src/handlers/remember.rs`. Request to file a synthesised answer as a
 | `cited_sources` | `Vec<String>` | no | default when absent; Memory ids that fed the synthesis. Recorded as `src:<id>` tags. |
 | `memory_type` | `Option<String>` | no | default when absent; Optional experience type (default `Learning`). |
 
+### FileAnswerResponse
+
+Defined in `src/handlers/remember.rs`. Reply of `POST /api/file_answer`.
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `success` | `bool` | yes |  |
+| `id` | `String` | yes | The memory written. |
+| `is_derived` | `bool` | yes | Always true: an answer is a derived memory. |
+| `cited_sources` | `Vec<String>` | yes |  |
+
 ### FileListResponse
 
 Defined in `src/handlers/files.rs`. Response for file list operations
@@ -2600,7 +3041,7 @@ Defined in `src/handlers/todos.rs`. Body of the flat `/api/todos/complete` and `
 | `user_id` | `String` | yes |  |
 | `todo_id` | `String` | yes |  |
 
-### ForgetByAgeRequest (handlers/crud)
+### ForgetByAgeRequest
 
 Defined in `src/handlers/crud.rs`. Forget memories by age
 
@@ -2609,7 +3050,17 @@ Defined in `src/handlers/crud.rs`. Forget memories by age
 | `user_id` | `String` | yes |  |
 | `days_old` | `u32` | yes |  |
 
-### ForgetByDateRequest (handlers/crud)
+### ForgetByCriteriaResponse
+
+Defined in `src/handlers/crud.rs`. Reply of `POST /api/forget/age` and `POST /api/forget/importance`.
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `success` | `bool` | yes |  |
+| `forgotten_count` | `usize` | yes |  |
+| `criteria` | `String` | yes | The criterion applied, in words. |
+
+### ForgetByDateRequest
 
 Defined in `src/handlers/crud.rs`. Forget memories by date range
 
@@ -2618,6 +3069,17 @@ Defined in `src/handlers/crud.rs`. Forget memories by date range
 | `user_id` | `String` | yes |  |
 | `start` | `chrono::DateTime<chrono::Utc>` | yes | Start of date range (inclusive) - ISO 8601 format |
 | `end` | `chrono::DateTime<chrono::Utc>` | yes | End of date range (inclusive) - ISO 8601 format |
+
+### ForgetByDateResponse
+
+Defined in `src/handlers/crud.rs`. Reply of `POST /api/forget/date`. `start` and `end` are the window applied, RFC 3339.
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `success` | `bool` | yes |  |
+| `deleted_count` | `usize` | yes |  |
+| `start` | `String` | yes |  |
+| `end` | `String` | yes |  |
 
 ### ForgetByIdRequest
 
@@ -2628,7 +3090,7 @@ Defined in `src/handlers/crud.rs`. Forget a single memory by ID (POST body varia
 | `user_id` | `String` | yes |  |
 | `memory_id` | `String` | yes |  |
 
-### ForgetByImportanceRequest (handlers/crud)
+### ForgetByImportanceRequest
 
 Defined in `src/handlers/crud.rs`. Forget memories by importance threshold
 
@@ -2637,7 +3099,7 @@ Defined in `src/handlers/crud.rs`. Forget memories by importance threshold
 | `user_id` | `String` | yes |  |
 | `threshold` | `f32` | yes |  |
 
-### ForgetByPatternRequest (handlers/crud)
+### ForgetByPatternRequest
 
 Defined in `src/handlers/crud.rs`. Forget memories matching a pattern
 
@@ -2646,7 +3108,17 @@ Defined in `src/handlers/crud.rs`. Forget memories matching a pattern
 | `user_id` | `String` | yes |  |
 | `pattern` | `String` | yes |  |
 
-### ForgetByTagsRequest (handlers/crud)
+### ForgetByPatternResponse
+
+Defined in `src/handlers/crud.rs`. Reply of `POST /api/forget/pattern`.
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `success` | `bool` | yes |  |
+| `forgotten_count` | `usize` | yes |  |
+| `pattern` | `String` | yes |  |
+
+### ForgetByTagsRequest
 
 Defined in `src/handlers/crud.rs`. Forget memories by tags
 
@@ -2654,6 +3126,16 @@ Defined in `src/handlers/crud.rs`. Forget memories by tags
 |---|---|---|---|
 | `user_id` | `String` | yes |  |
 | `tags` | `Vec<String>` | yes | Tags to match for deletion (deletes memories matching ANY of these tags) |
+
+### ForgetByTagsResponse
+
+Defined in `src/handlers/crud.rs`. Reply of `POST /api/forget/tags`.
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `success` | `bool` | yes |  |
+| `deleted_count` | `usize` | yes |  |
+| `tags` | `Vec<String>` | yes |  |
 
 ### Frequency
 
@@ -2663,7 +3145,7 @@ Defined in `src/entity_frequency.rs`.
 |---|---|---|---|
 | `since` | `DateTime<Utc>` | yes |  |
 | `until` | `DateTime<Utc>` | yes |  |
-| `bucket` | [`Bucket`](#bucket-entity-frequency) | yes |  |
+| `bucket` | [`Bucket`](#bucket) | yes |  |
 | `witness` | `&'static str` | yes |  |
 | `episodes_total` | `usize` | yes |  |
 | `episodes_in_window` | `usize` | yes |  |
@@ -2672,7 +3154,18 @@ Defined in `src/entity_frequency.rs`.
 | `entities_in_window` | `usize` | yes |  |
 | `buckets` | Vec&lt;[`BucketCounts`](#bucketcounts)&gt; | yes |  |
 | `totals` | `BTreeMap<String, usize>` | yes |  |
-| `undetermined` | Option&lt;[`Undetermined`](#undetermined-entity-frequency)&gt; | no | omitted when empty |
+| `undetermined` | Option&lt;[`Undetermined`](#undetermined)&gt; | no | omitted when empty |
+
+### FusionMode
+
+Defined in `src/memory/dials.rs`. How recall Layer 4 joins its candidate lists into one fused score.
+
+Enum, externally tagged: a bare string for a unit variant, `{"<variant>": <payload>}` otherwise.
+
+| Variant | Payload | Notes |
+|---|---|---|
+| `flat` | none | Calibrated max (shodh-memory's FLAT fusion, #320). Each list enters at its weight times the candidate's score over the list's best score; the vector and BM25 lists join as the larger of the two plus [`crate::constants::FLAT_CONSENSUS`] of the smaller. Not the default: on veld's LoCoMo hold-out it cost p@1 (see [`crate::constants::FLAT_CONSENSUS`]). |
+| `rrf` | none | Reciprocal rank, the default: each list adds `weight / (k + rank)`, with k from `rrf_k_outer`. |
 
 ### GapAnalysisRequest
 
@@ -2685,7 +3178,7 @@ Defined in `src/handlers/gap_analysis.rs`.
 | `max_gaps_per_type` | `usize` | no | default when absent |
 | `offset` | `usize` | no | default when absent |
 | `limit` | `usize` | no | default when absent |
-| `min_embedding_similarity` | `Option<f32>` | no | default when absent; Minimum embedding similarity to flag a U-shape (default 0.3) |
+| `min_embedding_similarity` | `Option<f32>` | no | default when absent; score; Minimum embedding similarity to flag a U-shape (default 0.3) |
 | `star_min_spokes` | `Option<usize>` | no | default when absent; Minimum spokes for star gap detection (default 3) |
 | `orbit_min_cluster_size` | `Option<usize>` | no | default when absent; Minimum cluster size for orbit detection (default 3) |
 | `namespace` | `Option<String>` | no | default when absent; Only entities named `{namespace}:…`. |
@@ -2736,13 +3229,13 @@ Defined in `src/handlers/gap_analysis.rs`.
 |---|---|---|---|
 | `id` | `String` | yes |  |
 | `gap_type` | `String` | yes |  |
-| `confidence` | `f32` | yes |  |
-| `embedding_similarity` | `Option<f32>` | no |  |
-| `impact_score` | `f32` | yes |  |
+| `confidence` | `f32` | yes | score |
+| `embedding_similarity` | `Option<f32>` | no | score |
+| `impact_score` | `f32` | yes | score |
 | `entity_names` | `Vec<String>` | yes |  |
 | `shape` | [`ShapeSummary`](#shapesummary) | yes |  |
 
-### GetAllEntitiesRequest (handlers/graph)
+### GetAllEntitiesRequest
 
 Defined in `src/handlers/graph.rs`. Request to get all entities
 
@@ -2750,7 +3243,7 @@ Defined in `src/handlers/graph.rs`. Request to get all entities
 |---|---|---|---|
 | `user_id` | `String` | yes |  |
 | `limit` | `Option<usize>` | no |  |
-| `shelf` | Option&lt;[`Shelf`](#shelf-entity-hygiene)&gt; | no | default when absent; Keep only entities whose lexical shelf matches, applied before `limit`. |
+| `shelf` | Option&lt;[`Shelf`](#shelf)&gt; | no | default when absent; Keep only entities whose lexical shelf matches, applied before `limit`. |
 | `with_sources` | `bool` | no | default when absent; Join each entity's tag-source provenance (one scan of the tag_source store). |
 | `include_embeddings` | `bool` | no | default when absent; `name_embedding` is 768 floats per row; a client that draws names does not need it. |
 
@@ -2789,7 +3282,7 @@ Defined in `src/handlers/sessions.rs`. Response for getting a session
 | `success` | `bool` | yes |  |
 | `session` | Option&lt;[`Session`](#session)&gt; | no |  |
 
-### GetUncompressedRequest (handlers/mif)
+### GetUncompressedRequest
 
 Defined in `src/handlers/mif.rs`.
 
@@ -2839,6 +3332,16 @@ Defined in `src/memory/facets.rs`. A reference to a goal a record served.
 | `id` | `String` | yes | Stable identifier — a Plan record id, or a free-form name until goals get a first-class record kind. |
 | `label` | `Option<String>` | no | Optional human-readable label. |
 
+### GraphCounts
+
+Defined in `src/handlers/health.rs`. Node and edge counts of a tenant's graph.
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `entity_count` | `usize` | yes |  |
+| `relationship_count` | `usize` | yes |  |
+| `episode_count` | `usize` | yes |  |
+
 ### GraphDataResponse
 
 Defined in `src/handlers/visualization.rs`. Graph data response for d3.js
@@ -2875,6 +3378,28 @@ Defined in `src/handlers/visualization.rs`. Graph edge for d3.js visualization
 | `distinct_sources` | `usize` | yes | Distinct sources whose strengthening this edge rests on. |
 | `last_corroborated` | `Option<chrono::DateTime<chrono::Utc>>` | no | When a source new to this edge last strengthened it. |
 
+### GraphEntitiesResponse
+
+Defined in `src/handlers/graph.rs`. Reply of `POST /api/graph/entities/all`.
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `entities` | Vec&lt;[`GraphEntityRow`](#graphentityrow)&gt; | yes | At most `limit` entities on the requested shelf. |
+| `count` | `usize` | yes | Entities returned. |
+| `total` | `usize` | yes | Entities in the graph, every shelf. |
+| `shelves` | `std::collections::BTreeMap<&'static str, usize>` | yes | Entities per shelf (`cast`, `vocabulary`, `noise`), every shelf. |
+| `witness` | `&'static str` | yes |  |
+
+### GraphEntityRow
+
+Defined in `src/handlers/graph.rs`. One entity of a `POST /api/graph/entities/all` reply: the node's own fields, its hygiene classification, and its tag provenance when `with_sources` was set.
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `entity` | [`EntityNode`](#entitynode) | yes | flattened into the parent |
+| `hygiene` | [`Classification`](#classification) | yes |  |
+| `provenance` | Option&lt;Option&lt;[`EntityProvenance`](#entityprovenance)&gt;&gt; | no | omitted when empty; Absent unless `with_sources`; then `null` for an entity no tag row names. |
+
 ### GraphNode
 
 Defined in `src/handlers/visualization.rs`. Graph node for d3.js visualization
@@ -2900,7 +3425,7 @@ Enum, externally tagged: a bare string for a unit variant, `{"<variant>": <paylo
 | `SharesEntity` | `{ other_memory_id: String }` |  |
 | `EpisodeContains` | `{ episode_id: Uuid }` |  |
 
-### GraphStats (graph_memory)
+### GraphStats
 
 Defined in `src/graph_memory.rs`. Graph statistics
 
@@ -2941,7 +3466,7 @@ Defined in `src/graph_memory.rs`. A gravitational connection between stars (repr
 | `from_position` | [`Position3D`](#position3d) | yes |  |
 | `to_position` | [`Position3D`](#position3d) | yes |  |
 
-### HealthResponse (handlers/health)
+### HealthResponse
 
 Defined in `src/handlers/health.rs`. Health response for main health endpoint
 
@@ -2958,8 +3483,15 @@ Defined in `src/handlers/health.rs`. Health response for main health endpoint
 | `user_evictions` | `usize` | yes |  |
 | `max_cache_size` | `usize` | yes |  |
 | `embedder` | Option&lt;crate::embeddings::[`PrimaryEmbedderInfo`](#primaryembedderinfo)&gt; | no | omitted when empty; The primary embedder this process chose (id, model, dimension, kind, reason). `null` until the first user's memory system has been constructed. Measured 2026-09-10: the running server was on hash-bigram vectors and nothing on this endpoint said so. |
-| `tenants_with_data` | crate::storage::boot_guard::[`BackendCensus`](#backendcensus) | yes | Tenants holding data on each backend at boot. `users_count` over an empty store is the 2026-09-10 outage; this is what tells the two apart. |
+| `embedder_swap` | Option&lt;super::embedder_swap::[`SwapStatus`](#swapstatus)&gt; | no | omitted when empty; The primary-embedder swap, once one has started in this process. |
+| `has_tenant_data` | `bool` | yes | Whether any tenant holds data, at boot. |
+| `embedding_spaces` | Vec&lt;crate::embeddings::space::[`SpaceSummary`](#spacesummary)&gt; | yes | Embedding spaces across the users in cache, summed by space: memories each index holds, backlog rows waiting for a vector in the space, and memories stored in it that an index in another space refused. Space ids name models and widths, never a tenant. |
+| `orphaned_corpora` | `usize` | yes | omitted when empty; Users in cache whose corpus no index here can search by vector: memories stored, none indexed, vectors waiting. Any makes `status` degraded. A count, never a tenant id. |
+| `space_migrations` | Vec&lt;crate::memory::space_migration::[`MigrationProgress`](#migrationprogress)&gt; | yes | omitted when empty; Space migrations under way for users in cache: a change of embedder re-embedding in the background, or the one-time stamp of spaces. Absent when none is running. |
 | `write_latch` | Vec&lt;crate::storage::write_latch::[`LatchSnapshot`](#latchsnapshot)&gt; | yes | omitted when empty; One entry per store currently refusing writes; absent when none is. Measured 2026-10-11: this endpoint served `healthy` through 11,088 consecutive failed writes. |
+| `embedder_fallbacks` | `u64` | yes | Embeddings produced by the fallback path because the embedder was unavailable. |
+| `encryption_at_rest` | `&'static str` | yes | Whether the store is encrypted at rest: `enabled` or `disabled`. |
+| `write_divergences` | `u64` | yes | Writes that landed in the primary store but not in a derived store. |
 
 ### HiddenCount
 
@@ -2994,6 +3526,34 @@ Defined in `src/handlers/files.rs`. Request to scan/index a codebase
 | `user_id` | `String` | yes |  |
 | `codebase_path` | `String` | yes |  |
 | `force` | `bool` | no | default when absent |
+
+### IndexCoverage
+
+Defined in `src/handlers/health.rs`. Populations, not error counts: a memory stored and never indexed is unretrievable and raises nothing for a counter to see.
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `stored` | `usize` | yes |  |
+| `vector_indexed` | `usize` | yes |  |
+| `lexically_indexed` | `usize` | yes |  |
+| `shortfall` | `bool` | yes | True when either index holds fewer memories than the store. |
+| `stored_source` | `String` | yes | `maintained` for the running count, `recount` when `exact=true` walked the store. |
+
+### IndexHealthResponse
+
+Defined in `src/handlers/health.rs`. Reply of `GET /health/index`: vector-index health summed over the cached tenants.
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `status` | `&'static str` | yes | Always `ok`. |
+| `users_checked` | `usize` | yes |  |
+| `total_vectors` | `usize` | yes |  |
+| `total_incremental_inserts` | `usize` | yes |  |
+| `users_needing_rebuild_count` | `usize` | yes |  |
+| `users_with_index_shortfall_count` | `usize` | yes | Tenants with memories stored but not in the vector or lexical index. |
+| `users_coverage_unreadable_count` | `usize` | yes |  |
+| `rebuild_threshold` | `usize` | yes |  |
+| `timestamp` | `String` | yes | RFC 3339. |
 
 ### IndexIntegrityReport
 
@@ -3050,7 +3610,7 @@ Defined in `src/handlers/ingest.rs`. Ingest request - auto-detect format, extrac
 | `content` | `String` | yes |  |
 | `filename` | `Option<String>` | no | default when absent; Optional filename for format detection (e.g. "notes.md", "data.csv") |
 | `tags` | `Vec<String>` | no | default when absent |
-| `importance` | `Option<f32>` | no | default when absent |
+| `importance` | `Option<f32>` | no | default when absent; score |
 | `memory_type` | `Option<String>` | no | default when absent |
 | `tabular` | `bool` | no | default when absent; W7 tabular mode: when `true` and the content is CSV or JSON, store the input as a relational dataset (one row per record) instead of a single free-text memory. Requires a configured relational backend. Default `false` preserves the memory-storing behaviour. |
 | `dataset_name` | `Option<String>` | no | default when absent; Optional dataset name for tabular mode. Defaults to the filename stem, or `ingest_dataset` when no filename is given. |
@@ -3105,19 +3665,7 @@ Defined in `src/backup.rs`. One file copied into the backup under `intent_log/`.
 | `size_bytes` | `u64` | yes | Raw byte length of the file at backup time. |
 | `lsn_range` | `Option<(u64, u64)>` | no | default when absent; `Some((lo, hi))` for intent-log files where `lo` is the first LSN and `hi` is the last LSN present, both inclusive. `None` for auxiliary files (checkpoint store, future tombstone manifests). |
 
-### InterferenceEvent (memory/introspection)
-
-Defined in `src/memory/introspection.rs`. Interference event details (SHO-106)
-
-| Field | Type | Required | Notes |
-|---|---|---|---|
-| `new_memory_id` | `String` | yes |  |
-| `old_memory_id` | `String` | yes |  |
-| `similarity` | `f32` | yes |  |
-| `interference_type` | [`InterferenceType`](#interferencetype) | yes |  |
-| `timestamp` | `DateTime<Utc>` | yes |  |
-
-### InterferenceEvent (memory/types)
+### InterferenceEvent
 
 Defined in `src/memory/types.rs`. Interference event reported in retrieval stats (FIX-03)
 
@@ -3125,7 +3673,7 @@ Defined in `src/memory/types.rs`. Interference event reported in retrieval stats
 |---|---|---|---|
 | `affected_memory_id` | `String` | yes | Memory ID that was affected |
 | `interfering_memory_id` | `String` | yes | Memory ID that caused the interference |
-| `similarity` | `f32` | yes | Cosine similarity between the two memories |
+| `similarity` | `f32` | yes | score; Cosine similarity between the two memories |
 | `decay_applied` | `f32` | yes | Amount of importance decay applied |
 | `interference_type` | `String` | yes | Type: "retroactive" or "proactive" |
 
@@ -3149,6 +3697,15 @@ Defined in `src/handlers/graph.rs`. Request to invalidate a relationship
 |---|---|---|---|
 | `user_id` | `String` | yes |  |
 | `relationship_uuid` | `String` | yes |  |
+
+### InvalidateRelationshipResponse
+
+Defined in `src/handlers/graph.rs`. Reply of `POST /api/graph/relationship/invalidate`.
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `success` | `bool` | yes |  |
+| `message` | `String` | yes |  |
 
 ### IsolatedEntity
 
@@ -3175,23 +3732,23 @@ Defined in `src/handlers/ui.rs`.
 
 | Field | Type | Required | Notes |
 |---|---|---|---|
-| `settled_facts` | [`Field`](#field)&lt;[`Shelf`](#shelf-entity-hygiene)&lt;[`FactCard`](#factcard)&gt;&gt; | yes |  |
-| `changed_its_mind` | [`Field`](#field)&lt;[`Shelf`](#shelf-entity-hygiene)&lt;[`FactCard`](#factcard)&gt;&gt; | yes |  |
-| `contradictions` | [`Field`](#field)&lt;[`Shelf`](#shelf-entity-hygiene)&lt;[`FactCard`](#factcard)&gt;&gt; | yes |  |
-| `rulings` | [`Field`](#field)&lt;[`Shelf`](#shelf-entity-hygiene)&lt;[`MemoryCard`](#memorycard)&gt;&gt; | yes |  |
-| `scars` | [`Field`](#field)&lt;[`Shelf`](#shelf-entity-hygiene)&lt;[`MemoryCard`](#memorycard)&gt;&gt; | yes |  |
-| `who_and_what` | [`Field`](#field)&lt;[`Shelf`](#shelf-entity-hygiene)&lt;[`EntityCard`](#entitycard)&gt;&gt; | yes |  |
-| `strongest_associations` | [`Field`](#field)&lt;[`Shelf`](#shelf-entity-hygiene)&lt;[`AssociationCard`](#associationcard)&gt;&gt; | yes |  |
-| `about_to_forget` | [`Field`](#field)&lt;[`Shelf`](#shelf-entity-hygiene)&lt;[`MemoryCard`](#memorycard)&gt;&gt; | yes |  |
-| `pinned` | [`Field`](#field)&lt;[`Shelf`](#shelf-entity-hygiene)&lt;[`MemoryCard`](#memorycard)&gt;&gt; | yes |  |
-| `known_but_never_asked` | [`Field`](#field)&lt;[`Shelf`](#shelf-entity-hygiene)&lt;[`MemoryCard`](#memorycard)&gt;&gt; | yes |  |
-| `most_asked` | [`Field`](#field)&lt;[`Shelf`](#shelf-entity-hygiene)&lt;[`MemoryCard`](#memorycard)&gt;&gt; | yes |  |
-| `asked_but_not_known` | [`Field`](#field)&lt;[`Shelf`](#shelf-entity-hygiene)&lt;[`MissedQuery`](#missedquery)&gt;&gt; | yes |  |
-| `suspected_unknowns` | [`Field`](#field)&lt;[`Shelf`](#shelf-entity-hygiene)&lt;String&gt;&gt; | yes |  |
-| `this_week` | [`Field`](#field)&lt;[`Shelf`](#shelf-entity-hygiene)&lt;[`CountCard`](#countcard)&gt;&gt; | yes |  |
-| `where_learned` | [`Field`](#field)&lt;[`Shelf`](#shelf-entity-hygiene)&lt;[`CountCard`](#countcard)&gt;&gt; | yes |  |
-| `sense_of_self` | [`Field`](#field)&lt;[`Shelf`](#shelf-entity-hygiene)&lt;[`MemoryCard`](#memorycard)&gt;&gt; | yes |  |
-| `undetermined` | [`Field`](#field)&lt;[`Shelf`](#shelf-entity-hygiene)&lt;[`CountCard`](#countcard)&gt;&gt; | yes |  |
+| `settled_facts` | [`Field`](#field)&lt;[`UiShelf`](#uishelf)&lt;[`FactCard`](#factcard)&gt;&gt; | yes |  |
+| `changed_its_mind` | [`Field`](#field)&lt;[`UiShelf`](#uishelf)&lt;[`FactCard`](#factcard)&gt;&gt; | yes |  |
+| `contradictions` | [`Field`](#field)&lt;[`UiShelf`](#uishelf)&lt;[`FactCard`](#factcard)&gt;&gt; | yes |  |
+| `rulings` | [`Field`](#field)&lt;[`UiShelf`](#uishelf)&lt;[`MemoryCard`](#memorycard)&gt;&gt; | yes |  |
+| `scars` | [`Field`](#field)&lt;[`UiShelf`](#uishelf)&lt;[`MemoryCard`](#memorycard)&gt;&gt; | yes |  |
+| `who_and_what` | [`Field`](#field)&lt;[`UiShelf`](#uishelf)&lt;[`EntityCard`](#entitycard)&gt;&gt; | yes |  |
+| `strongest_associations` | [`Field`](#field)&lt;[`UiShelf`](#uishelf)&lt;[`AssociationCard`](#associationcard)&gt;&gt; | yes |  |
+| `about_to_forget` | [`Field`](#field)&lt;[`UiShelf`](#uishelf)&lt;[`MemoryCard`](#memorycard)&gt;&gt; | yes |  |
+| `pinned` | [`Field`](#field)&lt;[`UiShelf`](#uishelf)&lt;[`MemoryCard`](#memorycard)&gt;&gt; | yes |  |
+| `known_but_never_asked` | [`Field`](#field)&lt;[`UiShelf`](#uishelf)&lt;[`MemoryCard`](#memorycard)&gt;&gt; | yes |  |
+| `most_asked` | [`Field`](#field)&lt;[`UiShelf`](#uishelf)&lt;[`MemoryCard`](#memorycard)&gt;&gt; | yes |  |
+| `asked_but_not_known` | [`Field`](#field)&lt;[`UiShelf`](#uishelf)&lt;[`MissedQuery`](#missedquery)&gt;&gt; | yes |  |
+| `suspected_unknowns` | [`Field`](#field)&lt;[`UiShelf`](#uishelf)&lt;String&gt;&gt; | yes |  |
+| `this_week` | [`Field`](#field)&lt;[`UiShelf`](#uishelf)&lt;[`CountCard`](#countcard)&gt;&gt; | yes |  |
+| `where_learned` | [`Field`](#field)&lt;[`UiShelf`](#uishelf)&lt;[`CountCard`](#countcard)&gt;&gt; | yes |  |
+| `sense_of_self` | [`Field`](#field)&lt;[`UiShelf`](#uishelf)&lt;[`MemoryCard`](#memorycard)&gt;&gt; | yes |  |
+| `undetermined` | [`Field`](#field)&lt;[`UiShelf`](#uishelf)&lt;[`CountCard`](#countcard)&gt;&gt; | yes |  |
 
 ### KnowsQuery
 
@@ -3214,7 +3771,23 @@ Defined in `src/storage/write_latch.rs`. What `/health` publishes about one latc
 | `recovery_attempts` | `u32` | yes |  |
 | `hard` | `bool` | yes | A flush+retry has already failed; only a restart clears it. |
 
-### LineageAddEdgeRequest (handlers/lineage)
+### LearnedSignalWeights
+
+Defined in `src/relevance.rs`. Learned weights for score fusion, adapted via feedback
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `semantic` | `f32` | yes | Weight for semantic similarity score |
+| `entity` | `f32` | yes | Weight for entity matching score |
+| `tag` | `f32` | yes | Weight for tag matching score |
+| `importance` | `f32` | yes | score; Weight for importance score |
+| `momentum` | `f32` | no | default when absent; Weight for feedback momentum EMA (FBK-5) Higher momentum = memory has been consistently helpful Lower/negative momentum = memory has been consistently misleading |
+| `access_count` | `f32` | no | default when absent; Weight for access count (CTX-3) Higher access count = memory has proven retrieval value |
+| `graph_strength` | `f32` | no | default when absent; Weight for graph Hebbian strength (CTX-3) Higher strength = stronger entity relationships in knowledge graph |
+| `update_count` | `u32` | yes | Number of feedback updates applied |
+| `last_updated` | `Option<DateTime<Utc>>` | no | Last time weights were updated |
+
+### LineageAddEdgeRequest
 
 Defined in `src/handlers/lineage.rs`. Request to add an explicit lineage edge
 
@@ -3249,6 +3822,14 @@ Defined in `src/handlers/lineage.rs`. Response for branches list
 | `branches` | Vec&lt;[`LineageBranch`](#lineagebranch)&gt; | yes |  |
 | `total` | `usize` | yes |  |
 
+### LineageConfirmResponse
+
+Defined in `src/handlers/lineage.rs`. Reply of `POST /api/lineage/confirm`.
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `confirmed` | `bool` | yes | False when no inferred edge with that id existed. |
+
 ### LineageCreateBranchRequest
 
 Defined in `src/handlers/lineage.rs`. Request to create a branch
@@ -3270,15 +3851,15 @@ Defined in `src/memory/lineage.rs`. A causal edge between two memories
 | `id` | `String` | yes | Unique edge identifier |
 | `from` | [`MemoryId`](#memoryid) | yes | Source memory (cause) |
 | `to` | [`MemoryId`](#memoryid) | yes | Target memory (effect) |
-| `relation` | [`CausalRelation`](#causalrelation-memory-facets) | yes | Type of causal relationship |
-| `confidence` | `f32` | yes | Confidence in this causal link (0.0-1.0) |
+| `relation` | [`CausalRelation`](#causalrelation) | yes | Type of causal relationship |
+| `confidence` | `f32` | yes | score; Confidence in this causal link (0.0-1.0) |
 | `source` | [`LineageSource`](#lineagesource) | yes | How this edge was created |
 | `branch_id` | `Option<String>` | no | Branch this edge belongs to (None = main branch) |
 | `created_at` | `DateTime<Utc>` | yes | When the edge was created |
 | `last_reinforced` | `DateTime<Utc>` | yes | Last time this edge was reinforced/confirmed |
 | `reinforcement_count` | `u32` | yes | Number of times this edge was reinforced |
 
-### LineageEdgeRequest (handlers/lineage)
+### LineageEdgeRequest
 
 Defined in `src/handlers/lineage.rs`. Request to confirm/reject an edge
 
@@ -3305,6 +3886,14 @@ Defined in `src/handlers/lineage.rs`. Request to list lineage edges
 | `user_id` | `String` | yes |  |
 | `limit` | `usize` | no | default when absent |
 
+### LineageRejectResponse
+
+Defined in `src/handlers/lineage.rs`. Reply of `POST /api/lineage/reject`.
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `rejected` | `bool` | yes | False when no inferred edge with that id existed. |
+
 ### LineageSource
 
 Defined in `src/memory/lineage.rs`. Source of a lineage edge
@@ -3330,9 +3919,9 @@ Defined in `src/memory/lineage.rs`. Statistics about the lineage graph
 | `total_branches` | `usize` | yes |  |
 | `active_branches` | `usize` | yes |  |
 | `edges_by_relation` | `HashMap<String, usize>` | yes |  |
-| `avg_confidence` | `f32` | yes |  |
+| `avg_confidence` | `f32` | yes | score |
 
-### LineageTraceRequest (handlers/lineage)
+### LineageTraceRequest
 
 Defined in `src/handlers/lineage.rs`. Request to trace lineage from a memory
 
@@ -3343,7 +3932,7 @@ Defined in `src/handlers/lineage.rs`. Request to trace lineage from a memory
 | `direction` | `String` | no | default when absent |
 | `max_depth` | `usize` | no | default when absent |
 
-### LineageTraceResponse (handlers/lineage)
+### LineageTraceResponse
 
 Defined in `src/handlers/lineage.rs`. Response for lineage trace
 
@@ -3482,7 +4071,7 @@ Defined in `src/handlers/crud.rs`.
 | `content_truncated` | `bool` | yes | True when `content` is shorter than the stored content. |
 | `content_length` | `usize` | yes | Character length of the full stored content. |
 | `memory_type` | `String` | yes |  |
-| `importance` | `f32` | yes |  |
+| `importance` | `f32` | yes | score |
 | `tags` | `Vec<String>` | yes |  |
 | `created_at` | `String` | yes |  |
 | `tier` | `String` | yes |  |
@@ -3522,7 +4111,7 @@ Defined in `src/handlers/todos.rs`. Response for listing reminders
 
 | Field | Type | Required | Notes |
 |---|---|---|---|
-| `reminders` | Vec&lt;[`ReminderItem`](#reminderitem-handlers-recall)&gt; | yes |  |
+| `reminders` | Vec&lt;[`ReminderItem`](#reminderitem)&gt; | yes |  |
 | `count` | `usize` | yes |  |
 
 ### ListResponse
@@ -3553,7 +4142,7 @@ Defined in `src/handlers/sessions.rs`. Response for listing sessions
 | `sessions` | Vec&lt;[`SessionSummary`](#sessionsummary)&gt; | yes |  |
 | `count` | `usize` | yes |  |
 
-### ListTodosRequest (handlers/todos)
+### ListTodosRequest
 
 Defined in `src/handlers/todos.rs`. Request to list todos with filters
 
@@ -3570,6 +4159,15 @@ Defined in `src/handlers/todos.rs`. Request to list todos with filters
 | `parent_id` | `Option<String>` | no | default when absent |
 | `query` | `Option<String>` | no | default when absent |
 | `priority` | `Option<String>` | no | default when absent |
+
+### LiveResponse
+
+Defined in `src/handlers/health.rs`. Reply of `GET /health/live`.
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `status` | `&'static str` | yes | Always `alive`. |
+| `timestamp` | `String` | yes | RFC 3339. |
 
 ### LockBlockRequest
 
@@ -3733,7 +4331,7 @@ Defined in `src/handlers/ui.rs`.
 | `head` | `String` | yes |  |
 | `experience_type` | `String` | yes |  |
 | `created_at` | `DateTime<Utc>` | yes |  |
-| `importance` | `f32` | yes |  |
+| `importance` | `f32` | yes | score |
 | `access_count` | `u32` | yes |  |
 | `anchored` | `bool` | yes |  |
 | `authored_tags` | `Option<Vec<String>>` | no | Tags whose source is caller or intent; `None` when the record has no tag-source row. |
@@ -3761,7 +4359,7 @@ Defined in `src/handlers/crud.rs`. Memory health response — exposes internal s
 | Field | Type | Required | Notes |
 |---|---|---|---|
 | `memory_id` | `String` | yes |  |
-| `importance` | `f32` | yes |  |
+| `importance` | `f32` | yes | score |
 | `tier` | `String` | yes |  |
 | `access_count` | `u32` | yes |  |
 | `created_at` | `String` | yes |  |
@@ -3784,20 +4382,20 @@ Defined in `src/memory/types.rs`. Mutable metadata for memory (interior mutabili
 
 | Field | Type | Required | Notes |
 |---|---|---|---|
-| `importance` | `f32` | yes |  |
+| `importance` | `f32` | yes | score |
 | `access_count` | `u32` | yes |  |
 | `last_accessed` | `DateTime<Utc>` | yes |  |
 | `temporal_relevance` | `f32` | yes |  |
 | `activation` | `f32` | yes | Activation level (spreading activation algorithm) Decays over time, boosted by access and co-activation Range: 0.0 (dormant) to 1.0 (highly active) |
 | `anchored` | `bool` | no | default when absent; Anchored memories resist decay — importance cannot fall below ANCHOR_IMPORTANCE_FLOOR. Set via the `/api/anchor` endpoint or `anchor` MCP tool. Anchored memories also skip compression. |
 | `access_history` | `Vec<DateTime<Utc>>` | no | default when absent; Per-memory access timestamp history for temporal autocorrelation analysis. Capped at MAX_ACCESS_HISTORY entries (oldest evicted first). Enables rhythm detection: bursty vs steady access patterns per memory. |
-| `elaboration_score` | `f32` | no | default when absent; Elaboration quality score (0.0 = bare S-rep content, 1.0 = fully contextualized C-rep). Computed at encoding time based on RichContext field count, entity diversity, temporal specificity, emotional signal presence, and content density. Reference: Ehlers & Clark (2000) — S-rep vs C-rep distinction. |
+| `elaboration_score` | `f32` | no | default when absent; score; Elaboration quality score (0.0 = bare S-rep content, 1.0 = fully contextualized C-rep). Computed at encoding time based on RichContext field count, entity diversity, temporal specificity, emotional signal presence, and content density. Reference: Ehlers & Clark (2000) — S-rep vs C-rep distinction. |
 | `fragment_demotion` | `f32` | no | default when absent; Fragment demotion factor (1.0 = no demotion, FRAGMENT_DEMOTION_FLOOR = heavily demoted). Applied when a consolidated fact exists for this source fragment. Reference: Berntsen (2021) — functional constraints on involuntary memory. |
-| `calibrated_confidence` | `f32` | no | default when absent; Bayesian-calibrated confidence: tracks retrieval correctness via alpha (helpful count) / beta (misleading count) Beta distribution. calibrated_confidence = alpha / (alpha + beta), with Bayesian weight ramp: w = min(1.0, (alpha + beta - 2) / 8) Range: 0.0 (untested or consistently misleading) to 1.0 (consistently helpful) |
+| `calibrated_confidence` | `f32` | no | default when absent; score; Bayesian-calibrated confidence: tracks retrieval correctness via alpha (helpful count) / beta (misleading count) Beta distribution. calibrated_confidence = alpha / (alpha + beta), with Bayesian weight ramp: w = min(1.0, (alpha + beta - 2) / 8) Range: 0.0 (untested or consistently misleading) to 1.0 (consistently helpful) |
 | `confidence_alpha` | `f32` | no | default when absent; Beta distribution alpha parameter (successful retrievals + prior) |
 | `confidence_beta` | `f32` | no | default when absent; Beta distribution beta parameter (failed retrievals + prior) |
 
-### MemoryNeuron (handlers/visualization)
+### MemoryNeuron
 
 Defined in `src/handlers/visualization.rs`. Individual memory neuron for visualization
 
@@ -3806,7 +4404,7 @@ Defined in `src/handlers/visualization.rs`. Individual memory neuron for visuali
 | `id` | `String` | yes |  |
 | `content_preview` | `String` | yes |  |
 | `activation` | `f32` | yes |  |
-| `importance` | `f32` | yes |  |
+| `importance` | `f32` | yes | score |
 | `tier` | `String` | yes |  |
 | `access_count` | `u32` | yes |  |
 | `created_at` | `String` | yes |  |
@@ -3838,7 +4436,7 @@ Defined in `src/memory/types.rs`. Memory statistics
 | `promotions_to_session` | `usize` | yes |  |
 | `promotions_to_longterm` | `usize` | yes |  |
 | `total_retrievals` | `usize` | yes |  |
-| `average_importance` | `f32` | yes |  |
+| `average_importance` | `f32` | yes | score |
 | `graph_nodes` | `usize` | no | default when absent; Knowledge graph entity count |
 | `graph_edges` | `usize` | no | default when absent; Knowledge graph relationship count |
 
@@ -3890,6 +4488,27 @@ Defined in `src/handlers/prompt_gen.rs`.
 | `source_name` | `String` | yes |  |
 | `target_name` | `String` | yes |  |
 
+### MergeEntitiesResponse
+
+Defined in `src/handlers/prompt_gen.rs`. Reply of `POST /api/entity/merge`.
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `source` | `String` | yes | The entity deleted. |
+| `target` | `String` | yes | The entity its edges now point at. |
+| `edges_moved` | `usize` | yes |  |
+| `status` | `String` | yes | Always `merged`. |
+
+### MergeMemoriesResponse
+
+Defined in `src/handlers/memory_ops.rs`. Reply of `POST /api/memory/merge`.
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `success` | `bool` | yes |  |
+| `merged_id` | `String` | yes | The memory written from the merged content. |
+| `source_ids` | `Vec<String>` | yes | The memories forgotten into it, as sent. |
+
 ### MergeRequest
 
 Defined in `src/handlers/memory_ops.rs`. Request to merge several memories into one.
@@ -3900,6 +4519,74 @@ Defined in `src/handlers/memory_ops.rs`. Request to merge several memories into 
 | `ids` | `Vec<String>` | yes |  |
 | `separator` | `Option<String>` | no | default when absent; Separator placed between merged bodies (default `\n\n---\n\n`). |
 | `memory_type` | `Option<String>` | no | default when absent; Experience type for the merged memory (default `Context`). |
+
+### MifAdapter
+
+Defined in `src/handlers/mif.rs`. One import/export adapter.
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `name` | `String` | yes |  |
+| `format` | `String` | yes | The value to send as `format`. |
+
+### MifAdaptersResponse
+
+Defined in `src/handlers/mif.rs`. Reply of `GET /api/mif/adapters`.
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `adapters` | Vec&lt;[`MifAdapter`](#mifadapter)&gt; | yes |  |
+| `default_export` | `String` | yes | The `format` `POST /api/export/mif` uses when none is sent. |
+| `default_import` | `String` | yes |  |
+
+### MifDocument
+
+Defined in `src/mif/schema.rs`. MIF v2 document — the top-level interchange container.
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `mif_version` | `String` | yes |  |
+| `generator` | [`MifGenerator`](#mifgenerator) | yes |  |
+| `export_meta` | [`MifExportMeta`](#mifexportmeta) | yes |  |
+| `memories` | Vec&lt;[`MifMemory`](#mifmemory)&gt; | no | default when absent |
+| `knowledge_graph` | Option&lt;[`MifKnowledgeGraph`](#mifknowledgegraph)&gt; | no | default when absent; omitted when empty |
+| `todos` | Vec&lt;[`MifTodo`](#miftodo)&gt; | no | default when absent |
+| `projects` | Vec&lt;[`MifProject`](#mifproject)&gt; | no | default when absent |
+| `reminders` | Vec&lt;[`MifReminder`](#mifreminder)&gt; | no | default when absent |
+| `vendor_extensions` | `HashMap<String, serde_json::Value>` | no | default when absent; Vendor-specific metadata. Key = vendor name (e.g., "veld"). Allows lossless round-trip of system-specific data without polluting the core schema. |
+
+### MifEmbedding
+
+Defined in `src/mif/schema.rs`. Model-tagged embedding vector for cross-system portability.
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `model` | `String` | yes |  |
+| `dimensions` | `usize` | yes |  |
+| `vector` | `Vec<f32>` | yes |  |
+| `normalized` | `bool` | no | default when absent |
+
+### MifEntityRef
+
+Defined in `src/mif/schema.rs`. An entity mentioned in a memory, with its type preserved.
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `name` | `String` | yes |  |
+| `entity_type` | `String` | no | default when absent; Lowercase entity type: "person", "organization", "location", "technology", "concept", "event", "date", "product", "skill", "keyword", "unknown". |
+| `confidence` | `f32` | no | default when absent; score |
+
+### MifExportMeta
+
+Defined in `src/mif/schema.rs`.
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `id` | `String` | yes |  |
+| `created_at` | `DateTime<Utc>` | yes |  |
+| `user_id` | `String` | yes |  |
+| `checksum` | `String` | yes |  |
+| `privacy` | Option&lt;[`MifPrivacy`](#mifprivacy)&gt; | no | default when absent; omitted when empty |
 
 ### MifExportRequest
 
@@ -3913,6 +4600,59 @@ Defined in `src/handlers/mif.rs`.
 | `since` | `Option<String>` | no | default when absent |
 | `redact_pii` | `bool` | no | default when absent |
 | `format` | `String` | no | default when absent |
+
+### MifGenerator
+
+Defined in `src/mif/schema.rs`.
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `name` | `String` | yes |  |
+| `version` | `String` | yes |  |
+
+### MifGraphEntity
+
+Defined in `src/mif/schema.rs`. A node in the knowledge graph.
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `id` | `Uuid` | yes |  |
+| `name` | `String` | yes |  |
+| `types` | `Vec<String>` | no | default when absent; Lowercase type strings: ["person"], ["technology", "concept"], etc. |
+| `attributes` | `HashMap<String, String>` | no | default when absent |
+| `summary` | `String` | no | default when absent |
+| `created_at` | `DateTime<Utc>` | yes |  |
+| `last_seen_at` | `DateTime<Utc>` | yes |  |
+
+### MifGraphEpisode
+
+Defined in `src/mif/schema.rs`. An episodic node — a temporal grouping of entities.
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `id` | `Uuid` | yes |  |
+| `name` | `String` | yes |  |
+| `content` | `String` | no | default when absent |
+| `entity_ids` | `Vec<Uuid>` | no | default when absent |
+| `source` | `String` | no | default when absent |
+| `metadata` | `HashMap<String, String>` | no | default when absent |
+| `created_at` | `DateTime<Utc>` | yes |  |
+
+### MifGraphRelationship
+
+Defined in `src/mif/schema.rs`. An edge in the knowledge graph.
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `id` | `Uuid` | yes |  |
+| `source_entity_id` | `Uuid` | yes |  |
+| `target_entity_id` | `Uuid` | yes |  |
+| `relation_type` | `String` | yes | Lowercase snake_case: "works_with", "part_of", "located_in", "causes", etc. |
+| `context` | `String` | no | default when absent |
+| `confidence` | `Option<f32>` | no | default when absent; omitted when empty; score; Normalized confidence/strength (0.0–1.0). Vendor-neutral. |
+| `created_at` | `DateTime<Utc>` | yes |  |
+| `valid_at` | `DateTime<Utc>` | yes |  |
+| `invalidated_at` | `Option<DateTime<Utc>>` | no | default when absent; omitted when empty |
 
 ### MifImportRequest
 
@@ -3934,6 +4674,138 @@ Defined in `src/handlers/mif.rs`.
 | `success` | `bool` | yes |  |
 | `result` | import::[`ImportResult`](#importresult) | yes |  |
 
+### MifKnowledgeGraph
+
+Defined in `src/mif/schema.rs`.
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `entities` | Vec&lt;[`MifGraphEntity`](#mifgraphentity)&gt; | no | default when absent |
+| `relationships` | Vec&lt;[`MifGraphRelationship`](#mifgraphrelationship)&gt; | no | default when absent |
+| `episodes` | Vec&lt;[`MifGraphEpisode`](#mifgraphepisode)&gt; | no | default when absent |
+
+### MifMemory
+
+Defined in `src/mif/schema.rs`. A single memory in vendor-neutral form.
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `id` | `Uuid` | yes |  |
+| `content` | `String` | yes |  |
+| `memory_type` | `String` | yes | Lowercase type string: "observation", "decision", "learning", "error", "discovery", "pattern", "context", "task", "code_edit", "file_access", "search", "command", "conversation", "intention". |
+| `created_at` | `DateTime<Utc>` | yes |  |
+| `tags` | `Vec<String>` | no | default when absent |
+| `entities` | Vec&lt;[`MifEntityRef`](#mifentityref)&gt; | no | default when absent |
+| `metadata` | `HashMap<String, String>` | no | default when absent |
+| `embeddings` | Option&lt;[`MifEmbedding`](#mifembedding)&gt; | no | default when absent; omitted when empty |
+| `source` | Option&lt;[`MifSource`](#mifsource)&gt; | no | default when absent; omitted when empty |
+| `parent_id` | `Option<Uuid>` | no | default when absent; omitted when empty |
+| `related_memory_ids` | `Vec<Uuid>` | no | default when absent |
+| `related_todo_ids` | `Vec<Uuid>` | no | default when absent |
+| `agent_id` | `Option<String>` | no | default when absent; omitted when empty |
+| `external_id` | `Option<String>` | no | default when absent; omitted when empty |
+| `version` | `u32` | no | default when absent |
+
+### MifPrivacy
+
+Defined in `src/mif/schema.rs`.
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `pii_detected` | `bool` | yes |  |
+| `secrets_detected` | `bool` | yes |  |
+| `redacted_fields` | `Vec<String>` | no | default when absent |
+
+### MifProject
+
+Defined in `src/mif/schema.rs`.
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `id` | `Uuid` | yes |  |
+| `name` | `String` | yes |  |
+| `prefix` | `String` | no | default when absent |
+| `description` | `Option<String>` | no | default when absent; omitted when empty |
+| `status` | `String` | no | default when absent; "active", "archived", "completed" |
+| `created_at` | `DateTime<Utc>` | yes |  |
+| `color` | `Option<String>` | no | default when absent; omitted when empty |
+| `icon` | `Option<String>` | no | default when absent; omitted when empty |
+
+### MifReminder
+
+Defined in `src/mif/schema.rs`.
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `id` | `Uuid` | yes |  |
+| `content` | `String` | yes |  |
+| `trigger` | [`MifTrigger`](#miftrigger) | yes |  |
+| `status` | `String` | yes | "pending", "triggered", "dismissed", "expired" |
+| `priority` | `u8` | no | default when absent |
+| `tags` | `Vec<String>` | no | default when absent |
+| `created_at` | `DateTime<Utc>` | yes |  |
+| `triggered_at` | `Option<DateTime<Utc>>` | no | default when absent; omitted when empty |
+| `dismissed_at` | `Option<DateTime<Utc>>` | no | default when absent; omitted when empty |
+
+### MifSource
+
+Defined in `src/mif/schema.rs`.
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `source_type` | `String` | no | default when absent |
+| `session_id` | `Option<String>` | no | default when absent; omitted when empty |
+| `agent` | `Option<String>` | no | default when absent; omitted when empty |
+
+### MifTodo
+
+Defined in `src/mif/schema.rs`.
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `id` | `Uuid` | yes |  |
+| `content` | `String` | yes |  |
+| `status` | `String` | yes | "backlog", "todo", "in_progress", "blocked", "done", "cancelled" |
+| `priority` | `String` | yes | "urgent", "high", "medium", "low", "none" |
+| `created_at` | `DateTime<Utc>` | yes |  |
+| `updated_at` | `DateTime<Utc>` | yes |  |
+| `due_date` | `Option<DateTime<Utc>>` | no | default when absent; omitted when empty |
+| `completed_at` | `Option<DateTime<Utc>>` | no | default when absent; omitted when empty |
+| `project_id` | `Option<Uuid>` | no | default when absent; omitted when empty |
+| `parent_id` | `Option<Uuid>` | no | default when absent; omitted when empty |
+| `tags` | `Vec<String>` | no | default when absent |
+| `contexts` | `Vec<String>` | no | default when absent |
+| `notes` | `Option<String>` | no | default when absent; omitted when empty |
+| `blocked_on` | `Option<String>` | no | default when absent; omitted when empty |
+| `recurrence` | `Option<String>` | no | default when absent; omitted when empty |
+| `comments` | Vec&lt;[`MifTodoComment`](#miftodocomment)&gt; | no | default when absent |
+| `related_memory_ids` | `Vec<Uuid>` | no | default when absent |
+| `external_id` | `Option<String>` | no | default when absent; omitted when empty |
+
+### MifTodoComment
+
+Defined in `src/mif/schema.rs`.
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `id` | `Uuid` | yes |  |
+| `content` | `String` | yes |  |
+| `comment_type` | `String` | no | default when absent; "comment", "progress", "resolution", "activity" |
+| `created_at` | `DateTime<Utc>` | yes |  |
+| `author` | `Option<String>` | no | default when absent; omitted when empty |
+
+### MifTrigger
+
+Defined in `src/mif/schema.rs`.
+
+Enum, internally tagged: the payload's fields plus `"type": <variant>`.
+
+| Variant | Payload | Notes |
+|---|---|---|
+| `time` | `{ at: DateTime<Utc> }` |  |
+| `duration` | `{ seconds: u64, from: DateTime<Utc> }` |  |
+| `context` | `{ keywords: Vec<String>, threshold: f32 }` |  |
+
 ### MigrateLegacyRequest
 
 Defined in `src/handlers/types.rs`.
@@ -3952,6 +4824,33 @@ Defined in `src/handlers/types.rs`.
 | `migrated_count` | `usize` | yes |  |
 | `already_current_count` | `usize` | yes |  |
 | `failed_count` | `usize` | yes |  |
+
+### MigrationKind
+
+Defined in `src/memory/space_migration.rs`. What the drain is doing to the corpus's spaces.
+
+Enum, externally tagged: a bare string for a unit variant, `{"<variant>": <payload>}` otherwise.
+
+| Variant | Payload | Notes |
+|---|---|---|
+| `stamp` | none | Name the space of every vector that has none, without re-embedding: the corpus markers name it. Nothing is unreachable while it runs, since a vector with no space is read as the index's at the index's width. |
+| `reembed` | none | Re-embed every primary vector not in `to`. |
+
+### MigrationProgress
+
+Defined in `src/memory/space_migration.rs`. A migration's progress as the unauthenticated `/health` may show it: no cursor, no error text, nothing that names a memory or a host.
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `kind` | [`MigrationKind`](#migrationkind) | yes |  |
+| `from` | Option&lt;[`SpaceId`](#spaceid)&gt; | no |  |
+| `to` | [`SpaceId`](#spaceid) | yes |  |
+| `walked` | `usize` | yes |  |
+| `total` | `usize` | yes |  |
+| `changed` | `usize` | yes |  |
+| `failed` | `usize` | yes |  |
+| `started_at` | `DateTime<Utc>` | yes |  |
+| `stalled` | `bool` | yes | Whether the last batch stopped for want of an embedder. |
 
 ### MirrorReport
 
@@ -3975,7 +4874,7 @@ Defined in `src/handlers/ui.rs`.
 | `times` | `usize` | yes |  |
 | `last_asked` | `DateTime<Utc>` | yes |  |
 
-### MultiModalSearchRequest (handlers/search)
+### MultiModalSearchRequest
 
 Defined in `src/handlers/search.rs`.
 
@@ -3994,7 +4893,7 @@ Defined in `src/memory/types.rs`. Raw experience data to be stored (ENHANCED wit
 |---|---|---|---|
 | `text` | `String` | yes |  |
 | `entity_type` | `String` | yes | NER type: "PER", "ORG", "LOC", "MISC" |
-| `confidence` | `f32` | yes |  |
+| `confidence` | `f32` | yes | score |
 | `start_char` | `Option<usize>` | no | default when absent; Character offset of entity start in source content |
 | `end_char` | `Option<usize>` | no | default when absent; Character offset of entity end in source content |
 
@@ -4007,6 +4906,18 @@ Defined in `src/handlers/ui.rs`.
 | `authored` | `usize` | yes |  |
 | `derived` | `usize` | yes |  |
 | `undetermined` | `usize` | yes |  |
+
+### OrphanRepairMode
+
+Defined in `src/memory/orphan_repair.rs`. What the orphan repair may do, one value for the whole process.
+
+Enum, externally tagged: a bare string for a unit variant, `{"<variant>": <payload>}` otherwise.
+
+| Variant | Payload | Notes |
+|---|---|---|
+| `on` | none | Repairs run at tenant load, in heavy maintenance and on request. |
+| `off` | none | No repair starts on its own, and one that started on its own stops before its next memory. A requested repair runs. |
+| `pause` | none | No repair starts, and a running one waits before its next memory until the mode changes: `on` resumes it, `off` stops it unless it was requested. |
 
 ### OwnSessionBody
 
@@ -4178,7 +5089,7 @@ Defined in `src/embeddings/mod.rs`. The primary embedder this process chose, for
 | `kind` | `&'static str` | yes | `nomic-onnx` \| `minilm-onnx` \| `arctic-onnx` \| `http` — where the vectors come from. |
 | `reason` | `String` | yes | Why this one: the env that asked for it, or the fallback step that reached it. |
 
-### ProactiveContextRequest (handlers/recall)
+### ProactiveContextRequest
 
 Defined in `src/handlers/recall.rs`. Request for proactive context - returns relevant memories + triggered reminders
 
@@ -4188,8 +5099,8 @@ Defined in `src/handlers/recall.rs`. Request for proactive context - returns rel
 | `context` | `String` | yes |  |
 | `max_results` | `usize` | no | default when absent |
 | `semantic_threshold` | `f32` | no | default when absent; Minimum semantic similarity threshold (0.0-1.0) |
-| `entity_match_weight` | `f32` | no | default when absent; Weight for entity matching in relevance scoring |
-| `recency_weight` | `f32` | no | default when absent; Weight for recency boost |
+| `entity_match_weight` | `f32` | no | default when absent; score; Weight for entity matching in relevance scoring |
+| `recency_weight` | `f32` | no | default when absent; score; Weight for recency boost |
 | `memory_types` | `Vec<String>` | no | default when absent; Filter to specific memory types |
 | `auto_ingest` | `bool` | no | default when absent; Whether to auto-ingest the context as a Conversation memory. Off unless asked: hooks already record each turn, and a default ingest stored the same context twice. |
 | `previous_response` | `Option<String>` | no | default when absent; Agent's previous response (for implicit feedback extraction) |
@@ -4203,16 +5114,18 @@ Defined in `src/handlers/recall.rs`. Request for proactive context - returns rel
 | `emotional_valence` | `Option<f32>` | no | default when absent; Emotional valence for auto-ingested memories (FIX-05) |
 | `emotional_arousal` | `Option<f32>` | no | default when absent; Emotional arousal for auto-ingested memories (FIX-05) |
 | `repo` | `Option<String>` | no | default when absent; Surface only memories scoped to this repository slug, and scope auto-ingested memories to it. Todos, reminders and facts are not scoped. |
+| `scope` | Option&lt;super::types::[`ScopeRequest`](#scoperequest)&gt; | no | default when absent; Where the context is asked from. Memories from this repository and branch are preferred by the `scope_boost` dial; none is hidden. `repo` above is the filter. |
+| `objective` | `Option<String>` | no | default when absent; What the caller is working on, as free text (a plan and task title, say). The graph walk conducts more strongly between entities it names, weighed by the `objective_kappa` dial; nothing is hidden. |
 
-### ProactiveContextResponse (handlers/recall)
+### ProactiveContextResponse
 
 Defined in `src/handlers/recall.rs`. Response for proactive context
 
 | Field | Type | Required | Notes |
 |---|---|---|---|
 | `memories` | Vec&lt;[`ProactiveSurfacedMemory`](#proactivesurfacedmemory)&gt; | yes | Relevant memories based on context |
-| `due_reminders` | Vec&lt;[`ReminderItem`](#reminderitem-handlers-recall)&gt; | yes | Due time-based reminders |
-| `context_reminders` | Vec&lt;[`ReminderItem`](#reminderitem-handlers-recall)&gt; | yes | Context-triggered reminders (keyword match) |
+| `due_reminders` | Vec&lt;[`ReminderItem`](#reminderitem)&gt; | yes | Due time-based reminders |
+| `context_reminders` | Vec&lt;[`ReminderItem`](#reminderitem)&gt; | yes | Context-triggered reminders (keyword match) |
 | `memory_count` | `usize` | yes | Total counts |
 | `reminder_count` | `usize` | yes |  |
 | `ingested_memory_id` | `Option<String>` | no | omitted when empty; ID of auto-ingested memory (if auto_ingest=true) |
@@ -4222,6 +5135,7 @@ Defined in `src/handlers/recall.rs`. Response for proactive context
 | `relevant_facts` | Vec&lt;[`ProactiveFact`](#proactivefact)&gt; | no | default when absent; omitted when empty; Consolidated facts from knowledge graph |
 | `latency_ms` | `f64` | yes | Processing latency in milliseconds |
 | `detected_entities` | Vec&lt;[`DetectedEntityInfo`](#detectedentityinfo)&gt; | no | default when absent; omitted when empty; Entities detected in the query context |
+| `not_replicated` | `Vec<&'static str>` | yes | omitted when empty; On a follower, the sections read from stores replication does not carry: they hold this instance's own data, not its leader's. |
 
 ### ProactiveFact
 
@@ -4231,7 +5145,7 @@ Defined in `src/handlers/recall.rs`. Consolidated fact surfaced in proactive con
 |---|---|---|---|
 | `id` | `String` | yes |  |
 | `fact` | `String` | yes |  |
-| `confidence` | `f32` | yes |  |
+| `confidence` | `f32` | yes | score |
 | `support_count` | `usize` | yes |  |
 | `related_entities` | `Vec<String>` | yes |  |
 
@@ -4245,7 +5159,7 @@ Defined in `src/handlers/recall.rs`. Surfaced memory in proactive context respon
 | `content` | `String` | yes |  |
 | `memory_type` | `String` | yes |  |
 | `score` | `f32` | yes |  |
-| `importance` | `f32` | yes |  |
+| `importance` | `f32` | yes | score |
 | `created_at` | `String` | yes |  |
 | `tags` | `Vec<String>` | yes |  |
 | `tier` | `String` | yes |  |
@@ -4256,7 +5170,7 @@ Defined in `src/handlers/recall.rs`. Surfaced memory in proactive context respon
 | `access_count` | `u32` | yes | Number of times this memory has been retrieved |
 | `activation_level` | `f32` | yes | Current activation level (0.0 = dormant, 1.0 = labile/active) |
 | `retrieval_trigger` | `String` | yes | How this memory was triggered: "semantic" \| "entity" \| "co_activation" \| "combined" |
-| `intrusion_score` | `f32` | yes | Intrusion score: high activation + recent access = likely co-activation intrusion. Low activation + old access = genuine semantic match. Formula: activation * (1.0 / hours_since_last_accessed.max(0.1)) |
+| `intrusion_score` | `f32` | yes | score; Intrusion score: high activation + recent access = likely co-activation intrusion. Low activation + old access = genuine semantic match. Formula: activation * (1.0 / hours_since_last_accessed.max(0.1)) |
 | `competition_conflict` | `Option<bool>` | no | omitted when empty; Whether this memory is in active competition with another result. |
 | `competition_opponent` | `Option<String>` | no | omitted when empty; Opponent memory ID when competition_conflict is true. |
 
@@ -4274,7 +5188,7 @@ Defined in `src/handlers/recall.rs`. Todo item in proactive context response
 | `project` | `Option<String>` | no |  |
 | `due_date` | `Option<String>` | no |  |
 | `relevance_reason` | `String` | yes |  |
-| `similarity_score` | `Option<f32>` | no | omitted when empty; Semantic similarity score (0.0 - 1.0) |
+| `similarity_score` | `Option<f32>` | no | omitted when empty; score; Semantic similarity score (0.0 - 1.0) |
 
 ### Producer
 
@@ -4501,7 +5415,7 @@ Enum, externally tagged: a bare string for a unit variant, `{"<variant>": <paylo
 | `PatternMatch` | `{ pattern_hash: String }` | Matched a substring pattern. Pattern is stored as a SHA-256 hash to avoid leaking content into the record; the raw pattern (if forensics needs it) lives in the audit log keyed by purge event id. |
 | `ConfidenceFloor` | `{ threshold: f32 }` | Calibrated confidence fell below the given threshold. |
 
-### Query (query_planner/predicate)
+### Query
 
 Defined in `src/query_planner/predicate.rs`. A single planner-level query. Combines relational filters, an optional vector scan, and graph reachability predicates against a single tenant (`user_id`).
 
@@ -4523,7 +5437,7 @@ Defined in `src/memory/types.rs`. Query-level metacognition (M3): a returned fee
 |---|---|---|---|
 | `fok` | `f32` | yes | Calibrated feeling-of-knowing for the whole query, 0.0–1.0. |
 | `label` | `String` | yes | Coarse label: "high" \| "medium" \| "low". |
-| `peak_confidence` | `f32` | yes | How sharply the top result dominates: top/(top+second). ~0.5 = ambiguous, approaching 1.0 = a lone strong match. |
+| `peak_confidence` | `f32` | yes | score; How sharply the top result dominates: top/(top+second). ~0.5 = ambiguous, approaching 1.0 = a lone strong match. |
 | `answerability` | `f32` | yes | Squashed top score top/(top+1): a bounded proxy for "is there an answer". |
 | `cross_embedder_agreement` | `Option<f32>` | no | omitted when empty; Cross-embedder (S3) agreement over the top results, when available. |
 | `coverage` | `Option<f32>` | no | omitted when empty; Query-level entity coverage (M4): fraction of the query's focal entities covered by any top result. None when the query has no resolved entities. |
@@ -4540,6 +5454,59 @@ Defined in `src/handlers/datasets.rs`. Parametrised SELECT.
 | `where` | `Option<String>` | no |  |
 | `params` | `Vec<serde_json::Value>` | no | default when absent |
 | `limit` | `Option<u32>` | no |  |
+
+### ReadyResponse
+
+Defined in `src/handlers/health.rs`. Reply of `GET /health/ready`. `reason` and `hard_latched_stores` appear only while a store's write latch is hard-set, with the 503 that goes with it.
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `status` | `&'static str` | yes | `ready`, `not_ready` or `degraded`. |
+| `version` | `&'static str` | yes |  |
+| `effective_storage_backend` | `&'static str` | yes |  |
+| `users_in_cache` | `usize` | yes |  |
+| `tenant_open_waiters` | `usize` | yes | Requests waiting for a tenant store to open. |
+| `timestamp` | `String` | yes | RFC 3339. |
+| `reason` | `Option<&'static str>` | no | omitted when empty |
+| `hard_latched_stores` | `Option<usize>` | no | omitted when empty |
+
+### Reason
+
+Defined in `src/entity_hygiene.rs`.
+
+Enum, externally tagged: a bare string for a unit variant, `{"<variant>": <payload>}` otherwise.
+
+| Variant | Payload | Notes |
+|---|---|---|
+| `uuid` | none |  |
+| `runid` | none |  |
+| `timestamp` | none |  |
+| `json` | none |  |
+| `session` | none |  |
+| `lineref` | none |  |
+| `counter` | none |  |
+| `id` | none |  |
+| `hex` | none |  |
+| `url` | none |  |
+| `ref` | none |  |
+| `fragment` | none |  |
+| `number` | none |  |
+| `path` | none |  |
+| `code-ident` | none |  |
+| `filename` | none |  |
+| `vocab` | none |  |
+
+### RebuildGraphResponse
+
+Defined in `src/handlers/graph.rs`. Reply of `POST /api/graph/{user_id}/rebuild`.
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `success` | `bool` | yes |  |
+| `processed_memories` | `usize` | yes | Memories whose entities were extracted again. |
+| `total_memories` | `usize` | yes |  |
+| `entities_created` | `usize` | yes | Entities in the graph after the rebuild. |
+| `relationships_created` | `usize` | yes | Relationships in the graph after the rebuild. |
 
 ### RebuildIndexRequest
 
@@ -4560,7 +5527,7 @@ Defined in `src/handlers/types.rs`.
 | `indexed_count` | `usize` | yes |  |
 | `is_healthy` | `bool` | yes |  |
 
-### RecallByDateRequest (handlers/recall)
+### RecallByDateRequest
 
 Defined in `src/handlers/recall.rs`. Recall memories by date range
 
@@ -4571,17 +5538,20 @@ Defined in `src/handlers/recall.rs`. Recall memories by date range
 | `end` | `chrono::DateTime<chrono::Utc>` | yes | End of date range (inclusive) - ISO 8601 format |
 | `limit` | `Option<usize>` | no | Maximum number of results (default: 50) |
 
-### RecallByTagsRequest (handlers/recall)
+### RecallByTagsRequest
 
 Defined in `src/handlers/recall.rs`. Recall memories by tags
 
 | Field | Type | Required | Notes |
 |---|---|---|---|
 | `user_id` | `String` | yes |  |
-| `tags` | `Vec<String>` | yes | Tags to search for (returns memories matching ANY of these tags) |
+| `tags` | `Vec<String>` | no | default when absent; Tags to search for (returns memories matching ANY of these tags) |
+| `all_tags` | `Vec<String>` | no | default when absent; Tags a memory must carry every one of, on top of matching `tags`; with `tags` empty a memory matches on these alone. Applied before `limit`, so `kind:decision` with `project:veld` returns the newest decisions in that project, not the newest decisions of any project with the rest filtered out afterwards. |
 | `limit` | `Option<usize>` | no | Maximum number of results (default: 50) |
 | `include_embeddings` | `bool` | no | default when absent; Both embedding vectors are about 17 KB per memory; a caller that reads text does not need them. |
 | `include_derived` | `bool` | no | default when absent; Also match tags veld derived from the content (NER, keywords, ingest hints). Off by default: a keyword such as `handoff` or `decision` pulled out of the text would otherwise answer for the writer's own tag of the same name. |
+| `include_annotations` | `bool` | no | default when absent; The write-time NER records and co-occurrence pairs the graph was built from: per-token type, span and confidence, about 39 KB per memory on the live store and three quarters of a tag-recall response. Readers of the text do not need them. |
+| `include_context` | `bool` | no | default when absent; The memory's rich context (conversation, project, environment, repo). |
 
 ### RecallEvent
 
@@ -4598,7 +5568,7 @@ Defined in `src/memory/recall_events.rs`.
 | `query_redactions` | `usize` | yes | Tokens in the query replaced by a credential class label. |
 | `episode_id` | `Option<String>` | no |  |
 | `result_count` | `usize` | yes |  |
-| `best_score` | `Option<f32>` | no |  |
+| `best_score` | `Option<f32>` | no | score |
 | `hits` | Vec&lt;[`RecallHit`](#recallhit)&gt; | yes |  |
 
 ### RecallExperience
@@ -4619,7 +5589,7 @@ Defined in `src/handlers/types.rs`. Semantic fact returned in recall results
 |---|---|---|---|
 | `id` | `String` | yes |  |
 | `fact` | `String` | yes |  |
-| `confidence` | `f32` | yes |  |
+| `confidence` | `f32` | yes | score |
 | `support_count` | `usize` | yes |  |
 | `related_entities` | `Vec<String>` | yes |  |
 
@@ -4642,7 +5612,7 @@ Defined in `src/handlers/types.rs`. Causal lineage edge returned in recall resul
 | `from` | `String` | yes |  |
 | `to` | `String` | yes |  |
 | `relation` | `String` | yes |  |
-| `confidence` | `f32` | yes |  |
+| `confidence` | `f32` | yes | score |
 
 ### RecallLogQuery
 
@@ -4678,9 +5648,12 @@ Defined in `src/handlers/types.rs`.
 |---|---|---|---|
 | `id` | `String` | yes |  |
 | `experience` | [`RecallExperience`](#recallexperience) | yes |  |
-| `importance` | `f32` | yes |  |
-| `created_at` | `String` | yes |  |
-| `score` | `f32` | yes |  |
+| `importance` | `f32` | yes | score |
+| `created_at` | `String` | yes | When the memory was written: the date its content was mentioned. |
+| `occurred` | `Option<Vec<String>>` | no | omitted when empty; Dates the content says something happened, resolved against `created_at` ("last Saturday" in a memory written on 2023-05-08 reads `2023-05-06`). A day is `YYYY-MM-DD`, a month `YYYY-MM`, a year `YYYY`; an open or fuzzy one is prefixed `after `, `before ` or `around `. Resolved when the memory is returned and never stored or indexed, so it does not move ranking. Absent when the content names no date that resolves. |
+| `planned` | `Option<Vec<String>>` | no | omitted when empty; Dates the content says something is planned for, in the same form as `occurred`. |
+| `score` | `f32` | yes | The pipeline's unified score divided by the top result's, so it sits in `[0, 1]`, falls with rank, and the gap between two results means something. Rank-based when the pipeline attached no score. |
+| `raw_score` | `Option<f32>` | no | omitted when empty; score; The unified score as the pipeline left it, unnormalised, so a reader can check a ranking against its signal attribution. Absent when the pipeline attached none. |
 | `tier` | `String` | yes |  |
 | `competition_conflict` | `Option<bool>` | no | omitted when empty |
 | `competition_opponent` | `Option<String>` | no | omitted when empty |
@@ -4703,7 +5676,7 @@ Defined in `src/handlers/types.rs`. Reminder/prospective task returned in recall
 | `priority` | `u8` | yes |  |
 | `created_at` | `String` | yes |  |
 
-### RecallRequest (handlers/types)
+### RecallRequest
 
 Defined in `src/handlers/types.rs`. Simplified recall request - just query text
 
@@ -4719,10 +5692,14 @@ Defined in `src/handlers/types.rs`. Simplified recall request - just query text
 | `as_of` | `Option<chrono::DateTime<chrono::Utc>>` | no | default when absent; R6 bi-temporal as-of: return memories valid AS OF this instant (point-in-time query) instead of the default "currently valid" filter. |
 | `tags` | `Option<Vec<String>>` | no | default when absent; Filter by tags (any match). Ported from shodh-memory `5aa1d5d`: the field was absent here, so serde dropped it and a tagged recall returned untagged records while looking filtered. MemoryQuery already enforced the filter; only the wiring was missing. |
 | `repo` | `Option<String>` | no | default when absent; Return only memories scoped to this repository slug (ASCII case-insensitive). Todos, reminders and facts are not scoped. |
+| `scope` | Option&lt;[`ScopeRequest`](#scoperequest)&gt; | no | default when absent; Where the question is asked from. Memories from this repository and branch are preferred by the `scope_boost` dial; none is hidden. `repo` above is the filter. |
+| `objective` | `Option<String>` | no | default when absent; What the caller is working on, as free text (a plan and task title, say). The graph walk conducts more strongly between entities it names, weighed by the `objective_kappa` dial; nothing is hidden. |
 | `episode_id` | `Option<String>` | no | default when absent; The asking session's transcript id, recorded on the recall event log. |
 | `layers` | `Option<String>` | no | default when absent; Pipeline rung for per-layer attribution: "vamana_only", "+spreading", "+bm25", "+rerank", "+facts" or "full". Omitted means full, the production pipeline. |
+| `fast` | `bool` | no | default when absent; Latency-bounded recall for prompt hooks: the vector and BM25 legs only, and no reminders, todos, facts or lineage in the response. |
+| `min_score` | `Option<f32>` | no | default when absent; score; Drop memories whose `score` is below this floor, in 0..=1. `score` is relative to the top result of this recall, so the floor trims a long tail; it is not a calibrated relevance threshold. |
 
-### RecallResponse (handlers/types)
+### RecallResponse
 
 Defined in `src/handlers/types.rs`. Simplified recall response - returns just text snippets
 
@@ -4757,6 +5734,19 @@ Defined in `src/handlers/types.rs`. Todo returned in recall results
 | `project` | `Option<String>` | no |  |
 | `due_date` | `Option<String>` | no |  |
 | `score` | `f32` | yes |  |
+
+### ReconcileReport
+
+Defined in `src/memory/embedding_backlog.rs`.
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `stored` | `usize` | yes |  |
+| `indexed` | `usize` | yes |  |
+| `enqueued` | `usize` | yes |  |
+| `dropped_indexed` | `usize` | yes |  |
+| `dropped_gone` | `usize` | yes |  |
+| `pending` | `usize` | yes |  |
 
 ### RecordClickRequest
 
@@ -4841,6 +5831,29 @@ Defined in `src/memory/facets.rs`. A detected recurrence pattern. Free-form for 
 | `period` | `Option<String>` | no | e.g. `"weekly"`, `"daily"`, `"monthly"`. |
 | `description` | `Option<String>` | no | Free-form description of the recurrence rule. |
 
+### RedactionSummary
+
+Defined in `src/redaction.rs`. What was redacted, in a shape a client can read.
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `key` | `usize` | yes |  |
+| `private_key` | `usize` | yes |  |
+| `token` | `usize` | yes |  |
+| `login` | `usize` | yes |  |
+| `secret` | `usize` | yes |  |
+| `total` | `usize` | yes |  |
+
+### ReembedResponse
+
+Defined in `src/handlers/consolidation.rs`. Reply of `POST /api/index/reembed`.
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `success` | `bool` | yes |  |
+| `reembedded` | `usize` | yes | Memories embedded again. |
+| `failed` | `usize` | yes | Memories whose embedding failed; they keep their previous vector. |
+
 ### RefinerMode
 
 Defined in `src/memory/hybrid_search.rs`. Final-stage refiner selection for hybrid search.
@@ -4862,6 +5875,18 @@ Defined in `src/handlers/user_auth.rs`.
 |---|---|---|---|
 | `username` | `String` | yes |  |
 | `password` | `String` | yes |  |
+
+### RegisteredAlignment
+
+Defined in `src/embeddings/space.rs`. A fitted map between two spaces, recorded where the registry's readers can see it.
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `from` | [`SpaceId`](#spaceid) | yes |  |
+| `to` | [`SpaceId`](#spaceid) | yes |  |
+| `method` | `String` | yes |  |
+| `residual` | `Option<f32>` | no | default when absent; The fit's held-out residual; the confidence an aligned result is discounted by. |
+| `path` | `String` | yes |  |
 
 ### ReinforceFeedbackRequest
 
@@ -4963,7 +5988,7 @@ Defined in `src/graph_memory.rs`. Relationship edge between entities
 | `ltp_status` | [`LtpStatus`](#ltpstatus) | no | default when absent; Long-Term Potentiation status (PIPE-4: multi-scale LTP) Replaces simple bool with tiered protection levels: - None: Normal decay - Burst: Temporary 2x protection (5+ activations in 24h) - Weekly: Moderate 3x protection (3+/week for 2 weeks) - Full: Maximum 10x protection (10+ activations or 5+ over 30 days) |
 | `tier` | [`EdgeTier`](#edgetier) | no | default when absent; Memory tier for consolidation (L1→L2→L3) Edges start in L1 (working memory) and promote based on Hebbian strength |
 | `activation_timestamps` | `Option<VecDeque<DateTime<Utc>>>` | no | default when absent; Activation timestamp history for temporal pattern detection (PIPE-4) Only populated for L2+ edges (L1 edges die too quickly to need history) Capacity: L2 = 20 timestamps, L3 = 50 timestamps Enables: burst detection, weekly patterns, temporal query relevance |
-| `entity_confidence` | `Option<f32>` | no | default when absent; Entity extraction confidence (PIPE-5: Unified LTP Readiness) Average confidence of the entities connected by this edge. Affects LTP threshold: high confidence → faster LTP (7 activations) Low confidence → slower LTP (13 activations). Based on synaptic tagging: behaviorally relevant synapses consolidate faster. |
+| `entity_confidence` | `Option<f32>` | no | default when absent; score; Entity extraction confidence (PIPE-5: Unified LTP Readiness) Average confidence of the entities connected by this edge. Affects LTP threshold: high confidence → faster LTP (7 activations) Low confidence → slower LTP (13 activations). Based on synaptic tagging: behaviorally relevant synapses consolidate faster. |
 | `created_by` | [`EdgeSource`](#edgesource) | no | default when absent; Creation source for this edge (FIX-06: dream replay tagging) Tracks whether this edge was created from direct co-occurrence, dream replay, Hebbian coactivation, or explicit user input. Enables retrieval to distinguish speculative from empirical associations. |
 | `forward_strength` | `f32` | no | default when absent; Forward activation strength (from_entity triggered, to_entity co-retrieved) Increases when from_entity is the query match and to_entity is co-retrieved, once per strengthening source, as `strength` does. |
 | `backward_strength` | `f32` | no | default when absent; Backward activation strength (to_entity triggered, from_entity co-retrieved) Increases when to_entity is the query match and from_entity is co-retrieved, once per strengthening source, as `strength` does. |
@@ -4999,7 +6024,7 @@ Defined in `src/relevance.rs`. Configuration for relevance triggers
 | `memory_types` | `Vec<String>` | no | default when absent; Memory types to include (empty = all types) |
 | `enable_entity_matching` | `bool` | no | default when absent; Whether to include entity-based matching |
 | `enable_semantic_matching` | `bool` | no | default when absent; Whether to include semantic similarity matching |
-| `min_importance` | `f32` | no | default when absent; Minimum importance score for memories to be surfaced |
+| `min_importance` | `f32` | no | default when absent; score; Minimum importance score for memories to be surfaced |
 | `recency_boost_hours` | `u64` | no | default when absent; Time window for recency boost (memories within this window get boosted) |
 | `recency_boost_multiplier` | `f32` | no | default when absent; Recency boost multiplier (1.0 = no boost) |
 | `graph_boost_multiplier` | `f32` | no | default when absent; Graph connectivity boost multiplier (FBK-7) Applied to memories that have graph relationships with detected entities |
@@ -5049,13 +6074,44 @@ Defined in `src/relevance.rs`. Response from proactive memory surfacing
 
 | Field | Type | Required | Notes |
 |---|---|---|---|
-| `memories` | Vec&lt;[`SurfacedMemory`](#surfacedmemory-relevance)&gt; | yes | Surfaced memories ordered by relevance |
-| `detected_entities` | Vec&lt;[`DetectedEntity`](#detectedentity-relevance)&gt; | yes | Entities detected in the context |
+| `memories` | Vec&lt;[`SurfacedMemory`](#surfacedmemory)&gt; | yes | Surfaced memories ordered by relevance |
+| `detected_entities` | Vec&lt;[`DetectedEntity`](#detectedentity)&gt; | yes | Entities detected in the context |
 | `latency_ms` | `f64` | yes | Processing time in milliseconds |
 | `latency_target_met` | `bool` | yes | Whether latency target (<30ms) was met |
 | `debug` | Option&lt;[`RelevanceDebug`](#relevancedebug)&gt; | no | omitted when empty; Debug info (only in debug builds) |
 
-### RememberResponse (handlers/remember)
+### RememberRequest
+
+Defined in `src/handlers/remember.rs`. Remember request - store a new memory
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `user_id` | `String` | yes |  |
+| `content` | `String` | yes |  |
+| `tags` | `Vec<String>` | no | default when absent |
+| `memory_type` | `Option<String>` | no | default when absent |
+| `external_id` | `Option<String>` | no | default when absent |
+| `created_at` | `Option<chrono::DateTime<chrono::Utc>>` | no | default when absent |
+| `emotional_valence` | `Option<f32>` | no | default when absent |
+| `emotional_arousal` | `Option<f32>` | no | default when absent |
+| `emotion` | `Option<String>` | no | default when absent |
+| `source_type` | `Option<String>` | no | default when absent |
+| `credibility` | `Option<f32>` | no | default when absent |
+| `episode_id` | `Option<String>` | no | default when absent |
+| `sequence_number` | `Option<u32>` | no | default when absent |
+| `preceding_memory_id` | `Option<String>` | no | default when absent |
+| `agent_id` | `Option<String>` | no | default when absent |
+| `parent_agent_id` | `Option<String>` | no | default when absent |
+| `run_id` | `Option<String>` | no | default when absent |
+| `parent_id` | `Option<String>` | no | default when absent; Parent memory ID for hierarchical organization Use this to create memory trees (e.g., "71-research" -> "algebraic" -> "21×27≡-1") |
+| `filename` | `Option<String>` | no | default when absent; Optional filename for format detection (e.g. "notes.md", "data.json"). When provided, the content is run through the ingest text-extraction pipeline before storage. |
+| `intent_tags` | `Vec<String>` | no | default when absent; Semantic intent tags from Claude (FIX-10) Merged into entity tags with "intent:" prefix for importance boost |
+| `writer` | Option&lt;crate::memory::facets::[`DeclaredWriter`](#declaredwriter)&gt; | no | default when absent; WHO IS WRITING THIS, as the caller describes itself — session, model, transcript, workspace. Optional, and recorded verbatim under `session.declared`; nothing here is verified and nothing here grants anything. See [`crate::memory::facets::DeclaredWriter`] for why it has to come from the caller: the server's own session detection describes the server. |
+| `entities` | Vec&lt;[`DeclaredEntityInput`](#declaredentityinput)&gt; | no | default when absent; Typed entities the writer declares this memory is about. See [`crate::declared_entities`]: validated (400 on an unknown label, a weight outside [0, 1], or more than 50), exempt from the derived-entity cut, and stored as authored tags. |
+| `repo` | `Option<String>` | no | default when absent; Repository slug this memory belongs to, e.g. `"Portll/veld"`. Stored as the leading [`crate::memory::facets::Place::Repo`]; a recall with `repo` set returns only memories scoped to it. |
+| `branch` | `Option<String>` | no | default when absent; Branch of `repo` this memory was written on, e.g. `"main"`. Recorded on the same [`crate::memory::facets::Place::Repo`] and preferred by recall's `scope` when it names the same branch. Only meaningful with `repo`: a branch without one is refused (400). |
+
+### RememberResponse
 
 Defined in `src/handlers/remember.rs`. Remember response
 
@@ -5063,6 +6119,7 @@ Defined in `src/handlers/remember.rs`. Remember response
 |---|---|---|---|
 | `id` | `String` | yes |  |
 | `success` | `bool` | yes |  |
+| `redacted` | Option&lt;crate::redaction::[`RedactionSummary`](#redactionsummary)&gt; | no | omitted when empty; What was redacted from the stored content, when anything was. |
 
 ### ReminderActionResponse
 
@@ -5073,25 +6130,7 @@ Defined in `src/handlers/todos.rs`. Response for dismiss/delete operations
 | `success` | `bool` | yes |  |
 | `message` | `String` | yes |  |
 
-### ReminderItem (handlers/recall)
-
-Defined in `src/handlers/recall.rs`. Individual reminder in response
-
-| Field | Type | Required | Notes |
-|---|---|---|---|
-| `id` | `String` | yes |  |
-| `content` | `String` | yes |  |
-| `trigger_type` | `String` | yes |  |
-| `status` | `String` | yes |  |
-| `due_at` | `Option<chrono::DateTime<chrono::Utc>>` | no |  |
-| `created_at` | `chrono::DateTime<chrono::Utc>` | yes |  |
-| `triggered_at` | `Option<chrono::DateTime<chrono::Utc>>` | no |  |
-| `dismissed_at` | `Option<chrono::DateTime<chrono::Utc>>` | no |  |
-| `priority` | `u8` | yes |  |
-| `tags` | `Vec<String>` | yes |  |
-| `overdue_seconds` | `Option<i64>` | no |  |
-
-### ReminderItem (handlers/todos)
+### ReminderItem
 
 Defined in `src/handlers/todos.rs`. Individual reminder in list response
 
@@ -5152,6 +6191,22 @@ Defined in `src/handlers/types.rs`.
 | `failed` | `usize` | yes |  |
 | `is_healthy` | `bool` | yes |  |
 
+### RepairModeRequest
+
+Defined in `src/handlers/types.rs`. Body of `POST /api/index/repair/mode`.
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `mode` | [`OrphanRepairMode`](#orphanrepairmode) | yes |  |
+
+### RepairModeResponse
+
+Defined in `src/handlers/types.rs`. Reply of `GET` and `POST /api/index/repair/mode`: the mode now in force.
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `mode` | [`OrphanRepairMode`](#orphanrepairmode) | yes |  |
+
 ### ReplayEvent
 
 Defined in `src/memory/introspection.rs`. Replay event details (SHO-105)
@@ -5211,6 +6266,25 @@ Defined in `src/handlers/types.rs`.
 | `message` | `String` | yes |  |
 | `restored_stores` | `Vec<String>` | yes |  |
 
+### RetireReport
+
+Defined in `src/memory/retrieval.rs`. What retiring a space removed.
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `space` | [`SpaceId`](#spaceid) | yes |  |
+| `vectors_dropped` | `usize` | yes |  |
+| `maps_removed` | `usize` | yes |  |
+
+### RetireRequest
+
+Defined in `src/handlers/spaces.rs`.
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `user_id` | `Option<String>` | no |  |
+| `space` | `String` | yes |  |
+
 ### RetrievalStats
 
 Defined in `src/memory/types.rs`. Retrieval statistics for SHO-26 associative retrieval (debugging/observability)
@@ -5221,9 +6295,9 @@ Defined in `src/memory/types.rs`. Retrieval statistics for SHO-26 associative re
 | `semantic_candidates` | `usize` | yes | Number of memories retrieved via semantic similarity |
 | `graph_candidates` | `usize` | yes | Number of memories retrieved via graph traversal |
 | `graph_density` | `f32` | yes | Graph density (edges per memory) - determines graph weight |
-| `graph_weight` | `f32` | yes | Actual graph weight used (density-dependent: 0.1 to 0.5) |
-| `semantic_weight` | `f32` | yes | Actual semantic weight used (1.0 - graph_weight - linguistic_weight) |
-| `linguistic_weight` | `f32` | yes | Linguistic weight used (fixed at 0.15) |
+| `graph_weight` | `f32` | yes | score; Actual graph weight used (density-dependent: 0.1 to 0.5) |
+| `semantic_weight` | `f32` | yes | score; Actual semantic weight used (1.0 - graph_weight - linguistic_weight) |
+| `linguistic_weight` | `f32` | yes | score; Linguistic weight used (fixed at 0.15) |
 | `graph_hops` | `usize` | yes | Number of graph hops performed in spreading activation |
 | `entities_activated` | `usize` | yes | Number of unique entities activated during graph traversal |
 | `avg_salience_boost` | `f32` | yes | Average salience boost applied to initial activations (0.0 if no entities) Tracks ACT-R inspired salience weighting effectiveness |
@@ -5236,7 +6310,7 @@ Defined in `src/memory/types.rs`. Retrieval statistics for SHO-26 associative re
 | `linguistic_variance_pct` | `f32` | no | default when absent; Average percentage of final score contributed by linguistic signal (0.0-1.0). |
 | `suppressor_count` | `usize` | no | default when absent; Number of suppressor events detected during reranking/competition. |
 | `interference_detected` | `bool` | no | default when absent; omitted when empty; Whether interference was detected during this retrieval |
-| `interference_events` | Vec&lt;[`InterferenceEvent`](#interferenceevent-memory-introspection)&gt; | no | default when absent; omitted when empty; Memory IDs that triggered interference (retroactive or proactive) |
+| `interference_events` | Vec&lt;[`InterferenceEvent`](#interferenceevent)&gt; | no | default when absent; omitted when empty; Memory IDs that triggered interference (retroactive or proactive) |
 | `recommended_mode` | `Option<String>` | no | default when absent; omitted when empty; Recommended retrieval mode based on query analysis and graph state |
 | `mode_rationale` | `Option<String>` | no | default when absent; omitted when empty; Rationale for the mode recommendation |
 | `entity_resolution` | Vec&lt;[`EntityResolution`](#entityresolution)&gt; | no | default when absent; omitted when empty; Entity lookup results: which query entities were found/not found in graph |
@@ -5278,7 +6352,7 @@ Defined in `src/memory/types.rs`. Rich multi-dimensional context
 | `conversation` | [`ConversationContext`](#conversationcontext) | yes | Conversation context - what's being discussed |
 | `user` | [`UserContext`](#usercontext) | yes | User context - who the user is, their patterns |
 | `project` | [`ProjectContext`](#projectcontext) | yes | Project context - what they're working on |
-| `temporal` | [`TemporalContext`](#temporalcontext-memory-sessions) | yes | Temporal context - when and patterns over time |
+| `temporal` | [`TemporalContext`](#temporalcontext) | yes | Temporal context - when and patterns over time |
 | `semantic` | [`SemanticContext`](#semanticcontext) | yes | Semantic context - relationships and meaning |
 | `code` | [`CodeContext`](#codecontext) | yes | Code context - related code elements |
 | `document` | [`DocumentContext`](#documentcontext) | yes | Document context - related documents |
@@ -5297,7 +6371,7 @@ Defined in `src/memory/types.rs`. Rich multi-dimensional context
 | `created_at` | `DateTime<Utc>` | yes | Created timestamp |
 | `updated_at` | `DateTime<Utc>` | yes | Last updated |
 
-### RoboticsSearchRequest (handlers/search)
+### RoboticsSearchRequest
 
 Defined in `src/handlers/search.rs`.
 
@@ -5315,6 +6389,34 @@ Defined in `src/handlers/search.rs`.
 | `min_reward` | `Option<f32>` | no |  |
 | `max_reward` | `Option<f32>` | no |  |
 | `limit` | `Option<usize>` | no |  |
+
+### Role
+
+Defined in `src/replication.rs`. What this instance is to replication, as `GET /api/replication/role` reports it.
+
+Enum, externally tagged: a bare string for a unit variant, `{"<variant>": <payload>}` otherwise.
+
+| Variant | Payload | Notes |
+|---|---|---|
+| `leader` | none |  |
+| `follower` | none |  |
+| `standalone` | none |  |
+
+### RoleReport
+
+Defined in `src/replication.rs`.
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `role` | [`Role`](#role) | yes |  |
+| `instance_id` | `uuid::Uuid` | yes |  |
+| `leader_instance_id` | `Option<uuid::Uuid>` | no | omitted when empty |
+| `leader_url` | `Option<String>` | no | omitted when empty |
+| `lag_frames` | `Option<u64>` | no | omitted when empty |
+| `lag_seconds` | `Option<u64>` | no | omitted when empty |
+| `leader_contact_age_seconds` | `Option<u64>` | no | omitted when empty; See [`FollowStatus::leader_contact_age_seconds`]. |
+| `followers_count` | `Option<usize>` | no | omitted when empty; Followers that polled in the last [`FOLLOWER_TTL`]; absent when there are none. |
+| `max_lag_frames` | `Option<u64>` | no | omitted when empty; The largest follower lag: each follower's `lag_frames` summed over its tenants. |
 
 ### RotatePassphraseBody
 
@@ -5361,6 +6463,25 @@ Defined in `src/memory/gap_topology/scope.rs`. The scope a result covers.
 | `sampled` | `bool` | yes | Fewer entities were analyzed than matched. |
 | `sample_method` | `Option<&'static str>` | no | How the sample was drawn, when `sampled`. |
 
+### ScopeRequest
+
+Defined in `src/handlers/types.rs`. Where a recall is asked from: the asker's repository and, when known, its branch.
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `repo` | `String` | yes | Repository slug, compared ASCII case-insensitively. |
+| `branch` | `Option<String>` | no | default when absent; Branch the asker has checked out, compared exactly. |
+
+### ScoreStats
+
+Defined in `src/embeddings/space.rs`. The distribution of the best similarities a space's searches return, as an exponential moving mean and variance. Two models' cosines are not on one scale: a sharper model's near-misses can outscore a flatter model's hits. A similarity is moved onto another space's scale by matching z-scores, which is what any comparison of raw cosines across spaces needs.
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `mean` | `f32` | yes |  |
+| `variance` | `f32` | yes |  |
+| `samples` | `u64` | yes |  |
+
 ### ScoredMemoryIdWire
 
 Defined in `src/handlers/query.rs`. One scored result row. Mirrors the executor's `ScoredMemoryId` as a serialisable wire type so the planner crate stays free of HTTP concerns.
@@ -5379,6 +6500,16 @@ Defined in `src/handlers/files.rs`. Request to search files
 | `user_id` | `String` | yes |  |
 | `query` | `String` | yes |  |
 | `limit` | `usize` | no | default when absent |
+
+### SecondaryIndexSummary
+
+Defined in `src/handlers/health.rs`. The secondary index, as `GET /api/health/index` summarises it.
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `total_vectors` | `usize` | yes |  |
+| `needs_rebuild` | `bool` | yes |  |
+| `deletion_ratio` | `f32` | yes |  |
 
 ### SeedRequest
 
@@ -5421,7 +6552,7 @@ Defined in `src/memory/compression.rs`. A semantic fact extracted from episodic 
 |---|---|---|---|
 | `id` | `String` | yes | Unique identifier |
 | `fact` | `String` | yes | The factual statement |
-| `confidence` | `f32` | yes | Confidence in this fact (0.0 - 1.0) |
+| `confidence` | `f32` | yes | score; Confidence in this fact (0.0 - 1.0) |
 | `support_count` | `usize` | yes | How many episodic memories support this fact |
 | `source_memories` | Vec&lt;[`MemoryId`](#memoryid)&gt; | yes | Source memory IDs that contributed to this fact |
 | `related_entities` | `Vec<String>` | yes | Keywords/entities this fact relates to |
@@ -5447,8 +6578,8 @@ Defined in `src/memory/sessions.rs`. A user session
 | `started_at` | `DateTime<Utc>` | yes | When session started |
 | `ended_at` | `Option<DateTime<Utc>>` | no | When session ended (if completed/abandoned) |
 | `duration_secs` | `Option<i64>` | no | Session duration in seconds |
-| `temporal` | [`TemporalContext`](#temporalcontext-memory-sessions) | yes | Temporal context (time of day, relative date, etc.) |
-| `stats` | [`SessionStats`](#sessionstats-memory-sessions) | yes | Session statistics |
+| `temporal` | [`SessionTimeContext`](#sessiontimecontext) | yes | Temporal context (time of day, relative date, etc.) |
+| `stats` | [`SessionStats`](#sessionstats) | yes | Session statistics |
 | `timeline` | Vec&lt;[`SessionEvent`](#sessionevent)&gt; | yes | Timeline of events |
 | `label` | `Option<String>` | no | Optional session name/label (user-provided) |
 | `metadata` | `HashMap<String, serde_json::Value>` | yes | Metadata |
@@ -5477,7 +6608,7 @@ Defined in `src/memory/sessions.rs`. Unique session identifier
 
 On the wire this is its inner value, `Uuid`.
 
-### SessionStats (memory/sessions)
+### SessionStats
 
 Defined in `src/memory/sessions.rs`. Session statistics
 
@@ -5537,9 +6668,24 @@ Defined in `src/memory/sessions.rs`. Lightweight session summary (without full t
 | `started_at` | `DateTime<Utc>` | yes |  |
 | `ended_at` | `Option<DateTime<Utc>>` | no |  |
 | `duration_secs` | `i64` | yes |  |
-| `temporal` | [`TemporalContext`](#temporalcontext-memory-sessions) | yes | Temporal context with human-readable labels |
+| `temporal` | [`SessionTimeContext`](#sessiontimecontext) | yes | Temporal context with human-readable labels |
 | `label` | `Option<String>` | no | User-provided label |
-| `stats` | [`SessionStats`](#sessionstats-memory-sessions) | yes |  |
+| `stats` | [`SessionStats`](#sessionstats) | yes |  |
+
+### SessionTimeContext
+
+Defined in `src/memory/sessions.rs`. Temporal context for a session
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `time_of_day` | [`TimeOfDay`](#timeofday) | yes | Time of day when session started |
+| `day_of_week` | `u32` | yes | Day of week (Monday=0, Sunday=6) |
+| `day_name` | `String` | yes | Day of week name |
+| `month_name` | `String` | yes | Month name |
+| `day` | `u32` | yes | Day of month |
+| `year` | `i32` | yes | Year |
+| `label` | `String` | yes | Human-readable label like "Morning session of Dec 20th" |
+| `relative` | `String` | yes | Relative time label like "Today", "Yesterday", "Last week" |
 
 ### SessionsQuery
 
@@ -5559,6 +6705,17 @@ Defined in `src/handlers/prompt_gen.rs`.
 | `entity_name` | `String` | yes |  |
 | `key` | `String` | yes |  |
 | `value` | `String` | yes |  |
+
+### SetAttributeResponse
+
+Defined in `src/handlers/prompt_gen.rs`. Reply of `POST /api/entity/attribute`.
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `entity` | `String` | yes | The canonical entity name. |
+| `attribute` | `String` | yes |  |
+| `value` | `String` | yes |  |
+| `status` | `String` | yes | Always `set`. |
 
 ### SetBlockRequest
 
@@ -5590,7 +6747,7 @@ Defined in `src/handlers/gap_analysis.rs`.
 | `missing_edges` | `usize` | yes |  |
 | `sparsity` | `f32` | yes |  |
 
-### Shelf (entity_hygiene)
+### Shelf
 
 Defined in `src/entity_hygiene.rs`.
 
@@ -5601,15 +6758,6 @@ Enum, externally tagged: a bare string for a unit variant, `{"<variant>": <paylo
 | `cast` | none |  |
 | `vocabulary` | none |  |
 | `noise` | none |  |
-
-### Shelf (handlers/ui)
-
-Defined in `src/handlers/ui.rs`.
-
-| Field | Type | Required | Notes |
-|---|---|---|---|
-| `count` | `usize` | yes |  |
-| `items` | `Vec<T>` | yes |  |
 
 ### SleepPhaseRequest
 
@@ -5639,7 +6787,7 @@ Defined in `src/handlers/external_dimensions.rs`. Request body for POST /api/sle
 | `density` | `f32` | yes | Entity density in the relevant region (0.0 = sparse, 1.0 = saturated) |
 | `coherence` | `f32` | yes | Semantic coherence of neighbors (0.0 = unrelated, 1.0 = tight cluster) |
 | `closure` | `f32` | yes | Fraction of potential triangles closed (0.0 = all open, 1.0 = fully closed) |
-| `confidence` | `f32` | yes | Average edge confidence in the region (0.0 = weak, 1.0 = strong) |
+| `confidence` | `f32` | yes | score; Average edge confidence in the region (0.0 = weak, 1.0 = strong) |
 | `isotropy` | `f32` | yes | Directional balance of knowledge (0.0 = anisotropic, 1.0 = isotropic) |
 
 ### SleightDimensionsResponse
@@ -5679,6 +6827,92 @@ Enum, externally tagged: a bare string for a unit variant, `{"<variant>": <paylo
 | `AiGenerated` | none | AI/LLM generated content |
 | `Inferred` | none | Inferred by the system |
 | `Unknown` | none | Unknown source |
+
+### SpaceId
+
+Defined in `src/embeddings/space.rs`.
+
+On the wire this is its inner value, `String`.
+
+### SpaceIndexSummary
+
+Defined in `src/handlers/health.rs`. One embedding space's index, as `GET /api/health/index` summarises it.
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `space` | `String` | yes |  |
+| `codec` | `String` | yes | `f32` or `pq`. |
+| `memories` | `usize` | yes |  |
+| `total_vectors` | `usize` | yes |  |
+| `vector_bytes` | `usize` | yes |  |
+| `deleted_count` | `usize` | yes |  |
+| `needs_rebuild` | `bool` | yes |  |
+| `needs_compaction` | `bool` | yes |  |
+
+### SpaceMigration
+
+Defined in `src/memory/space_migration.rs`.
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `kind` | [`MigrationKind`](#migrationkind) | yes |  |
+| `from` | Option&lt;[`SpaceId`](#spaceid)&gt; | no | The space the corpus markers named when the migration began; `None` when they named none. A stamp records it on vectors with no space. |
+| `to` | [`SpaceId`](#spaceid) | yes |  |
+| `cursor` | Option&lt;[`MemoryId`](#memoryid)&gt; | no | The last memory id the drain finished; the next batch starts after it. |
+| `started_at` | `DateTime<Utc>` | yes |  |
+| `finished_at` | `Option<DateTime<Utc>>` | no | default when absent |
+| `walked` | `usize` | no | default when absent; Memories the drain has walked past. |
+| `changed` | `usize` | no | default when absent; Memories it re-embedded, or stamped. |
+| `failed` | `usize` | no | default when absent; Memories it could not finish: unreadable, or the embedder refused them. They are left to the backlog. |
+| `total` | `usize` | no | default when absent; Memories in the store when the migration began. |
+| `last_error` | `Option<String>` | no | default when absent |
+| `bridge_tried` | `bool` | no | default when absent; Whether the drain has tried to map the new space back into the old one. |
+
+### SpaceSummary
+
+Defined in `src/embeddings/space.rs`. What one corpus, or a fleet of them, holds in a space.
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `id` | [`SpaceId`](#spaceid) | yes |  |
+| `model` | `String` | yes |  |
+| `dimension` | `usize` | yes |  |
+| `codec` | `String` | no | default when absent |
+| `memories` | `usize` | yes | Memories an index in this space holds. |
+| `backlog` | `usize` | yes | Backlog rows waiting for a vector in this space. |
+| `stranded` | `usize` | yes | Memories whose stored vector is in this space and was refused by an index in another. |
+| `kept` | `usize` | no | default when absent; Memories keeping a vector in this space that no index here holds: a vector a re-embed replaced, or one another instance wrote. Counted by a census over the store, at most hourly, so it may lag the store by that much. |
+| `scores` | Option&lt;[`ScoreStats`](#scorestats)&gt; | no | default when absent; omitted when empty; How this space's search similarities are distributed, learned from its own searches; see [`ScoreStats`]. Absent until enough searches have run. |
+
+### SpacesQuery
+
+Defined in `src/handlers/spaces.rs`.
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `user_id` | `Option<String>` | no |  |
+
+### SpacesResponse
+
+Defined in `src/handlers/spaces.rs`.
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `user_id` | `String` | yes |  |
+| `index_space` | [`SpaceId`](#spaceid) | yes |  |
+| `spaces` | Vec&lt;[`SpaceSummary`](#spacesummary)&gt; | yes |  |
+| `alignments` | Vec&lt;[`RegisteredAlignment`](#registeredalignment)&gt; | yes |  |
+| `migration` | Option&lt;crate::memory::space_migration::[`SpaceMigration`](#spacemigration)&gt; | no | omitted when empty; The corpus's space migration, finished or under way, when one was ever recorded. |
+
+### SplitMemoryResponse
+
+Defined in `src/handlers/memory_ops.rs`. Reply of `POST /api/memory/split`.
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `success` | `bool` | yes |  |
+| `parent_id` | `String` | yes | The memory that was split, as sent. |
+| `child_ids` | `Vec<String>` | yes | One new memory per range, in range order. |
 
 ### SplitRequest
 
@@ -5734,7 +6968,7 @@ Defined in `src/tag_cores.rs`.
 | `min_tags` | `usize` | yes |  |
 | `cores_found` | `usize` | yes |  |
 | `cores` | Vec&lt;[`StampedCore`](#stampedcore)&gt; | yes |  |
-| `undetermined` | Option&lt;[`Undetermined`](#undetermined-entity-frequency)&gt; | no | omitted when empty |
+| `undetermined` | Option&lt;[`Undetermined`](#undetermined)&gt; | no | omitted when empty |
 
 ### StampedCoresRequest
 
@@ -5746,6 +6980,14 @@ Defined in `src/handlers/graph.rs`.
 | `min_records` | `Option<usize>` | no |  |
 | `min_tags` | `Option<usize>` | no |  |
 | `limit` | `Option<usize>` | no |  |
+
+### StartRequest
+
+Defined in `src/handlers/embedder_swap.rs`.
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `id` | `String` | yes | A canonical embedder id: `nomic…`, `minilm…`, `arctic…` or `http(s)://host#model`. |
 
 ### StatsQuery
 
@@ -5764,7 +7006,7 @@ Defined in `src/memory/storage.rs`. Storage statistics
 | `total_count` | `usize` | yes |  |
 | `compressed_count` | `usize` | yes |  |
 | `total_size_bytes` | `usize` | yes |  |
-| `average_importance` | `f32` | yes |  |
+| `average_importance` | `f32` | yes | score |
 | `importance_sum` | `f32` | yes |  |
 | `total_retrievals` | `usize` | no | default when absent; Total number of recall/retrieval operations (persisted) |
 
@@ -5784,10 +7026,10 @@ Defined in `src/handlers/recall.rs`. Summary item - simplified memory for contex
 |---|---|---|---|
 | `id` | `String` | yes |  |
 | `content` | `String` | yes |  |
-| `importance` | `f32` | yes |  |
+| `importance` | `f32` | yes | score |
 | `created_at` | `String` | yes |  |
 
-### SurfacedMemory (relevance)
+### SurfacedMemory
 
 Defined in `src/relevance.rs`. A surfaced memory with relevance scoring
 
@@ -5796,13 +7038,66 @@ Defined in `src/relevance.rs`. A surfaced memory with relevance scoring
 | `id` | `String` | yes | Memory ID |
 | `content` | `String` | yes | Memory content |
 | `memory_type` | `String` | yes | Memory type (Decision, Learning, etc.) |
-| `importance` | `f32` | yes | Base importance score |
-| `relevance_score` | `f32` | yes | Relevance score for this context (0.0-1.0) |
+| `importance` | `f32` | yes | score; Base importance score |
+| `relevance_score` | `f32` | yes | score; Relevance score for this context (0.0-1.0) |
 | `relevance_reason` | [`RelevanceReason`](#relevancereason) | yes | Why this memory was surfaced |
 | `matched_entities` | `Vec<String>` | yes | Matched entities (if entity-based) |
-| `semantic_similarity` | `Option<f32>` | no | Semantic similarity score (if semantic-based) |
+| `semantic_similarity` | `Option<f32>` | no | score; Semantic similarity score (if semantic-based) |
 | `created_at` | `DateTime<Utc>` | yes | When the memory was created |
 | `tags` | `Vec<String>` | yes | Tags associated with the memory |
+
+### SwapPhase
+
+Defined in `src/handlers/embedder_swap.rs`.
+
+Enum, externally tagged: a bare string for a unit variant, `{"<variant>": <payload>}` otherwise.
+
+| Variant | Payload | Notes |
+|---|---|---|
+| `probe` | none |  |
+| `prepare` | none |  |
+| `walk` | none |  |
+| `chunks` | none |  |
+| `graph` | none |  |
+| `cut_over` | none |  |
+| `promote` | none |  |
+
+### SwapState
+
+Defined in `src/handlers/embedder_swap.rs`.
+
+Enum, externally tagged: a bare string for a unit variant, `{"<variant>": <payload>}` otherwise.
+
+| Variant | Payload | Notes |
+|---|---|---|
+| `idle` | none |  |
+| `running` | none |  |
+| `completed` | none |  |
+| `failed` | none |  |
+| `cancelled` | none |  |
+
+### SwapStatus
+
+Defined in `src/handlers/embedder_swap.rs`.
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `state` | [`SwapState`](#swapstate) | yes |  |
+| `target` | `Option<String>` | no | omitted when empty |
+| `from` | `Option<String>` | no | omitted when empty |
+| `started_at` | `Option<DateTime<Utc>>` | no | omitted when empty |
+| `finished_at` | `Option<DateTime<Utc>>` | no | omitted when empty |
+| `pass` | `usize` | yes |  |
+| `tenants_total` | `usize` | yes |  |
+| `tenants_done` | `usize` | yes |  |
+| `tenant` | `Option<String>` | no | omitted when empty |
+| `phase` | Option&lt;[`SwapPhase`](#swapphase)&gt; | no | omitted when empty |
+| `done` | `usize` | yes |  |
+| `total` | `usize` | yes |  |
+| `memories_kept` | `usize` | yes |  |
+| `memories_promoted` | `usize` | yes |  |
+| `failed` | Vec&lt;[`TenantFailure`](#tenantfailure)&gt; | yes |  |
+| `last_error` | `Option<String>` | no | omitted when empty |
 
 ### SyncMode
 
@@ -5839,7 +7134,7 @@ Defined in `src/handlers/ui.rs`.
 | `tag` | `String` | yes |  |
 | `class` | [`TagClass`](#tagclass) | yes |  |
 | `memories` | `usize` | yes | Memories carrying the tag (document frequency). |
-| `weight` | `f32` | yes | `memories × ln(N / memories)`: a tag on every memory weighs nothing. |
+| `weight` | `f32` | yes | score; `memories × ln(N / memories)`: a tag on every memory weighs nothing. |
 | `origin` | [`OriginCounts`](#origincounts) | yes |  |
 | `sources` | `BTreeMap<&'static str, usize>` | yes |  |
 | `first_seen` | `DateTime<Utc>` | yes |  |
@@ -5874,22 +7169,7 @@ Defined in `src/handlers/ui.rs`.
 | `limit` | `usize` | yes |  |
 | `week_starts` | `Vec<DateTime<Utc>>` | yes |  |
 
-### TemporalContext (memory/sessions)
-
-Defined in `src/memory/sessions.rs`. Temporal context for a session
-
-| Field | Type | Required | Notes |
-|---|---|---|---|
-| `time_of_day` | [`TimeOfDay`](#timeofday) | yes | Time of day when session started |
-| `day_of_week` | `u32` | yes | Day of week (Monday=0, Sunday=6) |
-| `day_name` | `String` | yes | Day of week name |
-| `month_name` | `String` | yes | Month name |
-| `day` | `u32` | yes | Day of month |
-| `year` | `i32` | yes | Year |
-| `label` | `String` | yes | Human-readable label like "Morning session of Dec 20th" |
-| `relative` | `String` | yes | Relative time label like "Today", "Yesterday", "Last week" |
-
-### TemporalContext (memory/types)
+### TemporalContext
 
 Defined in `src/memory/types.rs`. Temporal context
 
@@ -5913,7 +7193,7 @@ Defined in `src/handlers/facts.rs`. A single temporal fact in the API response
 | `event_type` | `String` | yes |  |
 | `timestamp` | `String` | yes |  |
 | `source_memory_id` | `String` | yes |  |
-| `confidence` | `f32` | yes |  |
+| `confidence` | `f32` | yes | score |
 | `source_text` | `String` | yes |  |
 | `valid_from` | `Option<String>` | no | When this fact became true (ISO 8601) |
 | `valid_until` | `Option<String>` | no | When this fact was invalidated (ISO 8601). None means still valid. |
@@ -5929,7 +7209,7 @@ Defined in `src/handlers/temporal_derivation.rs`. A temporal fact projected to t
 | `event` | `String` | yes |  |
 | `resolved_time` | `String` | yes |  |
 | `source_memory_id` | `String` | yes |  |
-| `confidence` | `f32` | yes |  |
+| `confidence` | `f32` | yes | score |
 | `source_text` | `String` | yes |  |
 
 ### TemporalFactsRequest
@@ -5964,7 +7244,16 @@ Defined in `src/handlers/facts.rs`. Request for searching temporal facts
 | `limit` | `usize` | no | default when absent |
 | `include_expired` | `bool` | no | default when absent; When true, include facts that have been invalidated by contradiction detection. |
 
-### TierMoveRequest (handlers/crud)
+### TenantFailure
+
+Defined in `src/handlers/embedder_swap.rs`.
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `tenant` | `String` | yes |  |
+| `error` | `String` | yes |  |
+
+### TierMoveRequest
 
 Defined in `src/handlers/crud.rs`. Request body for the tier-move endpoint.
 
@@ -5974,7 +7263,7 @@ Defined in `src/handlers/crud.rs`. Request body for the tier-move endpoint.
 | `memory_id` | `String` | yes |  |
 | `target_tier` | `String` | yes | One of: "working", "session", "longterm" / "long_term", "archive" |
 
-### TierMoveResponse (handlers/crud)
+### TierMoveResponse
 
 Defined in `src/handlers/crud.rs`. Response for tier-move operations.
 
@@ -6008,7 +7297,7 @@ Defined in `src/memory/types.rs`. Time pattern for recurring behavior
 | `pattern_type` | `String` | yes |  |
 | `frequency` | `String` | yes |  |
 | `time_range` | `Option<(String, String)>` | no |  |
-| `confidence` | `f32` | yes |  |
+| `confidence` | `f32` | yes | score |
 
 ### TimePrecision
 
@@ -6035,7 +7324,7 @@ Defined in `src/memory/facets.rs`. A bounded time interval with precision metada
 | `end` | `Option<DateTime<Utc>>` | no | Interval end. `None` = point-in-time. |
 | `precision` | [`TimePrecision`](#timeprecision) | yes | Granularity of the reference: was it `"2026"`, `"May 2026"`, an instant? |
 
-### Todo (memory/types)
+### Todo
 
 Defined in `src/memory/types.rs`. A GTD-style todo item
 
@@ -6106,9 +7395,9 @@ Defined in `src/handlers/todos.rs`. Response for todo complete with potential ne
 | Field | Type | Required | Notes |
 |---|---|---|---|
 | `success` | `bool` | yes |  |
-| `todo` | Option&lt;[`Todo`](#todo-memory-types)&gt; | no |  |
-| `next_recurrence` | Option&lt;[`Todo`](#todo-memory-types)&gt; | no |  |
-| `unblocked` | Vec&lt;[`Todo`](#todo-memory-types)&gt; | yes | Todos whose dependencies are all closed now that this one is done. |
+| `todo` | Option&lt;[`Todo`](#todo)&gt; | no |  |
+| `next_recurrence` | Option&lt;[`Todo`](#todo)&gt; | no |  |
+| `unblocked` | Vec&lt;[`Todo`](#todo)&gt; | yes | Todos whose dependencies are all closed now that this one is done. |
 | `formatted` | `String` | yes |  |
 
 ### TodoId
@@ -6125,7 +7414,7 @@ Defined in `src/handlers/todos.rs`. Response for todo list operations
 |---|---|---|---|
 | `success` | `bool` | yes |  |
 | `count` | `usize` | yes |  |
-| `todos` | Vec&lt;[`Todo`](#todo-memory-types)&gt; | yes |  |
+| `todos` | Vec&lt;[`Todo`](#todo)&gt; | yes |  |
 | `projects` | Vec&lt;[`Project`](#project)&gt; | yes |  |
 | `formatted` | `String` | yes |  |
 
@@ -6158,7 +7447,7 @@ Defined in `src/handlers/todos.rs`. Response for todo operations
 | Field | Type | Required | Notes |
 |---|---|---|---|
 | `success` | `bool` | yes |  |
-| `todo` | Option&lt;[`Todo`](#todo-memory-types)&gt; | no |  |
+| `todo` | Option&lt;[`Todo`](#todo)&gt; | no |  |
 | `project` | Option&lt;[`Project`](#project)&gt; | no |  |
 | `formatted` | `String` | yes |  |
 
@@ -6262,17 +7551,18 @@ Defined in `src/handlers/ui.rs`.
 | `witness` | `&'static str` | yes |  |
 | `data` | `T` | yes |  |
 
-### Undetermined (entity_frequency)
+### UiShelf
 
-Defined in `src/entity_frequency.rs`. Why the result cannot be read as a measurement of the window. Absent when it can.
+Defined in `src/handlers/ui.rs`.
 
 | Field | Type | Required | Notes |
 |---|---|---|---|
-| `reason` | `String` | yes |  |
+| `count` | `usize` | yes |  |
+| `items` | `Vec<T>` | yes |  |
 
-### Undetermined (tag_cores)
+### Undetermined
 
-Defined in `src/tag_cores.rs`.
+Defined in `src/entity_frequency.rs`. Why the result cannot be read as a measurement of the window. Absent when it can.
 
 | Field | Type | Required | Notes |
 |---|---|---|---|
@@ -6389,7 +7679,7 @@ Defined in `src/handlers/todos.rs`. Request to update a todo
 | `related_memory_ids` | `Option<Vec<String>>` | no | default when absent; Replaces the set of linked memory UUIDs; an empty list clears it. |
 | `todo_id` | `Option<String>` | no | default when absent; The target todo, named in the body by the flat `/api/todos/update` alias; the path-style route takes it from the URL. |
 
-### UpsertRequest (handlers/remember)
+### UpsertRequest
 
 Defined in `src/handlers/remember.rs`. Upsert request - create or update memory
 
@@ -6408,9 +7698,10 @@ Defined in `src/handlers/remember.rs`. Upsert request - create or update memory
 | `agent_id` | `Option<String>` | no | default when absent |
 | `writer` | Option&lt;crate::memory::facets::[`DeclaredWriter`](#declaredwriter)&gt; | no | default when absent; See [`RememberRequest::writer`]. |
 | `entities` | Vec&lt;[`DeclaredEntityInput`](#declaredentityinput)&gt; | no | default when absent; See [`RememberRequest::entities`]. On an update the graph episode is rebuilt from these. |
-| `repo` | `Option<String>` | no | default when absent; See [`RememberRequest::repo`]. On update a provided repo replaces the stored one. |
+| `repo` | `Option<String>` | no | default when absent; See [`RememberRequest::repo`]. On update a provided repo replaces the stored repository and branch together, so a repo sent without `branch` clears the stored branch; an update that sends neither keeps both. |
+| `branch` | `Option<String>` | no | default when absent; See [`RememberRequest::branch`]. Only meaningful with `repo`: a branch without one is refused (400), so a stored branch cannot be changed apart from its repository. |
 
-### UpsertResponse (handlers/remember)
+### UpsertResponse
 
 Defined in `src/handlers/remember.rs`. Upsert response
 
@@ -6434,6 +7725,80 @@ Defined in `src/memory/types.rs`. User-specific context
 | `expertise` | `Vec<String>` | yes | User's expertise areas |
 | `goals` | `Vec<String>` | yes | User's goals/objectives |
 | `learning_style` | `Option<String>` | no | User's learning style |
+
+### UserIndexHealth
+
+Defined in `src/handlers/health.rs`. Vector-index health of one tenant.
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `total_vectors` | `usize` | yes |  |
+| `incremental_inserts` | `usize` | yes |  |
+| `deleted_count` | `usize` | yes |  |
+| `deletion_ratio` | `f32` | yes |  |
+| `needs_rebuild` | `bool` | yes |  |
+| `needs_compaction` | `bool` | yes |  |
+| `secondary` | Option&lt;[`UserSecondaryIndexHealth`](#usersecondaryindexhealth)&gt; | no | `null` when there is no secondary index. |
+
+### UserIndexHealthResponse
+
+Defined in `src/handlers/health.rs`. Reply of `GET /api/health/index`: one tenant's index coverage and health.
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `status` | `String` | yes | Always `ok`. |
+| `user_id` | `String` | yes |  |
+| `index_coverage` | [`IndexCoverage`](#indexcoverage) | yes |  |
+| `total_vectors` | `usize` | yes |  |
+| `incremental_inserts` | `usize` | yes |  |
+| `needs_rebuild` | `bool` | yes |  |
+| `rebuild_threshold` | `usize` | yes |  |
+| `degradation_percent` | `f64` | yes | `incremental_inserts` as a percentage of `rebuild_threshold`, capped at 100. |
+| `secondary` | Option&lt;[`SecondaryIndexSummary`](#secondaryindexsummary)&gt; | no | `null` when there is no secondary index. |
+| `spaces` | Vec&lt;[`SpaceIndexSummary`](#spaceindexsummary)&gt; | yes | Every non-primary embedding space's index, the secondary's included. |
+| `timestamp` | `String` | yes | RFC 3339. |
+
+### UserMemoryCounts
+
+Defined in `src/handlers/health.rs`. Memory counts of one tenant.
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `total_memories` | `usize` | yes |  |
+| `working_memory_count` | `usize` | yes |  |
+| `session_memory_count` | `usize` | yes |  |
+| `long_term_memory_count` | `usize` | yes |  |
+| `vector_index_count` | `usize` | yes |  |
+
+### UserReadyResponse
+
+Defined in `src/handlers/health.rs`. Reply of `GET /api/health/ready`. The counters are present only when the tenant is cached and its store is not locked; `reason` says why they are absent.
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `status` | `&'static str` | yes | `ready` or `not_ready`: the server, not the tenant. |
+| `user_id` | `String` | yes |  |
+| `user_ready` | `bool` | yes |  |
+| `cached` | `bool` | yes | Whether the tenant's store is open in memory. |
+| `exists_on_disk` | `Option<bool>` | no | omitted when empty; Only when not cached. |
+| `reason` | `Option<&'static str>` | no | omitted when empty |
+| `memory_stats` | Option&lt;[`UserMemoryCounts`](#usermemorycounts)&gt; | no | omitted when empty |
+| `index_health` | Option&lt;[`UserIndexHealth`](#userindexhealth)&gt; | no | omitted when empty |
+| `graph_stats` | Option&lt;Option&lt;[`GraphCounts`](#graphcounts)&gt;&gt; | no | omitted when empty; Present with the counters; `null` when the tenant has no graph. |
+| `timestamp` | `String` | yes | RFC 3339. |
+
+### UserSecondaryIndexHealth
+
+Defined in `src/handlers/health.rs`. Health of a tenant's secondary vector index.
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `total_vectors` | `usize` | yes |  |
+| `incremental_inserts` | `usize` | yes |  |
+| `deleted_count` | `usize` | yes |  |
+| `deletion_ratio` | `f32` | yes |  |
+| `needs_rebuild` | `bool` | yes |  |
+| `needs_compaction` | `bool` | yes |  |
 
 ### UserTodoStats
 
@@ -6522,7 +7887,7 @@ Defined in `src/handlers/gap_analysis.rs`.
 |---|---|---|---|
 | `boundary_entities` | `Vec<String>` | yes |  |
 | `radius` | `f32` | yes |  |
-| `confidence` | `f32` | yes |  |
+| `confidence` | `f32` | yes | score |
 
 ### VoronoiAnalysisRequest
 
@@ -6559,6 +7924,31 @@ Defined in `src/memory/facets.rs`. Which W-facets are populated and reliable for
 | `when` | `bool` | yes |  |
 | `who` | `bool` | yes |  |
 | `why` | `bool` | yes |  |
+
+### WebhookResponse
+
+Defined in `src/handlers/integrations.rs`. Reply of `POST /webhook/linear` and `POST /webhook/github`.
+
+Enum, untagged: the variant's payload alone.
+
+| Variant | Payload | Notes |
+|---|---|---|
+| `Stored` | [`WebhookStored`](#webhookstored) | `status` is `success`: the event was written as a memory. |
+| `Acknowledged` | `{ status: String, action: String }` | `status` is `acknowledged`: the event needs no memory (a removal). |
+| `Ignored` | `{ status: String, reason: String }` | `status` is `ignored`: an event type the webhook does not process. |
+
+### WebhookStored
+
+Defined in `src/handlers/integrations.rs`. The memory a webhook event was written to.
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `status` | `String` | yes |  |
+| `id` | `String` | yes |  |
+| `external_id` | `String` | yes | `linear:<identifier>` or `github:<owner>/<repo>#<number>`. |
+| `was_update` | `bool` | yes | True when a memory with that `external_id` already existed and was updated. |
+| `action` | `String` | yes |  |
+| `event_type` | `Option<String>` | no | omitted when empty; GitHub only: `issues` or `pull_request`. |
 
 ### WhatFacet
 
@@ -6615,6 +8005,18 @@ Defined in `src/memory/facets.rs`. The WHY of an engram — goals served, typed 
 | `boundary` | Option&lt;[`BoundaryCause`](#boundarycause)&gt; | no | Did this engram open a new event? Why did the boundary fire? |
 | `prediction` | Option&lt;[`Prediction`](#prediction)&gt; | no | Prediction at encoding and whether it held — schema-violation signal. |
 | `schema_id` | `Option<String>` | no | Identifier of the schema this engram instantiates (vmPFC schema slot). |
+
+### WikiRenderResponse
+
+Defined in `src/handlers/crud.rs`. Reply of `POST /api/wiki/render`.
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `success` | `bool` | yes |  |
+| `enabled` | `bool` | yes | Always true in a reply: a disabled render answers 503 instead. |
+| `target_dir` | `String` | yes | Directory the wiki was rendered into. |
+| `pages` | `usize` | yes | Pages written. |
+| `edits_applied` | `usize` | yes | Obsidian edits folded back into the store before rendering. |
 
 ---
 

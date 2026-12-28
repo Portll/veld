@@ -110,8 +110,8 @@ fn unreachable(manifest_dir: &Path, src: &Path) -> BTreeSet<String> {
 
 #[test]
 fn the_walker_finds_a_planted_orphan_and_follows_every_declaration_form() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path();
+    let root = &std::env::temp_dir().join(format!("veld-orphan-modules-{}", std::process::id()));
+    std::fs::create_dir_all(root).unwrap();
     std::fs::write(root.join("Cargo.toml"), "[lib]\npath = \"src/lib.rs\"\n").unwrap();
     let src = root.join("src");
     std::fs::create_dir_all(src.join("a/b")).unwrap();
@@ -127,6 +127,7 @@ fn the_walker_finds_a_planted_orphan_and_follows_every_declaration_form() {
     std::fs::write(src.join("a/orphan.rs"), "").unwrap();
 
     let found: Vec<String> = unreachable(root, &src).into_iter().collect();
+    std::fs::remove_dir_all(root).unwrap();
     assert_eq!(
         found,
         vec!["a/orphan.rs".to_string(), "commented.rs".to_string()]

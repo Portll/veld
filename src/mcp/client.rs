@@ -25,7 +25,7 @@ impl std::fmt::Debug for AsyncApiClient {
 impl AsyncApiClient {
     pub(crate) fn new(base_url: String, api_key: String, user_id: String) -> Self {
         Self {
-            client: reqwest::Client::new(),
+            client: crate::tls::http_client(),
             base_url,
             api_key,
             user_id,
@@ -119,7 +119,7 @@ impl std::fmt::Debug for BlockingApiClient {
 impl BlockingApiClient {
     pub(crate) fn new(base_url: String, api_key: String) -> Self {
         Self {
-            client: reqwest::blocking::Client::new(),
+            client: crate::tls::blocking_http_client(),
             base_url,
             api_key,
         }

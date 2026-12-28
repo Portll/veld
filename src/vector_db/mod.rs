@@ -38,10 +38,12 @@
 pub mod distance_inline;
 pub mod hnsw;
 pub mod pq;
+pub mod quantized;
 pub mod spann;
 pub mod vamana;
 pub mod vamana_persist;
 pub mod vamana_projection;
+pub(crate) mod vamana_storage;
 
 // Re-export key types for convenient access
 pub use hnsw::{HnswConfig, HnswIndex};

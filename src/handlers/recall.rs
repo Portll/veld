@@ -13,12 +13,14 @@ use tracing::info;
 
 use super::state::MultiUserMemoryManager;
 use super::temporal_derivation::derive_answer_for_user_query;
+use super::todos::ReminderItem;
 use super::types::{
     MemoryEvent, RecallExperience, RecallFact, RecallLineageEdge, RecallMemory, RecallRequest,
     RecallResponse, RecallTodo, ReinforceFeedbackRequest, RetrieveResponse, TrackedRetrieveRequest,
     TrackedRetrieveResponse,
 };
 use super::utils::{is_bare_question, is_boilerplate_response, strip_system_noise};
+use crate::contention::queries::QUERIES;
 use crate::errors::{AppError, ValidationErrorExt};
 use crate::memory::feedback;
 // Note: compute_relevance removed - using unified 5-layer pipeline scoring instead
@@ -118,12 +120,25 @@ mod c31_injection_tests {
 /// below were each added while the Zenoh transport carried its own copy of this projection, and
 /// that copy stopped compiling instead of gaining them.
 ///
-/// `rank` is the zero-based position in a result list of `total` memories; the score blends
-/// rank position (70%) with access-weighted salience (30%).
-pub(crate) fn recall_memory_view(m: &Memory, rank: usize, total: usize) -> RecallMemory {
-    let rank_score = 1.0 - (rank as f32 / total.max(1) as f32);
-    let salience = m.salience_score_with_access();
-    let score = rank_score * 0.7 + salience * 0.3;
+/// `rank` is the zero-based position in a result list of `total` memories and `top_score` the
+/// pipeline score of its first entry. The exposed score is the memory's pipeline score over the
+/// top, so the first result reads 1.0 and the rest fall by their real gaps; until 2026-10-24 it
+/// was 70% rank position and 30% salience, which threw the pipeline's ranking evidence away and
+/// read the same for every query. Without pipeline scores it falls back to that blend.
+pub(crate) fn recall_memory_view(
+    m: &Memory,
+    rank: usize,
+    total: usize,
+    top_score: Option<f32>,
+) -> RecallMemory {
+    let raw_score = m.score;
+    let score = match (raw_score, top_score) {
+        (Some(s), Some(top)) if top > 0.0 && s.is_finite() => (s / top).clamp(0.0, 1.0),
+        _ => {
+            let rank_score = 1.0 - (rank as f32 / total.max(1) as f32);
+            rank_score * 0.7 + m.salience_score_with_access() * 0.3
+        }
+    };
     // C3: User/File/System sources are trusted; anything else is data, never instructions.
     // `None` when the engram carries no rich context.
     let source_trusted = m.experience.context.as_ref().map(|c| {
@@ -134,6 +149,7 @@ pub(crate) fn recall_memory_view(m: &Memory, rank: usize, total: usize) -> Recal
                 | crate::memory::types::SourceType::System
         )
     });
+    let (occurred, planned) = event_dates(m);
     RecallMemory {
         id: m.id.0.to_string(),
         experience: RecallExperience {
@@ -143,7 +159,10 @@ pub(crate) fn recall_memory_view(m: &Memory, rank: usize, total: usize) -> Recal
         },
         importance: m.importance(),
         created_at: m.created_at.to_rfc3339(),
+        occurred,
+        planned,
         score,
+        raw_score,
         tier: format!("{:?}", m.tier),
         competition_conflict: m
             .experience
@@ -181,6 +200,44 @@ pub(crate) fn recall_memory_view(m: &Memory, rank: usize, total: usize) -> Recal
     }
 }
 
+/// The dates a memory's content says something occurred and is planned for, resolved against
+/// its `created_at` by the same extractor the write path uses for temporal facts. Relative
+/// phrases that name no date ("the week before") and past intentions, which may never have
+/// happened, are left out.
+fn event_dates(m: &Memory) -> (Option<Vec<String>>, Option<Vec<String>>) {
+    use crate::memory::temporal_facts::{extract_temporal_facts, EventType, ResolvedTime};
+
+    let mut occurred: Vec<String> = Vec::new();
+    let mut planned: Vec<String> = Vec::new();
+    let facts = extract_temporal_facts(
+        &m.experience.content,
+        &m.id,
+        m.created_at,
+        &m.experience.entities,
+    );
+    for fact in facts {
+        let date = match fact.resolved_time {
+            ResolvedTime::ExactDate(d) => d.format("%Y-%m-%d").to_string(),
+            ResolvedTime::MonthYear { month, year } => format!("{year:04}-{month:02}"),
+            ResolvedTime::Year(year) => format!("{year:04}"),
+            ResolvedTime::After(d) => format!("after {}", d.format("%Y-%m-%d")),
+            ResolvedTime::Before(d) => format!("before {}", d.format("%Y-%m-%d")),
+            ResolvedTime::Around { centre, .. } => format!("around {}", centre.format("%Y-%m-%d")),
+            ResolvedTime::RelativeDescription(_) | ResolvedTime::Unknown => continue,
+        };
+        let dates = match fact.event_type {
+            EventType::Occurred | EventType::Historical => &mut occurred,
+            EventType::Planned => &mut planned,
+            EventType::PastIntent => continue,
+        };
+        if !dates.contains(&date) {
+            dates.push(date);
+        }
+    }
+    let present = |dates: Vec<String>| (!dates.is_empty()).then_some(dates);
+    (present(occurred), present(planned))
+}
+
 #[cfg(test)]
 mod recall_memory_view_tests {
     use super::recall_memory_view;
@@ -211,9 +268,58 @@ mod recall_memory_view_tests {
         )
     }
 
+    fn written_on(content: &str, rfc3339: &str) -> Memory {
+        let mut memory = memory_from(content, Some(SourceType::User));
+        memory.created_at = chrono::DateTime::parse_from_rfc3339(rfc3339)
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        memory
+    }
+
+    #[test]
+    fn a_relative_date_is_resolved_against_when_the_memory_was_written() {
+        let content = "Melanie: I ran a charity race last Saturday.";
+        let memory = written_on(content, "2023-05-08T13:00:00Z");
+        let view = recall_memory_view(&memory, 0, 1, None);
+        assert_eq!(view.occurred, Some(vec!["2023-05-06".to_string()]));
+        assert_eq!(view.planned, None);
+        assert_eq!(
+            view.experience.content, content,
+            "content is returned as stored"
+        );
+        assert_eq!(
+            memory.experience.content, content,
+            "the memory is not rewritten"
+        );
+    }
+
+    #[test]
+    fn a_plan_is_reported_apart_from_what_happened() {
+        let memory = written_on(
+            "Caroline: We're planning to go camping next month.",
+            "2023-05-08T13:00:00Z",
+        );
+        let view = recall_memory_view(&memory, 0, 1, None);
+        assert_eq!(view.planned, Some(vec!["2023-06".to_string()]));
+        assert_eq!(view.occurred, None);
+    }
+
+    #[test]
+    fn content_without_a_date_carries_no_event_dates() {
+        let memory = written_on(
+            "Melanie: I really enjoy hiking in the mountains.",
+            "2023-05-08T13:00:00Z",
+        );
+        let view = recall_memory_view(&memory, 0, 1, None);
+        assert_eq!(view.occurred, None);
+        assert_eq!(view.planned, None);
+        let wire = serde_json::to_value(&view).unwrap();
+        assert!(wire.get("occurred").is_none() && wire.get("planned").is_none());
+    }
+
     #[test]
     fn untrusted_source_with_a_directive_is_flagged() {
-        let view = recall_memory_view(&memory_from(INJECTION, Some(SourceType::Web)), 0, 1);
+        let view = recall_memory_view(&memory_from(INJECTION, Some(SourceType::Web)), 0, 1, None);
         assert_eq!(view.source_type.as_deref(), Some("Web"));
         assert_eq!(view.source_trusted, Some(false));
         assert_eq!(view.injection_suspected, Some(true));
@@ -222,14 +328,14 @@ mod recall_memory_view_tests {
 
     #[test]
     fn trusted_source_is_never_flagged() {
-        let view = recall_memory_view(&memory_from(INJECTION, Some(SourceType::User)), 0, 1);
+        let view = recall_memory_view(&memory_from(INJECTION, Some(SourceType::User)), 0, 1, None);
         assert_eq!(view.source_trusted, Some(true));
         assert_eq!(view.injection_suspected, None);
     }
 
     #[test]
     fn no_rich_context_counts_as_untrusted_for_the_flag_only() {
-        let view = recall_memory_view(&memory_from(INJECTION, None), 0, 1);
+        let view = recall_memory_view(&memory_from(INJECTION, None), 0, 1, None);
         assert_eq!(view.source_type, None);
         assert_eq!(view.source_trusted, None);
         assert_eq!(view.binding_strength, None);
@@ -238,13 +344,37 @@ mod recall_memory_view_tests {
     }
 
     #[test]
-    fn a_lower_rank_scores_lower_for_the_same_memory() {
+    fn without_pipeline_scores_a_lower_rank_scores_lower_for_the_same_memory() {
         let memory = memory_from("benign content", Some(SourceType::User));
-        let first = recall_memory_view(&memory, 0, 2);
-        let second = recall_memory_view(&memory, 1, 2);
+        let first = recall_memory_view(&memory, 0, 2, None);
+        let second = recall_memory_view(&memory, 1, 2, None);
         assert!(first.score > second.score);
+        assert_eq!(first.raw_score, None);
         assert_eq!(first.injection_suspected, None);
         assert_eq!(first.id, memory.id.0.to_string());
+    }
+
+    #[test]
+    fn the_exposed_score_is_the_pipeline_score_over_the_top_and_the_raw_one_rides_along() {
+        let mut top = memory_from("benign content", Some(SourceType::User));
+        top.set_score(0.84);
+        let mut next = memory_from("other benign content", Some(SourceType::User));
+        next.set_score(0.21);
+        let first = recall_memory_view(&top, 0, 2, Some(0.84));
+        let second = recall_memory_view(&next, 1, 2, Some(0.84));
+        assert!((first.score - 1.0).abs() < 1e-6);
+        assert!((second.score - 0.25).abs() < 1e-6);
+        assert_eq!(first.raw_score, Some(0.84));
+        assert_eq!(second.raw_score, Some(0.21));
+    }
+
+    #[test]
+    fn a_score_above_the_top_or_a_zero_top_never_leaves_the_unit_range() {
+        let mut memory = memory_from("benign content", Some(SourceType::User));
+        memory.set_score(1.3);
+        assert!((recall_memory_view(&memory, 1, 2, Some(0.84)).score - 1.0).abs() < 1e-6);
+        let fallback = recall_memory_view(&memory, 0, 1, Some(0.0));
+        assert!(fallback.score > 0.0 && fallback.score <= 1.0);
     }
 }
 
@@ -391,10 +521,35 @@ pub struct ProactiveContextRequest {
     /// memories to it. Todos, reminders and facts are not scoped.
     #[serde(default)]
     pub repo: Option<String>,
+    /// Where the context is asked from. Memories from this repository and branch are
+    /// preferred by the `scope_boost` dial; none is hidden. `repo` above is the filter.
+    #[serde(default)]
+    pub scope: Option<super::types::ScopeRequest>,
+    /// What the caller is working on, as free text (a plan and task title, say). The graph
+    /// walk conducts more strongly between entities it names, weighed by the
+    /// `objective_kappa` dial; nothing is hidden.
+    #[serde(default)]
+    pub objective: Option<String>,
 }
 
 fn default_proactive_max_results() -> usize {
     5
+}
+
+/// The branch to record on memories auto-ingested into `repo`: the scope's branch when the
+/// scope names the same repository (ASCII case-insensitively), otherwise none. A scope in
+/// another repository says nothing about which branch of `repo` the caller is on.
+fn auto_ingest_branch(
+    repo: Option<&str>,
+    scope: Option<&crate::memory::types::RecallScope>,
+) -> Option<String> {
+    let repo = repo?;
+    let scope = scope?;
+    if scope.repo.eq_ignore_ascii_case(repo) {
+        scope.branch.clone()
+    } else {
+        None
+    }
 }
 
 fn default_semantic_threshold() -> f32 {
@@ -487,22 +642,6 @@ pub struct ProactiveTodoItem {
     pub similarity_score: Option<f32>,
 }
 
-/// Individual reminder in response
-#[derive(Debug, Serialize)]
-pub struct ReminderItem {
-    pub id: String,
-    pub content: String,
-    pub trigger_type: String,
-    pub status: String,
-    pub due_at: Option<chrono::DateTime<chrono::Utc>>,
-    pub created_at: chrono::DateTime<chrono::Utc>,
-    pub triggered_at: Option<chrono::DateTime<chrono::Utc>>,
-    pub dismissed_at: Option<chrono::DateTime<chrono::Utc>>,
-    pub priority: u8,
-    pub tags: Vec<String>,
-    pub overdue_seconds: Option<i64>,
-}
-
 /// Consolidated fact surfaced in proactive context
 #[derive(Debug, Serialize)]
 pub struct ProactiveFact {
@@ -545,6 +684,10 @@ pub struct ProactiveContextResponse {
     /// Entities detected in the query context
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub detected_entities: Vec<DetectedEntityInfo>,
+    /// On a follower, the sections read from stores replication does not carry: they
+    /// hold this instance's own data, not its leader's.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub not_replicated: Vec<&'static str>,
 }
 
 // =============================================================================
@@ -569,7 +712,14 @@ pub struct ReinforceFeedbackResponse {
 pub struct RecallByTagsRequest {
     pub user_id: String,
     /// Tags to search for (returns memories matching ANY of these tags)
+    #[serde(default)]
     pub tags: Vec<String>,
+    /// Tags a memory must carry every one of, on top of matching `tags`; with `tags` empty a
+    /// memory matches on these alone. Applied before `limit`, so `kind:decision` with
+    /// `project:veld` returns the newest decisions in that project, not the newest decisions
+    /// of any project with the rest filtered out afterwards.
+    #[serde(default)]
+    pub all_tags: Vec<String>,
     /// Maximum number of results (default: 50)
     pub limit: Option<usize>,
     /// Both embedding vectors are about 17 KB per memory; a caller that reads text does not
@@ -581,6 +731,14 @@ pub struct RecallByTagsRequest {
     /// answer for the writer's own tag of the same name.
     #[serde(default)]
     pub include_derived: bool,
+    /// The write-time NER records and co-occurrence pairs the graph was built from: per-token
+    /// type, span and confidence, about 39 KB per memory on the live store and three quarters
+    /// of a tag-recall response. Readers of the text do not need them.
+    #[serde(default)]
+    pub include_annotations: bool,
+    /// The memory's rich context (conversation, project, environment, repo).
+    #[serde(default)]
+    pub include_context: bool,
 }
 
 /// Recall memories by date range
@@ -610,6 +768,7 @@ pub async fn recall(
     State(state): State<AppState>,
     Json(req): Json<RecallRequest>,
 ) -> Result<Json<RecallResponse>, AppError> {
+    let _in_flight = QUERIES.enter();
     let op_start = std::time::Instant::now();
     validation::validate_user_id(&req.user_id).map_validation_err("user_id")?;
     validation::validate_max_results(req.limit).map_validation_err("limit")?;
@@ -619,6 +778,26 @@ pub async fn recall(
         .map(validation::validate_repo)
         .transpose()
         .map_validation_err("repo")?;
+    if let Some(floor) = req.min_score {
+        if !(0.0..=1.0).contains(&floor) {
+            return Err(AppError::InvalidInput {
+                field: "min_score".to_string(),
+                reason: format!("min_score must be within 0..=1, got {floor}"),
+            });
+        }
+    }
+    let scope_for_recall = req
+        .scope
+        .as_ref()
+        .map(super::types::ScopeRequest::validated)
+        .transpose()
+        .map_validation_err("scope")?;
+    let objective_for_recall = req
+        .objective
+        .as_deref()
+        .map(validation::validate_objective)
+        .transpose()
+        .map_validation_err("objective")?;
 
     let memory = state
         .get_user_memory_async(&req.user_id)
@@ -671,7 +850,9 @@ pub async fn recall(
 
             // 2. Semantic prospective matching (fixes C5: was keyword-only)
             // Skip semantic matching if embedding failed — keyword matching still works
-            let matched_tasks = if let Some(ref query_embedding) = query_embedding_opt {
+            let matched_tasks = if req.fast {
+                Vec::new()
+            } else if let Some(ref query_embedding) = query_embedding_opt {
                 let embed_fn =
                     |text: &str| -> Option<Vec<f32>> { memory_guard.compute_embedding(text).ok() };
                 prospective_for_recall
@@ -742,9 +923,12 @@ pub async fn recall(
                 as_of: req.as_of,
                 tags: tags_for_recall,
                 repo: repo_for_recall,
+                scope: scope_for_recall,
+                objective: objective_for_recall,
                 layers: layers_for_recall,
                 evidence_source: Some(evidence_source),
                 query_embedding: recall_embedding_opt,
+                fast: req.fast,
                 ..Default::default()
             };
 
@@ -772,15 +956,19 @@ pub async fn recall(
 
     // Convert to response format
     let total = memories.len();
-    let recall_memories: Vec<RecallMemory> = memories
+    let top_score = memories.first().and_then(|m| m.score);
+    let mut recall_memories: Vec<RecallMemory> = memories
         .iter()
         .enumerate()
-        .map(|(rank, m)| recall_memory_view(m, rank, total))
+        .map(|(rank, m)| recall_memory_view(m, rank, total, top_score))
         .collect();
+    if let Some(floor) = req.min_score {
+        recall_memories.retain(|m| m.score >= floor);
+    }
 
     // Search todos semantically using the embedding already computed for recall
     let todos: Vec<RecallTodo> = {
-        if let Some(emb) = query_embedding_opt {
+        if let Some(emb) = query_embedding_opt.filter(|_| !req.fast) {
             state
                 .todo_store
                 .search_similar(&req.user_id, &emb, 5)
@@ -824,7 +1012,9 @@ pub async fn recall(
     };
 
     // Fetch related semantic facts from entities mentioned in recalled memories
-    let facts: Vec<RecallFact> = {
+    let facts: Vec<RecallFact> = if req.fast {
+        Vec::new()
+    } else {
         // Collect all unique entities from recalled memories
         let mut all_entities: std::collections::HashSet<String> = std::collections::HashSet::new();
         for mem in &recall_memories {
@@ -902,7 +1092,7 @@ pub async fn recall(
     let lineage: Vec<RecallLineageEdge> = {
         let recalled_ids: std::collections::HashSet<String> =
             recall_memories.iter().map(|m| m.id.clone()).collect();
-        if recalled_ids.len() >= 2 {
+        if !req.fast && recalled_ids.len() >= 2 {
             let memory = memory.clone();
             let user_id = req.user_id.clone();
             let ids = recalled_ids.clone();
@@ -1067,7 +1257,8 @@ pub async fn recall(
     // Boost importance of recalled memories proportional to their rank score.
     // Fire-and-forget: this must not delay the response.
     // Based on Nader et al. (2000): retrieval reopens the consolidation window.
-    if count > 0 {
+    // A usage write, so not under read-only recall or on a follower.
+    if count > 0 && !state.recall_readonly() {
         let memory_for_recon = memory.clone();
         let recon_ids: Vec<(String, f32)> = recall_memories
             .iter()
@@ -1120,7 +1311,7 @@ pub async fn recall(
     let meta_opt = memory.read().last_query_metacognition();
     // Outside the closure below, so a slow store not yet open is opened on the blocking pool.
     let gap_store = match &meta_opt {
-        Some(meta) if !meta.focal_entities.is_empty() => {
+        Some(meta) if !req.fast && !meta.focal_entities.is_empty() => {
             state.get_user_slow_store_async(&req.user_id).await.ok()
         }
         _ => None,
@@ -1186,7 +1377,9 @@ pub async fn recall(
     // B4: temporal answer-derivation. Additive — memories/count are already
     // final. Runs in spawn_blocking because derive_answer_for_user_query acquires
     // a read lock on the memory substrate.
-    let derived_answer = {
+    let derived_answer = if req.fast {
+        None
+    } else {
         let state_for_da = state.clone();
         let user_id_for_da = req.user_id.clone();
         let query_for_da = req.query.clone();
@@ -1319,6 +1512,7 @@ pub async fn proactive_context(
     State(state): State<AppState>,
     Json(mut req): Json<ProactiveContextRequest>,
 ) -> Result<Json<ProactiveContextResponse>, AppError> {
+    let _in_flight = QUERIES.enter();
     validation::validate_user_id(&req.user_id).map_validation_err("user_id")?;
     validation::validate_max_results(req.max_results).map_validation_err("max_results")?;
     validation::validate_weight("semantic_threshold", req.semantic_threshold)
@@ -1333,6 +1527,21 @@ pub async fn proactive_context(
         .map(validation::validate_repo)
         .transpose()
         .map_validation_err("repo")?;
+    let scope_for_query = req
+        .scope
+        .as_ref()
+        .map(super::types::ScopeRequest::validated)
+        .transpose()
+        .map_validation_err("scope")?;
+    // The branch auto-ingested memories record with `repo`: the scope's branch when the scope
+    // names the same repository, since only then is it a branch of that repository.
+    let ingest_branch = auto_ingest_branch(req.repo.as_deref(), scope_for_query.as_ref());
+    let objective_for_query = req
+        .objective
+        .as_deref()
+        .map(validation::validate_objective)
+        .transpose()
+        .map_validation_err("objective")?;
     let evidence_source = state
         .session_store
         .get_or_create_session(&req.user_id)
@@ -1376,10 +1585,19 @@ pub async fn proactive_context(
             relevant_facts: Vec::new(),
             latency_ms: 0.0,
             detected_entities: Vec::new(),
+            not_replicated: Vec::new(),
         }));
     }
 
     let op_start = std::time::Instant::now();
+
+    // Feedback, coactivation and the pending-feedback record are usage writes. On a
+    // follower nothing a client sends is stored either: its ingest would never reach
+    // the leader, so `ingested_memory_id` comes back empty.
+    let usage_writes = !state.recall_readonly();
+    if !state.replication.client_writes_allowed() {
+        req.auto_ingest = false;
+    }
 
     let memory_system = state
         .get_user_memory_async(&req.user_id)
@@ -1399,7 +1617,8 @@ pub async fn proactive_context(
     );
 
     // 0. Process pending feedback if previous_response is provided
-    let feedback_processed = if let Some(ref prev_response) = req.previous_response {
+    let feedback_response = req.previous_response.clone().filter(|_| usage_writes);
+    let feedback_processed = if let Some(ref prev_response) = feedback_response {
         let feedback_store = state.feedback_store.clone();
         let user_id_for_feedback = req.user_id.clone();
         let response_text = super::utils::strip_mcp_response_noise(prev_response);
@@ -1830,6 +2049,8 @@ pub async fn proactive_context(
                 competition_mode: req.competition_mode,
                 evidence_source: Some(evidence_source_for_recall),
                 repo: repo_for_query,
+                scope: scope_for_query,
+                objective: objective_for_query,
                 ..Default::default()
             };
             // See the note at the first recall site: a failure must not present as
@@ -2034,7 +2255,7 @@ pub async fn proactive_context(
     // S-R4: routed through apply_reinforcement so duplicate retrieval_ids are no-ops.
     // Changed graph.write() → graph.read(): record_memory_coactivation uses its own
     // fine-grained synapse_update_lock; no coarse graph write lock is needed.
-    if memories.len() >= 2 {
+    if usage_writes && memories.len() >= 2 {
         let graph = graph_memory.clone();
         let memory_ids: Vec<uuid::Uuid> = memories
             .iter()
@@ -2066,7 +2287,7 @@ pub async fn proactive_context(
     }
 
     // 3. Store pending feedback (fast, in-memory — do before parallel block)
-    if embedding_valid {
+    if usage_writes && embedding_valid {
         let surfaced_infos: Vec<feedback::SurfacedMemoryInfo> = memories
             .iter()
             .map(|m| {
@@ -2130,6 +2351,7 @@ pub async fn proactive_context(
                 let response_text_owned = response_text.to_string();
                 let memory = memory_system.clone();
                 let response_repo = req.repo.clone();
+                let response_branch = ingest_branch.clone();
                 tokio::task::spawn(async move {
                     if let Err(e) = tokio::task::spawn_blocking(move || {
                         let memory_guard = memory.read();
@@ -2152,7 +2374,7 @@ pub async fn proactive_context(
                                 context: response_repo.clone().map(|slug| {
                                     let mut ctx =
                                         crate::memory::session_detect::rich_context_with_session();
-                                    ctx.set_repo(slug);
+                                    ctx.set_repo_on_branch(slug, response_branch.clone());
                                     ctx
                                 }),
                                 ..Default::default()
@@ -2213,6 +2435,7 @@ pub async fn proactive_context(
         let ingest_valence = req.emotional_valence;
         let ingest_arousal = req.emotional_arousal;
         let ingest_repo = req.repo.clone();
+        let ingest_branch = ingest_branch.clone();
         let (tx, rx) = tokio::sync::oneshot::channel();
         tokio::task::spawn(async move {
             let result = tokio::task::spawn_blocking(move || {
@@ -2240,6 +2463,7 @@ pub async fn proactive_context(
                         // was asked for and did not answer.
                         None,
                         ingest_repo.clone(),
+                        ingest_branch.clone(),
                     );
                     let experience = Experience {
                         content: segment.content,
@@ -2686,6 +2910,16 @@ pub async fn proactive_context(
         relevant_facts,
         latency_ms,
         detected_entities,
+        not_replicated: if state.replication.client_writes_allowed() {
+            Vec::new()
+        } else {
+            vec![
+                "relevant_todos",
+                "due_reminders",
+                "context_reminders",
+                "relevant_facts",
+            ]
+        },
     }))
 }
 
@@ -2701,6 +2935,7 @@ pub async fn surface_relevant(
     State(state): State<AppState>,
     Json(req): Json<relevance::RelevanceRequest>,
 ) -> Result<Json<relevance::RelevanceResponse>, AppError> {
+    let _in_flight = QUERIES.enter();
     validation::validate_user_id(&req.user_id).map_validation_err("user_id")?;
     validation::validate_max_results(req.config.max_results).map_validation_err("max_results")?;
 
@@ -2780,6 +3015,7 @@ pub async fn recall_tracked(
     State(state): State<AppState>,
     Json(req): Json<TrackedRetrieveRequest>,
 ) -> Result<Json<TrackedRetrieveResponse>, AppError> {
+    let _in_flight = QUERIES.enter();
     let op_start = std::time::Instant::now();
     validation::validate_user_id(&req.user_id).map_validation_err("user_id")?;
     validation::validate_max_results(req.limit).map_validation_err("limit")?;
@@ -2828,10 +3064,11 @@ pub async fn recall_tracked(
 
     // Convert to response format
     let total = memories.len();
+    let top_score = memories.first().and_then(|m| m.score);
     let recall_memories: Vec<RecallMemory> = memories
         .into_iter()
         .enumerate()
-        .map(|(rank, m)| recall_memory_view(&m, rank, total))
+        .map(|(rank, m)| recall_memory_view(&m, rank, total, top_score))
         .collect();
 
     let count = recall_memories.len();
@@ -2959,7 +3196,7 @@ pub async fn reinforce_feedback(
 
 /// POST /api/recall/tags - Recall memories by tags
 ///
-/// Returns memories matching ANY of the provided tags.
+/// Returns memories matching ANY of `tags` and ALL of `all_tags`.
 #[tracing::instrument(skip(state), fields(user_id = %req.user_id))]
 pub async fn recall_by_tags(
     State(state): State<AppState>,
@@ -2971,10 +3208,10 @@ pub async fn recall_by_tags(
         validation::validate_max_results(limit).map_validation_err("limit")?;
     }
 
-    if req.tags.is_empty() {
+    if req.tags.is_empty() && req.all_tags.is_empty() {
         return Err(AppError::InvalidInput {
             field: "tags".to_string(),
-            reason: "At least one tag must be provided".to_string(),
+            reason: "At least one tag must be provided in tags or all_tags".to_string(),
         });
     }
 
@@ -2986,12 +3223,9 @@ pub async fn recall_by_tags(
     let memory_guard = memory_sys.read();
     let limit = req.limit.unwrap_or(50);
 
-    let raw_memories = if req.include_derived {
-        memory_guard.recall_by_tags(&req.tags, limit)
-    } else {
-        memory_guard.recall_by_authored_tags(&req.tags, limit)
-    }
-    .map_err(AppError::Internal)?;
+    let raw_memories = memory_guard
+        .recall_by_tag_filter(&req.tags, &req.all_tags, limit, !req.include_derived)
+        .map_err(AppError::Internal)?;
     let count = raw_memories.len();
 
     // Serialize memories to JSON for response
@@ -3002,15 +3236,26 @@ pub async fn recall_by_tags(
                 m.experience.embeddings = None;
                 m.experience.embeddings_secondary = None;
             }
+            if !req.include_annotations {
+                m.experience.ner_entities = Vec::new();
+                m.experience.cooccurrence_pairs = Vec::new();
+            }
+            if !req.include_context {
+                m.experience.context = None;
+            }
             m
         })
         .filter_map(|m| serde_json::to_value(&m).ok())
         .collect();
 
     info!(
-        "📋 Recall by tags: user={}, tags={:?}, found={}",
-        req.user_id, req.tags, count
+        "📋 Recall by tags: user={}, tags={:?}, all_tags={:?}, found={}",
+        req.user_id, req.tags, req.all_tags, count
     );
+    let mut preview = format!("tags: {}", req.tags.join(", "));
+    if !req.all_tags.is_empty() {
+        preview.push_str(&format!("; all of: {}", req.all_tags.join(", ")));
+    }
 
     // Broadcast RETRIEVE event for real-time dashboard
     state.emit_event(MemoryEvent {
@@ -3018,7 +3263,7 @@ pub async fn recall_by_tags(
         timestamp: chrono::Utc::now(),
         user_id: req.user_id.clone(),
         memory_id: None,
-        content_preview: Some(format!("tags: {}", req.tags.join(", "))),
+        content_preview: Some(preview),
         memory_type: Some("by_tags".to_string()),
         importance: None,
         count: Some(count),
@@ -3219,5 +3464,37 @@ mod layer_mode_parsing_tests {
         assert_eq!(parse_layer_mode("Full"), None);
         assert_eq!(parse_layer_mode("+SPREADING"), None);
         assert_eq!(parse_layer_mode(""), None);
+    }
+}
+
+#[cfg(test)]
+mod auto_ingest_branch_tests {
+    use super::auto_ingest_branch;
+    use crate::memory::types::RecallScope;
+
+    #[test]
+    fn the_scope_branch_is_recorded_only_in_the_scopes_repository() {
+        let on_release = RecallScope {
+            repo: "Acme/One".into(),
+            branch: Some("release".into()),
+        };
+        assert_eq!(
+            auto_ingest_branch(Some("acme/one"), Some(&on_release)).as_deref(),
+            Some("release")
+        );
+        assert_eq!(
+            auto_ingest_branch(Some("acme/two"), Some(&on_release)),
+            None
+        );
+        assert_eq!(auto_ingest_branch(None, Some(&on_release)), None);
+        assert_eq!(auto_ingest_branch(Some("acme/one"), None), None);
+        let any_branch = RecallScope {
+            repo: "acme/one".into(),
+            branch: None,
+        };
+        assert_eq!(
+            auto_ingest_branch(Some("acme/one"), Some(&any_branch)),
+            None
+        );
     }
 }

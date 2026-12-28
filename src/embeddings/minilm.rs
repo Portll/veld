@@ -23,10 +23,13 @@ use parking_lot::{Mutex, MutexGuard};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokenizers::Tokenizer;
 
 use super::Embedder;
+use crate::contention::lane::{self, Lane};
+use crate::contention::permits::{Permit, PermitPool};
+use crate::contention::queries::QUERIES;
 
 /// Threading for every ONNX session veld builds: both embedders, the cross-encoder and NER.
 ///
@@ -122,12 +125,93 @@ pub(crate) fn default_session_pool_size() -> usize {
     }
 }
 
+/// How long one background inference holds off for queries in flight before it runs anyway.
+const GIVE_WAY: Duration = Duration::from_millis(250);
+
+/// Sessions bulk work may hold at once in a pool of `sessions` while a query is in flight: all
+/// but one, and at least one.
+fn bulk_sessions(sessions: usize) -> usize {
+    sessions.saturating_sub(1).max(1)
+}
+
+/// `encode` over `texts`, on as many threads as the model has `sessions`, in the order given.
+/// Each text is still encoded alone, so its vector does not depend on the texts beside it.
+pub(crate) fn encode_each<T: AsRef<str> + Sync>(
+    sessions: usize,
+    texts: &[T],
+    encode: impl Fn(&str) -> Result<Vec<f32>> + Sync,
+) -> Result<Vec<Vec<f32>>> {
+    let workers = sessions.min(texts.len());
+    // A tape is recorded and replayed in call order.
+    if workers < 2 || super::model_tape::active() {
+        return texts.iter().map(|text| encode(text.as_ref())).collect();
+    }
+    let lane = lane::current();
+    let next = AtomicUsize::new(0);
+    let work = || {
+        let mut done = Vec::new();
+        loop {
+            let i = next.fetch_add(1, Ordering::Relaxed);
+            let Some(text) = texts.get(i) else { break };
+            let vector = encode(text.as_ref());
+            let failed = vector.is_err();
+            done.push((i, vector));
+            if failed {
+                next.store(texts.len(), Ordering::Relaxed);
+            }
+        }
+        done
+    };
+    let mut done: Vec<(usize, Result<Vec<f32>>)> = std::thread::scope(|scope| {
+        let spawned: Vec<_> = (1..workers)
+            .map(|_| {
+                scope.spawn(|| match lane {
+                    Some(lane) => lane::with_lane(lane, work),
+                    None => work(),
+                })
+            })
+            .collect();
+        let mut done = work();
+        for worker in spawned {
+            match worker.join() {
+                Ok(part) => done.extend(part),
+                Err(panic) => std::panic::resume_unwind(panic),
+            }
+        }
+        done
+    });
+    done.sort_by_key(|(i, _)| *i);
+    done.into_iter().map(|(_, vector)| vector).collect()
+}
+
 /// Independently lockable sessions for one model.
 ///
 /// `Session::run` takes `&mut self`, so a session runs one inference at a time; N sessions run N.
+/// Work outside the query lane may use them all while no query is in flight and N-1 while one is,
+/// so a query waits for at most the one inference it finds running.
 pub(crate) struct SessionPool {
     sessions: Vec<Mutex<Session>>,
     next: AtomicUsize,
+    bulk: PermitPool,
+}
+
+/// A session held for one inference. Fields drop in order: the session frees before its permit.
+pub(crate) struct SessionLease<'a> {
+    session: MutexGuard<'a, Session>,
+    _bulk: Option<Permit<'a>>,
+}
+
+impl std::ops::Deref for SessionLease<'_> {
+    type Target = Session;
+    fn deref(&self) -> &Session {
+        &self.session
+    }
+}
+
+impl std::ops::DerefMut for SessionLease<'_> {
+    fn deref_mut(&mut self) -> &mut Session {
+        &mut self.session
+    }
 }
 
 impl SessionPool {
@@ -139,9 +223,11 @@ impl SessionPool {
         let sessions = (0..size.max(1))
             .map(|slot| build(slot).map(Mutex::new))
             .collect::<Result<Vec<_>>>()?;
+        let bulk = PermitPool::new("onnx_bulk", sessions.len());
         Ok(Self {
             sessions,
             next: AtomicUsize::new(0),
+            bulk,
         })
     }
 
@@ -150,7 +236,35 @@ impl SessionPool {
     }
 
     /// A free session if one is free, else the next in turn once it frees within `timeout`.
-    pub(crate) fn acquire(&self, timeout: Duration) -> Option<MutexGuard<'_, Session>> {
+    /// Outside the query lane the call first waits its turn among bulk work, also in `timeout`,
+    /// and work labelled bulk gives way to queries in flight before that.
+    pub(crate) fn acquire(&self, timeout: Duration) -> Option<SessionLease<'_>> {
+        let deadline = Instant::now() + timeout;
+        let lane = lane::current();
+        if lane == Some(Lane::Bulk) {
+            QUERIES.wait_idle(GIVE_WAY.min(timeout));
+        }
+        let bulk = match lane {
+            Some(Lane::Query) => None,
+            _ => Some(self.bulk.acquire_under(
+                deadline.saturating_duration_since(Instant::now()),
+                || {
+                    if QUERIES.any() {
+                        bulk_sessions(self.len())
+                    } else {
+                        self.len()
+                    }
+                },
+            )?),
+        };
+        let session = self.lock_session(deadline.saturating_duration_since(Instant::now()))?;
+        Some(SessionLease {
+            session,
+            _bulk: bulk,
+        })
+    }
+
+    fn lock_session(&self, timeout: Duration) -> Option<MutexGuard<'_, Session>> {
         let start = self.next.fetch_add(1, Ordering::Relaxed);
         let n = self.sessions.len();
         (0..n)
@@ -928,173 +1042,22 @@ impl MiniLMEmbedder {
 
         Ok(pooled)
     }
-
-    /// Generate embeddings for multiple texts in a single ONNX batch
-    ///
-    /// This is significantly faster than encoding texts one at a time because:
-    /// 1. Single ONNX session.run() call amortizes overhead
-    /// 2. GPU/CPU can parallelize across batch dimension
-    /// 3. Memory allocation is done once for the batch
-    ///
-    /// # Arguments
-    /// * `texts` - Slice of text strings to encode
-    ///
-    /// # Returns
-    /// * Vector of embeddings, one per input text
-    fn generate_embeddings_batch_onnx(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
-        if texts.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        // Lazy load model on first use
-        let model = self.ensure_model_loaded()?;
-        let lock_timeout = std::time::Duration::from_secs(30);
-        let mut session = model.sessions.acquire(lock_timeout).ok_or_else(|| {
-            tracing::error!(
-                "ONNX session lock timed out after {}s in batch embed — \
-                 a previous inference call is likely stuck.",
-                lock_timeout.as_secs()
-            );
-            anyhow::anyhow!(
-                "ONNX session lock timeout ({}s) in batch embed",
-                lock_timeout.as_secs()
-            )
-        })?;
-
-        let batch_size = texts.len();
-        let max_length = self.config.max_length;
-
-        // Tokenize all texts
-        let encodings: Vec<_> = texts
-            .iter()
-            .map(|text| {
-                model
-                    .tokenizer
-                    .encode(*text, true)
-                    .map_err(|e| anyhow::anyhow!("Tokenization failed: {e}"))
-            })
-            .collect::<Result<Vec<_>>>()?;
-
-        // The batch tensor is one fixed [batch, max_length] block, so a text longer than the
-        // window cannot be represented in it — the `.take(max_length)` below is the same silent
-        // drop the single-text path had. Rather than quietly giving batched callers a worse answer
-        // than unbatched ones (the shape of defect where two paths disagree and only one is
-        // tested), any over-length text is handed to the windowed single-text path and its result
-        // spliced back into position. Batches of short text — the overwhelmingly common case —
-        // take the fast path untouched.
-        let over: Vec<usize> = encodings
-            .iter()
-            .enumerate()
-            .filter(|(_, e)| e.get_ids().len() > max_length)
-            .map(|(i, _)| i)
-            .collect();
-        if !over.is_empty() {
-            tracing::debug!(
-                over = over.len(),
-                batch = batch_size,
-                "batch holds text longer than one window; routing those to the windowed path"
-            );
-            drop(session);
-            return texts
-                .iter()
-                .map(|text| self.generate_embedding_onnx(text))
-                .collect();
-        }
-
-        // Prepare batched tensors
-        let total_elements = batch_size * max_length;
-        let mut input_ids = vec![0i64; total_elements];
-        let mut attention_masks = vec![0i64; total_elements];
-        let token_type_ids = vec![0i64; total_elements];
-
-        for (batch_idx, encoding) in encodings.iter().enumerate() {
-            let tokens = encoding.get_ids();
-            let attention_mask = encoding.get_attention_mask();
-            let offset = batch_idx * max_length;
-
-            for (i, &token) in tokens.iter().take(max_length).enumerate() {
-                input_ids[offset + i] = token as i64;
-            }
-            for (i, &mask) in attention_mask.iter().take(max_length).enumerate() {
-                attention_masks[offset + i] = mask as i64;
-            }
-        }
-
-        // Create batched input tensors
-        let input_ids_value = Value::from_array((vec![batch_size, max_length], input_ids))?;
-        let attention_mask_value =
-            Value::from_array((vec![batch_size, max_length], attention_masks.clone()))?;
-        let token_type_ids_value =
-            Value::from_array((vec![batch_size, max_length], token_type_ids))?;
-
-        // Run batch inference
-        let outputs = session.run(ort::inputs![
-            "input_ids" => &input_ids_value,
-            "attention_mask" => &attention_mask_value,
-            "token_type_ids" => &token_type_ids_value,
-        ])?;
-
-        // Extract embeddings - output shape is [batch_size, seq_length, hidden_size]
-        let output_tensor = outputs[0].try_extract_tensor::<f32>()?;
-        let (_shape, output_data) = output_tensor;
-
-        // Mean pooling for each item in batch
-        let mut results = Vec::with_capacity(batch_size);
-
-        for batch_idx in 0..batch_size {
-            let mut pooled = vec![0.0; self.dimension];
-            let mut mask_sum = 0.0;
-
-            let batch_offset = batch_idx * max_length * self.dimension;
-            let attention_offset = batch_idx * max_length;
-
-            for seq_idx in 0..max_length {
-                if attention_masks[attention_offset + seq_idx] == 1 {
-                    for (dim_idx, pooled_val) in pooled.iter_mut().enumerate().take(self.dimension)
-                    {
-                        let idx = batch_offset + seq_idx * self.dimension + dim_idx;
-                        *pooled_val += output_data[idx];
-                    }
-                    mask_sum += 1.0;
-                }
-            }
-
-            // Average
-            if mask_sum > 0.0 {
-                for val in &mut pooled {
-                    *val /= mask_sum;
-                }
-            }
-
-            // Handle NaN/Inf values
-            for val in pooled.iter_mut() {
-                if val.is_nan() || val.is_infinite() {
-                    *val = 0.0;
-                }
-            }
-
-            // L2 normalize
-            let norm: f32 = pooled.iter().map(|x| x * x).sum::<f32>().sqrt();
-            if norm > f32::EPSILON && !norm.is_nan() {
-                for val in &mut pooled {
-                    *val /= norm;
-                }
-            }
-
-            results.push(pooled);
-        }
-
-        Ok(results)
-    }
 }
 
+/// The model name this embedder reports, and the one a corpus marker of `minilm` maps to.
+pub const MODEL_ID: &str = "minilm-l6-v2";
+
 impl Embedder for MiniLMEmbedder {
+    fn encode_batch(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
+        encode_each(self.pool_size, texts, |text| self.encode(text))
+    }
+
     fn id(&self) -> &str {
         "minilm"
     }
 
     fn model_id(&self) -> &str {
-        "minilm-l6-v2"
+        MODEL_ID
     }
 
     fn encode(&self, text: &str) -> Result<Vec<f32>> {
@@ -1169,118 +1132,6 @@ impl Embedder for MiniLMEmbedder {
     fn dimension(&self) -> usize {
         self.dimension
     }
-
-    fn encode_batch(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
-        if texts.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        // Handle empty strings in batch
-        let empty_embedding = vec![0.0; self.dimension];
-        if texts.iter().all(|t| t.is_empty()) {
-            return Ok(vec![empty_embedding; texts.len()]);
-        }
-
-        // Under a model tape each text goes through `encode`, so it is keyed and replayed on
-        // its own: the batch path pads to its longest member, which would make a text's
-        // recorded vector depend on its neighbours.
-        if super::model_tape::active() {
-            return texts.iter().map(|t| self.encode(t)).collect();
-        }
-
-        // Use simplified mode if in that mode
-        if self.simplified_mode {
-            let start = std::time::Instant::now();
-            let results: Result<Vec<_>> = texts
-                .iter()
-                .map(|text| {
-                    if text.is_empty() {
-                        Ok(vec![0.0; self.dimension])
-                    } else {
-                        self.generate_embedding_simplified(text)
-                    }
-                })
-                .collect();
-            let duration = start.elapsed().as_secs_f64();
-
-            crate::metrics::EMBEDDING_GENERATE_DURATION
-                .with_label_values(&["simplified_batch"])
-                .observe(duration);
-            crate::metrics::EMBEDDING_GENERATE_TOTAL
-                .with_label_values(&[
-                    "simplified_batch",
-                    if results.is_ok() {
-                        "success"
-                    } else {
-                        "failure"
-                    },
-                ])
-                .inc();
-
-            return results;
-        }
-
-        // Try batched ONNX inference
-        let start = std::time::Instant::now();
-
-        // Filter out empty strings and track their positions
-        let (non_empty_texts, empty_indices): (Vec<_>, Vec<_>) =
-            texts.iter().enumerate().partition(|(_, t)| !t.is_empty());
-
-        let non_empty_texts: Vec<&str> = non_empty_texts.into_iter().map(|(_, t)| *t).collect();
-        let empty_indices: Vec<usize> = empty_indices.into_iter().map(|(i, _)| i).collect();
-
-        match self.generate_embeddings_batch_onnx(&non_empty_texts) {
-            Ok(embeddings) => {
-                let duration = start.elapsed().as_secs_f64();
-                crate::metrics::EMBEDDING_GENERATE_DURATION
-                    .with_label_values(&["onnx_batch"])
-                    .observe(duration);
-                crate::metrics::EMBEDDING_GENERATE_TOTAL
-                    .with_label_values(&["onnx_batch", "success"])
-                    .inc();
-
-                // Reconstruct results with empty embeddings in correct positions
-                let mut results = Vec::with_capacity(texts.len());
-                let mut embedding_iter = embeddings.into_iter();
-
-                for i in 0..texts.len() {
-                    if empty_indices.contains(&i) {
-                        results.push(vec![0.0; self.dimension]);
-                    } else {
-                        results.push(
-                            embedding_iter
-                                .next()
-                                .unwrap_or_else(|| vec![0.0; self.dimension]),
-                        );
-                    }
-                }
-
-                Ok(results)
-            }
-            Err(e) => {
-                crate::metrics::EMBEDDING_GENERATE_TOTAL
-                    .with_label_values(&["onnx_batch", "failure"])
-                    .inc();
-                tracing::warn!(
-                    "Batch ONNX inference failed: {}. Falling back to sequential simplified.",
-                    e
-                );
-
-                // Fallback to sequential simplified
-                texts
-                    .iter()
-                    .map(|text| {
-                        if text.is_empty() {
-                            Ok(vec![0.0; self.dimension])
-                        } else {
-                            self.generate_embedding_simplified(text)
-                        }
-                    })
-                    .collect()
-            }
-        }
-    }
 }
 
 #[cfg(test)]
@@ -1301,6 +1152,36 @@ mod tests {
         }
         assert_eq!(OrtThreading::with_pin(wide, Some(1)).intra, 1);
         assert_eq!(OrtThreading::with_pin(wide, None), wide);
+    }
+
+    #[test]
+    fn bulk_work_leaves_a_session_for_queries() {
+        assert_eq!(bulk_sessions(1), 1);
+        assert_eq!(bulk_sessions(2), 1);
+        assert_eq!(bulk_sessions(4), 3);
+    }
+
+    #[test]
+    fn texts_encoded_in_parallel_keep_their_order_and_lane() {
+        let texts: Vec<String> = (0..50).map(|i| i.to_string()).collect();
+        let vectors = lane::with_lane(Lane::Bulk, || {
+            encode_each(4, &texts, |text| {
+                assert_eq!(lane::current(), Some(Lane::Bulk));
+                Ok(vec![text.parse::<f32>()?])
+            })
+        })
+        .expect("vectors");
+        assert_eq!(vectors, (0..50).map(|i| vec![i as f32]).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn one_failed_text_fails_the_batch() {
+        let texts: Vec<String> = (0..50).map(|i| i.to_string()).collect();
+        let result = encode_each(4, &texts, |text| {
+            anyhow::ensure!(text != "20", "refused");
+            Ok(vec![0.0])
+        });
+        assert!(result.is_err());
     }
 
     #[test]
@@ -1363,6 +1244,37 @@ mod tests {
         assert_eq!(embeddings.len(), 3);
         for emb in embeddings {
             assert_eq!(emb.len(), 384);
+        }
+    }
+
+    /// The quantized model scales its activations over a whole batch, so a batched run gave a
+    /// text a different vector from the one it got alone; stored chunk vectors moved with their
+    /// sibling chunks (conv-42_q84).
+    #[test]
+    fn a_batched_text_gets_the_vector_it_gets_alone() {
+        let embedder = crate::embeddings::shared::minilm_embedder(
+            &EmbeddingConfig::from_env(),
+            OrtThreading::resolve(),
+            default_session_pool_size(),
+        )
+        .expect("minilm");
+        assert!(
+            !embedder.is_simplified(),
+            "needs the ONNX model: cargo run --bin model-fetch -- --onnxruntime --minilm"
+        );
+        let long = "A longer note about backups and their windows. ".repeat(60);
+        let within_one_window = [
+            "The tide tables were reprinted.",
+            "",
+            "Melanie painted a sunrise over the lake after the storm had passed.",
+            "Backups ran.",
+        ];
+        // One over-length text sends a whole batch down another path, so it gets its own batch.
+        for texts in [&within_one_window[..], &[long.as_str(), "Backups ran."][..]] {
+            let batch = embedder.encode_batch(texts).unwrap();
+            for (text, vector) in texts.iter().zip(&batch) {
+                assert_eq!(&embedder.encode(text).unwrap(), vector, "{text:.40}");
+            }
         }
     }
 }

@@ -4,7 +4,7 @@ version = "0.1.91"
 edition = "2021"
 description = "Terminal UI for Veld - real-time visualization"
 authors = ["Veld"]
-license = "LicenseRef-Veld-Evaluation-1.0"
+license = "AGPL-3.0-or-later"
 
 [[bin]]
 name = "veld-tui"
@@ -19,8 +19,9 @@ crossterm = "0.29"
 tokio = { version = "1.40", features = ["full"] }
 futures-util = "0.3"
 
-# HTTP client for SSE (rustls for cross-compilation compatibility)
-reqwest = { version = "0.12", default-features = false, features = ["stream", "json", "rustls-tls"] }
+# HTTP client for SSE. No provider of its own: http::build installs aws-lc-rs, for hybrid X25519MLKEM768.
+reqwest = { version = "0.12", default-features = false, features = ["stream", "json", "rustls-tls-webpki-roots-no-provider"] }
+rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
 reqwest-eventsource = "0.6"
 
 # Serialization
@@ -37,7 +38,7 @@ dirs = "6.0"
 # Git read-only operations for the in-TUI git viewer tab
 # vendored-libgit2 keeps the build self-contained on Windows/macOS/Linux
 # without requiring a system libgit2 install.
-git2 = { version = "0.20", default-features = false, features = ["vendored-libgit2"] }
+git2 = { version = "0.21", default-features = false, features = ["vendored-libgit2"] }
 
 # Cross-platform browser launcher — used by the `?` / F1 keybinding to open
 # the embedded docs site (served by `veld server` at `/docs/`) in the user's

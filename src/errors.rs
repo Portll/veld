@@ -137,7 +137,7 @@ impl AppError {
     fn is_write_latched(&self) -> bool {
         match self {
             Self::StorageWriteLatched(_) => true,
-            Self::Internal(err) => crate::storage::write_latch::chain_is_enospc(err),
+            Self::Internal(err) => crate::storage::write_latch::chain_is_disk_fault(err),
             _ => false,
         }
     }
@@ -195,8 +195,12 @@ impl AppError {
             | Self::InvalidUserId(_)
             | Self::InvalidMemoryId(_)
             | Self::InvalidEmbeddings(_)
-            | Self::ContentTooLarge { .. }
             | Self::AmbiguousMemoryId { .. } => StatusCode::BAD_REQUEST,
+
+            // 413, not 400: the request is well-formed and simply too big.
+            // A client that gets a 400 cannot tell "malformed" from "too
+            // large", and the two need different responses.
+            Self::ContentTooLarge { .. } => StatusCode::PAYLOAD_TOO_LARGE,
 
             Self::ResourceLimit { .. } => StatusCode::TOO_MANY_REQUESTS,
 
@@ -340,7 +344,7 @@ impl From<anyhow::Error> for AppError {
         // Classified over the whole chain: the production message arrives inside
         // `Failed to put memory <uuid> in RocksDB: …`, so the outer string alone
         // sees only the wrapper.
-        if crate::storage::write_latch::chain_is_enospc(&err) {
+        if crate::storage::write_latch::chain_is_disk_fault(&err) {
             return Self::StorageWriteLatched(err);
         }
         Self::Internal(err)
@@ -386,9 +390,20 @@ pub trait ValidationErrorExt<T> {
 
 impl<T> ValidationErrorExt<T> for anyhow::Result<T> {
     fn map_validation_err(self, field: &str) -> Result<T> {
-        self.map_err(|e| AppError::InvalidInput {
-            field: field.to_string(),
-            reason: e.to_string(),
+        self.map_err(|e| {
+            // A typed validation failure keeps its own HTTP status. The
+            // content cap is the case that matters: "too large" is 413, not
+            // 400, and a client cannot tell them apart otherwise.
+            if let Some(too_large) = e.downcast_ref::<crate::validation::ContentTooLarge>() {
+                return AppError::ContentTooLarge {
+                    size: too_large.size,
+                    max: too_large.max,
+                };
+            }
+            AppError::InvalidInput {
+                field: field.to_string(),
+                reason: e.to_string(),
+            }
         })
     }
 }

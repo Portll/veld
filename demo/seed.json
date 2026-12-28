@@ -145,7 +145,7 @@
       "tags": [
         "licence"
       ],
-      "content": "veld ships under an evaluation licence. The source is readable and runnable for assessment; production use is a separate conversation."
+      "content": "veld ships under the AGPL-3.0-or-later. The source is readable, runnable and modifiable; if you run a modified veld as a service, offer your users its source."
     },
     {
       "minutesAgo": 48,

@@ -7,7 +7,7 @@ use axum::{
     http::StatusCode,
     response::Json,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
 use super::state::MultiUserMemoryManager;
@@ -38,9 +38,29 @@ pub struct HealthResponse {
     /// running server was on hash-bigram vectors and nothing on this endpoint said so.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub embedder: Option<crate::embeddings::PrimaryEmbedderInfo>,
-    /// Tenants holding data on each backend at boot. `users_count` over an empty
-    /// store is the 2026-09-10 outage; this is what tells the two apart.
-    pub tenants_with_data: crate::storage::boot_guard::BackendCensus,
+    /// The primary-embedder swap, once one has started in this process.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub embedder_swap: Option<super::embedder_swap::SwapStatus>,
+    /// Whether any tenant holds data, at boot.
+    ///
+    /// A BOOLEAN, not the census. `users_count` over an empty store is the
+    /// 2026-09-10 outage, and "is there data" is what tells the two apart — but
+    /// this route is unauthenticated, and the count itself is a tenant census
+    /// handed to any caller. The full census is on the authenticated
+    /// `/api/health/index` route.
+    pub has_tenant_data: bool,
+    /// Embedding spaces across the users in cache, summed by space: memories each index holds,
+    /// backlog rows waiting for a vector in the space, and memories stored in it that an index
+    /// in another space refused. Space ids name models and widths, never a tenant.
+    pub embedding_spaces: Vec<crate::embeddings::space::SpaceSummary>,
+    /// Users in cache whose corpus no index here can search by vector: memories stored, none
+    /// indexed, vectors waiting. Any makes `status` degraded. A count, never a tenant id.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub orphaned_corpora: usize,
+    /// Space migrations under way for users in cache: a change of embedder re-embedding in the
+    /// background, or the one-time stamp of spaces. Absent when none is running.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub space_migrations: Vec<crate::memory::space_migration::MigrationProgress>,
     /// One entry per store currently refusing writes; absent when none is.
     /// Measured 2026-10-11: this endpoint served `healthy` through 11,088
     /// consecutive failed writes.
@@ -51,20 +71,58 @@ pub struct HealthResponse {
     /// unauthenticated, and `LatchSnapshot` documents why no path ships.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub write_latch: Vec<crate::storage::write_latch::LatchSnapshot>,
+    /// Embeddings produced by the fallback path because the embedder was
+    /// unavailable.
+    ///
+    /// Non-zero means recall quality is degraded: a fallback vector has the
+    /// right dimension and the wrong meaning, so recall falls back to lexical
+    /// noise, and every memory written while the counter climbs is
+    /// permanently embedded with it. The write still succeeds, so this is the
+    /// only place the degradation is visible.
+    pub embedder_fallbacks: u64,
+    /// Whether the store is encrypted at rest: `enabled` or `disabled`.
+    ///
+    /// The README's "your disk, your keys" is a claim about the DEFAULT
+    /// configuration, and the default configuration is plaintext unless
+    /// `VELD_KEYSTORE_PATH` is set. Reporting the posture is the difference
+    /// between a claim and a fact.
+    pub encryption_at_rest: &'static str,
+    /// Writes that landed in the primary store but not in a derived store.
+    ///
+    /// The count, not the detail: the detail is in the log, and a body that
+    /// carries it would leak the shape of a tenant's writes to an
+    /// unauthenticated caller.
+    pub write_divergences: u64,
 }
 
 /// `status` and the latch detail from one rule, so the handler and its tests
 /// cannot disagree about what "degraded" means.
+///
+/// The status code is part of that rule, not a separate decision. `/health`
+/// used to answer 200 with `"status": "degraded"` in the body, which is a
+/// signal no orchestrator reads: a Kubernetes probe or a load balancer sees
+/// 200 OK while every write on that node returns 503 `STORAGE_WRITE_LATCHED`.
+/// A latched store means writes are failing *now*, so the endpoint that
+/// reports the process's health has to fail with it. `/health/live` stays the
+/// liveness probe (the process is alive) and `/health/ready` keeps its own
+/// narrower rule (see [`ready_decision`]).
 fn write_latch_fields(
     latch: &crate::storage::write_latch::WriteLatch,
-) -> (String, Vec<crate::storage::write_latch::LatchSnapshot>) {
+) -> (
+    StatusCode,
+    String,
+    Vec<crate::storage::write_latch::LatchSnapshot>,
+) {
     let latched = latch.snapshot();
-    let status = if latched.is_empty() {
-        "healthy"
+    if latched.is_empty() {
+        (StatusCode::OK, "healthy".to_string(), latched)
     } else {
-        "degraded"
-    };
-    (status.to_string(), latched)
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "degraded".to_string(),
+            latched,
+        )
+    }
 }
 
 /// Readiness of the process, not of one tenant: 503 while the shared stores are
@@ -88,40 +146,149 @@ fn ready_decision(
     }
 }
 
-/// Main health check endpoint
-pub async fn health(State(state): State<AppState>) -> Json<HealthResponse> {
+/// Main health check endpoint.
+///
+/// Returns **503** when any store is latched: a latched store is refusing
+/// writes, so the process is not healthy even though it is alive and
+/// answering. `/health/live` is the liveness probe and stays 200; this is the
+/// one an orchestrator should point its readiness check at.
+pub async fn health(State(state): State<AppState>) -> (StatusCode, Json<HealthResponse>) {
     let users_in_cache = state.users_in_cache();
     let user_evictions = state.user_evictions();
     let config = state.server_config();
-    let (status, write_latch) = write_latch_fields(crate::storage::write_latch::global());
+    let (mut code, status, write_latch) = write_latch_fields(crate::storage::write_latch::global());
+    let (embedding_spaces, orphaned_corpora, space_migrations) = embedding_spaces(&state);
+    let status = if orphaned_corpora > 0 {
+        // "degraded" and a 200 are the same defect this endpoint existed to
+        // fix: a body field no orchestrator reads. A degraded process fails.
+        code = StatusCode::SERVICE_UNAVAILABLE;
+        "degraded".to_string()
+    } else {
+        status
+    };
 
-    Json(HealthResponse {
-        status,
-        version: env!("VELD_VERSION_FULL").to_string(),
-        build: env!("VELD_BUILD_NUMBER").to_string(),
-        built_at: env!("VELD_BUILD_TIMESTAMP").to_string(),
-        requested_storage_backend: config.requested_storage_backend.to_string(),
-        effective_storage_backend: config.effective_storage_backend.to_string(),
-        users_count: state.list_users().len(),
-        users_in_cache,
-        user_evictions,
-        max_cache_size: config.max_users_in_memory,
-        embedder: crate::embeddings::primary_embedder_info(),
-        tenants_with_data: state.backend_census.clone(),
-        write_latch,
-    })
+    (
+        code,
+        Json(HealthResponse {
+            status,
+            version: env!("VELD_VERSION_FULL").to_string(),
+            build: env!("VELD_BUILD_NUMBER").to_string(),
+            built_at: env!("VELD_BUILD_TIMESTAMP").to_string(),
+            requested_storage_backend: config.requested_storage_backend.to_string(),
+            effective_storage_backend: config.effective_storage_backend.to_string(),
+            users_count: state.list_users().len(),
+            users_in_cache,
+            user_evictions,
+            max_cache_size: config.max_users_in_memory,
+            embedder: crate::embeddings::primary_embedder_info(),
+            embedder_swap: Some(state.embedder_swap.status())
+                .filter(|s| s.state != super::embedder_swap::SwapState::Idle),
+            has_tenant_data: !state.backend_census.is_empty(),
+            embedding_spaces,
+            orphaned_corpora,
+            space_migrations,
+            write_latch,
+            embedder_fallbacks: crate::embeddings::embedder_fallbacks(),
+            encryption_at_rest: encryption_at_rest(),
+            write_divergences: crate::metrics::write_divergences(),
+        }),
+    )
+}
+
+/// Whether the store is encrypted at rest.
+///
+/// `enabled` when a keystore is configured. The keystore is what seals the
+/// records, so its absence is the absence of encryption — there is no
+/// separate switch to get wrong.
+fn encryption_at_rest() -> &'static str {
+    match std::env::var("VELD_KEYSTORE_PATH") {
+        Ok(p) if !p.trim().is_empty() => "enabled",
+        _ => "disabled",
+    }
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
+}
+
+/// Cached users only, and only those not busy: a probe must neither load a tenant nor wait on
+/// one. Returns the summed spaces, how many corpora are cut off from vector search, and the
+/// migrations under way.
+fn embedding_spaces(
+    state: &MultiUserMemoryManager,
+) -> (
+    Vec<crate::embeddings::space::SpaceSummary>,
+    usize,
+    Vec<crate::memory::space_migration::MigrationProgress>,
+) {
+    let mut summaries = Vec::new();
+    let mut orphaned = 0usize;
+    let mut migrations = Vec::new();
+    for user_id in state.list_cached_users() {
+        // The cache itself, not get_user_memory: a user evicted since the listing is skipped,
+        // never loaded.
+        let Some(memory) = state.user_memories.get(&user_id) else {
+            continue;
+        };
+        let Some(guard) = memory.try_read() else {
+            continue;
+        };
+        match guard.space_health() {
+            Ok((spaces, cut_off)) => {
+                summaries.extend(spaces);
+                orphaned += usize::from(cut_off);
+            }
+            Err(e) => tracing::debug!("embedding spaces unreadable for a cached user: {e}"),
+        }
+        if let Some(m) = guard.space_migration().filter(|m| !m.is_finished()) {
+            migrations.push((&m).into());
+        }
+    }
+    (
+        crate::embeddings::space::merge_summaries(summaries),
+        orphaned,
+        migrations,
+    )
 }
 
 /// Liveness probe - indicates if process is alive and not deadlocked
 /// Returns 200 OK if service is running (minimal check, always succeeds if reachable)
-pub async fn health_live() -> (StatusCode, Json<serde_json::Value>) {
+pub async fn health_live() -> (StatusCode, Json<LiveResponse>) {
     (
         StatusCode::OK,
-        Json(serde_json::json!({
-            "status": "alive",
-            "timestamp": chrono::Utc::now().to_rfc3339()
-        })),
+        Json(LiveResponse {
+            status: "alive",
+            timestamp: chrono::Utc::now().to_rfc3339(),
+        }),
     )
+}
+
+/// Reply of `GET /health/live`.
+#[derive(Debug, Serialize)]
+pub struct LiveResponse {
+    /// Always `alive`.
+    pub status: &'static str,
+    /// RFC 3339.
+    pub timestamp: String,
+}
+
+/// Reply of `GET /health/ready`. `reason` and `hard_latched_stores` appear only while a
+/// store's write latch is hard-set, with the 503 that goes with it.
+#[derive(Debug, Serialize)]
+pub struct ReadyResponse {
+    /// `ready`, `not_ready` or `degraded`.
+    pub status: &'static str,
+    pub version: &'static str,
+    pub effective_storage_backend: &'static str,
+    pub users_in_cache: usize,
+    /// Requests waiting for a tenant store to open.
+    pub tenant_open_waiters: usize,
+    /// RFC 3339.
+    pub timestamp: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hard_latched_stores: Option<usize>,
 }
 
 /// Readiness probe — system-level only. **PUBLIC, unauthenticated.**
@@ -134,33 +301,91 @@ pub async fn health_live() -> (StatusCode, Json<serde_json::Value>) {
 /// any unauthenticated caller. The structural rule is: nothing on the public
 /// router reads `?user_id=` for per-tenant data — see `PUBLIC_PATHS` in
 /// `router.rs` and the `public_router_has_no_per_user_handlers` test.
-pub async fn health_ready(State(state): State<AppState>) -> (StatusCode, Json<serde_json::Value>) {
+pub async fn health_ready(State(state): State<AppState>) -> (StatusCode, Json<ReadyResponse>) {
     let tenant_open_waiters = state.tenant_open_waiters();
     let (status_code, status_str, hard_stores) =
         ready_decision(state.is_ready(), crate::storage::write_latch::global());
 
-    let users_in_cache = state.users_in_cache();
-    let mut body = serde_json::json!({
-        "status": status_str,
-        "version": env!("VELD_VERSION_FULL"),
-        "effective_storage_backend": state.server_config().effective_storage_backend.as_str(),
-        "users_in_cache": users_in_cache,
-        "tenant_open_waiters": tenant_open_waiters,
-        "timestamp": chrono::Utc::now().to_rfc3339()
-    });
-    if hard_stores > 0 {
-        if let Some(object) = body.as_object_mut() {
-            object.insert(
-                "reason".to_string(),
-                serde_json::json!("storage_write_latched"),
-            );
-            object.insert(
-                "hard_latched_stores".to_string(),
-                serde_json::json!(hard_stores),
-            );
-        }
-    }
+    let latched = hard_stores > 0;
+    let body = ReadyResponse {
+        status: status_str,
+        version: env!("VELD_VERSION_FULL"),
+        effective_storage_backend: state.server_config().effective_storage_backend.as_str(),
+        users_in_cache: state.users_in_cache(),
+        tenant_open_waiters,
+        timestamp: chrono::Utc::now().to_rfc3339(),
+        reason: latched.then_some("storage_write_latched"),
+        hard_latched_stores: latched.then_some(hard_stores),
+    };
     (status_code, Json(body))
+}
+
+/// Reply of `GET /api/health/ready`. The counters are present only when the tenant is
+/// cached and its store is not locked; `reason` says why they are absent.
+#[derive(Debug, Serialize)]
+pub struct UserReadyResponse {
+    /// `ready` or `not_ready`: the server, not the tenant.
+    pub status: &'static str,
+    pub user_id: String,
+    pub user_ready: bool,
+    /// Whether the tenant's store is open in memory.
+    pub cached: bool,
+    /// Only when not cached.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exists_on_disk: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub memory_stats: Option<UserMemoryCounts>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub index_health: Option<UserIndexHealth>,
+    /// Present with the counters; `null` when the tenant has no graph.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub graph_stats: Option<Option<GraphCounts>>,
+    /// RFC 3339.
+    pub timestamp: String,
+}
+
+/// Memory counts of one tenant.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct UserMemoryCounts {
+    pub total_memories: usize,
+    pub working_memory_count: usize,
+    pub session_memory_count: usize,
+    pub long_term_memory_count: usize,
+    pub vector_index_count: usize,
+}
+
+/// Vector-index health of one tenant.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct UserIndexHealth {
+    pub total_vectors: usize,
+    pub incremental_inserts: usize,
+    pub deleted_count: usize,
+    pub deletion_ratio: f32,
+    pub needs_rebuild: bool,
+    pub needs_compaction: bool,
+    /// `null` when there is no secondary index.
+    pub secondary: Option<UserSecondaryIndexHealth>,
+}
+
+/// Health of a tenant's secondary vector index.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct UserSecondaryIndexHealth {
+    pub total_vectors: usize,
+    pub incremental_inserts: usize,
+    pub deleted_count: usize,
+    pub deletion_ratio: f32,
+    pub needs_rebuild: bool,
+    pub needs_compaction: bool,
+}
+
+/// Node and edge counts of a tenant's graph.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct GraphCounts {
+    pub entity_count: usize,
+    pub relationship_count: usize,
+    pub episode_count: usize,
 }
 
 /// Per-user readiness probe — **authenticated**. Tenant binding is enforced
@@ -173,7 +398,7 @@ pub async fn health_ready_user(
     State(state): State<AppState>,
     authenticated_user: Option<Extension<AuthenticatedUser>>,
     Query(params): Query<HashMap<String, String>>,
-) -> Result<(StatusCode, Json<serde_json::Value>), AppError> {
+) -> Result<(StatusCode, Json<UserReadyResponse>), AppError> {
     let user_id = resolve_request_user_id(
         params.get("user_id").map(String::as_str),
         authenticated_user.as_ref().map(|extension| &extension.0),
@@ -193,33 +418,40 @@ pub async fn health_ready_user(
         let exists_on_disk = state.list_users().contains(&user_id);
         return Ok((
             status_code,
-            Json(serde_json::json!({
-                "status": status_str,
-                "user_id": user_id,
-                "user_ready": false,
-                "cached": false,
-                "exists_on_disk": exists_on_disk,
-                "reason": if exists_on_disk {
+            Json(UserReadyResponse {
+                status: status_str,
+                user_id,
+                user_ready: false,
+                cached: false,
+                exists_on_disk: Some(exists_on_disk),
+                reason: Some(if exists_on_disk {
                     "user exists but is not loaded in cache"
                 } else {
                     "user does not exist"
-                },
-                "timestamp": chrono::Utc::now().to_rfc3339()
-            })),
+                }),
+                memory_stats: None,
+                index_health: None,
+                graph_stats: None,
+                timestamp: chrono::Utc::now().to_rfc3339(),
+            }),
         ));
     };
 
     let Some(guard) = memory.try_read() else {
         return Ok((
             status_code,
-            Json(serde_json::json!({
-                "status": status_str,
-                "user_id": user_id,
-                "user_ready": true,
-                "cached": true,
-                "reason": "memory system is locked (concurrent operation in progress)",
-                "timestamp": chrono::Utc::now().to_rfc3339()
-            })),
+            Json(UserReadyResponse {
+                status: status_str,
+                user_id,
+                user_ready: true,
+                cached: true,
+                exists_on_disk: None,
+                reason: Some("memory system is locked (concurrent operation in progress)"),
+                memory_stats: None,
+                index_health: None,
+                graph_stats: None,
+                timestamp: chrono::Utc::now().to_rfc3339(),
+            }),
         ));
     };
 
@@ -231,52 +463,128 @@ pub async fn health_ready_user(
         .graph_memories
         .get(&user_id)
         .or_else(|| guard.graph_memory().cloned());
-    let graph_stats = if let Some(graph) = graph {
+    let graph_stats = graph.map(|graph| {
         let g = graph.read();
         let gs = g.get_stats().unwrap_or_default();
-        serde_json::json!({
-            "entity_count": gs.entity_count,
-            "relationship_count": gs.relationship_count,
-            "episode_count": gs.episode_count
-        })
-    } else {
-        serde_json::json!(null)
-    };
+        GraphCounts {
+            entity_count: gs.entity_count,
+            relationship_count: gs.relationship_count,
+            episode_count: gs.episode_count,
+        }
+    });
 
     Ok((
         status_code,
-        Json(serde_json::json!({
-            "status": status_str,
-            "user_id": user_id,
-            "user_ready": true,
-            "cached": true,
-            "memory_stats": {
-                "total_memories": stats.total_memories,
-                "working_memory_count": stats.working_memory_count,
-                "session_memory_count": stats.session_memory_count,
-                "long_term_memory_count": stats.long_term_memory_count,
-                "vector_index_count": stats.vector_index_count,
-            },
-            "index_health": {
-                "total_vectors": index_health.total_vectors,
-                "incremental_inserts": index_health.incremental_inserts,
-                "deleted_count": index_health.deleted_count,
-                "deletion_ratio": index_health.deletion_ratio,
-                "needs_rebuild": index_health.needs_rebuild,
-                "needs_compaction": index_health.needs_compaction,
-                "secondary": index_health.secondary.as_ref().map(|s| serde_json::json!({
-                    "total_vectors": s.total_vectors,
-                    "incremental_inserts": s.incremental_inserts,
-                    "deleted_count": s.deleted_count,
-                    "deletion_ratio": s.deletion_ratio,
-                    "needs_rebuild": s.needs_rebuild,
-                    "needs_compaction": s.needs_compaction,
-                })),
-            },
-            "graph_stats": graph_stats,
-            "timestamp": chrono::Utc::now().to_rfc3339()
-        })),
+        Json(UserReadyResponse {
+            status: status_str,
+            user_id,
+            user_ready: true,
+            cached: true,
+            exists_on_disk: None,
+            reason: None,
+            memory_stats: Some(UserMemoryCounts {
+                total_memories: stats.total_memories,
+                working_memory_count: stats.working_memory_count,
+                session_memory_count: stats.session_memory_count,
+                long_term_memory_count: stats.long_term_memory_count,
+                vector_index_count: stats.vector_index_count,
+            }),
+            index_health: Some(UserIndexHealth {
+                total_vectors: index_health.total_vectors,
+                incremental_inserts: index_health.incremental_inserts,
+                deleted_count: index_health.deleted_count,
+                deletion_ratio: index_health.deletion_ratio,
+                needs_rebuild: index_health.needs_rebuild,
+                needs_compaction: index_health.needs_compaction,
+                secondary: index_health
+                    .secondary
+                    .as_ref()
+                    .map(|s| UserSecondaryIndexHealth {
+                        total_vectors: s.total_vectors,
+                        incremental_inserts: s.incremental_inserts,
+                        deleted_count: s.deleted_count,
+                        deletion_ratio: s.deletion_ratio,
+                        needs_rebuild: s.needs_rebuild,
+                        needs_compaction: s.needs_compaction,
+                    }),
+            }),
+            graph_stats: Some(graph_stats),
+            timestamp: chrono::Utc::now().to_rfc3339(),
+        }),
     ))
+}
+
+/// Reply of `GET /health/index`: vector-index health summed over the cached tenants.
+#[derive(Debug, Serialize)]
+pub struct IndexHealthResponse {
+    /// Always `ok`.
+    pub status: &'static str,
+    pub users_checked: usize,
+    pub total_vectors: usize,
+    pub total_incremental_inserts: usize,
+    pub users_needing_rebuild_count: usize,
+    /// Tenants with memories stored but not in the vector or lexical index.
+    pub users_with_index_shortfall_count: usize,
+    pub users_coverage_unreadable_count: usize,
+    pub rebuild_threshold: usize,
+    /// RFC 3339.
+    pub timestamp: String,
+}
+
+/// Reply of `GET /api/health/index`: one tenant's index coverage and health.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct UserIndexHealthResponse {
+    /// Always `ok`.
+    pub status: String,
+    pub user_id: String,
+    pub index_coverage: IndexCoverage,
+    pub total_vectors: usize,
+    pub incremental_inserts: usize,
+    pub needs_rebuild: bool,
+    pub rebuild_threshold: usize,
+    /// `incremental_inserts` as a percentage of `rebuild_threshold`, capped at 100.
+    pub degradation_percent: f64,
+    /// `null` when there is no secondary index.
+    pub secondary: Option<SecondaryIndexSummary>,
+    /// Every non-primary embedding space's index, the secondary's included.
+    pub spaces: Vec<SpaceIndexSummary>,
+    /// RFC 3339.
+    pub timestamp: String,
+}
+
+/// Populations, not error counts: a memory stored and never indexed is unretrievable and
+/// raises nothing for a counter to see.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct IndexCoverage {
+    pub stored: usize,
+    pub vector_indexed: usize,
+    pub lexically_indexed: usize,
+    /// True when either index holds fewer memories than the store.
+    pub shortfall: bool,
+    /// `maintained` for the running count, `recount` when `exact=true` walked the store.
+    pub stored_source: String,
+}
+
+/// One embedding space's index, as `GET /api/health/index` summarises it.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct SpaceIndexSummary {
+    pub space: String,
+    /// `f32` or `pq`.
+    pub codec: String,
+    pub memories: usize,
+    pub total_vectors: usize,
+    pub vector_bytes: usize,
+    pub deleted_count: usize,
+    pub needs_rebuild: bool,
+    pub needs_compaction: bool,
+}
+
+/// The secondary index, as `GET /api/health/index` summarises it.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct SecondaryIndexSummary {
+    pub total_vectors: usize,
+    pub needs_rebuild: bool,
+    pub deletion_ratio: f32,
 }
 
 /// Vector index health — aggregate-only. **PUBLIC, unauthenticated.**
@@ -286,7 +594,9 @@ pub async fn health_ready_user(
 /// failure path) has been moved behind auth in `health_index_user`. Same
 /// disclosure class as the readiness probe: enumerating cached user IDs and
 /// returning rebuild-threshold ratios is per-tenant metadata.
-pub async fn health_index(State(state): State<AppState>) -> (StatusCode, Json<serde_json::Value>) {
+pub async fn health_index(
+    State(state): State<AppState>,
+) -> (StatusCode, Json<IndexHealthResponse>) {
     // Read health across cached users only — never trigger lazy init from a
     // public probe (otherwise every probe opens RocksDB for every on-disk
     // user, exhausting FDs).
@@ -320,18 +630,18 @@ pub async fn health_index(State(state): State<AppState>) -> (StatusCode, Json<se
 
     (
         StatusCode::OK,
-        Json(serde_json::json!({
-            "status": "ok",
-            "users_checked": users_checked,
-            "total_vectors": total_vectors,
-            "total_incremental_inserts": total_incremental,
-            "users_needing_rebuild_count": users_needing_rebuild,
-            "users_with_index_shortfall_count": users_with_shortfall,
+        Json(IndexHealthResponse {
+            status: "ok",
+            users_checked,
+            total_vectors,
+            total_incremental_inserts: total_incremental,
+            users_needing_rebuild_count: users_needing_rebuild,
+            users_with_index_shortfall_count: users_with_shortfall,
             // Kept for existing clients: a maintained count is never unreadable.
-            "users_coverage_unreadable_count": 0,
-            "rebuild_threshold": crate::vector_db::vamana::REBUILD_THRESHOLD,
-            "timestamp": chrono::Utc::now().to_rfc3339()
-        })),
+            users_coverage_unreadable_count: 0,
+            rebuild_threshold: crate::vector_db::vamana::REBUILD_THRESHOLD,
+            timestamp: chrono::Utc::now().to_rfc3339(),
+        }),
     )
 }
 
@@ -342,49 +652,82 @@ pub async fn health_index_user(
     State(state): State<AppState>,
     authenticated_user: Option<Extension<AuthenticatedUser>>,
     Query(params): Query<HashMap<String, String>>,
-) -> Result<(StatusCode, Json<serde_json::Value>), AppError> {
+) -> Result<(StatusCode, Json<UserIndexHealthResponse>), AppError> {
     let user_id = resolve_request_user_id(
         params.get("user_id").map(String::as_str),
         authenticated_user.as_ref().map(|extension| &extension.0),
     )?;
 
+    // Dashboards poll this per tenant every few seconds; a key walk per poll was the
+    // largest route by total time on a 15k-memory store. The maintained count answers
+    // them; `exact=true` recounts the store for a caller that must not trust it.
+    let exact = params
+        .get("exact")
+        .is_some_and(|v| matches!(v.as_str(), "1" | "true"));
+
     let memory = state
         .get_user_memory_async(&user_id)
         .await
         .map_err(AppError::Internal)?;
-    let guard = memory.read();
-    let health = guard.index_health();
-    // Populations, not error counts: a memory stored and never indexed is
-    // unretrievable and raises nothing for a counter to see.
-    let coverage = guard.index_coverage().map_err(AppError::Internal)?;
+    let (health, coverage) = tokio::task::spawn_blocking(move || {
+        let guard = memory.read();
+        let health = guard.index_health();
+        // Populations, not error counts: a memory stored and never indexed is
+        // unretrievable and raises nothing for a counter to see.
+        let coverage = if exact {
+            guard.index_coverage()?
+        } else {
+            guard.index_coverage_cached()
+        };
+        anyhow::Ok((health, coverage))
+    })
+    .await
+    .map_err(|e| AppError::Internal(anyhow::anyhow!("index health task failed: {e}")))?
+    .map_err(AppError::Internal)?;
     let (stored, vector_indexed, lexically_indexed) = coverage;
+    let degradation_percent = if health.rebuild_threshold > 0 {
+        (health.incremental_inserts as f64 / health.rebuild_threshold as f64 * 100.0).min(100.0)
+    } else {
+        0.0
+    };
     Ok((
         StatusCode::OK,
-        Json(serde_json::json!({
-            "status": "ok",
-            "user_id": user_id,
-            "index_coverage": {
-                "stored": stored,
-                "vector_indexed": vector_indexed,
-                "lexically_indexed": lexically_indexed,
-                "shortfall": vector_indexed < stored || lexically_indexed < stored,
+        Json(UserIndexHealthResponse {
+            status: "ok".to_string(),
+            user_id,
+            index_coverage: IndexCoverage {
+                stored,
+                vector_indexed,
+                lexically_indexed,
+                shortfall: vector_indexed < stored || lexically_indexed < stored,
+                stored_source: if exact { "recount" } else { "maintained" }.to_string(),
             },
-            "total_vectors": health.total_vectors,
-            "incremental_inserts": health.incremental_inserts,
-            "needs_rebuild": health.needs_rebuild,
-            "rebuild_threshold": health.rebuild_threshold,
-            "degradation_percent": if health.rebuild_threshold > 0 {
-                (health.incremental_inserts as f64 / health.rebuild_threshold as f64 * 100.0).min(100.0)
-            } else {
-                0.0
-            },
-            "secondary": health.secondary.as_ref().map(|s| serde_json::json!({
-                "total_vectors": s.total_vectors,
-                "needs_rebuild": s.needs_rebuild,
-                "deletion_ratio": s.deletion_ratio,
-            })),
-            "timestamp": chrono::Utc::now().to_rfc3339()
-        })),
+            total_vectors: health.total_vectors,
+            incremental_inserts: health.incremental_inserts,
+            needs_rebuild: health.needs_rebuild,
+            rebuild_threshold: health.rebuild_threshold,
+            degradation_percent,
+            secondary: health.secondary.as_ref().map(|s| SecondaryIndexSummary {
+                total_vectors: s.total_vectors,
+                needs_rebuild: s.needs_rebuild,
+                deletion_ratio: s.deletion_ratio,
+            }),
+            spaces: health
+                .spaces
+                .iter()
+                .map(|s| SpaceIndexSummary {
+                    space: s.space.to_string(),
+                    codec: s.codec.to_string(),
+                    memories: s.memories,
+                    total_vectors: s.total_vectors,
+                    vector_bytes: s.vector_bytes,
+                    deleted_count: s.deleted_count,
+                    needs_rebuild: s.needs_rebuild,
+                    needs_compaction: s.needs_compaction,
+                })
+                .collect(),
+            timestamp: chrono::Utc::now().to_rfc3339(),
+        }),
     ))
 }
 
@@ -464,14 +807,14 @@ pub struct ContextStatusRequest {
 pub async fn update_context_status(
     State(state): State<AppState>,
     Json(req): Json<ContextStatusRequest>,
-) -> (StatusCode, Json<serde_json::Value>) {
+) -> (StatusCode, Json<ContextStatusUpdateResponse>) {
     // Validate session_id length to prevent abuse
     if req.session_id.len() > 128 {
         return (
             StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({
-                "error": "session_id must be 128 characters or fewer"
-            })),
+            Json(ContextStatusUpdateResponse::Rejected {
+                error: "session_id must be 128 characters or fewer".to_string(),
+            }),
         );
     }
 
@@ -485,9 +828,9 @@ pub async fn update_context_status(
         );
         return (
             StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({
-                "error": "too many active context sessions"
-            })),
+            Json(ContextStatusUpdateResponse::Rejected {
+                error: "too many active context sessions".to_string(),
+            }),
         );
     }
 
@@ -531,11 +874,20 @@ pub async fn update_context_status(
 
     (
         StatusCode::OK,
-        Json(serde_json::json!({
-            "success": true,
-            "percent_used": percent_used
-        })),
+        Json(ContextStatusUpdateResponse::Updated {
+            success: true,
+            percent_used,
+        }),
     )
+}
+
+/// Reply of `POST /api/context/status`: `Updated` with 200, `Rejected` with 400 for a
+/// `session_id` over 128 characters or 503 when 10 000 sessions are already tracked.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum ContextStatusUpdateResponse {
+    Updated { success: bool, percent_used: u8 },
+    Rejected { error: String },
 }
 
 /// Get all active context sessions (auto-cleans stale sessions > 5 mins old)
@@ -574,8 +926,8 @@ mod write_latch_reporting {
 
     /// Every field but `status` / `write_latch` is filler — the assertions are
     /// about the two the latch decides.
-    fn response_json(latch: &WriteLatch) -> serde_json::Value {
-        let (status, write_latch) = write_latch_fields(latch);
+    fn response_json(latch: &WriteLatch) -> (StatusCode, serde_json::Value) {
+        let (code, status, write_latch) = write_latch_fields(latch);
         let response = HealthResponse {
             status,
             version: "test".to_string(),
@@ -588,14 +940,20 @@ mod write_latch_reporting {
             user_evictions: 0,
             max_cache_size: 0,
             embedder: None,
-            tenants_with_data: crate::storage::boot_guard::BackendCensus {
-                rocksdb: 0,
-                redb: None,
-                measured_at: chrono::Utc::now(),
-            },
+            embedder_swap: None,
+            has_tenant_data: false,
+            embedding_spaces: Vec::new(),
+            orphaned_corpora: 0,
+            space_migrations: Vec::new(),
             write_latch,
+            embedder_fallbacks: 0,
+            encryption_at_rest: "disabled",
+            write_divergences: 0,
         };
-        serde_json::to_value(&response).expect("HealthResponse serializes")
+        (
+            code,
+            serde_json::to_value(&response).expect("HealthResponse serializes"),
+        )
     }
 
     fn latch_at(latch: &WriteLatch, path: &str) {
@@ -604,9 +962,27 @@ mod write_latch_reporting {
 
     #[test]
     fn an_unlatched_store_serializes_as_healthy_with_no_latch_field() {
-        let body = response_json(&WriteLatch::new());
+        let (code, body) = response_json(&WriteLatch::new());
+        assert_eq!(code, StatusCode::OK);
         assert_eq!(body["status"], "healthy");
         assert!(body.get("write_latch").is_none());
+    }
+
+    /// The regression this endpoint existed to fail: a latched store used to
+    /// answer 200 with "degraded" in the body, so a probe saw a healthy
+    /// process while every write returned 503.
+    #[test]
+    fn a_latched_store_answers_503_not_200() {
+        let latch = WriteLatch::new();
+        latch_at(&latch, "/var/lib/veld/users/tenant-a/storage");
+
+        let (code, body) = response_json(&latch);
+        assert_eq!(
+            code,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "a latched store must fail the health endpoint, not report itself in the body"
+        );
+        assert_eq!(body["status"], "degraded");
     }
 
     #[test]
@@ -614,7 +990,7 @@ mod write_latch_reporting {
         let latch = WriteLatch::new();
         latch_at(&latch, "/var/lib/veld/users/tenant-a/storage");
 
-        let body = response_json(&latch);
+        let (_code, body) = response_json(&latch);
         assert_eq!(body["status"], "degraded");
         let reported = body["write_latch"]
             .as_array()
@@ -639,7 +1015,7 @@ mod write_latch_reporting {
         latch_at(&latch, a);
         latch_at(&latch, b);
 
-        let body = response_json(&latch);
+        let (_code, body) = response_json(&latch);
         assert_eq!(body["status"], "degraded");
         assert_eq!(
             body["write_latch"].as_array().expect("array").len(),
@@ -648,7 +1024,7 @@ mod write_latch_reporting {
         );
 
         latch.note_write_ok(Path::new(a));
-        let body = response_json(&latch);
+        let (_code, body) = response_json(&latch);
         assert_eq!(
             body["status"], "degraded",
             "a write landing on one store says nothing about the other"
@@ -680,7 +1056,7 @@ mod write_latch_reporting {
             .context("Failed to put memory 4c1f0b9e-77a2-4d35-9f10-8e2b6d4a1c33 in RocksDB"),
         );
 
-        let body = response_json(&latch);
+        let (_code, body) = response_json(&latch);
         let latch_field = serde_json::to_string(&body["write_latch"]).expect("serializes");
         let whole_body = serde_json::to_string(&body).expect("serializes");
 
@@ -776,7 +1152,7 @@ mod write_latch_reporting {
                 .snapshot_at(store)
                 .unwrap_or_else(|| panic!("{site}: the refusal did not latch its store"));
 
-            let body = response_json(latch);
+            let (_code, body) = response_json(latch);
             assert_eq!(body["status"], "degraded", "{site}");
             let entry = body["write_latch"]
                 .as_array()
@@ -1016,7 +1392,7 @@ mod write_latch_reporting {
                 "{site}: a poisoned redb handle is hard at once"
             );
 
-            let body = response_json(latch);
+            let (_code, body) = response_json(latch);
             assert_eq!(body["status"], "degraded", "{site}");
             let entry = body["write_latch"]
                 .as_array()

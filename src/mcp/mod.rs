@@ -8,6 +8,8 @@
 //! Both modes use the same core memory functionality, ready for future MCP push.
 
 pub mod client;
+#[cfg(test)]
+mod schema_conformance;
 pub mod tools;
 pub mod types;
 
@@ -228,7 +230,7 @@ pub async fn handle_claude_launch(port: u16, args: Vec<String>) -> Result<()> {
     let server_url = format!("http://127.0.0.1:{port}");
 
     // Check if server is running
-    let client = reqwest::Client::builder()
+    let client = crate::tls::http_client_builder()
         .timeout(std::time::Duration::from_secs(2))
         .build()?;
 
