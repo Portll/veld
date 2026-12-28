@@ -32,8 +32,6 @@
 //! [`decode_oauth_record_with_fallback`].
 
 use chrono::{DateTime, Utc};
-#[cfg(feature = "rocksdb")]
-use rocksdb::{ColumnFamilyDescriptor, Options};
 use secrecy::SecretBox;
 use serde::{Deserialize, Serialize};
 
@@ -47,17 +45,6 @@ pub use gdrive::{GDriveOauthProvider, GDRIVE_PROVIDER_NAME};
 pub use policy::is_production;
 pub use state_jar::{LoopbackSession, StateJar};
 pub use token_store::{TokenStore, CF_OAUTH_TOKENS, KEY_PREFIX_TOKEN};
-
-/// Build the column-family descriptor for `cf_oauth_tokens`. Caller is
-/// responsible for handing this to `DB::open_cf_descriptors(...)` at
-/// shared-DB bootstrap time (mirrors [`crate::user_auth::store::cf_descriptor`]).
-#[cfg(feature = "rocksdb")]
-pub fn cf_descriptor() -> ColumnFamilyDescriptor {
-    let mut opts = Options::default();
-    opts.create_if_missing(true);
-    opts.set_compression_type(rocksdb::DBCompressionType::Lz4);
-    ColumnFamilyDescriptor::new(CF_OAUTH_TOKENS, opts)
-}
 
 /// Persisted OAuth record. Token fields are ciphertext only —
 /// in-memory plaintext is held by [`DecryptedOauthRecord`].

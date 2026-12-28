@@ -1,7 +1,7 @@
 //! Token persistence over any [`ColumnStore`], with entry-atomic refresh dedup.
 //!
 //! Records live in the `cf_oauth_tokens` column family (see
-//! [`super::cf_descriptor`]) under the `token:<user_id>:<provider>`
+//! `storage::legacy_rocksdb::oauth_tokens_family`) under the `token:<user_id>:<provider>`
 //! prefix. On-disk tokens are encrypted via
 //! [`crate::keystore::SecretCryptor`], each bound to its user, provider and
 //! field, so a ciphertext moved to another row or field does not open.
