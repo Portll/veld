@@ -1,6 +1,6 @@
 [package]
 name = "veld-py"
-version = "0.8.4"
+version = "0.8.2"
 edition = "2021"
 publish = false
 description = "Python extension module for Veld (built by maturin from the root pyproject.toml)"

@@ -520,6 +520,7 @@ pub(crate) fn experience_type_to_string(t: &ExperienceType) -> String {
         ExperienceType::Command => "command",
         ExperienceType::Conversation => "conversation",
         ExperienceType::Intention => "intention",
+        ExperienceType::Episodic => "episodic",
     }
     .to_string()
 }

@@ -13,7 +13,30 @@ use prometheus::{
     Histogram, HistogramOpts, HistogramVec, IntCounter, IntCounterVec, IntGauge, IntGaugeVec, Opts,
     Registry,
 };
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, OnceLock};
+
+/// Writes that landed in the primary store but not in a derived store.
+///
+/// A counter, not a log line. The log is read by whoever happens to be
+/// looking; the question this answers — "is this process quietly diverging?" —
+/// is asked by a probe, not a person. `/health` carries the count.
+static WRITE_DIVERGENCES: AtomicU64 = AtomicU64::new(0);
+
+/// Record a divergence: the primary store holds the write, a derived store
+/// does not. The write is not lost, but the two stores now disagree.
+pub fn record_write_divergence(kind: &str) {
+    WRITE_DIVERGENCES.fetch_add(1, Ordering::Relaxed);
+    tracing::error!(
+        kind,
+        "write divergence: the primary store holds the write, a derived store does not"
+    );
+}
+
+/// How many write divergences this process has recorded.
+pub fn write_divergences() -> u64 {
+    WRITE_DIVERGENCES.load(Ordering::Relaxed)
+}
 
 /// Metrics initialization result
 static METRICS_INIT: OnceLock<Result<(), MetricsError>> = OnceLock::new();
@@ -476,6 +499,30 @@ pub static EMBEDDING_FALLBACK_TOTAL: LazyLock<IntCounter> = LazyLock::new(|| {
         "Embedding requests served by VELD_EMBEDDING_API_FALLBACK_URL",
     )
     .expect("EMBEDDING_FALLBACK_TOTAL metric must be valid at compile time")
+});
+
+/// Time spent waiting for a permit from a contention pool
+pub static PERMIT_WAIT_DURATION: LazyLock<HistogramVec> = LazyLock::new(|| {
+    HistogramVec::new(
+        HistogramOpts::new(
+            "veld_permit_wait_seconds",
+            "Wait for an embedding or inference permit, by pool and outcome",
+        )
+        .buckets(vec![
+            0.0005, 0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 5.0, 30.0,
+        ]),
+        &["pool", "outcome"],
+    )
+    .expect("PERMIT_WAIT_DURATION metric must be valid at compile time")
+});
+
+/// Permits held per contention pool
+pub static PERMITS_IN_USE: LazyLock<IntGaugeVec> = LazyLock::new(|| {
+    IntGaugeVec::new(
+        Opts::new("veld_permits_in_use", "Permits held per contention pool"),
+        &["pool"],
+    )
+    .expect("PERMITS_IN_USE metric must be valid at compile time")
 });
 
 /// Total memory system heap usage (estimated, aggregate)
@@ -995,6 +1042,19 @@ pub static TURN_CONTEXT_TOTAL: LazyLock<IntCounterVec> = LazyLock::new(|| {
     .expect("TURN_CONTEXT_TOTAL metric must be valid at compile time")
 });
 
+/// Episode links `remember` derived into linked memories whose writer left them out, by
+/// field: `episode_id`, `sequence_number`, `preceding_memory_id`.
+pub static TURN_DERIVED_TOTAL: LazyLock<IntCounterVec> = LazyLock::new(|| {
+    IntCounterVec::new(
+        Opts::new(
+            "veld_turn_derived_total",
+            "Episode links derived into linked memories at ingest, by field",
+        ),
+        &["field"],
+    )
+    .expect("TURN_DERIVED_TOTAL metric must be valid at compile time")
+});
+
 pub static EMBEDDING_CACHE_CONTENT: LazyLock<IntCounterVec> = LazyLock::new(|| {
     IntCounterVec::new(
         Opts::new(
@@ -1111,6 +1171,8 @@ fn do_register_metrics() -> Result<(), MetricsError> {
         "EMBEDDING_BACKLOG_DRAINED_TOTAL"
     );
     register!(EMBEDDING_FALLBACK_TOTAL, "EMBEDDING_FALLBACK_TOTAL");
+    register!(PERMIT_WAIT_DURATION, "PERMIT_WAIT_DURATION");
+    register!(PERMITS_IN_USE, "PERMITS_IN_USE");
 
     // Memory operation metrics
     register!(MEMORY_STORE_TOTAL, "MEMORY_STORE_TOTAL");
@@ -1246,6 +1308,7 @@ fn do_register_metrics() -> Result<(), MetricsError> {
     register!(EMBEDDING_CACHE_QUERY, "EMBEDDING_CACHE_QUERY");
     register!(EMBEDDING_CACHE_CONTENT, "EMBEDDING_CACHE_CONTENT");
     register!(TURN_CONTEXT_TOTAL, "TURN_CONTEXT_TOTAL");
+    register!(TURN_DERIVED_TOTAL, "TURN_DERIVED_TOTAL");
     register!(
         RECALL_NEIGHBOUR_CANDIDATES_TOTAL,
         "RECALL_NEIGHBOUR_CANDIDATES_TOTAL"

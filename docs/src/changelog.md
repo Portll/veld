@@ -53,6 +53,8 @@ Generated from git history. Sections are conventional-commit prefixes; hashes li
 
 ### chore
 
+- chore(deps): bump typescript from 5.9.3 to 7.0.2 in /veld-whatsapp (d86c61c8)
+- chore(deps): bump git2 from 0.20.4 to 0.21.0 in /tui (2a9066b3)
 - chore(integrations): @veld/vercel-ai ships its licence and lockfile, and the crewai extra stops below 1.16 (21d44b77)
 - chore(tests): tier 2 routes the rocksdb-only leg and the slow recall lane by changed paths (f369b83b)
 - chore(gate): a verdict carried across a rebase reruns the cheap legs only, and a busy machine is not red (a2b210b9)
@@ -252,6 +254,7 @@ Generated from git history. Sections are conventional-commit prefixes; hashes li
 
 ### feat
 
+- feat(recall): score neighbour turns per leg, lower the predecessor without rerank (79f10e67)
 - feat(recall): Layer 5.97 is off by default, its gain does not clear zero on the train C3 tree (3ddeb361)
 - feat(recall): Layer 5.97, the cross-encoder orders the top three results (c619f977)
 - feat(recall-harness): per-case top results with attribution, and the stage that took rank 1 (2c568b81)
@@ -493,6 +496,9 @@ Generated from git history. Sections are conventional-commit prefixes; hashes li
 
 ### fix
 
+- fix(mcp): stop storing echoes of read-only tool calls (b7694686)
+- fix(embeddings): fetch ONNX Runtime from Microsoft's NuGet package (497c134b)
+- fix(recall): the cross-encoder rerank is off unless the use_reranking dial turns it on (0ee16494)
 - fix(recall): the cross-encoder takes half the blend over the top 30 of 50 candidates (60a04008)
 - fix(recall): remove the length prior that demotes long evidence turns (1ceb1e67)
 - fix(recall): feed four ranking signals the inputs their weights assume (c10715e2)
@@ -751,6 +757,10 @@ Generated from git history. Sections are conventional-commit prefixes; hashes li
 - mcp: the original tools decode what the server sends (088eebff)
 - mcp: expand VELD_* from the environment, dev key only as fallback (0ae4dbc4)
 
+### memory
+
+- memory: derive episode links at ingest and bring in the prior turn by default (975a435a)
+
 ### metadata
 
 - metadata: discovery terms chosen from measured adoption, not from what the code calls itself (6c09205b)
@@ -761,6 +771,8 @@ Generated from git history. Sections are conventional-commit prefixes; hashes li
 
 ### misc
 
+- Merge pull request #115 from Portll/dependabot/npm_and_yarn/veld-whatsapp/typescript-7.0.2 (80ee5581)
+- Merge pull request #73 from Portll/dependabot/cargo/tui/git2-0.21.0 (5dd1208e)
 - recall harness: ingest the way remember does, behind SHODH_EVAL_INGEST=deferred (5f6390f5)
 - Merge fix/top1-swaps-20261030 3ddeb361: Layer 5.97 is off by default (6fcda642)
 - Merge #99 vector-loss (e9c66069) into train C3 (82c1e8cc)
@@ -1040,6 +1052,7 @@ Generated from git history. Sections are conventional-commit prefixes; hashes li
 
 ### recall
 
+- recall: re-record the gate baseline with the cross-encoder off (864274a4)
 - recall: re-record the gate baseline on train C3 (d02211aa)
 - recall: re-record the gate baseline under the new cross-encoder defaults (6925ad42)
 - recall: a directional suite asks who did what to whom (upstream #571) (ed0e64f1)
@@ -1144,6 +1157,9 @@ Generated from git history. Sections are conventional-commit prefixes; hashes li
 
 ### test
 
+- test(ner): double the long-text extraction bound to 10ms for loaded machines (c1502bc4)
+- test: a prior turn naming no stored memory is replaced by the conversation's (125dfdba)
+- test(replica): the stream test turns the time trigger off before it flushes (7842936f)
 - test(recall): spend the 29 hold-out cases read to diagnose the fusion=rrf top-1 losses (7db1e401)
 - test(recall): a user-less recall on an owned system runs the owner's fact layers (216566b8)
 - test(replication): the follower refusals and a read-route sweep (47ce9f4f)

@@ -12,11 +12,11 @@
 //! - VELD_EMBEDDING_API_KEY: Optional API key (default: none)
 //! - VELD_EMBEDDING_API_TIMEOUT_MS: per-request timeout (default: 30000 — a cold
 //!   model load on LM Studio's JIT path is the slow case, not the embed itself)
-//! - VELD_EMBEDDING_API_TASK_PREFIXES: 1/0 to force nomic's `search_document: ` /
-//!   `search_query: ` task prefixes on or off (default: on when the model name
-//!   contains "nomic", which needs them and silently degrades without them)
+//! - VELD_EMBEDDING_API_TASK_PREFIXES: 1/0 to force the model's task prefixes on or off
+//!   (default: on for nomic, whose `search_document: ` / `search_query: ` pair it silently
+//!   degrades without, and for NV-Embed, whose queries carry an `Instruct: …\nQuery: ` line)
 //! - VELD_EMBEDDING_API_MAX_TOKENS: the model's input window in tokens (default: 2048 for
-//!   nomic, 8192 for bge-m3, none for other models). A text longer than the window is embedded
+//!   nomic and NV-Embed, 8192 for bge-m3, none for other models). A text longer than the window is embedded
 //!   in pieces and given the mean of their vectors, because the server would otherwise keep
 //!   only its opening; LM Studio does so silently.
 
@@ -32,20 +32,61 @@ const DEFAULT_BASE_URL: &str = "http://127.0.0.1:1234";
 const DEFAULT_MODEL: &str = "text-embedding-nomic-embed-text-v1.5";
 const DEFAULT_TIMEOUT_MS: u64 = 30_000;
 const AVAILABILITY_CACHE_TTL: Duration = Duration::from_secs(30);
-/// nomic-embed-text is asymmetric: the same prefixes its ONNX path uses (`nomic.rs`).
-const SEARCH_DOCUMENT_PREFIX: &str = "search_document: ";
-const SEARCH_QUERY_PREFIX: &str = "search_query: ";
+/// The text a model was trained to see before a document and before a query.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TaskPrefixes {
+    document: &'static str,
+    query: &'static str,
+}
 
-/// Whether a model wants nomic's task prefixes, judged from its name.
+/// nomic-embed-text is asymmetric: the same prefixes its ONNX path uses (`nomic.rs`).
+const NOMIC_PREFIXES: TaskPrefixes = TaskPrefixes {
+    document: "search_document: ",
+    query: "search_query: ",
+};
+
+/// NV-Embed-v2 instructs only the query; `nvembed-server.py` splits this line off and passes it
+/// as the instruction, which the model masks out of pooling.
+const NV_EMBED_PREFIXES: TaskPrefixes = TaskPrefixes {
+    document: "",
+    query: "Instruct: Given a question, retrieve passages that answer the question\nQuery: ",
+};
+
+fn is_nv_embed(model: &str) -> bool {
+    model.contains("nv-embed") || model.contains("nvembed")
+}
+
+fn model_prefixes(model: &str) -> Option<TaskPrefixes> {
+    let model = model.to_ascii_lowercase();
+    if model.contains("nomic") {
+        Some(NOMIC_PREFIXES)
+    } else if is_nv_embed(&model) {
+        Some(NV_EMBED_PREFIXES)
+    } else {
+        None
+    }
+}
+
+/// Whether a model wants task prefixes, judged from its name.
 pub fn default_task_prefixes(model: &str) -> bool {
-    model.to_ascii_lowercase().contains("nomic")
+    model_prefixes(model).is_some()
+}
+
+fn with_prefix<'a>(prefix: &str, text: &'a str) -> std::borrow::Cow<'a, str> {
+    if prefix.is_empty() || text.starts_with(prefix) {
+        std::borrow::Cow::Borrowed(text)
+    } else {
+        std::borrow::Cow::Owned(format!("{prefix}{text}"))
+    }
 }
 
 /// The input window a model was trained on, judged from its name: nomic-embed-text v1.5 was
 /// trained at 2048 tokens and degrades past it even where a server accepts more; bge-m3 at 8192.
+/// NV-Embed-v2 takes 32k, but its sidecar truncates at NVEMBED_MAX_TOKENS (2048), so a longer
+/// text has to be windowed here or its tail is silently dropped.
 pub fn default_max_tokens(model: &str) -> Option<usize> {
     let model = model.to_ascii_lowercase();
-    if model.contains("nomic") {
+    if model.contains("nomic") || is_nv_embed(&model) {
         Some(2048)
     } else if model.contains("bge-m3") {
         Some(8192)
@@ -125,7 +166,7 @@ pub struct HttpEmbedderConfig {
     pub api_key: Option<String>,
     /// Request timeout in milliseconds
     pub timeout_ms: u64,
-    /// Prepend nomic's `search_document: ` / `search_query: ` task prefixes.
+    /// Prepend the model's document and query task prefixes.
     pub task_prefixes: bool,
     /// The model's input window in tokens; a longer text is embedded in pieces. None: no limit.
     pub max_input_tokens: Option<usize>,
@@ -203,7 +244,8 @@ impl HttpEmbedderConfig {
     /// comes from the environment. The model part re-derives `task_prefixes` unless the env
     /// forced it, so an id naming a nomic model gets nomic's prefixes.
     pub fn from_id(id: &str) -> Self {
-        let mut cfg = Self::from_env();
+        let env = Self::from_env();
+        let mut cfg = env.clone();
         let (url, model) = match id.split_once('#') {
             Some((u, m)) if !m.is_empty() => (u, Some(m)),
             _ => (id, None),
@@ -217,6 +259,11 @@ impl HttpEmbedderConfig {
             if Self::max_tokens_env().is_none() {
                 cfg.max_input_tokens = default_max_tokens(&cfg.model);
             }
+        }
+        // The fallback serves the environment's model: behind another endpoint or model it
+        // would answer in a different space.
+        if cfg.base_url != env.base_url || cfg.model != env.model {
+            cfg.fallback_url = None;
         }
         cfg
     }
@@ -378,22 +425,21 @@ impl HttpEmbedder {
         &self.config.base_url
     }
 
+    /// The prefixes in force: the model's own, or nomic's for an unknown model the env forced on.
+    fn prefixes(&self) -> Option<TaskPrefixes> {
+        self.config
+            .task_prefixes
+            .then(|| model_prefixes(&self.config.model).unwrap_or(NOMIC_PREFIXES))
+    }
+
     /// The text actually sent for a DOCUMENT (stored content).
     fn document_text<'a>(&self, text: &'a str) -> std::borrow::Cow<'a, str> {
-        if self.config.task_prefixes && !text.starts_with(SEARCH_DOCUMENT_PREFIX) {
-            std::borrow::Cow::Owned(format!("{SEARCH_DOCUMENT_PREFIX}{text}"))
-        } else {
-            std::borrow::Cow::Borrowed(text)
-        }
+        with_prefix(self.prefixes().map_or("", |p| p.document), text)
     }
 
     /// The text actually sent for a QUERY (retrieval side).
     fn query_text<'a>(&self, text: &'a str) -> std::borrow::Cow<'a, str> {
-        if self.config.task_prefixes && !text.starts_with(SEARCH_QUERY_PREFIX) {
-            std::borrow::Cow::Owned(format!("{SEARCH_QUERY_PREFIX}{text}"))
-        } else {
-            std::borrow::Cow::Borrowed(text)
-        }
+        with_prefix(self.prefixes().map_or("", |p| p.query), text)
     }
 
     /// Prove the endpoint can serve THIS model, and learn the dimension, before anything is
@@ -523,7 +569,7 @@ impl Embedder for HttpEmbedder {
         &self.config.model
     }
 
-    /// Document side: nomic's `search_document: ` prefix when the model wants it.
+    /// Document side: the model's document prefix when it wants one.
     fn encode(&self, text: &str) -> Result<Vec<f32>> {
         let embedding = self.encode_windowed(text, |t| self.document_text(t).into_owned())?;
         // Cache the dimension on first successful call
@@ -531,7 +577,7 @@ impl Embedder for HttpEmbedder {
         Ok(embedding)
     }
 
-    /// Query side: nomic's `search_query: ` prefix when the model wants it.
+    /// Query side: the model's query prefix when it wants one.
     fn encode_for_query(&self, text: &str) -> Result<Vec<f32>> {
         let embedding = self.encode_windowed(text, |t| self.query_text(t).into_owned())?;
         let _ = self.cached_dimension.set(embedding.len());
@@ -567,6 +613,29 @@ mod tests {
             HttpEmbedderConfig::from_env,
         );
         assert_eq!(refused.base_url, DEFAULT_BASE_URL);
+    }
+
+    #[test]
+    fn an_id_keeps_the_fallback_only_for_the_environment_model() {
+        let (same, other_url, other_model) = crate::integrations::with_override_env(
+            None,
+            &[
+                ("VELD_EMBEDDING_API_URL", "http://127.0.0.1:8095"),
+                ("VELD_EMBEDDING_API_MODEL", "nomic-embed-text-v1.5"),
+                ("VELD_EMBEDDING_API_FALLBACK_URL", "http://127.0.0.1:1234"),
+            ],
+            || {
+                (
+                    HttpEmbedderConfig::from_id("http://127.0.0.1:8095#nomic-embed-text-v1.5"),
+                    HttpEmbedderConfig::from_id("http://127.0.0.1:8096#nomic-embed-text-v1.5"),
+                    HttpEmbedderConfig::from_id("http://127.0.0.1:8095#nv-embed-v2"),
+                )
+            },
+        );
+        assert_eq!(same.fallback_url.as_deref(), Some("http://127.0.0.1:1234"));
+        assert_eq!(other_url.fallback_url, None);
+        assert_eq!(other_model.fallback_url, None);
+        assert_eq!(other_model.model, "nv-embed-v2");
     }
 
     fn cfg(model: &str) -> HttpEmbedderConfig {
@@ -673,6 +742,21 @@ mod tests {
         let other = HttpEmbedder::new(cfg("bge-m3"));
         assert_eq!(other.document_text("hello"), "hello");
         assert_eq!(other.query_text("hello"), "hello");
+    }
+
+    /// NV-Embed-v2 instructs the query and leaves documents bare, and windows at the sidecar's cap.
+    #[test]
+    fn nv_embed_instructs_only_the_query() {
+        let nv = HttpEmbedder::new(cfg("nv-embed-v2"));
+        assert_eq!(nv.document_text("hello"), "hello");
+        let query = nv.query_text("hello");
+        assert!(query.starts_with("Instruct: "), "{query}");
+        assert!(query.ends_with("\nQuery: hello"), "{query}");
+        assert_eq!(nv.query_text(&query), query);
+        assert_eq!(default_max_tokens("nvidia/NV-Embed-v2"), Some(2048));
+        let back = HttpEmbedderConfig::from_id("http://127.0.0.1:8096#nv-embed-v2");
+        assert!(back.task_prefixes);
+        assert_eq!(back.max_input_tokens, Some(2048));
     }
 
     /// An unreachable endpoint fails the probe with the URL in the error, never a guess.

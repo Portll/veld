@@ -21,8 +21,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use anyhow::{Context, Result};
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
+use super::save_gate::SaveGate;
 use super::types::MemoryId;
 use crate::embeddings::space::{SpaceId, CODEC_F32, CODEC_PQ};
 use crate::vector_db::distance_inline::cosine_similarity_inline;
@@ -262,15 +263,20 @@ impl Store {
 
 /// One space's index and mapping.
 ///
-/// Lock order inside: `index` before `mapping`. The retrieval engine never holds two
-/// spaces' locks at once.
+/// Lock order inside: `gate`, then `index`, then `mapping`. Every write lock on either is taken
+/// with the gate held, and `save` holds it while it reads. The retrieval engine never holds
+/// two spaces' locks at once.
 pub(crate) struct SpaceIndex {
     space: SpaceId,
     codec: SpaceCodec,
     dir: PathBuf,
+    gate: SaveGate,
     index: RwLock<Store>,
     mapping: RwLock<IdMapping>,
     dirty: AtomicBool,
+    /// The files on disk hold exactly this index and mapping: set by a load or save that
+    /// succeeded, cleared by the next change.
+    saved: AtomicBool,
     /// Set while a quantizer is trained outside the locks, so only one add trains it.
     training: AtomicBool,
 }
@@ -315,10 +321,12 @@ impl SpaceIndex {
             space,
             codec,
             dir,
+            gate: SaveGate::default(),
             index: RwLock::new(index),
             mapping: RwLock::new(IdMapping::new()),
             // Clean until the first change, which clears whatever marker a past save left.
             dirty: AtomicBool::new(false),
+            saved: AtomicBool::new(false),
             training: AtomicBool::new(false),
         })
     }
@@ -344,6 +352,7 @@ impl SpaceIndex {
     /// shared locks to the end), and before the change, so a crash before the next save
     /// rebuilds instead of loading a mapping that no longer holds.
     fn touch(&self) {
+        self.saved.store(false, Ordering::Release);
         if !self.dirty.swap(true, Ordering::AcqRel) {
             if let Err(e) = std::fs::remove_file(self.dir.join(CLEAN_MARKER)) {
                 if e.kind() != std::io::ErrorKind::NotFound {
@@ -463,9 +472,13 @@ impl SpaceIndex {
             mapping.insert_chunks(memory_id, ids);
         }
         let memories = mapping.len();
-        *self.index.write() = loaded;
-        *self.mapping.write() = mapping;
+        {
+            let mut index = self.gate.write(&self.index);
+            *index = loaded;
+            *self.mapping.write() = mapping;
+        }
         self.dirty.store(false, Ordering::Release);
+        self.saved.store(true, Ordering::Release);
         info!(
             space = %self.space,
             codec = self.codec.as_str(),
@@ -494,7 +507,7 @@ impl SpaceIndex {
             mapping.insert(memory_id, vid as u32);
         }
         let memories = mapping.len();
-        let mut index_slot = self.index.write();
+        let mut index_slot = self.gate.write(&self.index);
         let mut mapping_slot = self.mapping.write();
         self.touch();
         *index_slot = index;
@@ -514,7 +527,7 @@ impl SpaceIndex {
     /// Index `vector` as the memory's only vector in this space, replacing any it had.
     pub(crate) fn add(&self, memory_id: &MemoryId, vector: Vec<f32>) -> Result<()> {
         let wants_quantizer = {
-            let mut index = self.index.write();
+            let mut index = self.gate.write(&self.index);
             self.touch();
             let old = self
                 .mapping
@@ -557,7 +570,7 @@ impl SpaceIndex {
         };
         let start = std::time::Instant::now();
         let quantizer = QuantizedIndex::train(self.space.dimension(), &sample)?;
-        let mut index = self.index.write();
+        let mut index = self.gate.write(&self.index);
         if let Store::Codes(c) = &mut *index {
             if !c.is_quantized() {
                 self.touch();
@@ -575,7 +588,7 @@ impl SpaceIndex {
 
     /// Drop the memory's vectors. Returns whether it had any.
     pub(crate) fn remove(&self, memory_id: &MemoryId) -> bool {
-        let mut index = self.index.write();
+        let mut index = self.gate.write(&self.index);
         let mut mapping = self.mapping.write();
         if !mapping.contains(memory_id) {
             return false;
@@ -634,7 +647,7 @@ impl SpaceIndex {
     /// Drop soft-deleted vectors: a graph is rebuilt from its own live vectors, codes are
     /// renumbered.
     pub(crate) fn compact(&self) -> Result<()> {
-        let mut index = self.index.write();
+        let mut index = self.gate.write(&self.index);
         let mut mapping = self.mapping.write();
         self.touch();
         let mut members: Vec<(MemoryId, Vec<u32>)> = mapping
@@ -681,12 +694,22 @@ impl SpaceIndex {
     }
 
     /// Save the index, then the mapping, then the marker that says they agree. An empty index
-    /// saves nothing, and its stale files are removed, as is a file the other codec left.
+    /// saves nothing, and its stale files are removed, as is a file the other codec left. An
+    /// index unchanged since its last load or save is not written again.
     pub(crate) fn save(&self) -> Result<()> {
+        let _gate = self.gate.hold();
         let index = self.index.read();
         let mapping = self.mapping.read();
         let index_path = self.dir.join(self.codec.file());
         let mapping_path = self.dir.join(MAPPING_FILE);
+        if self.saved.load(Ordering::Acquire)
+            && self.dir.join(CLEAN_MARKER).exists()
+            && index_path.exists()
+            && mapping_path.exists()
+        {
+            debug!(space = %self.space, "Space index unchanged since it was saved or loaded");
+            return Ok(());
+        }
         let _ = std::fs::remove_file(self.dir.join(CLEAN_MARKER));
         let _ = std::fs::remove_file(self.dir.join(self.codec.other().file()));
         if mapping.len() == 0 {
@@ -720,6 +743,7 @@ impl SpaceIndex {
         std::fs::write(self.dir.join(SPACE_FILE), self.space.as_str())?;
         std::fs::write(self.dir.join(CLEAN_MARKER), b"")?;
         self.dirty.store(false, Ordering::Release);
+        self.saved.store(true, Ordering::Release);
         info!(space = %self.space, memories = mapping.len(), "Saved space index");
         Ok(())
     }
@@ -827,6 +851,37 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn an_index_unchanged_since_its_save_or_load_is_not_written_again() {
+        use std::os::unix::fs::MetadataExt;
+        for codec in CODECS {
+            let dir = tempfile::tempdir().unwrap();
+            let space = SpaceId::new("minilm-l6-v2", 16);
+            let file = dir_for(dir.path(), &space).join(codec.file());
+            let inode = || std::fs::metadata(&file).unwrap().ino();
+            let si = SpaceIndex::open(dir.path(), space.clone(), codec).unwrap();
+            si.add(&id(1), unit(16, 1)).unwrap();
+            si.save().unwrap();
+            let saved = inode();
+            si.save().unwrap();
+            assert_eq!(inode(), saved, "{codec:?}: a second save rewrote nothing");
+
+            let reopened = SpaceIndex::open(dir.path(), space, codec).unwrap();
+            assert!(reopened.load().unwrap());
+            reopened.save().unwrap();
+            assert_eq!(
+                inode(),
+                saved,
+                "{codec:?}: a loaded index is not saved back"
+            );
+
+            reopened.add(&id(2), unit(16, 2)).unwrap();
+            reopened.save().unwrap();
+            assert_ne!(inode(), saved, "{codec:?}: a change is saved");
+        }
+    }
+
     #[test]
     fn an_index_built_for_another_space_is_not_loaded() {
         for codec in CODECS {
@@ -924,6 +979,47 @@ mod tests {
             reopened.search(&stored[&probe], 0, 10, &exact).unwrap(),
             hits
         );
+    }
+
+    #[test]
+    fn an_add_during_a_save_leaves_searches_running() {
+        use std::sync::{mpsc, Arc};
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let space = SpaceId::new("minilm-l6-v2", 16);
+        let si = Arc::new(SpaceIndex::open(dir.path(), space, SpaceCodec::F32).unwrap());
+        si.add(&id(1), unit(16, 1)).unwrap();
+
+        let gate = si.gate.hold();
+        let saving = si.index.read();
+
+        let writer = {
+            let si = Arc::clone(&si);
+            std::thread::spawn(move || si.add(&id(2), unit(16, 2)))
+        };
+        std::thread::sleep(Duration::from_millis(200));
+
+        let (sent, answered) = mpsc::channel();
+        let searcher = {
+            let si = Arc::clone(&si);
+            std::thread::spawn(move || {
+                let found = si
+                    .search(&unit(16, 1), 40, 1, &no_exact)
+                    .map(|hits| hits.len());
+                let _ = sent.send(found);
+            })
+        };
+        let found = answered.recv_timeout(Duration::from_secs(10));
+        let writer_waited = !writer.is_finished();
+        drop(saving);
+        drop(gate);
+
+        assert_eq!(found.expect("the search waited for the save").unwrap(), 1);
+        assert!(writer_waited, "the add waits for the save");
+        writer.join().unwrap().unwrap();
+        searcher.join().unwrap();
+        assert!(si.contains(&id(2)));
     }
 
     #[test]

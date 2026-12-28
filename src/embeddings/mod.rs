@@ -158,14 +158,195 @@ pub struct PrimaryEmbedderInfo {
     pub reason: String,
 }
 
-static PRIMARY_EMBEDDER: std::sync::OnceLock<PrimaryEmbedderInfo> = std::sync::OnceLock::new();
+/// Embeddings produced by the fallback path because the embedder was
+/// unavailable.
+///
+/// A process-wide count, because the harm is process-wide: a fallback vector
+/// has the right dimension and the wrong meaning, so recall degrades to
+/// lexical noise and every memory written while the counter climbs is
+/// permanently embedded with it. The count is what `/health` reports, because
+/// the failure is otherwise invisible — the write succeeds and the vector has
+/// the right shape.
+static EMBEDDER_FALLBACKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Record that an embedding was produced by the fallback path.
+pub fn record_embedder_fallback() {
+    EMBEDDER_FALLBACKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// How many embeddings this process produced by the fallback path.
+pub fn embedder_fallbacks() -> u64 {
+    EMBEDDER_FALLBACKS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+static PRIMARY_EMBEDDER: parking_lot::RwLock<Option<PrimaryEmbedderInfo>> =
+    parking_lot::RwLock::new(None);
 
 pub fn record_primary_embedder(info: PrimaryEmbedderInfo) {
-    let _ = PRIMARY_EMBEDDER.set(info);
+    PRIMARY_EMBEDDER.write().get_or_insert(info);
+}
+
+/// Record the primary a runtime swap moved the process to.
+pub fn replace_primary_embedder(info: PrimaryEmbedderInfo) {
+    *PRIMARY_EMBEDDER.write() = Some(info);
 }
 
 pub fn primary_embedder_info() -> Option<PrimaryEmbedderInfo> {
-    PRIMARY_EMBEDDER.get().cloned()
+    PRIMARY_EMBEDDER.read().clone()
+}
+
+/// Where the process's runtime primary is kept, in the server's base storage directory.
+pub const RUNTIME_PRIMARY_FILE: &str = "primary_embedder.json";
+/// Where a swap under way keeps its target, so a restart neither undoes the tenants it moved
+/// nor forgets to finish.
+pub const PRIMARY_SWAP_FILE: &str = "primary_swap.json";
+
+/// A primary chosen by a runtime swap. It outlives a restart for as long as the embedder
+/// environment is the one the swap replaced: an operator who edits it afterwards has chosen.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RuntimePrimary {
+    pub id: String,
+    pub env_at_swap: String,
+    pub swapped_at: chrono::DateTime<chrono::Utc>,
+}
+
+static RUNTIME_PRIMARY: parking_lot::RwLock<Option<RuntimePrimary>> =
+    parking_lot::RwLock::new(None);
+static SWAP_TARGET: parking_lot::RwLock<Option<RuntimePrimary>> = parking_lot::RwLock::new(None);
+
+/// The environment that selects a primary, as one comparable value.
+pub fn embedder_env_fingerprint() -> String {
+    [
+        "VELD_EMBEDDER",
+        "VELD_EMBEDDING_API_URL",
+        "VELD_EMBEDDING_API_MODEL",
+    ]
+    .iter()
+    .map(|name| format!("{name}={}", std::env::var(name).unwrap_or_default().trim()))
+    .collect::<Vec<_>>()
+    .join(";")
+}
+
+/// The record saved at `path`, when it was made under the current embedder environment.
+fn load_current(path: &std::path::Path) -> Option<RuntimePrimary> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let saved: RuntimePrimary = match serde_json::from_str(&raw) {
+        Ok(saved) => saved,
+        Err(e) => {
+            tracing::warn!("{} is unreadable ({e}); ignored", path.display());
+            return None;
+        }
+    };
+    if saved.env_at_swap != embedder_env_fingerprint() {
+        tracing::info!(
+            swapped_to = %saved.id,
+            "{} predates a change to the embedder environment, which chooses",
+            path.display()
+        );
+        return None;
+    }
+    Some(saved)
+}
+
+fn save_record(path: &std::path::Path, id: &str) -> Result<RuntimePrimary> {
+    let record = RuntimePrimary {
+        id: id.to_string(),
+        env_at_swap: embedder_env_fingerprint(),
+        swapped_at: chrono::Utc::now(),
+    };
+    let staging = path.with_extension("json.tmp");
+    std::fs::write(&staging, serde_json::to_vec_pretty(&record)?)?;
+    std::fs::rename(&staging, path)?;
+    Ok(record)
+}
+
+/// Adopt the runtime primary and any swap under way saved under `base`, unless the embedder
+/// environment changed since. Call before any tenant opens.
+pub fn load_runtime_primary(base: &std::path::Path) {
+    if let Some(saved) = load_current(&base.join(RUNTIME_PRIMARY_FILE)) {
+        tracing::info!(id = %saved.id, "Primary embedder from the last runtime swap");
+        *RUNTIME_PRIMARY.write() = Some(saved);
+    }
+    if let Some(swap) = load_current(&base.join(PRIMARY_SWAP_FILE)) {
+        tracing::info!(target = %swap.id, "A primary embedder swap was under way");
+        *SWAP_TARGET.write() = Some(swap);
+    }
+}
+
+/// Make `id` the process's primary for every tenant opened from now on, and keep it under `base`.
+pub fn adopt_runtime_primary(base: &std::path::Path, id: &str) -> Result<()> {
+    let record = save_record(&base.join(RUNTIME_PRIMARY_FILE), id)?;
+    *RUNTIME_PRIMARY.write() = Some(record);
+    Ok(())
+}
+
+pub fn runtime_primary() -> Option<RuntimePrimary> {
+    RUNTIME_PRIMARY.read().clone()
+}
+
+/// Record that a swap to `id` is under way: a tenant it has moved opens with `id`.
+pub fn begin_swap(base: &std::path::Path, id: &str) -> Result<()> {
+    let record = save_record(&base.join(PRIMARY_SWAP_FILE), id)?;
+    *SWAP_TARGET.write() = Some(record);
+    Ok(())
+}
+
+/// Record that no swap is under way.
+pub fn end_swap(base: &std::path::Path) -> Result<()> {
+    match std::fs::remove_file(base.join(PRIMARY_SWAP_FILE)) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+    *SWAP_TARGET.write() = None;
+    Ok(())
+}
+
+pub fn swap_target() -> Option<String> {
+    SWAP_TARGET.read().as_ref().map(|swap| swap.id.clone())
+}
+
+/// The primary a tenant at `storage_path` must open with when a runtime swap decides it, and why.
+pub fn runtime_choice(storage_path: &std::path::Path) -> Option<(String, &'static str)> {
+    if let Some(target) = swap_target() {
+        let marker = std::fs::read_to_string(storage_path.join(space::EMBEDDER_MARKER)).ok();
+        if marker.as_deref().map(str::trim) == Some(target.as_str()) {
+            return Some((target, "this tenant was moved by the swap under way"));
+        }
+    }
+    runtime_primary().map(|p| (p.id, "chosen by a runtime swap"))
+}
+
+/// The spec that loads the embedder `id` names, with the same dispatch as [`load_primary_embedder`].
+pub fn spec_for_id(id: &str) -> Result<shared::EmbedderSpec> {
+    use shared::EmbedderSpec;
+    if id.starts_with("nomic") {
+        return Ok(EmbedderSpec::nomic_from_env());
+    }
+    if id.starts_with("minilm") {
+        return Ok(EmbedderSpec::minilm_from_env());
+    }
+    if id.starts_with("arctic") {
+        return Ok(EmbedderSpec::arctic_from_env());
+    }
+    if id.starts_with("http://") || id.starts_with("https://") {
+        return Ok(EmbedderSpec::Http(
+            http_embedder::HttpEmbedderConfig::from_id(id),
+        ));
+    }
+    anyhow::bail!(
+        "unknown embedder id: {id} (supported prefixes: nomic*, minilm*, arctic*, http://, https://)"
+    );
+}
+
+/// Where the vectors `spec` makes come from, as [`PrimaryEmbedderInfo::kind`] names it.
+pub fn spec_kind(spec: &shared::EmbedderSpec) -> &'static str {
+    match spec {
+        shared::EmbedderSpec::Nomic { .. } => "nomic-onnx",
+        shared::EmbedderSpec::MiniLm { .. } => "minilm-onnx",
+        shared::EmbedderSpec::Arctic { .. } => "arctic-onnx",
+        shared::EmbedderSpec::Http(_) => "http",
+    }
 }
 
 fn env_flag(name: &str, default: bool) -> bool {
@@ -853,5 +1034,79 @@ pub(crate) mod test_support {
             .sqrt()
             .max(f32::EPSILON);
         raw.iter().map(|x| x / norm).collect()
+    }
+}
+
+#[cfg(test)]
+mod runtime_primary_tests {
+    use super::*;
+
+    /// Other tests set the embedder environment, which a record's fingerprint is taken from.
+    fn under_a_still_environment<T>(f: impl FnOnce() -> T) -> T {
+        crate::integrations::with_override_env(None, &[], f)
+    }
+
+    #[test]
+    fn a_saved_record_reads_back_under_the_same_environment() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join(RUNTIME_PRIMARY_FILE);
+        let (saved, loaded) = under_a_still_environment(|| {
+            let saved = save_record(&path, "http://127.0.0.1:1#model").unwrap();
+            (saved, load_current(&path))
+        });
+        assert_eq!(loaded, Some(saved));
+        assert!(!path.with_extension("json.tmp").exists());
+    }
+
+    #[test]
+    fn a_record_made_under_another_environment_is_ignored() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join(RUNTIME_PRIMARY_FILE);
+        let (stale, unreadable) = under_a_still_environment(|| {
+            let stale = RuntimePrimary {
+                id: "http://127.0.0.1:1#model".into(),
+                env_at_swap: format!("{};edited", embedder_env_fingerprint()),
+                swapped_at: chrono::Utc::now(),
+            };
+            std::fs::write(&path, serde_json::to_vec(&stale).unwrap()).unwrap();
+            let stale = load_current(&path);
+            std::fs::write(&path, b"{not json").unwrap();
+            (stale, load_current(&path))
+        });
+        assert_eq!(stale, None);
+        assert_eq!(unreadable, None);
+    }
+
+    #[test]
+    fn a_swap_target_decides_only_the_tenants_it_has_moved() {
+        // SWAP_TARGET is process-wide: a target no other test's markers name keeps this test
+        // from deciding their tenants.
+        let target = format!("http://127.0.0.1:1#swap-test-{}", uuid::Uuid::new_v4());
+        let base = tempfile::tempdir().unwrap();
+        let moved = tempfile::tempdir().unwrap();
+        let unmoved = tempfile::tempdir().unwrap();
+        std::fs::write(
+            moved.path().join(space::EMBEDDER_MARKER),
+            format!("{target}\n"),
+        )
+        .unwrap();
+        std::fs::write(
+            unmoved.path().join(space::EMBEDDER_MARKER),
+            "http://127.0.0.1:1#old",
+        )
+        .unwrap();
+
+        begin_swap(base.path(), &target).unwrap();
+        assert!(base.path().join(PRIMARY_SWAP_FILE).exists());
+        let decided = runtime_choice(moved.path()).map(|(id, _)| id);
+        let undecided = runtime_choice(unmoved.path()).map(|(id, _)| id);
+        let current = swap_target();
+        end_swap(base.path()).unwrap();
+
+        assert_eq!(decided.as_deref(), Some(target.as_str()));
+        assert_ne!(undecided.as_deref(), Some(target.as_str()));
+        assert_eq!(current.as_deref(), Some(target.as_str()));
+        assert!(!base.path().join(PRIMARY_SWAP_FILE).exists());
+        end_swap(base.path()).expect("ending no swap is not an error");
     }
 }

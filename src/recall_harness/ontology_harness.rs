@@ -206,6 +206,8 @@ pub fn generate_ontology_fixtures(items: usize) -> (Vec<CorpusItem>, Vec<SmokeCa
                 corpus_item_id: person_id.clone(),
                 grade: 3,
             }],
+            scope: None,
+            objective: None,
         });
         // Control: name the person directly (BM25-solvable) → proves the corpus is
         // retrievable, so the type-qualified vs control gap isolates the rerank.
@@ -218,6 +220,8 @@ pub fn generate_ontology_fixtures(items: usize) -> (Vec<CorpusItem>, Vec<SmokeCa
                 corpus_item_id: person_id,
                 grade: 3,
             }],
+            scope: None,
+            objective: None,
         });
     }
     (corpus, cases)

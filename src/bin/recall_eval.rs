@@ -59,6 +59,11 @@ enum Suite {
     /// and decisions threaded by episode, among unthreaded project notes. Measures recall
     /// off dialogue, where adjacency is an episode chain. Not gated.
     AgentEpisodes,
+    /// Which project or branch is asking: 204 questions whose gold has twins in other projects
+    /// or on another branch that differ only in their value. Recall takes no scope, so this
+    /// reads the scope-blind floor (1/6 p@1 on `scope_project`, 1/2 on `scope_branch`).
+    /// Diagnostic, not gated.
+    Scoped,
 }
 
 impl Suite {
@@ -70,6 +75,7 @@ impl Suite {
             Suite::LocomoGate => "locomo-gate",
             Suite::Directional => "directional",
             Suite::AgentEpisodes => "agent-episodes",
+            Suite::Scoped => "scoped",
         }
     }
 
@@ -98,6 +104,10 @@ impl Suite {
             Suite::AgentEpisodes => Some((
                 fx::manifest_path(fx::AGENT_EPISODES_CORPUS_PATH),
                 fx::manifest_path(fx::AGENT_EPISODES_CASES_PATH),
+            )),
+            Suite::Scoped => Some((
+                fx::manifest_path(fx::SCOPED_CORPUS_PATH),
+                fx::manifest_path(fx::SCOPED_CASES_PATH),
             )),
         }
     }

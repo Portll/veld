@@ -199,7 +199,7 @@ impl RerankSetting {
 /// default at that run's `git_sha`, so a code change to a default is measured by the gate as
 /// code, and only an operator override is refused across. A report written before this
 /// field existed is read as no overrides: the gate workflow has never set one.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct RetrievalDials {
     /// The `date_window_leg` dial: `None` is the engine default (on).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -222,15 +222,27 @@ pub struct RetrievalDials {
     /// The `turn_context_embedding` dial: `None` is the engine default (off).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn_context_embedding: Option<bool>,
+    /// The `turn_derivation` dial: `None` is the engine default (on).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_derivation: Option<bool>,
     /// The `neighbour_expansion` dial: `None` is the engine default (on).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub neighbour_expansion: Option<bool>,
     /// The `neighbour_expansion_top` dial: `None` is the engine default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub neighbour_expansion_top: Option<usize>,
-    /// The `neighbour_expansion_predecessor` dial: `None` is the engine default (off).
+    /// The `neighbour_expansion_predecessor` dial: `None` is the engine default (on).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub neighbour_expansion_predecessor: Option<bool>,
+    /// The `neighbour_expansion_decay` dial: `None` is the engine default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub neighbour_expansion_decay: Option<f32>,
+    /// The `neighbour_expansion_predecessor_decay` dial: `None` follows the rerank dial.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub neighbour_expansion_predecessor_decay: Option<f32>,
+    /// The `neighbour_expansion_predecessor_lift_only` dial: `None` is the engine default (off).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub neighbour_expansion_predecessor_lift_only: Option<bool>,
 }
 
 fn sorted(ids: &std::collections::HashSet<String>) -> Vec<String> {
@@ -250,9 +262,14 @@ impl RetrievalDials {
             enabled_signals: sorted(&dials.enabled_signals),
             turn_context: dials.turn_context,
             turn_context_embedding: dials.turn_context_embedding,
+            turn_derivation: dials.turn_derivation,
             neighbour_expansion: dials.neighbour_expansion,
             neighbour_expansion_top: dials.neighbour_expansion_top,
             neighbour_expansion_predecessor: dials.neighbour_expansion_predecessor,
+            neighbour_expansion_decay: dials.neighbour_expansion_decay,
+            neighbour_expansion_predecessor_decay: dials.neighbour_expansion_predecessor_decay,
+            neighbour_expansion_predecessor_lift_only: dials
+                .neighbour_expansion_predecessor_lift_only,
         }
     }
 
@@ -285,6 +302,9 @@ impl RetrievalDials {
         if let Some(v) = self.turn_context_embedding {
             set.push(format!("turn_context_embedding={v}"));
         }
+        if let Some(v) = self.turn_derivation {
+            set.push(format!("turn_derivation={v}"));
+        }
         if let Some(v) = self.neighbour_expansion {
             set.push(format!("neighbour_expansion={v}"));
         }
@@ -293,6 +313,15 @@ impl RetrievalDials {
         }
         if let Some(v) = self.neighbour_expansion_predecessor {
             set.push(format!("neighbour_expansion_predecessor={v}"));
+        }
+        if let Some(v) = self.neighbour_expansion_decay {
+            set.push(format!("neighbour_expansion_decay={v}"));
+        }
+        if let Some(v) = self.neighbour_expansion_predecessor_decay {
+            set.push(format!("neighbour_expansion_predecessor_decay={v}"));
+        }
+        if let Some(v) = self.neighbour_expansion_predecessor_lift_only {
+            set.push(format!("neighbour_expansion_predecessor_lift_only={v}"));
         }
         if set.is_empty() {
             "engine defaults".to_string()

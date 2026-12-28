@@ -128,6 +128,25 @@
       "response": "ABTestResponse"
     },
     {
+      "method": "GET",
+      "path": "/api/admin/embedder/swap",
+      "handler": "embedder_swap::status",
+      "response": "opaque"
+    },
+    {
+      "method": "POST",
+      "path": "/api/admin/embedder/swap",
+      "handler": "embedder_swap::begin",
+      "body": "StartRequest",
+      "response": "opaque"
+    },
+    {
+      "method": "POST",
+      "path": "/api/admin/embedder/swap/cancel",
+      "handler": "embedder_swap::cancel",
+      "response": "opaque"
+    },
+    {
       "method": "POST",
       "path": "/api/admin/replication/follow",
       "handler": "replication::follow",
@@ -854,6 +873,19 @@
       "handler": "consolidation::repair_vector_index",
       "body": "RepairIndexRequest",
       "response": "RepairIndexResponse"
+    },
+    {
+      "method": "GET",
+      "path": "/api/index/repair/mode",
+      "handler": "consolidation::get_repair_mode",
+      "response": "RepairModeResponse"
+    },
+    {
+      "method": "POST",
+      "path": "/api/index/repair/mode",
+      "handler": "consolidation::set_repair_mode",
+      "body": "RepairModeRequest",
+      "response": "RepairModeResponse"
     },
     {
       "method": "POST",
@@ -3488,37 +3520,6 @@
         }
       ]
     },
-    "BackendCensus": {
-      "name": "BackendCensus",
-      "file": "src/storage/boot_guard.rs",
-      "doc": "Tenants holding at least one memory, per backend, measured at boot.",
-      "kind": "struct",
-      "fields": [
-        {
-          "name": "rocksdb",
-          "type": "usize",
-          "required": true
-        },
-        {
-          "name": "redb",
-          "type": "Option<usize>",
-          "required": false,
-          "doc": "`None` when this build cannot read redb, which is unknown rather than zero.",
-          "refs": [
-            "Option"
-          ]
-        },
-        {
-          "name": "measured_at",
-          "type": "chrono::DateTime<chrono::Utc>",
-          "required": true,
-          "refs": [
-            "DateTime",
-            "Utc"
-          ]
-        }
-      ]
-    },
     "BacklogReport": {
       "name": "BacklogReport",
       "file": "src/memory/embedding_backlog.rs",
@@ -3968,6 +3969,19 @@
             "default when absent"
           ],
           "doc": "Per-item repository — see [`RememberRequest::repo`]. An invalid one fails its item.",
+          "refs": [
+            "Option",
+            "String"
+          ]
+        },
+        {
+          "name": "branch",
+          "type": "Option<String>",
+          "required": false,
+          "notes": [
+            "default when absent"
+          ],
+          "doc": "Per-item branch — see [`RememberRequest::branch`]. An invalid one, or one without `repo`, fails its item.",
           "refs": [
             "Option",
             "String"
@@ -5218,6 +5232,18 @@
           ]
         },
         {
+          "name": "turn_derivation",
+          "type": "Option<bool>",
+          "required": false,
+          "notes": [
+            "default when absent"
+          ],
+          "doc": "Whether `remember` writes into a linked memory the episode links its writer left out: the conversation key as `episode_id`, the prior turn resolved from that key as `preceding_memory_id`, and the next `sequence_number` (see `memory::index_text::thread_links`). The successor index and neighbour expansion read those links from the record. `None` keeps the engine default, which is on; `Some(false)` stores the record as the writer sent it.",
+          "refs": [
+            "Option"
+          ]
+        },
+        {
           "name": "neighbour_expansion",
           "type": "Option<bool>",
           "required": false,
@@ -5248,7 +5274,43 @@
           "notes": [
             "default when absent"
           ],
-          "doc": "Whether neighbour expansion also brings in the turn each ranked turn follows (its `preceding_memory_id`). `None` keeps the engine default, which is off.",
+          "doc": "Whether neighbour expansion also brings in the turn each ranked turn follows (its `preceding_memory_id`). `None` keeps the engine default, which is on: a question asked in the words of a reply reaches the turn that caused it.",
+          "refs": [
+            "Option"
+          ]
+        },
+        {
+          "name": "neighbour_expansion_decay",
+          "type": "Option<f32>",
+          "required": false,
+          "notes": [
+            "default when absent"
+          ],
+          "doc": "The fraction of its parent's fused score a successor joins the pool at. `None` keeps [`crate::constants::NEIGHBOUR_EXPANSION_SCORE_DECAY`]; sanitised to `0..=1`.",
+          "refs": [
+            "Option"
+          ]
+        },
+        {
+          "name": "neighbour_expansion_predecessor_decay",
+          "type": "Option<f32>",
+          "required": false,
+          "notes": [
+            "default when absent"
+          ],
+          "doc": "The fraction of its parent's fused score a predecessor joins the pool at. `None` keeps [`crate::constants::NEIGHBOUR_EXPANSION_SCORE_DECAY`] when the cross-encoder runs and [`crate::constants::NEIGHBOUR_EXPANSION_PREDECESSOR_DECAY_UNRERANKED`] when it does not: with nothing to re-sort the pool, a predecessor at 0.95 of the rank-1 hit takes rank 2 on no signal of its own. Sanitised to `0..=1`.",
+          "refs": [
+            "Option"
+          ]
+        },
+        {
+          "name": "neighbour_expansion_predecessor_lift_only",
+          "type": "Option<bool>",
+          "required": false,
+          "notes": [
+            "default when absent"
+          ],
+          "doc": "Whether a predecessor is only lifted, never added: it is returned only when it is already in the fused pool. `None` keeps the engine default, which is off.",
           "refs": [
             "Option"
           ]
@@ -5607,6 +5669,30 @@
             "default when absent"
           ],
           "doc": "Layer 5.37 person-density boost ceiling for people questions; `0` disables. Default `constants::PEOPLE_BOOST_MAX`.",
+          "refs": [
+            "Option"
+          ]
+        },
+        {
+          "name": "scope_boost",
+          "type": "Option<f32>",
+          "required": false,
+          "notes": [
+            "default when absent"
+          ],
+          "doc": "Layer 5.375 scope preference weight for memories from the repository and branch a question is asked from; `0` disables. Default `constants::SCOPE_BOOST`.",
+          "refs": [
+            "Option"
+          ]
+        },
+        {
+          "name": "objective_kappa",
+          "type": "Option<f32>",
+          "required": false,
+          "notes": [
+            "default when absent"
+          ],
+          "doc": "Objective lensing weight for the graph walk: an edge between entities the query's objective names conducts up to `1 + objective_kappa` times its weight; `0` disables. Default `constants::OBJECTIVE_KAPPA`.",
           "refs": [
             "Option"
           ]
@@ -10414,6 +10500,10 @@
         {
           "name": "Intention",
           "doc": "Prospective memory - future intention/reminder (SHO-116) Filtered from normal recall, surfaces via dedicated reminder queries or when context triggers via spreading activation"
+        },
+        {
+          "name": "Episodic",
+          "doc": "An episode: something that HAPPENED, in sequence, rather than a fact that is true."
         }
       ]
     },
@@ -13124,13 +13214,23 @@
           ]
         },
         {
-          "name": "tenants_with_data",
-          "type": "crate::storage::boot_guard::BackendCensus",
-          "required": true,
-          "doc": "Tenants holding data on each backend at boot. `users_count` over an empty store is the 2026-09-10 outage; this is what tells the two apart.",
+          "name": "embedder_swap",
+          "type": "Option<super::embedder_swap::SwapStatus>",
+          "required": false,
+          "notes": [
+            "omitted when empty"
+          ],
+          "doc": "The primary-embedder swap, once one has started in this process.",
           "refs": [
-            "BackendCensus"
+            "Option",
+            "SwapStatus"
           ]
+        },
+        {
+          "name": "has_tenant_data",
+          "type": "bool",
+          "required": true,
+          "doc": "Whether any tenant holds data, at boot."
         },
         {
           "name": "embedding_spaces",
@@ -13176,6 +13276,24 @@
             "Vec",
             "LatchSnapshot"
           ]
+        },
+        {
+          "name": "embedder_fallbacks",
+          "type": "u64",
+          "required": true,
+          "doc": "Embeddings produced by the fallback path because the embedder was unavailable."
+        },
+        {
+          "name": "encryption_at_rest",
+          "type": "&'static str",
+          "required": true,
+          "doc": "Whether the store is encrypted at rest: `enabled` or `disabled`."
+        },
+        {
+          "name": "write_divergences",
+          "type": "u64",
+          "required": true,
+          "doc": "Writes that landed in the primary store but not in a derived store."
         }
       ]
     },
@@ -18887,6 +19005,27 @@
         }
       ]
     },
+    "OrphanRepairMode": {
+      "name": "OrphanRepairMode",
+      "file": "src/memory/orphan_repair.rs",
+      "doc": "What the orphan repair may do, one value for the whole process.",
+      "kind": "enum",
+      "representation": "externally tagged: a bare string for a unit variant, `{\"<variant>\": <payload>}` otherwise",
+      "variants": [
+        {
+          "name": "on",
+          "doc": "Repairs run at tenant load, in heavy maintenance and on request."
+        },
+        {
+          "name": "off",
+          "doc": "No repair starts on its own, and one that started on its own stops before its next memory. A requested repair runs."
+        },
+        {
+          "name": "pause",
+          "doc": "No repair starts, and a running one waits before its next memory until the mode changes: `on` resumes it, `off` stops it unless it was requested."
+        }
+      ]
+    },
     "OwnSessionBody": {
       "name": "OwnSessionBody",
       "file": "src/handlers/user_admin.rs",
@@ -19616,6 +19755,32 @@
             "default when absent"
           ],
           "doc": "Surface only memories scoped to this repository slug, and scope auto-ingested memories to it. Todos, reminders and facts are not scoped.",
+          "refs": [
+            "Option",
+            "String"
+          ]
+        },
+        {
+          "name": "scope",
+          "type": "Option<super::types::ScopeRequest>",
+          "required": false,
+          "notes": [
+            "default when absent"
+          ],
+          "doc": "Where the context is asked from. Memories from this repository and branch are preferred by the `scope_boost` dial; none is hidden. `repo` above is the filter.",
+          "refs": [
+            "Option",
+            "ScopeRequest"
+          ]
+        },
+        {
+          "name": "objective",
+          "type": "Option<String>",
+          "required": false,
+          "notes": [
+            "default when absent"
+          ],
+          "doc": "What the caller is working on, as free text (a plan and task title, say). The graph walk conducts more strongly between entities it names, weighed by the `objective_kappa` dial; nothing is hidden.",
           "refs": [
             "Option",
             "String"
@@ -21431,8 +21596,24 @@
         {
           "name": "tags",
           "type": "Vec<String>",
-          "required": true,
+          "required": false,
+          "notes": [
+            "default when absent"
+          ],
           "doc": "Tags to search for (returns memories matching ANY of these tags)",
+          "refs": [
+            "Vec",
+            "String"
+          ]
+        },
+        {
+          "name": "all_tags",
+          "type": "Vec<String>",
+          "required": false,
+          "notes": [
+            "default when absent"
+          ],
+          "doc": "Tags a memory must carry every one of, on top of matching `tags`; with `tags` empty a memory matches on these alone. Applied before `limit`, so `kind:decision` with `project:veld` returns the newest decisions in that project, not the newest decisions of any project with the rest filtered out afterwards.",
           "refs": [
             "Vec",
             "String"
@@ -21862,7 +22043,36 @@
           "name": "created_at",
           "type": "String",
           "required": true,
+          "doc": "When the memory was written: the date its content was mentioned.",
           "refs": [
+            "String"
+          ]
+        },
+        {
+          "name": "occurred",
+          "type": "Option<Vec<String>>",
+          "required": false,
+          "notes": [
+            "omitted when empty"
+          ],
+          "doc": "Dates the content says something happened, resolved against `created_at` (\"last Saturday\" in a memory written on 2023-05-08 reads `2023-05-06`). A day is `YYYY-MM-DD`, a month `YYYY-MM`, a year `YYYY`; an open or fuzzy one is prefixed `after `, `before ` or `around `. Resolved when the memory is returned and never stored or indexed, so it does not move ranking. Absent when the content names no date that resolves.",
+          "refs": [
+            "Option",
+            "Vec",
+            "String"
+          ]
+        },
+        {
+          "name": "planned",
+          "type": "Option<Vec<String>>",
+          "required": false,
+          "notes": [
+            "omitted when empty"
+          ],
+          "doc": "Dates the content says something is planned for, in the same form as `occurred`.",
+          "refs": [
+            "Option",
+            "Vec",
             "String"
           ]
         },
@@ -22157,6 +22367,32 @@
           ]
         },
         {
+          "name": "scope",
+          "type": "Option<ScopeRequest>",
+          "required": false,
+          "notes": [
+            "default when absent"
+          ],
+          "doc": "Where the question is asked from. Memories from this repository and branch are preferred by the `scope_boost` dial; none is hidden. `repo` above is the filter.",
+          "refs": [
+            "Option",
+            "ScopeRequest"
+          ]
+        },
+        {
+          "name": "objective",
+          "type": "Option<String>",
+          "required": false,
+          "notes": [
+            "default when absent"
+          ],
+          "doc": "What the caller is working on, as free text (a plan and task title, say). The graph walk conducts more strongly between entities it names, weighed by the `objective_kappa` dial; nothing is hidden.",
+          "refs": [
+            "Option",
+            "String"
+          ]
+        },
+        {
           "name": "episode_id",
           "type": "Option<String>",
           "required": false,
@@ -22180,6 +22416,28 @@
           "refs": [
             "Option",
             "String"
+          ]
+        },
+        {
+          "name": "fast",
+          "type": "bool",
+          "required": false,
+          "notes": [
+            "default when absent"
+          ],
+          "doc": "Latency-bounded recall for prompt hooks: the vector and BM25 legs only, and no reminders, todos, facts or lineage in the response."
+        },
+        {
+          "name": "min_score",
+          "type": "Option<f32>",
+          "required": false,
+          "notes": [
+            "default when absent",
+            "score"
+          ],
+          "doc": "Drop memories whose `score` is below this floor, in 0..=1. `score` is relative to the top result of this recall, so the floor trims a long tail; it is not a calibrated relevance threshold.",
+          "refs": [
+            "Option"
           ]
         }
       ]
@@ -22695,6 +22953,44 @@
             "Option",
             "String"
           ]
+        }
+      ]
+    },
+    "RedactionSummary": {
+      "name": "RedactionSummary",
+      "file": "src/redaction.rs",
+      "doc": "What was redacted, in a shape a client can read.",
+      "kind": "struct",
+      "fields": [
+        {
+          "name": "key",
+          "type": "usize",
+          "required": true
+        },
+        {
+          "name": "private_key",
+          "type": "usize",
+          "required": true
+        },
+        {
+          "name": "token",
+          "type": "usize",
+          "required": true
+        },
+        {
+          "name": "login",
+          "type": "usize",
+          "required": true
+        },
+        {
+          "name": "secret",
+          "type": "usize",
+          "required": true
+        },
+        {
+          "name": "total",
+          "type": "usize",
+          "required": true
         }
       ]
     },
@@ -23889,6 +24185,19 @@
             "Option",
             "String"
           ]
+        },
+        {
+          "name": "branch",
+          "type": "Option<String>",
+          "required": false,
+          "notes": [
+            "default when absent"
+          ],
+          "doc": "Branch of `repo` this memory was written on, e.g. `\"main\"`. Recorded on the same [`crate::memory::facets::Place::Repo`] and preferred by recall's `scope` when it names the same branch. Only meaningful with `repo`: a branch without one is refused (400).",
+          "refs": [
+            "Option",
+            "String"
+          ]
         }
       ]
     },
@@ -23910,6 +24219,19 @@
           "name": "success",
           "type": "bool",
           "required": true
+        },
+        {
+          "name": "redacted",
+          "type": "Option<crate::redaction::RedactionSummary>",
+          "required": false,
+          "notes": [
+            "omitted when empty"
+          ],
+          "doc": "What was redacted from the stored content, when anything was.",
+          "refs": [
+            "Option",
+            "RedactionSummary"
+          ]
         }
       ]
     },
@@ -24142,6 +24464,38 @@
           "name": "is_healthy",
           "type": "bool",
           "required": true
+        }
+      ]
+    },
+    "RepairModeRequest": {
+      "name": "RepairModeRequest",
+      "file": "src/handlers/types.rs",
+      "doc": "Body of `POST /api/index/repair/mode`.",
+      "kind": "struct",
+      "fields": [
+        {
+          "name": "mode",
+          "type": "OrphanRepairMode",
+          "required": true,
+          "refs": [
+            "OrphanRepairMode"
+          ]
+        }
+      ]
+    },
+    "RepairModeResponse": {
+      "name": "RepairModeResponse",
+      "file": "src/handlers/types.rs",
+      "doc": "Reply of `GET` and `POST /api/index/repair/mode`: the mode now in force.",
+      "kind": "struct",
+      "fields": [
+        {
+          "name": "mode",
+          "type": "OrphanRepairMode",
+          "required": true,
+          "refs": [
+            "OrphanRepairMode"
+          ]
         }
       ]
     },
@@ -25304,6 +25658,36 @@
           "doc": "How the sample was drawn, when `sampled`.",
           "refs": [
             "Option"
+          ]
+        }
+      ]
+    },
+    "ScopeRequest": {
+      "name": "ScopeRequest",
+      "file": "src/handlers/types.rs",
+      "doc": "Where a recall is asked from: the asker's repository and, when known, its branch.",
+      "kind": "struct",
+      "fields": [
+        {
+          "name": "repo",
+          "type": "String",
+          "required": true,
+          "doc": "Repository slug, compared ASCII case-insensitively.",
+          "refs": [
+            "String"
+          ]
+        },
+        {
+          "name": "branch",
+          "type": "Option<String>",
+          "required": false,
+          "notes": [
+            "default when absent"
+          ],
+          "doc": "Branch the asker has checked out, compared exactly.",
+          "refs": [
+            "Option",
+            "String"
           ]
         }
       ]
@@ -27192,6 +27576,22 @@
         }
       ]
     },
+    "StartRequest": {
+      "name": "StartRequest",
+      "file": "src/handlers/embedder_swap.rs",
+      "kind": "struct",
+      "fields": [
+        {
+          "name": "id",
+          "type": "String",
+          "required": true,
+          "doc": "A canonical embedder id: `nomic…`, `minilm…`, `arctic…` or `http(s)://host#model`.",
+          "refs": [
+            "String"
+          ]
+        }
+      ]
+    },
     "StatsQuery": {
       "name": "StatsQuery",
       "file": "src/handlers/users.rs",
@@ -27409,6 +27809,203 @@
           "doc": "Tags associated with the memory",
           "refs": [
             "Vec",
+            "String"
+          ]
+        }
+      ]
+    },
+    "SwapPhase": {
+      "name": "SwapPhase",
+      "file": "src/handlers/embedder_swap.rs",
+      "kind": "enum",
+      "representation": "externally tagged: a bare string for a unit variant, `{\"<variant>\": <payload>}` otherwise",
+      "variants": [
+        {
+          "name": "probe"
+        },
+        {
+          "name": "prepare"
+        },
+        {
+          "name": "walk"
+        },
+        {
+          "name": "chunks"
+        },
+        {
+          "name": "graph"
+        },
+        {
+          "name": "cut_over"
+        },
+        {
+          "name": "promote"
+        }
+      ]
+    },
+    "SwapState": {
+      "name": "SwapState",
+      "file": "src/handlers/embedder_swap.rs",
+      "kind": "enum",
+      "representation": "externally tagged: a bare string for a unit variant, `{\"<variant>\": <payload>}` otherwise",
+      "variants": [
+        {
+          "name": "idle"
+        },
+        {
+          "name": "running"
+        },
+        {
+          "name": "completed"
+        },
+        {
+          "name": "failed"
+        },
+        {
+          "name": "cancelled"
+        }
+      ]
+    },
+    "SwapStatus": {
+      "name": "SwapStatus",
+      "file": "src/handlers/embedder_swap.rs",
+      "kind": "struct",
+      "fields": [
+        {
+          "name": "state",
+          "type": "SwapState",
+          "required": true,
+          "refs": [
+            "SwapState"
+          ]
+        },
+        {
+          "name": "target",
+          "type": "Option<String>",
+          "required": false,
+          "notes": [
+            "omitted when empty"
+          ],
+          "refs": [
+            "Option",
+            "String"
+          ]
+        },
+        {
+          "name": "from",
+          "type": "Option<String>",
+          "required": false,
+          "notes": [
+            "omitted when empty"
+          ],
+          "refs": [
+            "Option",
+            "String"
+          ]
+        },
+        {
+          "name": "started_at",
+          "type": "Option<DateTime<Utc>>",
+          "required": false,
+          "notes": [
+            "omitted when empty"
+          ],
+          "refs": [
+            "Option",
+            "DateTime",
+            "Utc"
+          ]
+        },
+        {
+          "name": "finished_at",
+          "type": "Option<DateTime<Utc>>",
+          "required": false,
+          "notes": [
+            "omitted when empty"
+          ],
+          "refs": [
+            "Option",
+            "DateTime",
+            "Utc"
+          ]
+        },
+        {
+          "name": "pass",
+          "type": "usize",
+          "required": true
+        },
+        {
+          "name": "tenants_total",
+          "type": "usize",
+          "required": true
+        },
+        {
+          "name": "tenants_done",
+          "type": "usize",
+          "required": true
+        },
+        {
+          "name": "tenant",
+          "type": "Option<String>",
+          "required": false,
+          "notes": [
+            "omitted when empty"
+          ],
+          "refs": [
+            "Option",
+            "String"
+          ]
+        },
+        {
+          "name": "phase",
+          "type": "Option<SwapPhase>",
+          "required": false,
+          "notes": [
+            "omitted when empty"
+          ],
+          "refs": [
+            "Option",
+            "SwapPhase"
+          ]
+        },
+        {
+          "name": "done",
+          "type": "usize",
+          "required": true
+        },
+        {
+          "name": "total",
+          "type": "usize",
+          "required": true
+        },
+        {
+          "name": "memories_kept",
+          "type": "usize",
+          "required": true
+        },
+        {
+          "name": "memories_promoted",
+          "type": "usize",
+          "required": true
+        },
+        {
+          "name": "failed",
+          "type": "Vec<TenantFailure>",
+          "required": true,
+          "refs": [
+            "Vec",
+            "TenantFailure"
+          ]
+        },
+        {
+          "name": "last_error",
+          "type": "Option<String>",
+          "required": false,
+          "notes": [
+            "omitted when empty"
+          ],
+          "refs": [
+            "Option",
             "String"
           ]
         }
@@ -27994,6 +28591,29 @@
             "default when absent"
           ],
           "doc": "When true, include facts that have been invalidated by contradiction detection."
+        }
+      ]
+    },
+    "TenantFailure": {
+      "name": "TenantFailure",
+      "file": "src/handlers/embedder_swap.rs",
+      "kind": "struct",
+      "fields": [
+        {
+          "name": "tenant",
+          "type": "String",
+          "required": true,
+          "refs": [
+            "String"
+          ]
+        },
+        {
+          "name": "error",
+          "type": "String",
+          "required": true,
+          "refs": [
+            "String"
+          ]
         }
       ]
     },
@@ -29807,7 +30427,20 @@
           "notes": [
             "default when absent"
           ],
-          "doc": "See [`RememberRequest::repo`]. On update a provided repo replaces the stored one.",
+          "doc": "See [`RememberRequest::repo`]. On update a provided repo replaces the stored repository and branch together, so a repo sent without `branch` clears the stored branch; an update that sends neither keeps both.",
+          "refs": [
+            "Option",
+            "String"
+          ]
+        },
+        {
+          "name": "branch",
+          "type": "Option<String>",
+          "required": false,
+          "notes": [
+            "default when absent"
+          ],
+          "doc": "See [`RememberRequest::branch`]. Only meaningful with `repo`: a branch without one is refused (400), so a stored branch cannot be changed apart from its repository.",
           "refs": [
             "Option",
             "String"

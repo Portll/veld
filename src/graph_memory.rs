@@ -4727,11 +4727,31 @@ impl GraphMemory {
         );
 
         let stored = self.store.get_cf(CF_EPISODES, key)?;
-        let previous: Option<EpisodicNode> = stored.as_deref().and_then(|bytes| {
-            bincode::serde::decode_from_slice::<EpisodicNode, _>(bytes, bincode::config::standard())
-                .ok()
-                .map(|(previous, _)| previous)
-        });
+        let previous: Option<EpisodicNode> = match stored.as_deref() {
+            Some(bytes) => {
+                match bincode::serde::decode_from_slice::<EpisodicNode, _>(
+                    bytes,
+                    bincode::config::standard(),
+                ) {
+                    Ok((previous, _)) => Some(previous),
+                    Err(e) => {
+                        // A record this binary cannot read is NOT the same as
+                        // "no previous episode": the rewrite below would leave
+                        // the stale index rows in place and the episode would
+                        // be invisible to episodic recall. Counted and
+                        // reported, not swallowed.
+                        crate::metrics::record_write_divergence("episode_decode");
+                        tracing::error!(
+                            error = %e,
+                            episode = %episode.uuid,
+                            "stored episode could not be decoded; its stale index rows will not be removed"
+                        );
+                        None
+                    }
+                }
+            }
+            None => None,
+        };
 
         // The record, both inverted indexes (entity -> episode, and the recency-ordered one),
         // and the removal of a rewrite's stale rows land in one batch, so a reader never sees
