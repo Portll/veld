@@ -39,6 +39,7 @@ use crate::graph_memory::{
     EdgeTier, EntityLabel, EntityNode, EpisodeSource, EpisodicNode, GraphMemory, GraphStats,
     LtpStatus, RelationType, RelationshipEdge,
 };
+use crate::memory::tag_sources::{TagSource, TagSources};
 use crate::memory::{
     query_parser, Experience, FeedbackStore, FileMemoryStore, MemoryConfig, MemoryId, MemoryStats,
     ProspectiveStore, SessionStore, TodoStore,
@@ -83,6 +84,26 @@ struct MultiUserMemoryManagerRotationHelper {
 
 #[cfg_attr(not(feature = "rocksdb"), allow(dead_code))]
 const CF_AUDIT: &str = "audit";
+
+/// Last audit timestamp handed out, in nanoseconds since the epoch.
+///
+/// The audit stores key a row by `user_id:timestamp_nanos`, so two events
+/// stamped in the same nanosecond overwrite each other. Concurrent writes for
+/// one user do land in the same nanosecond on a coarse clock, and so do
+/// back-to-back events on a frozen test clock. Every audit event therefore
+/// draws its timestamp from here: the wall clock when it has advanced, else
+/// one nanosecond past the previous stamp.
+static LAST_AUDIT_STAMP: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+
+fn next_audit_stamp(now_nanos: i64, last: &std::sync::atomic::AtomicI64) -> i64 {
+    use std::sync::atomic::Ordering;
+    let mut stamp = now_nanos;
+    let _ = last.fetch_update(Ordering::AcqRel, Ordering::Acquire, |prev| {
+        stamp = now_nanos.max(prev.saturating_add(1));
+        Some(stamp)
+    });
+    stamp
+}
 
 impl From<&AuditEvent> for AuditLogEntry {
     fn from(event: &AuditEvent) -> Self {
@@ -142,6 +163,11 @@ impl MultiUserMemoryManagerRotationHelper {
         Ok(removed_count)
     }
 }
+
+/// One journal purge of forgotten memories per tenant at a time.
+static JOURNAL_PURGE_LOCKS: std::sync::LazyLock<
+    dashmap::DashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>,
+> = std::sync::LazyLock::new(dashmap::DashMap::new);
 
 /// Multi-user Veld manager for the server runtime.
 pub struct MultiUserMemoryManager {
@@ -266,6 +292,15 @@ pub struct MultiUserMemoryManager {
     /// and ensures the sync TTL actually works across requests.
     pub slow_stores: DashMap<String, std::sync::Arc<crate::memory::slow_store::SlowStore>>,
 
+    /// Per-user creation locks for `slow_stores`. Two callers that both missed the cache
+    /// would each open SQLite, and the later insert would replace the store the earlier
+    /// caller had already handed out.
+    slow_store_init_locks: DashMap<String, Arc<parking_lot::Mutex<()>>>,
+
+    /// Slow stores opened, so tests can tell one open from two.
+    #[cfg(test)]
+    slow_store_opens: std::sync::atomic::AtomicUsize,
+
     /// Per-user BM25 (tantivy) index cache. Shared between the live
     /// [`crate::memory::Bm25Projection`] (which writes through it from
     /// the intent log) and any read-side hybrid-search reader that
@@ -286,6 +321,11 @@ pub struct MultiUserMemoryManager {
     /// (Vamana, BM25, Postgres) and we want one place to register them.
     pub journaled_writers:
         DashMap<String, std::sync::Arc<parking_lot::Mutex<crate::intent_log::JournaledWriter>>>,
+
+    /// Each tenant's [`crate::memory::Bm25DocumentSlot`]: bound by `get_user_memory`, read
+    /// by the tenant's BM25 projection. Kept for the process lifetime, so a writer opened
+    /// before an eviction reads the source the reopened memory system binds.
+    bm25_document_slots: DashMap<String, std::sync::Arc<crate::memory::Bm25DocumentSlot>>,
 
     /// One init-lock per tenant for the lazy `JournaledWriter` creation.
     /// Without this, two concurrent first-touch requests for the same
@@ -360,6 +400,58 @@ pub struct MultiUserMemoryManager {
     /// embedding, audit persistence). Shutdown closes it and waits, so the stores are not
     /// flushed or released under a write still in flight.
     pub task_tracker: tokio_util::task::TaskTracker,
+
+    /// How far replication followers have read each tenant's feed, for the
+    /// journal purge (kept only while the purge is on).
+    feed_floors: parking_lot::Mutex<crate::replication::FeedFloors>,
+
+    /// What this instance follows. While it follows a leader it is a read-only replica:
+    /// every tenant store shares the flag, so recall makes no usage writes and
+    /// maintenance changes no record.
+    pub replication: Arc<crate::replication::Replication>,
+
+    /// The primary-embedder swap in force, if any, and its progress.
+    pub embedder_swap: Arc<super::embedder_swap::EmbedderSwap>,
+}
+
+/// How many tenants [`MultiUserMemoryManager::close_all_tenants`] closes at once.
+const TENANT_CLOSE_WORKERS: usize = 8;
+
+/// One tenant's cached handles, taken out of the manager's maps to be closed together.
+/// Fields drop in declaration order: the journal writer (its deferred lanes, frame
+/// index and projection checkpoints) before the stores its projections read.
+struct TenantHandles {
+    writer: Option<Arc<parking_lot::Mutex<crate::intent_log::JournaledWriter>>>,
+    memory: Option<SharedUserMemory>,
+    graph: Option<Arc<parking_lot::RwLock<GraphMemory>>>,
+    slow_store: Option<Arc<crate::memory::slow_store::SlowStore>>,
+}
+
+impl TenantHandles {
+    /// Drop every handle and report whether a store stayed open because something
+    /// outside the tenant still holds it. The handles reference one another (the
+    /// memory system holds its graph, a projection its slow store), so the count is
+    /// read after the drop, not before.
+    fn close(self) -> bool {
+        let writer = self.writer.as_ref().map(Arc::downgrade);
+        let memory = self.memory.as_ref().map(Arc::downgrade);
+        let graph = self.graph.as_ref().map(Arc::downgrade);
+        let slow_store = self.slow_store.as_ref().map(Arc::downgrade);
+        drop(self);
+        still_open(&writer) || still_open(&memory) || still_open(&graph) || still_open(&slow_store)
+    }
+}
+
+fn still_open<T: ?Sized>(handle: &Option<std::sync::Weak<T>>) -> bool {
+    handle.as_ref().is_some_and(|h| h.strong_count() > 0)
+}
+
+/// What [`MultiUserMemoryManager::close_all_tenants`] closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TenantsClosed {
+    pub tenants: usize,
+    /// Tenants with a handle someone else still held; those stores close when it lets go.
+    pub held_elsewhere: usize,
 }
 
 /// Written into a tenant's directory by a backup restore and removed by the C2
@@ -403,6 +495,18 @@ impl Drop for TenantOpenWaiter<'_> {
     fn drop(&mut self) {
         self.0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
     }
+}
+
+/// The tenant's init lock was held for longer than a restore is willing to
+/// wait.
+///
+/// Its own type, so the HTTP layer can answer 503 rather than 500: the
+/// tenant is busy, not broken, and the caller should retry rather than treat
+/// it as a server fault.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("timed out waiting for the tenant's {which} lock")]
+pub struct RestoreLockTimeout {
+    pub which: &'static str,
 }
 
 impl MultiUserMemoryManager {
@@ -567,10 +671,13 @@ impl MultiUserMemoryManager {
             .max_capacity(server_config.max_users_in_memory as u64)
             .time_to_idle(std::time::Duration::from_secs(3600))
             .eviction_listener(move |key: Arc<String>, _value, cause| {
-                let cause_label = if cause == moka::notification::RemovalCause::Expired {
-                    "idle-timeout"
-                } else {
-                    "LRU"
+                let cause_label = match cause {
+                    moka::notification::RemovalCause::Expired => "idle-timeout",
+                    moka::notification::RemovalCause::Size => "LRU",
+                    // Restore, forget and the shutdown close remove graphs on purpose
+                    // and say so themselves.
+                    moka::notification::RemovalCause::Explicit
+                    | moka::notification::RemovalCause::Replaced => return,
                 };
                 info!(
                     "Evicted graph for user '{}' from memory cache ({})",
@@ -683,6 +790,18 @@ impl MultiUserMemoryManager {
             None
         };
 
+        if server_config.journal_forget_purge_age().is_some()
+            && std::env::var(super::admin::ADMIN_API_KEY_ENV).is_ok_and(|k| !k.trim().is_empty())
+        {
+            tracing::warn!(
+                days = server_config.journal_forget_purge_days,
+                "journal purge of forgotten memories is on, and this server can feed replication \
+                 followers: a Forget is erased only once every follower seen in the window has read \
+                 past it, but a follower that does not poll for longer than the window keeps the \
+                 memories forgotten meanwhile",
+            );
+        }
+        let base_path_for_floors = base_path.clone();
         let manager = Self {
             user_memories,
             audit_logs: Arc::new(DashMap::new()),
@@ -730,8 +849,12 @@ impl MultiUserMemoryManager {
             user_graph_init_locks: DashMap::new(),
             shared_rocksdb_cache,
             slow_stores: DashMap::new(),
+            slow_store_init_locks: DashMap::new(),
+            #[cfg(test)]
+            slow_store_opens: std::sync::atomic::AtomicUsize::new(0),
             bm25_indices: DashMap::new(),
             journaled_writers: DashMap::new(),
+            bm25_document_slots: DashMap::new(),
             journaled_writer_init_locks: DashMap::new(),
             reconciled_users: DashMap::new(),
             writes_closed: std::sync::atomic::AtomicBool::new(false),
@@ -752,6 +875,11 @@ impl MultiUserMemoryManager {
             // See `set_sleep_time_orchestrator()`.
             sleep_time_orchestrator: parking_lot::RwLock::new(None),
             task_tracker,
+            feed_floors: parking_lot::Mutex::new(crate::replication::FeedFloors::load(
+                &base_path_for_floors,
+            )),
+            replication: Arc::default(),
+            embedder_swap: Arc::default(),
         };
 
         info!("Running initial audit log rotation...");
@@ -1169,8 +1297,13 @@ impl MultiUserMemoryManager {
 
     /// Log audit event (non-blocking with background persistence)
     pub fn log_event(&self, user_id: &str, event_type: &str, memory_id: &str, details: &str) {
+        let now_nanos = chrono::Utc::now().timestamp_nanos_opt().unwrap_or_else(|| {
+            tracing::warn!("audit event timestamp outside i64 nanos range, using 0");
+            0
+        });
+        let stamp = next_audit_stamp(now_nanos, &LAST_AUDIT_STAMP);
         let event = AuditEvent {
-            timestamp: chrono::Utc::now(),
+            timestamp: chrono::DateTime::from_timestamp_nanos(stamp),
             event_type: event_type.to_string(),
             memory_id: memory_id.to_string(),
             details: details.to_string(),
@@ -1548,7 +1681,13 @@ impl MultiUserMemoryManager {
         user_mem.set_graph_memory(graph);
         // Wire up FeedbackStore for PIPE-9 (feedback momentum in all retrieval paths)
         user_mem.set_feedback_store(self.feedback_store.clone());
+        user_mem.set_owner_user_id(user_id);
+        user_mem.share_replica_readonly(self.replication.following_flag());
 
+        // Bound before the reconcile below opens the writer, so its BM25 projection
+        // replays with the source in place.
+        self.bm25_document_slot(user_id)
+            .bind(user_mem.bm25_document_source());
         let memory_arc: SharedUserMemory = Arc::new(parking_lot::RwLock::new(user_mem));
 
         self.user_memories
@@ -1621,6 +1760,16 @@ impl MultiUserMemoryManager {
     #[cfg(test)]
     pub(crate) fn user_graph_init_lock(&self, user_id: &str) -> Arc<parking_lot::Mutex<()>> {
         self.user_graph_init_locks
+            .entry(user_id.to_string())
+            .or_insert_with(|| Arc::new(parking_lot::Mutex::new(())))
+            .clone()
+    }
+
+    /// The lock `get_user_journaled_writer` opens `user_id`'s intent log and replays its
+    /// projections under, for the same use as [`Self::user_memory_init_lock`].
+    #[cfg(test)]
+    pub(crate) fn journaled_writer_init_lock(&self, user_id: &str) -> Arc<parking_lot::Mutex<()>> {
+        self.journaled_writer_init_locks
             .entry(user_id.to_string())
             .or_insert_with(|| Arc::new(parking_lot::Mutex::new(())))
             .clone()
@@ -1802,6 +1951,68 @@ impl MultiUserMemoryManager {
             memory.read().close_writes();
         }
         tenants.len()
+    }
+
+    /// Close every cached tenant now, [`TENANT_CLOSE_WORKERS`] at a time: its journal
+    /// writer, memory system, graph and slow store. Left to the last reference, each
+    /// tenant closed in turn as the runtime stopped, after "Server shutdown complete":
+    /// on 2026-10-29 the live server's 62 tenants held the process 9 s there, against
+    /// a 10 s bound past which the closes are cut off and the next open replays the
+    /// journal tail. Call after `flush_all_databases`. Blocking. A tenant something
+    /// reopens afterwards closes at process exit, as before.
+    pub fn close_all_tenants(&self) -> TenantsClosed {
+        let mut users: std::collections::BTreeSet<String> = self
+            .journaled_writers
+            .iter()
+            .map(|entry| entry.key().clone())
+            .collect();
+        users.extend(self.user_memories.iter().map(|(key, _)| key.to_string()));
+        users.extend(self.graph_memories.iter().map(|(key, _)| key.to_string()));
+        users.extend(self.slow_stores.iter().map(|entry| entry.key().clone()));
+
+        let tenants: Vec<TenantHandles> = users
+            .iter()
+            .map(|user_id| TenantHandles {
+                writer: self.journaled_writers.remove(user_id).map(|(_, w)| w),
+                memory: self.user_memories.remove(user_id),
+                graph: self.graph_memories.remove(user_id),
+                slow_store: self.slow_stores.remove(user_id).map(|(_, s)| s),
+            })
+            .collect();
+        // A removed entry stays referenced from the cache's pending write log until
+        // maintenance runs, which would keep its store open past the drop below.
+        self.user_memories.run_pending_tasks();
+        self.graph_memories.run_pending_tasks();
+        let count = tenants.len();
+        let held_elsewhere = std::sync::atomic::AtomicUsize::new(0);
+
+        let workers = std::thread::available_parallelism()
+            .map_or(1, |n| n.get())
+            .min(TENANT_CLOSE_WORKERS)
+            .min(count);
+        // The stores were dropped on runtime threads until now; keep that context.
+        let runtime = tokio::runtime::Handle::try_current().ok();
+        let queue = parking_lot::Mutex::new(tenants);
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                scope.spawn(|| {
+                    let _entered = runtime.as_ref().map(|handle| handle.enter());
+                    loop {
+                        // Popped in its own statement: a guard taken in the loop
+                        // condition would stay held through the close.
+                        let next = queue.lock().pop();
+                        let Some(tenant) = next else { break };
+                        if tenant.close() {
+                            held_elsewhere.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
+                    }
+                });
+            }
+        });
+        TenantsClosed {
+            tenants: count,
+            held_elsewhere: held_elsewhere.into_inner(),
+        }
     }
 
     pub fn flush_all_databases(&self) -> Result<()> {
@@ -2038,7 +2249,7 @@ impl MultiUserMemoryManager {
         // Retry with backoff for RocksDB lock contention (same pattern as get_user_memory).
         // Graph eviction drops synchronously so contention is rare, but possible on Windows
         // where file handle release can lag.
-        let graph_memory = {
+        let mut graph_memory = {
             let mut last_err = None;
             let mut created = None;
             for attempt in 0..4u32 {
@@ -2084,6 +2295,7 @@ impl MultiUserMemoryManager {
                 }
             }
         };
+        graph_memory.share_replica_readonly(self.replication.following_flag());
         let graph_arc = Arc::new(parking_lot::RwLock::new(graph_memory));
 
         self.graph_memories
@@ -2117,6 +2329,10 @@ impl MultiUserMemoryManager {
     ///
     /// SlowStores are cached per-user to avoid reopening SQLite on every request
     /// and to ensure the sync TTL actually works across calls.
+    ///
+    /// A miss opens SQLite and creates its schema on the calling thread, under a per-user
+    /// lock with a re-check inside it, as [`Self::get_user_memory`] does, so concurrent
+    /// misses make one store. Async code calls [`Self::get_user_slow_store_async`] instead.
     pub fn get_user_slow_store(
         &self,
         user_id: &str,
@@ -2125,9 +2341,22 @@ impl MultiUserMemoryManager {
             return Ok(store.clone());
         }
 
+        let lock = self
+            .slow_store_init_locks
+            .entry(user_id.to_string())
+            .or_insert_with(|| Arc::new(parking_lot::Mutex::new(())))
+            .clone();
+        let _guard = lock.lock();
+        if let Some(store) = self.slow_stores.get(user_id) {
+            return Ok(store.clone());
+        }
+
         let user_path = self.user_dir(user_id)?;
         std::fs::create_dir_all(&user_path)?;
         let db_path = user_path.join("slow_store.db");
+        #[cfg(test)]
+        self.slow_store_opens
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         // Full memory snapshots, like the journal: sealed under the same keystore.
         let store = std::sync::Arc::new(crate::memory::slow_store::SlowStore::open_with_encryptor(
             &db_path,
@@ -2135,6 +2364,30 @@ impl MultiUserMemoryManager {
         )?);
         self.slow_stores.insert(user_id.to_string(), store.clone());
         Ok(store)
+    }
+
+    /// [`Self::get_user_slow_store`] for async code, on the [`Self::get_user_graph_async`] model:
+    /// a cached store comes back at once; an open, which waits up to SQLite's busy timeout
+    /// while another connection holds the file, runs on the blocking pool.
+    pub async fn get_user_slow_store_async(
+        self: &Arc<Self>,
+        user_id: &str,
+    ) -> Result<std::sync::Arc<crate::memory::slow_store::SlowStore>> {
+        if let Some(store) = self.slow_stores.get(user_id) {
+            return Ok(store.clone());
+        }
+        let manager = Arc::clone(self);
+        let user_id = user_id.to_string();
+        tokio::task::spawn_blocking(move || manager.get_user_slow_store(&user_id))
+            .await
+            .context("slow store open task did not complete")?
+    }
+
+    /// Slow stores [`Self::get_user_slow_store`] has opened since this manager was built.
+    #[cfg(test)]
+    pub(crate) fn slow_store_opens(&self) -> usize {
+        self.slow_store_opens
+            .load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Get or create the per-tenant `Arc<BM25Index>`.
@@ -2179,6 +2432,14 @@ impl MultiUserMemoryManager {
         };
         self.bm25_indices.insert(user_id.to_string(), index.clone());
         Ok(index)
+    }
+
+    /// The tenant's BM25 document slot, created empty on first use.
+    fn bm25_document_slot(&self, user_id: &str) -> Arc<crate::memory::Bm25DocumentSlot> {
+        self.bm25_document_slots
+            .entry(user_id.to_string())
+            .or_default()
+            .clone()
     }
 
     /// Get or create a [`JournaledWriter`] for `user_id`.
@@ -2249,12 +2510,13 @@ impl MultiUserMemoryManager {
         // the frames appended after them; a hint that does not verify
         // against the file is ignored.
         let frame_index_hint = checkpoint_store.lock().frame_index();
-        let log = crate::intent_log::IntentLog::open_with_index(
+        let mut log = crate::intent_log::IntentLog::open_with_index(
             &log_path,
             journal_cryptor,
             frame_index_hint,
         )
         .with_context(|| format!("open intent log for user {user_id}"))?;
+        log.set_segment_bytes(self.server_config.intent_log_segment_bytes());
 
         // SQLite slow store projection — first in the replay pass.
         let slow_store = self.get_user_slow_store(user_id)?;
@@ -2336,11 +2598,22 @@ impl MultiUserMemoryManager {
                     distance_metric: crate::vector_db::DistanceMetric::default(),
                 },
             };
-            vamana_projections.push(crate::vector_db::VamanaProjection::lazy(
-                kind,
-                bootstrap,
-                checkpoint_store.clone(),
-            ));
+            // The primary text index holds the tenant's active space: the embedder this process
+            // runs, else what the corpus markers name. Bound before replay, so a log that
+            // spans an embedder change does not build it in the old space.
+            let active_space = (kind == crate::vector_db::VamanaEmbeddingKind::TextPrimary)
+                .then(|| {
+                    crate::embeddings::primary_embedder_info()
+                        .map(|info| {
+                            crate::embeddings::space::SpaceId::new(&info.model, info.dimension)
+                        })
+                        .or_else(|| crate::embeddings::space::corpus_space(&user_path))
+                })
+                .flatten();
+            vamana_projections.push(
+                crate::vector_db::VamanaProjection::lazy(kind, bootstrap, checkpoint_store.clone())
+                    .bind_space(active_space),
+            );
         }
 
         // Third projection: BM25 inverted index.
@@ -2350,7 +2623,7 @@ impl MultiUserMemoryManager {
         // replay the whole log rather than resuming from the checkpoint a past
         // index wrote. The marker stays until this replay has committed.
         let bm25_rebuilding = bm25_index.rebuild_pending();
-        let mut bm25_projection = if bm25_index.is_in_memory() || bm25_rebuilding {
+        let bm25_projection = if bm25_index.is_in_memory() || bm25_rebuilding {
             crate::memory::Bm25Projection::new_from_start(
                 bm25_index.clone(),
                 checkpoint_store.clone(),
@@ -2358,6 +2631,8 @@ impl MultiUserMemoryManager {
         } else {
             crate::memory::Bm25Projection::new(bm25_index.clone(), checkpoint_store.clone())
         };
+        let mut bm25_projection =
+            bm25_projection.with_document_slot(self.bm25_document_slot(user_id));
         // Fourth projection (default-OFF, gated by VELD_WIKI_RENDER): the
         // wiki render. Init or replay failure is non-fatal — the other
         // projections and the write path are unaffected; the wiki is simply
@@ -2701,8 +2976,8 @@ impl MultiUserMemoryManager {
             if mem.experience.content == new_content {
                 return Ok(false); // no real change
             }
-            mem.experience.content = new_content;
-            mem.experience.embeddings = None; // force re-embed / re-index
+            mem.experience.replace_content(new_content);
+            mem.experience.clear_primary_vector(); // force re-embed / re-index
             guard.update_memory_journaled(&mem)?;
             bincode::serde::encode_to_vec(&mem, bincode::config::standard())
                 .map_err(|e| anyhow::anyhow!("wiki edit-back bincode: {e}"))?
@@ -3020,11 +3295,165 @@ impl MultiUserMemoryManager {
         journaled
     }
 
+    /// Whether request handlers skip recall's usage writes (access bumps, reconsolidation,
+    /// coactivation edges, feedback): under the env gate, and always on a follower.
+    pub fn recall_readonly(&self) -> bool {
+        !self.replication.client_writes_allowed() || crate::memory::recall_readonly()
+    }
+
     /// Get graph statistics for a user
     pub fn get_user_graph_stats(&self, user_id: &str) -> Result<GraphStats> {
         let graph = self.get_user_graph(user_id)?;
         let graph_guard = graph.read();
         graph_guard.get_stats()
+    }
+
+    /// Heavy-cycle housekeeping: flush the stores and prune the per-tenant caches of
+    /// evicted tenants. It changes no record, so a follower runs it too.
+    fn heavy_cycle_housekeeping(&self) {
+        if let Err(e) = self.flush_all_databases() {
+            tracing::warn!("Periodic flush failed: {}", e);
+        }
+
+        // Prune init locks: remove entries for users no longer in cache.
+        // This prevents unbounded growth of the DashMaps over time.
+        let active_users: std::collections::HashSet<String> = self
+            .user_memories
+            .iter()
+            .map(|(id, _)| id.to_string())
+            .collect();
+        self.user_memory_init_locks
+            .retain(|user_id, _| active_users.contains(user_id));
+        self.user_graph_init_locks
+            .retain(|user_id, _| active_users.contains(user_id));
+        // Prune SlowStore cache for evicted users to prevent unbounded DashMap growth.
+        // Each SlowStore holds an open SQLite connection with 8MB page cache.
+        let pre_slow = self.slow_stores.len();
+        self.slow_stores
+            .retain(|user_id, _| active_users.contains(user_id));
+        let pruned_slow = pre_slow.saturating_sub(self.slow_stores.len());
+        if pruned_slow > 0 {
+            tracing::info!(
+                "Pruned SlowStore connections for {} evicted users ({} active)",
+                pruned_slow,
+                self.slow_stores.len()
+            );
+        }
+        // A lock someone holds or waits on is kept: dropping it would let the next caller
+        // open the store under a fresh lock beside the open already running.
+        self.slow_store_init_locks
+            .retain(|user_id, lock| active_users.contains(user_id) || Arc::strong_count(lock) > 1);
+
+        // Prune audit logs for evicted users to prevent unbounded DashMap growth.
+        // Each user's log can hold up to audit_max_entries_per_user entries (~2-5MB),
+        // and without pruning, entries persist long after the user's memory/graph are evicted.
+        let pre_audit = self.audit_logs.len();
+        self.audit_logs
+            .retain(|user_id, _| active_users.contains(user_id));
+        let pruned_audit = pre_audit.saturating_sub(self.audit_logs.len());
+        if pruned_audit > 0 {
+            tracing::info!(
+                "Pruned audit logs for {} evicted users ({} active)",
+                pruned_audit,
+                self.audit_logs.len()
+            );
+        }
+    }
+
+    /// Rebuild each cached tenant's vector index that has degraded past its threshold.
+    /// The forgets and updates a follower applies leave deleted vectors behind as a
+    /// leader's writes do, and the maintenance pass that compacts a leader's index does
+    /// not run here. The rebuild writes the index and its vector mappings, no record.
+    fn compact_vector_indexes(&self) {
+        let tenants: Vec<(String, SharedUserMemory)> = self
+            .user_memories
+            .iter()
+            .map(|(id, memory)| (id.to_string(), memory))
+            .collect();
+        for (user_id, memory) in tenants {
+            if let Err(e) = memory.read().auto_rebuild_index_if_needed() {
+                tracing::warn!(user_id = %user_id, "Index compaction failed: {e}");
+            }
+        }
+    }
+
+    /// Note that a replication follower asked for `user_id`'s frames after
+    /// `after_lsn`, for [`Self::purge_forgotten_journal`]. A fresh follower (no
+    /// cursor) needs no protection: it never applied what a purge erases.
+    pub fn note_feed_cursor(&self, user_id: &str, after_lsn: Option<u64>) {
+        let (Some(window), Some(after_lsn)) =
+            (self.server_config.journal_forget_purge_age(), after_lsn)
+        else {
+            return;
+        };
+        self.feed_floors
+            .lock()
+            .note(user_id, after_lsn, window, std::time::SystemTime::now());
+    }
+
+    /// Heavy cycle: erase from every open tenant's sealed journal segments the frames
+    /// of memories forgotten longer ago than the configured window. Off unless
+    /// VELD_JOURNAL_FORGET_PURGE_DAYS is set. Replay still reaches the same live state,
+    /// so a follower runs it too: its journal holds its own copies of what it applied.
+    fn purge_forgotten_journals(&self) {
+        if let Some(min_age) = self.server_config.journal_forget_purge_age() {
+            for (user_id_arc, _) in self.user_memories.iter() {
+                self.purge_forgotten_journal(user_id_arc.as_ref(), min_age);
+            }
+        }
+    }
+
+    /// Erase from `user_id`'s sealed journal segments the frames of memories
+    /// forgotten more than `min_age` ago (see [`crate::intent_log::purge`]). One
+    /// pass per tenant at a time; best effort, a failure is logged.
+    fn purge_forgotten_journal(&self, user_id: &str, min_age: std::time::Duration) {
+        let lock = JOURNAL_PURGE_LOCKS
+            .entry(user_id.to_string())
+            .or_default()
+            .clone();
+        let Ok(_purging) = lock.try_lock() else {
+            return;
+        };
+        let Ok(log) = self.user_dir(user_id).map(|dir| dir.join("intent.log")) else {
+            return;
+        };
+        if !log.is_file() {
+            return;
+        }
+        let now = std::time::SystemTime::now();
+        // A Forget a follower has not read yet stays: erased, it would never
+        // reach that follower, which would keep the memory.
+        let follower_floor = self
+            .feed_floors
+            .lock()
+            .floor(user_id, min_age, now)
+            .map(crate::intent_log::Lsn);
+        let outcome = self
+            .purpose_cryptor(user_id, "journal")
+            .and_then(|cryptor| {
+                crate::intent_log::purge::purge_forgotten(
+                    &log,
+                    cryptor.as_ref(),
+                    min_age,
+                    follower_floor,
+                    now,
+                )
+                .map_err(anyhow::Error::from)
+            });
+        match outcome {
+            Ok(report) if report.frames_dropped > 0 => tracing::info!(
+                user_id,
+                memories = report.memories_purged,
+                frames = report.frames_dropped,
+                segments = report.segments_rewritten,
+                bytes = report.bytes_reclaimed,
+                "erased the journal frames of forgotten memories",
+            ),
+            Ok(_) => {}
+            Err(e) => {
+                tracing::warn!(user_id, error = %e, "journal purge of forgotten memories failed")
+            }
+        }
     }
 
     /// Run maintenance on all cached user memories
@@ -3047,6 +3476,26 @@ impl MultiUserMemoryManager {
             tracing::debug!("Maintenance cycle {} (light — in-memory only)", cycle);
         }
 
+        // Decay write-back, tier promotion, compression, consolidation, fact extraction,
+        // graph strengthening and decay, sleep-time graduation and reminder cleanup all
+        // write derived state, and on a follower that state is the leader's: its frames
+        // bring every change maintenance makes there.
+        if !self.replication.client_writes_allowed() {
+            if is_heavy {
+                self.compact_vector_indexes();
+                self.purge_forgotten_journals();
+                self.heavy_cycle_housekeeping();
+            }
+            tracing::debug!(
+                "Maintenance cycle {} skipped its writes: this instance follows a leader",
+                cycle
+            );
+            return 0;
+        }
+        // A follow can land while the cycle runs, so each tenant and each later write
+        // phase asks again: a cycle that began on a leader stops writing there.
+        let followed_since = || !self.replication.client_writes_allowed();
+
         let decay_factor = self.server_config.activation_decay_factor;
         let mut total_processed = 0;
         #[cfg(feature = "multi-tenant")]
@@ -3068,6 +3517,9 @@ impl MultiUserMemoryManager {
         let mut total_facts_reinforced = 0;
 
         for user_id in user_ids {
+            if followed_since() {
+                break;
+            }
             let maintenance_result = if let Ok(memory_lock) = self.get_user_memory(&user_id) {
                 let memory = memory_lock.read();
                 #[cfg(feature = "multi-tenant")]
@@ -3093,6 +3545,9 @@ impl MultiUserMemoryManager {
             } else {
                 None
             };
+            if followed_since() {
+                break;
+            }
 
             // Direction 1: Edge strengthening + promotion boost propagation
             if let Some(ref result) = maintenance_result {
@@ -3248,7 +3703,7 @@ impl MultiUserMemoryManager {
         }
 
         #[cfg(feature = "multi-tenant")]
-        if self.server_config.multi_tenant_mode {
+        if self.server_config.multi_tenant_mode && !followed_since() {
             if let Err(error) = maintenance::run_maintenance_cycle(
                 &self.server_config.collective_store_dir,
                 &collective_weights,
@@ -3262,7 +3717,7 @@ impl MultiUserMemoryManager {
         // (R48). Both run only when the orchestrator is installed; both are
         // best-effort — a failure here does not abort the rest of the
         // maintenance cycle.
-        if is_heavy {
+        if is_heavy && !followed_since() {
             let orch_opt = self.sleep_time_orchestrator.read().clone();
             if let Some(orch) = orch_opt {
                 // R48: supersession-confidence decay across every user's
@@ -3291,6 +3746,9 @@ impl MultiUserMemoryManager {
                 // configured threshold.
                 let threshold = crate::memory::sleep_time::DEFAULT_GRADUATION_ACCESS_THRESHOLD;
                 for (user_id_arc, _) in self.user_memories.iter() {
+                    if followed_since() {
+                        break;
+                    }
                     let user_id = user_id_arc.as_ref();
                     if let Ok(user_mem) = self.get_user_memory(user_id) {
                         let user_mem_guard = user_mem.read();
@@ -3327,9 +3785,12 @@ impl MultiUserMemoryManager {
         // Per-user, isolated to each user's memory. Warms rhythm-predicted memories
         // into the session tier via add_shared (idempotent, size-bounded). Adds a
         // maintenance STEP; removes none. Best-effort — never aborts the cycle.
-        if is_heavy {
+        if is_heavy && !followed_since() {
             let mut total_warmed = 0usize;
             for (user_id_arc, _) in self.user_memories.iter() {
+                if followed_since() {
+                    break;
+                }
                 let user_id = user_id_arc.as_ref();
                 if let Ok(user_mem) = self.get_user_memory(user_id) {
                     let user_mem_guard = user_mem.read();
@@ -3345,7 +3806,7 @@ impl MultiUserMemoryManager {
         }
 
         // Heavy cycle: clean up old triggered/dismissed reminders (C4 fix)
-        if is_heavy {
+        if is_heavy && !followed_since() {
             for (user_id_arc, _) in self.user_memories.iter() {
                 let user_id = user_id_arc.as_ref();
                 match self.prospective_store.cleanup_old_tasks(user_id, 30) {
@@ -3368,52 +3829,20 @@ impl MultiUserMemoryManager {
             }
         }
 
+        if is_heavy {
+            self.purge_forgotten_journals();
+        }
+
         // Flush databases only on heavy cycles — flush triggers RocksDB compaction
         // which allocates significant C++ memory through Windows CRT
         if is_heavy {
-            if let Err(e) = self.flush_all_databases() {
-                tracing::warn!("Periodic flush failed: {}", e);
-            }
-
-            // Prune init locks: remove entries for users no longer in cache.
-            // This prevents unbounded growth of the DashMaps over time.
-            let active_users: std::collections::HashSet<String> = self
-                .user_memories
-                .iter()
-                .map(|(id, _)| id.to_string())
-                .collect();
-            self.user_memory_init_locks
-                .retain(|user_id, _| active_users.contains(user_id));
-            self.user_graph_init_locks
-                .retain(|user_id, _| active_users.contains(user_id));
-            // Prune SlowStore cache for evicted users to prevent unbounded DashMap growth.
-            // Each SlowStore holds an open SQLite connection with 8MB page cache.
-            let pre_slow = self.slow_stores.len();
-            self.slow_stores
-                .retain(|user_id, _| active_users.contains(user_id));
-            let pruned_slow = pre_slow.saturating_sub(self.slow_stores.len());
-            if pruned_slow > 0 {
-                tracing::info!(
-                    "Pruned SlowStore connections for {} evicted users ({} active)",
-                    pruned_slow,
-                    self.slow_stores.len()
-                );
-            }
-
-            // Prune audit logs for evicted users to prevent unbounded DashMap growth.
-            // Each user's log can hold up to audit_max_entries_per_user entries (~2-5MB),
-            // and without pruning, entries persist long after the user's memory/graph are evicted.
-            let pre_audit = self.audit_logs.len();
-            self.audit_logs
-                .retain(|user_id, _| active_users.contains(user_id));
-            let pruned_audit = pre_audit.saturating_sub(self.audit_logs.len());
-            if pruned_audit > 0 {
-                tracing::info!(
-                    "Pruned audit logs for {} evicted users ({} active)",
-                    pruned_audit,
-                    self.audit_logs.len()
-                );
-            }
+            self.heavy_cycle_housekeeping();
+        }
+        if followed_since() {
+            tracing::info!(
+                cycle,
+                "Maintenance cycle stopped writing part-way: this instance now follows a leader"
+            );
         }
 
         tracing::info!(
@@ -3555,8 +3984,12 @@ impl MultiUserMemoryManager {
     /// and emit `REMINDER_DUE` events to the broadcast channel.
     ///
     /// Called by the dedicated 60-second reminder scheduler in main.rs.
-    /// Returns the number of reminders triggered.
+    /// Returns the number of reminders triggered. None on a follower: reminders are
+    /// not replicated, and its leader fires them.
     pub fn check_and_emit_due_reminders(&self) -> usize {
+        if !self.replication.client_writes_allowed() {
+            return 0;
+        }
         let due_tasks = match self.prospective_store.get_all_due_tasks() {
             Ok(tasks) => tasks,
             Err(e) => {
@@ -3902,6 +4335,10 @@ impl MultiUserMemoryManager {
         max_lsn: Option<u64>,
     ) -> Result<Vec<String>> {
         const RELEASE_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+        // How long a restore waits for the tenant's init locks before giving
+        // up. Long enough for a store close, short enough that the caller
+        // gets an answer inside the request timeout.
+        const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
         // Work a recent write started can still hold the tenant and may need its graph to
         // finish, so it is let go before the tenant's open locks are taken.
         self.evict_user_and_wait_for_release(user_id, RELEASE_WAIT)?;
@@ -3918,8 +4355,17 @@ impl MultiUserMemoryManager {
             .entry(user_id.to_string())
             .or_insert_with(|| Arc::new(parking_lot::Mutex::new(())))
             .clone();
-        let _memory_guard = memory_lock.lock();
-        let _graph_guard = graph_lock.lock();
+        // The wait is BOUNDED. `parking_lot::Mutex::lock` has no timeout: a
+        // restore that waits on a tenant's init lock waits until the request
+        // timeout, and every concurrent write for that tenant waits with it —
+        // a stall that looks exactly like a healthy server. A bounded wait
+        // turns that into a 503 the caller can act on.
+        let _memory_guard = memory_lock
+            .try_lock_for(LOCK_WAIT)
+            .ok_or_else(|| anyhow::Error::new(RestoreLockTimeout { which: "memory" }))?;
+        let _graph_guard = graph_lock
+            .try_lock_for(LOCK_WAIT)
+            .ok_or_else(|| anyhow::Error::new(RestoreLockTimeout { which: "graph" }))?;
         self.evict_user_and_wait_for_release(user_id, RELEASE_WAIT)?;
 
         let restored = self.restore_user_stores(user_id, backup_id, max_lsn)?;
@@ -4084,14 +4530,26 @@ impl MultiUserMemoryManager {
                 false,
             )?;
             let staged_user = staging.join(live_user.file_name().unwrap_or_default());
+            // The journal's sealed segments as restored, and the live ones the
+            // backup does not hold, which go aside with the head they followed.
+            let segments: std::collections::BTreeSet<String> = [&staged_user, &live_user]
+                .into_iter()
+                .map(|dir| crate::intent_log::sealed_segments(&dir.join("intent.log")))
+                .collect::<Result<Vec<_>, _>>()?
+                .into_iter()
+                .flatten()
+                .filter_map(|s| s.path.file_name().map(|n| n.to_string_lossy().into_owned()))
+                .collect();
             let pairs: Vec<(std::path::PathBuf, std::path::PathBuf)> = [
                 "storage.redb",
                 "graph/graph.redb",
                 "intent.log",
                 "projection_checkpoints.bin",
             ]
-            .iter()
-            .map(|rel| (staged_user.join(rel), live_user.join(rel)))
+            .into_iter()
+            .map(str::to_string)
+            .chain(segments)
+            .map(|rel| (staged_user.join(&rel), live_user.join(&rel)))
             .collect();
 
             let writer = self.journaled_writers.get(user_id).map(|w| w.clone());
@@ -4210,17 +4668,19 @@ impl MultiUserMemoryManager {
         experience: &Experience,
         memory_id: &MemoryId,
     ) -> Result<()> {
-        self.rebuild_experience_graph_declared(user_id, experience, memory_id, &[])
+        self.rebuild_experience_graph_declared(user_id, experience, memory_id, &[], None)
     }
 
     /// [`rebuild_experience_graph`](Self::rebuild_experience_graph) with the writer's declared
-    /// entities, as [`process_experience_into_graph_declared`](Self::process_experience_into_graph_declared).
+    /// entities and tag provenance, as
+    /// [`process_experience_into_graph_declared`](Self::process_experience_into_graph_declared).
     pub fn rebuild_experience_graph_declared(
         &self,
         user_id: &str,
         experience: &Experience,
         memory_id: &MemoryId,
         declared: &[DeclaredEntity],
+        tag_sources: Option<&TagSources>,
     ) -> Result<()> {
         if let Ok(graph) = self.get_user_graph(user_id) {
             match graph.read().delete_episode(&memory_id.0) {
@@ -4236,7 +4696,13 @@ impl MultiUserMemoryManager {
                 ),
             }
         }
-        self.process_experience_into_graph_declared(user_id, experience, memory_id, declared)
+        self.process_experience_into_graph_declared(
+            user_id,
+            experience,
+            memory_id,
+            declared,
+            tag_sources,
+        )
     }
 
     /// Process an experience and extract entities/relationships into the graph
@@ -4253,7 +4719,7 @@ impl MultiUserMemoryManager {
         experience: &Experience,
         memory_id: &MemoryId,
     ) -> Result<()> {
-        self.process_experience_into_graph_declared(user_id, experience, memory_id, &[])
+        self.process_experience_into_graph_declared(user_id, experience, memory_id, &[], None)
     }
 
     /// [`process_experience_into_graph`](Self::process_experience_into_graph) plus the entities
@@ -4270,12 +4736,19 @@ impl MultiUserMemoryManager {
     /// Derived entities pass a stop list of words measured as hubs on a code-heavy store, and a
     /// derived entity already at `MAX_ENTITY_DEGREE` gets no new edges from this memory: at the
     /// cap, every new edge only bought a prune of an older one.
+    ///
+    /// `tag_sources` is the ledger row for the stored tags (see `crate::memory::tag_sources`).
+    /// With it, a causal edge forms only between names the writer or NER named: a caller tag, a
+    /// declared entity or an NER span. A YAKE or cold-start keyword, an ingest hint, a verb or a
+    /// regex term keeps `RelatedTo`. Without it, as on a path that records no provenance, any
+    /// name may take one.
     pub fn process_experience_into_graph_declared(
         &self,
         user_id: &str,
         experience: &Experience,
         memory_id: &MemoryId,
         declared: &[DeclaredEntity],
+        tag_sources: Option<&TagSources>,
     ) -> Result<()> {
         let graph = self.get_user_graph(user_id)?;
 
@@ -4302,6 +4775,11 @@ impl MultiUserMemoryManager {
         // A name the writer declared is the declared entity, not also a derived one.
         let declared_names: std::collections::HashSet<String> =
             declared.iter().map(|d| d.name.to_lowercase()).collect();
+
+        // The middle branch below reads `experience.entities`, which lists every tag, derived
+        // keywords included, so only the other two branches hold names NER produced.
+        let extracted_by_ner =
+            !experience.ner_entities.is_empty() || experience.entities.is_empty();
 
         // Use pre-extracted NER records for proper entity labels when available
         // This avoids redundant NER inference — the handler already ran NER in Pass 1
@@ -4358,6 +4836,30 @@ impl MultiUserMemoryManager {
                 }
             }
         };
+
+        // A keyword names no participant. In "A set B in motion." the keyword "set" sits between
+        // the two event names, so A -> set -> B would be typed causal in every chain that uses
+        // the phrase, and one entity would join them all.
+        let causal_named: Option<std::collections::HashSet<String>> = tag_sources.map(|sources| {
+            let ner_spans: &[crate::embeddings::ner::NerEntity] = if extracted_by_ner {
+                &extracted_entities
+            } else {
+                &[]
+            };
+            sources
+                .tags
+                .iter()
+                .filter(|t| {
+                    !t.redacted
+                        && matches!(
+                            t.source,
+                            TagSource::Caller | TagSource::Declared | TagSource::Ner
+                        )
+                })
+                .map(|t| t.tag.trim().to_lowercase())
+                .chain(ner_spans.iter().map(|e| e.text.trim().to_lowercase()))
+                .collect()
+        });
 
         // Filter noise entities
         let filtered_entities: Vec<_> = extracted_entities
@@ -4670,7 +5172,16 @@ impl MultiUserMemoryManager {
                 );
             }
             Err(e) => {
-                tracing::warn!("Failed to add episode: {}", e);
+                // The memory is stored and the episode is not: the two stores
+                // now disagree, and the memory is invisible to episodic
+                // recall. A warning says it happened; the counter says it is
+                // still happening, and `/health` carries the count.
+                crate::metrics::record_write_divergence("episodic_graph");
+                tracing::error!(
+                    error = %e,
+                    memory_id = %memory_id.0,
+                    "failed to add episode: the memory is stored but the episodic record is not"
+                );
             }
         }
 
@@ -4715,6 +5226,17 @@ impl MultiUserMemoryManager {
                 })
             })
             .collect();
+        let causal_candidate: Vec<bool> = entity_uuids
+            .iter()
+            .enumerate()
+            .map(|(k, (name, _))| {
+                !fragment_of_comention[k]
+                    && (declared_weight[k].is_some()
+                        || causal_named
+                            .as_ref()
+                            .is_none_or(|named| named.contains(&name.trim().to_lowercase())))
+            })
+            .collect();
 
         let mut hub_edges_skipped = 0u64;
         for i in 0..entity_uuids.len() {
@@ -4732,17 +5254,15 @@ impl MultiUserMemoryManager {
                     declared_strength.unwrap_or_else(|| EdgeTier::L1Working.initial_weight());
                 let mut from_entity = entity_uuids[i].1;
                 let mut to_entity = entity_uuids[j].1;
-                let cue_hit =
-                    if extract_predicates && !fragment_of_comention[i] && !fragment_of_comention[j]
-                    {
-                        crate::graph_memory::extract_directed_predicate(
-                            &experience.content,
-                            &entity_uuids[i].0,
-                            &entity_uuids[j].0,
-                        )
-                    } else {
-                        None
-                    };
+                let cue_hit = if extract_predicates && causal_candidate[i] && causal_candidate[j] {
+                    crate::graph_memory::extract_directed_predicate(
+                        &experience.content,
+                        &entity_uuids[i].0,
+                        &entity_uuids[j].0,
+                    )
+                } else {
+                    None
+                };
                 let relation_type = match cue_hit {
                     Some((rt, a_is_source)) => {
                         if !a_is_source {
@@ -4845,6 +5365,9 @@ pub const GENERIC_DERIVED_ENTITY_WORDS: &[&str] = &[
 /// a direct name match. Each call clones the index `Arc` out and releases
 /// the writer mutex immediately; the ANN search runs under the index's
 /// own `RwLock`, never under the writer lock.
+///
+/// A writer not yet open is opened here, which replays the tenant's intent
+/// log; the querier calls these on the blocking pool for that reason.
 impl crate::query_planner::adapters::VamanaProvider for MultiUserMemoryManager {
     fn index(
         &self,
@@ -4880,7 +5403,8 @@ impl crate::query_planner::adapters::VamanaProvider for MultiUserMemoryManager {
 /// The memory↔entity link lives on the `Memory` itself (its `entity_refs`
 /// set), not in `GraphMemory`, so these primitives read the tenant's
 /// `UserMemory`. Each returns owned ids and releases the `UserMemory` read lock
-/// before returning — the querier never holds it across an `await`.
+/// before returning — the querier never holds it across an `await`. Each also
+/// opens a tenant not yet open, so the querier calls them on the blocking pool.
 ///
 /// `memory_ids_with_entity` / `memory_ids_in_episode` scan the tenant's
 /// live memory set (`get_all_memories`); that is `O(n)` in the corpus.
@@ -5953,6 +6477,50 @@ mod background_task_tests {
         assert!(state.task_tracker.is_empty());
     }
 
+    #[test]
+    fn closing_the_tenants_releases_their_stores_for_a_reopen() {
+        let home = tempfile::tempdir().expect("temp home");
+        let state = manager(home.path(), 100);
+        for user in ["closed-a", "closed-b"] {
+            state.get_user_memory(user).expect("open memory");
+            state.get_user_graph(user).expect("open graph");
+            state.get_user_journaled_writer(user).expect("open journal");
+        }
+        let held = state.get_user_memory("closed-b").expect("cached memory");
+
+        assert_eq!(
+            state.close_all_tenants(),
+            TenantsClosed {
+                tenants: 2,
+                held_elsewhere: 1
+            }
+        );
+        assert!(state.user_memories.get("closed-a").is_none());
+        assert!(state.graph_memories.get("closed-a").is_none());
+        assert!(state.journaled_writers.is_empty());
+
+        // A store left open would refuse this open on its file lock.
+        let reopened = std::time::Instant::now();
+        state.get_user_memory("closed-a").expect("reopen memory");
+        state.get_user_graph("closed-a").expect("reopen graph");
+        state
+            .get_user_journaled_writer("closed-a")
+            .expect("reopen journal");
+        assert!(
+            reopened.elapsed() < Duration::from_secs(5),
+            "a closed tenant reopens without waiting out a lock retry"
+        );
+
+        drop(held);
+        assert_eq!(
+            state.close_all_tenants(),
+            TenantsClosed {
+                tenants: 1,
+                held_elsewhere: 0
+            }
+        );
+    }
+
     /// The blocking pool is pinned to one thread and that thread is held, so the audit writes are
     /// still queued when the drain starts rather than usually finished. The burst crosses
     /// `audit_rotation_check_interval`, so the rotation task is queued as well as the writes.
@@ -6003,8 +6571,58 @@ mod background_task_tests {
 }
 
 impl MultiUserMemoryManager {
+    /// How this server reads a vector slot of `user_id`'s that records no space: from the
+    /// tenant's memory system when it is open, else the space registry beside its store, else
+    /// the corpus markers. `None` when none of them says. Opens nothing.
+    pub fn slot_spaces(&self, user_id: &str) -> Option<crate::embeddings::space::SlotSpaces> {
+        use crate::embeddings::space::{corpus_space, SlotSpaces, SpaceRegistry};
+        if let Some(memory) = self.user_memories.get(user_id) {
+            return Some(memory.read().slot_spaces());
+        }
+        let dir = self.user_dir(user_id).ok()?;
+        if let Ok(Some(registry)) = SpaceRegistry::read(&dir) {
+            return Some(SlotSpaces {
+                primary: registry.index_space,
+                secondary: registry.secondary_index_space,
+            });
+        }
+        corpus_space(&dir).map(|primary| SlotSpaces {
+            primary,
+            secondary: None,
+        })
+    }
+
+    /// Embed one batch of every cached user's embed queue, journaling the records the write
+    /// gate changed. Returns how many memories were taken off the queues. Users not in the
+    /// cache have nothing queued: the queue lives in the user's memory system.
+    pub fn drain_embed_queues(&self, batch: usize) -> usize {
+        let mut drained = 0;
+        for user_id in self.list_cached_users() {
+            let Some(memory) = self.user_memories.get(&user_id) else {
+                continue;
+            };
+            if memory.read().embed_queue_len() == 0 {
+                continue;
+            }
+            let claim = memory.read().claim_embed_drain();
+            let Some(_claim) = claim else { continue };
+            let drain = memory.read().drain_embed_queue_journaled(batch);
+            crate::handlers::remember::journal_stored(
+                self,
+                &memory,
+                &user_id,
+                &drain.rewritten,
+                crate::handlers::remember::SnapshotKind::Update,
+            );
+            drained += drain.taken;
+        }
+        drained
+    }
+
     /// Drain every cached user's embedding backlog, reconciling first when asked. Only users
     /// already in the cache: loading a cold user is seconds of work that a tick must not do.
+    /// A follower drains no backlog, since an embedding is part of the record and its
+    /// leader's frames carry the one the leader computes, but it runs its own space migration.
     pub fn drain_embedding_backlogs(
         &self,
         limit_per_user: usize,
@@ -6014,7 +6632,14 @@ impl MultiUserMemoryManager {
         anyhow::Result<crate::memory::embedding_backlog::DrainReport>,
     )> {
         let mut out = Vec::new();
+        if !self.replication.client_writes_allowed() {
+            self.run_follower_space_migrations();
+            return out;
+        }
         for user_id in self.list_cached_users() {
+            if self.embedder_swap.is_moving(&user_id) {
+                continue;
+            }
             let Some(memory) = self.user_memories.get(&user_id) else {
                 continue;
             };
@@ -6045,6 +6670,72 @@ impl MultiUserMemoryManager {
             out.push((user_id, result));
         }
         out
+    }
+
+    /// One tick of each cached tenant's space migration on a follower. A follower whose
+    /// embedder changed re-walks its corpus like a leader does, and the leader's frames have
+    /// already left its vectors in the leader's spaces here as kept vectors, so a follower
+    /// moving to its leader's embedder promotes them rather than re-embedding. Each batch runs
+    /// under the replica write lock, taken before the tenant's memory lock as page apply takes it;
+    /// the encode and the bridge fit, each minutes on a large model, run outside it so pages
+    /// keep landing.
+    pub fn run_follower_space_migrations(&self) {
+        let (batch, budget) = crate::memory::space_migration::tick_settings();
+        for user_id in self.list_cached_users() {
+            let Some(memory) = self.user_memories.get(&user_id) else {
+                continue;
+            };
+            if !memory
+                .read()
+                .space_migration()
+                .is_some_and(|m| !m.is_finished())
+            {
+                continue;
+            }
+            let started = std::time::Instant::now();
+            let mut total = crate::memory::space_migration::MigrationStep::default();
+            loop {
+                let prepared = match memory.read().prepare_space_batch(batch) {
+                    Ok(prepared) => prepared,
+                    Err(e) => {
+                        tracing::warn!(user = %user_id, "Embedding space migration prepare failed: {e:#}");
+                        break;
+                    }
+                };
+                let step = {
+                    let _writes = self.replication.lock_replica_writes();
+                    memory
+                        .read()
+                        .space_migration_batch_prepared(batch, prepared)
+                };
+                match step {
+                    Ok(Some(step)) => total.absorb(step),
+                    Ok(None) => break,
+                    Err(e) => {
+                        tracing::warn!(user = %user_id, "Embedding space migration tick failed: {e:#}");
+                        break;
+                    }
+                }
+                if total.ends_tick() {
+                    break;
+                }
+                if let Err(e) = memory.read().bridge_space_migration() {
+                    tracing::warn!(user = %user_id, "Embedding space migration bridge failed: {e:#}");
+                }
+                if started.elapsed() >= budget {
+                    break;
+                }
+            }
+            memory.read().save_migrated_index(&total);
+            crate::memory::space_migration::log_tick(&total);
+            crate::handlers::remember::journal_stored(
+                self,
+                &memory,
+                &user_id,
+                &total.rewritten,
+                crate::handlers::remember::SnapshotKind::Update,
+            );
+        }
     }
 }
 
@@ -6078,6 +6769,19 @@ mod reserved_dir_tests {
         assert!(manager.get_user_memory("instances").is_err());
         assert!(!root.path().join("instances").exists());
         assert!(manager.user_dir("alice").is_ok());
+    }
+
+    #[test]
+    fn a_tenant_memory_system_knows_its_owner() {
+        let root = tempfile::TempDir::new().unwrap();
+        let config = ServerConfig {
+            storage_path: root.path().to_path_buf(),
+            backup_enabled: false,
+            ..ServerConfig::default()
+        };
+        let manager = MultiUserMemoryManager::new(root.path().to_path_buf(), config).unwrap();
+        let alice = manager.get_user_memory("alice").unwrap();
+        assert_eq!(alice.read().owner_user_id(), Some("alice"));
     }
 }
 
@@ -6350,6 +7054,41 @@ mod reconcile_restore_tests {
         assert!(
             !live(&manager).contains(&orphan),
             "nothing to restore from, so replay is made to agree with the store"
+        );
+    }
+}
+
+#[cfg(test)]
+mod audit_stamp_tests {
+    use super::next_audit_stamp;
+    use std::sync::atomic::AtomicI64;
+
+    #[test]
+    fn audit_stamps_are_unique_on_a_frozen_clock() {
+        let last = AtomicI64::new(0);
+        let frozen = 1_700_000_000_000_000_000;
+        let stamps: Vec<i64> = (0..100).map(|_| next_audit_stamp(frozen, &last)).collect();
+        assert_eq!(stamps[0], frozen);
+        for pair in stamps.windows(2) {
+            assert_eq!(
+                pair[1],
+                pair[0] + 1,
+                "a frozen clock must still yield distinct keys"
+            );
+        }
+    }
+
+    #[test]
+    fn audit_stamp_follows_the_clock_once_it_moves_past_the_last_stamp() {
+        let last = AtomicI64::new(0);
+        let t0 = 1_700_000_000_000_000_000;
+        next_audit_stamp(t0, &last);
+        next_audit_stamp(t0, &last);
+        assert_eq!(next_audit_stamp(t0 + 5_000, &last), t0 + 5_000);
+        assert_eq!(
+            next_audit_stamp(t0, &last),
+            t0 + 5_001,
+            "a clock that steps back never reuses a stamp"
         );
     }
 }

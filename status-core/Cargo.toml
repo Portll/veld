@@ -4,10 +4,12 @@ version = "0.1.0"
 edition = "2021"
 authors = ["Portll <john@portll.net>"]
 description = "Core data model and HTTP/SSE client for the Veld status TUI and GUI"
-license = "LicenseRef-Veld-Evaluation-1.0"
+license = "AGPL-3.0-or-later"
 
 [dependencies]
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
+# No provider of its own: http_client installs aws-lc-rs, for hybrid X25519MLKEM768.
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-webpki-roots-no-provider", "stream"] }
+rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
 reqwest-eventsource = "0.6"
 tokio = { version = "1.40", features = ["macros", "rt", "rt-multi-thread", "sync", "time"] }
 futures-util = "0.3"

@@ -16,10 +16,20 @@
 //!   never gated. Those are in [`UPSTREAM_ONLY_FAMILIES`] so a harness arm that
 //!   names one reports the ablation as unavailable instead of measuring baseline.
 //!
+//! * [`FAMILIES`] also holds veld-only families, listed in [`VELD_ONLY_FAMILIES`].
+//!
 //! [`DEFAULT_DISABLED`] holds `hebbian`, as upstream's does (shodh-memory #321). The
-//! term adds a graph hop decay of up to 1.0, scaled by 0.1, to fused scores whose top
+//! term added a graph hop decay of up to 1.0, scaled by 0.1, to fused scores whose top
 //! ten spread over about 0.007, and only for memories the graph leg reached. On the
-//! LoCoMo gate, switching it off lifted nDCG@10 from 0.383 to about 0.44.
+//! LoCoMo gate, switching it off lifted nDCG@10 from 0.383 to about 0.44. It is now a
+//! share of the fused score, at most 10%, and stays off until that form is measured.
+//!
+//! It also holds `graph_strength`, the Layer-5 term that adds the same per-memory graph
+//! value scaled by 0.08. On 2026-10-24 traces it was non-zero on 66% of rows and favoured
+//! late sessions, because the graph leg then took only each entity's 20 newest episodes:
+//! a near-uniform nudge with a recency bias, from the input `hebbian` was measured
+//! harmful on. The PPR graph leg changes that input to its episode activation, so the
+//! term stays off until a run measures it there.
 
 use std::collections::HashSet;
 
@@ -28,19 +38,25 @@ pub const DISABLE_BOOSTS_VAR: &str = "SHODH_DISABLE_BOOSTS";
 
 /// Every family veld gates, each with an [`is_enabled`] call at its site.
 ///
-/// * `hebbian` — the Layer-5 hebbian term `score + hebbian_boost * 0.1` in
+/// * `hebbian` — the Layer-5 hebbian term `score * (1 + 0.1 * hebbian_boost)` in
 ///   `recall.rs`. Off by default ([`DEFAULT_DISABLED`]); `SHODH_DISABLE_BOOSTS` set
 ///   without it, even to the empty string, switches it on. Also switchable through
 ///   the `hebbian` cognitive-dial signal; the term runs only when both allow it.
 /// * `graph_potentiation` — retrieval-driven edge strengthening
-///   (`batch_strengthen_synapses`) in the graph leg's traversals
-///   (`traverse_from_entity_filtered`, `traverse_weighted`, `traverse_bidirectional`).
-///   Distinct from `SHODH_RECALL_READONLY`, which suppresses every recall-path write
-///   for measurement integrity; this family ablates the one mechanism.
+///   (`batch_strengthen_synapses`): the edges carrying the default graph leg's PPR walk,
+///   and those `traverse_from_entity_filtered`, `traverse_weighted` and
+///   `traverse_bidirectional` cross. Distinct from `SHODH_RECALL_READONLY`, which
+///   suppresses every recall-path write for measurement integrity; this family ablates
+///   the one mechanism.
+/// * `graph_strength` — the Layer-5 term `graph value * 0.08` in `recall.rs` (BRIDGE-1).
+///   Off by default ([`DEFAULT_DISABLED`]); veld-only.
 ///
 /// Adding a name here without a matching [`is_enabled`] call at the component's
 /// site makes the family a lie; `recall_harness::runner`'s guard test checks both.
-pub const FAMILIES: [&str; 2] = ["hebbian", "graph_potentiation"];
+pub const FAMILIES: [&str; 3] = ["hebbian", "graph_potentiation", "graph_strength"];
+
+/// Families in [`FAMILIES`] that upstream does not declare.
+pub const VELD_ONLY_FAMILIES: [&str; 1] = ["graph_strength"];
 
 /// Upstream's families that veld does not gate. An ablation naming one is
 /// unavailable in veld, and [`unavailable_reason`] says why.
@@ -69,7 +85,7 @@ pub const UPSTREAM_ONLY_FAMILIES: [&str; 21] = [
 ];
 
 /// Families disabled when `SHODH_DISABLE_BOOSTS` is unset; see the module docs.
-pub const DEFAULT_DISABLED: [&str; 1] = ["hebbian"];
+pub const DEFAULT_DISABLED: [&str; 2] = ["hebbian", "graph_strength"];
 
 /// Why an ablation of `family` cannot run in veld, or `None` if it can.
 pub fn unavailable_reason(family: &str) -> Option<&'static str> {
@@ -148,6 +164,28 @@ pub fn graph_fusion_weight_override() -> Option<f32> {
         .map(|w| w.clamp(0.0, 1.0))
 }
 
+/// `SHODH_FUSION_FLAT=1|true` — fuse recall Layer 4 by FLAT calibrated max instead of
+/// reciprocal rank, under upstream's name for forcing it (shodh-memory #320). The `fusion`
+/// cognitive dial, when set, wins over this variable.
+pub fn flat_fusion_requested() -> bool {
+    std::env::var("SHODH_FUSION_FLAT")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false)
+}
+
+/// The Layer 4 fusion a query runs under: the `fusion` dial, else
+/// [`flat_fusion_requested`], else reciprocal rank.
+pub fn fusion_mode(
+    dial: Option<crate::memory::dials::FusionMode>,
+) -> crate::memory::dials::FusionMode {
+    use crate::memory::dials::FusionMode;
+    dial.unwrap_or(if flat_fusion_requested() {
+        FusionMode::Flat
+    } else {
+        FusionMode::Rrf
+    })
+}
+
 /// Serialises every test in the crate that mutates an ablation env var.
 #[cfg(test)]
 pub(crate) static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -178,8 +216,13 @@ mod tests {
             "duplicate in UPSTREAM_ONLY_FAMILIES"
         );
         assert!(wired.is_disjoint(&upstream_only));
+        let veld_only: HashSet<&str> = VELD_ONLY_FAMILIES.iter().copied().collect();
+        assert!(
+            veld_only.is_subset(&wired),
+            "a veld-only family is not wired"
+        );
         // Upstream declares 23 families; every one is either wired or explained.
-        assert_eq!(wired.len() + upstream_only.len(), 23);
+        assert_eq!(wired.len() - veld_only.len() + upstream_only.len(), 23);
     }
 
     #[test]
@@ -193,9 +236,10 @@ mod tests {
     }
 
     #[test]
-    fn unset_env_disables_only_hebbian() {
+    fn unset_env_disables_only_the_default_families() {
         with_env(None, || {
             assert!(is_disabled("hebbian"));
+            assert!(is_disabled("graph_strength"));
             assert!(is_enabled("graph_potentiation"));
         });
     }
@@ -224,6 +268,7 @@ mod tests {
         with_env(Some(" Hebbian "), || {
             assert!(is_disabled("hebbian"));
             assert!(is_enabled("graph_potentiation"));
+            assert!(is_enabled("graph_strength"));
         });
         with_env(Some("graph_potentiation"), || {
             assert!(is_disabled("graph_potentiation"));
@@ -270,6 +315,21 @@ mod tests {
         assert_eq!(graph_fusion_weight_override(), None);
         std::env::remove_var("SHODH_DISABLE_FACT_LAYERS");
         std::env::remove_var("SHODH_GRAPH_FUSION_WEIGHT");
+    }
+
+    #[test]
+    fn fusion_is_rrf_unless_the_dial_or_the_upstream_flag_asks_for_flat() {
+        use crate::memory::dials::FusionMode;
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        std::env::remove_var("SHODH_FUSION_FLAT");
+        assert_eq!(fusion_mode(None), FusionMode::Rrf);
+        assert_eq!(fusion_mode(Some(FusionMode::Flat)), FusionMode::Flat);
+        std::env::set_var("SHODH_FUSION_FLAT", "true");
+        assert_eq!(fusion_mode(None), FusionMode::Flat);
+        assert_eq!(fusion_mode(Some(FusionMode::Rrf)), FusionMode::Rrf);
+        std::env::set_var("SHODH_FUSION_FLAT", "0");
+        assert_eq!(fusion_mode(None), FusionMode::Rrf);
+        std::env::remove_var("SHODH_FUSION_FLAT");
     }
 
     #[test]

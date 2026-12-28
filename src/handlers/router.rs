@@ -13,10 +13,10 @@ use std::sync::Arc;
 use super::state::MultiUserMemoryManager;
 use super::{
     ab_testing, admin, compression, consolidation, context_blocks, crud, datasets, dials, docs,
-    external_dimensions, facts, files, gap_analysis, graph, health, ingest, integrations, keys,
-    lineage, memory_ops, mif, prompt_gen, query, recall, remember, replication, search, seed,
-    sessions, sleep_time, storage_migration, todos, ui, user_admin, user_auth, users,
-    visualization, webhooks,
+    embedder_swap, external_dimensions, facts, files, gap_analysis, graph, health, ingest,
+    integrations, keys, lineage, memory_ops, mif, prompt_gen, query, recall, remember, replica,
+    replication, search, seed, sessions, sleep_time, spaces, storage_migration, todos, ui,
+    user_admin, user_auth, users, visualization, webhooks,
 };
 
 /// Application state type alias
@@ -268,10 +268,11 @@ pub fn build_protected_routes(state: AppState, metrics_public: bool) -> Router {
             "/api/context/status",
             get(health::get_context_status).post(health::update_context_status),
         )
+        // Alias of /api/context/status, kept for the TUI; same handlers, same shapes.
         .route(
             "/api/context_status",
             get(health::get_context_status).post(health::update_context_status),
-        ) // TUI alias
+        )
         // =================================================================
         // EXTERNAL WEBHOOKS (auth + rate limited — prevents unauthenticated memory injection)
         // =================================================================
@@ -341,7 +342,8 @@ pub fn build_protected_routes(state: AppState, metrics_public: bool) -> Router {
         ) // FIX-02: observability
         .route("/api/memory/{memory_id}", put(crud::update_memory))
         .route("/api/memory/{memory_id}", delete(crud::delete_memory))
-        .route("/api/forget/{memory_id}", delete(crud::delete_memory)) // OpenAPI alias
+        // Alias of DELETE /api/memory/{memory_id}, kept for the OpenAPI clients; same handler.
+        .route("/api/forget/{memory_id}", delete(crud::delete_memory))
         .route("/api/list/{user_id}", get(crud::list_memories)) // TUI uses this
         .route("/api/memories", post(crud::list_memories_post)) // POST version
         .route("/api/memories", get(crud::list_memories_get)) // Cloudflare compat alias
@@ -408,6 +410,17 @@ pub fn build_protected_routes(state: AppState, metrics_public: bool) -> Router {
             post(storage_migration::migrate),
         )
         // =================================================================
+        // PRIMARY EMBEDDER SWAP — admin key checked in-handler
+        // =================================================================
+        .route(
+            "/api/admin/embedder/swap",
+            get(embedder_swap::status).post(embedder_swap::begin),
+        )
+        .route(
+            "/api/admin/embedder/swap/cancel",
+            post(embedder_swap::cancel),
+        )
+        // =================================================================
         // LIVE REPLICATION — admin key checked in-handler
         // =================================================================
         .route("/api/admin/replication/status", get(replication::status))
@@ -417,6 +430,8 @@ pub fn build_protected_routes(state: AppState, metrics_public: bool) -> Router {
             "/api/admin/replication/unfollow",
             post(replication::unfollow),
         )
+        // Any API key: the role of this process, not of a tenant.
+        .route("/api/replication/role", get(replica::role))
         // =================================================================
         // ADVANCED SEARCH
         // =================================================================
@@ -433,6 +448,10 @@ pub fn build_protected_routes(state: AppState, metrics_public: bool) -> Router {
             "/api/index/repair",
             post(consolidation::repair_vector_index),
         )
+        .route(
+            "/api/index/repair/mode",
+            get(consolidation::get_repair_mode).post(consolidation::set_repair_mode),
+        )
         .route("/api/index/rebuild", post(consolidation::rebuild_index))
         .route("/api/index/reembed", post(consolidation::reembed_all))
         .route(
@@ -443,6 +462,9 @@ pub fn build_protected_routes(state: AppState, metrics_public: bool) -> Router {
             "/api/embeddings/backlog/drain",
             post(consolidation::drain_embedding_backlog),
         )
+        .route("/api/spaces", get(spaces::list_spaces))
+        .route("/api/spaces/align", post(spaces::align_spaces))
+        .route("/api/spaces/retire", post(spaces::retire_space))
         .route(
             "/api/storage/cleanup",
             post(consolidation::cleanup_corrupted),
@@ -826,6 +848,14 @@ pub fn build_protected_routes(state: AppState, metrics_public: bool) -> Router {
         .route("/api/export/mif", post(mif::export_mif))
         .route("/api/import/mif", post(mif::import_mif))
         .route("/api/mif/adapters", get(mif::list_adapters))
+        // =================================================================
+        // REPLICA GUARD — a follower refuses writes and unreplicated reads
+        // (handlers/replica.rs classifies every route above)
+        // =================================================================
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            replica::guard,
+        ))
         // =================================================================
         // STATE
         // =================================================================

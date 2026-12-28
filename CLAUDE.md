@@ -1,7 +1,7 @@
 # Veld — Agentic Memory: Project Instructions
 
 > Product: **Veld — Agentic Memory**. Crate / package IDs remain `veld`.
-> Repository: https://github.com/Portll/veld • License: Veld Evaluation Licence (PolyForm Internal Use by agreement; AGPL-3.0-or-later intended at 2.0 — see LICENSING.md) • Cargo version: see `Cargo.toml` (`0.7.x` line at time of writing).
+> Repository: https://github.com/Portll/veld • License: AGPL-3.0-or-later (PolyForm Internal Use by agreement — see LICENSING.md) • Cargo version: see `Cargo.toml` (`0.8.2` at time of writing).
 > Branch status (per [PROGRESS.md](PROGRESS.md)): first packaged release cut (repo moved to `Portll/veld`, CI added); the `0.7.x` line on `main` is stabilizing toward a clean `v0.8`. `v0.9` is the public-release target; redb stays a second engine until the gates in [ADR 0007](docs/src/decisions/0007-rocksdb-default-engine.md) hold.
 
 ---
@@ -10,11 +10,11 @@
 
 - Production-grade code only. **No** TODOs, placeholders, mocks, or stubs in committed code.
 - Take a bird's-eye view before changing anything: understand architecture, data flow, and the affected scoring/retrieval layers before fixing.
-- **Do not** run `cargo build` or trunk-serve. The user keeps these running in the background. You may run `cargo check` and `cargo clippy` (compiler frontend only, no binary output).
+- **Do not** run `cargo build` or trunk-serve. The user keeps these running in the background. Tests run locally under the tiers in **Build & Test Discipline** below.
 - On **macOS**, prefer `./scripts/cargo-dev.sh ...` so Cargo inherits the local `libclang` workaround needed by the current RocksDB build path. (See `scripts/setup-libclang-env.sh`.)
 - **No git-commit signatures** — no "Generated with Claude Code", no "Co-Authored-By" lines. Clean commit messages only.
 - Maintain the per-user lock pattern (see [src/handlers/consolidation.rs](src/handlers/consolidation.rs) `CONSOLIDATION_LOCKS`) for any new write path that mutates shared per-user state.
-- When you must serialize a new field on `Memory`, make it backwards-compatible: `Option<T>` with `#[serde(default)]`, or wire a migration in [src/storage/](src/storage/).
+- `Memory` and every type inside it (`Experience` included) are stored as positional bincode, so `#[serde(default)]` does **not** make a new field safe: an added or reordered field makes every stored record undecodable. Keep new data off the record where you can, or add a legacy decode arm; see Record-schema migration below.
 
 ---
 
@@ -60,7 +60,8 @@ The TypeScript MCP server ([mcp-server/index.ts](mcp-server/index.ts), published
 | `veld serve` | Run as MCP server (stdio transport) — note: *not* the HTTP daemon |
 | `veld init` | First-time setup — config, API key, ONNX runtime |
 | `veld status` | Check server health |
-| `veld doctor` | Diagnose common issues (storage, ONNX, port) |
+| `veld doctor` | Diagnose common issues (storage, ONNX, port, embedding spaces) |
+| `veld spaces list \| align \| retire` | A tenant's embedding spaces, maps and migration, through the running server |
 | `veld restart [--port N]` | Stop a server gracefully and bring it back as the monitor's Restart does: its launchd job or supervisor, else a relaunch from its launch recipe |
 | `veld hook session-start \| prompt \| commit` | Output Claude Code hook JSON |
 | `veld claude [args...]` | Launch Claude Code with the Veld proxy wired up |
@@ -93,10 +94,10 @@ Veld is an **edge-native cognitive memory system**. Single binary, runs offline,
 
 The retrieval pipeline is **multi-layer hybrid search**, not a single algorithm. Layers (numbering follows the codebase's "Layer 3.5 / 4.527 / 5.85" convention from [PROGRESS.md](PROGRESS.md) — non-integer numbers are real, not typos):
 
-- **Vector search**: HNSW (default), Vamana/DiskANN, SPANN, and PQ codecs all live in [src/vector_db/](src/vector_db/). HNSW is the active retrieval engine.
+- **Vector search**: HNSW (default), Vamana/DiskANN, SPANN, and PQ codecs all live in [src/vector_db/](src/vector_db/). HNSW is the active retrieval engine. Every embedding space but the primary is indexed as flat PQ codes reranked against the records' exact vectors ([src/vector_db/quantized.rs](src/vector_db/quantized.rs); `VELD_SPACE_CODEC=f32` keeps a Vamana graph instead).
 - **BM25 keyword search** via Tantivy (full-text index).
 - **Graph spreading activation** over Hebbian edges in [src/memory/graph_retrieval.rs](src/memory/graph_retrieval.rs).
-- **Cross-encoder reranking** ([src/embeddings/cross_encoder.rs](src/embeddings/cross_encoder.rs)) at ~18% blend, top-20 budget.
+- **Cross-encoder reranking** ([src/embeddings/cross_encoder.rs](src/embeddings/cross_encoder.rs)), off by default; `VELD_DIALS_USE_RERANKING=true` opts in (`RERANK_ENABLED_DEFAULT`): a 50% blend (0 for identifier queries), scoring the top 30 of a 50-candidate pool.
 - **Dual-embedder competition**: MiniLM 384d + Nomic 768d via LM Studio / Ollama / vLLM HTTP API (auto-detect). `CompetitiveEmbedder` uses `Arc<dyn Embedder>`.
 - **20-signal scoring** ([src/memory/types.rs](src/memory/types.rs) `ScoringSignals`): base score, recency, arousal, source credibility, temporal match, session boost, access count, graph strength, calibrated confidence (Bayesian α/β), confidence observations, feedback momentum (EMA), cross-encoder, importance, entity match, tag match, episode coherence, source-type multiplier, emotional valence intensity, sequence proximity, activation level, temporal fact density, entity density.
 - **External-dimension modulation** from Spine's evaluation engine via `ExternalDimensionScores` (density, coherence, closure, confidence, isotropy) — modulates retrieval rank when fresh.
@@ -154,7 +155,7 @@ Storage abstraction layer: [src/storage/mod.rs](src/storage/mod.rs) defines `Pri
 - **Visualization / graph viewer** ([src/handlers/visualization.rs](src/handlers/visualization.rs), 405 lines + [src/handlers/graph_view.html](src/handlers/graph_view.html)): in-browser knowledge-graph viewer. Routes: `GET /graph/view` (public HTML shell), `GET /api/brain/{user_id}`, `/api/visualization/*`.
 - **LLM-Wiki** ([src/wiki/](src/wiki/)): wiki render as an **intent-log projection** (`WikiProjection`), exposed via authed `` `POST /api/wiki/render` `` ([src/handlers/router.rs:272](src/handlers/router.rs#L272)). Bidirectional **edit-back**: Obsidian edits flow back to the canonical store, with an optional default-off live watcher ([src/wiki/watcher.rs](src/wiki/watcher.rs)). Consumes the facet page-type taxonomy in [src/memory/facets.rs](src/memory/facets.rs). Now shipped — was the "LLM-Wiki Phase 3" plan.
 - **Veld GUI / monitor** ([monitor/](monitor/), Tauri desktop app): first-run setup panel, multi-instance discovery + tabs, runtime **dials** panel (`get_dials`/`set_dials`), the server graph viewer embedded in-window, a **Security** overlay (keys, logins) and a **Data** overlay ([monitor/src/data.js](monitor/src/data.js)): backups (`/api/backup/*`), MIF export/import to and from files, and a backend swap (dry-run + `/api/admin/storage/migrate`, then `storage_backend` written to `config.toml` for the next start). **Restart server** (Data › Backend, and the tray menu) stops the instance; a server that is a launchd job's main process is started again with `launchctl kickstart` (never `-k`, which kills it after the job's exit timeout, mid-flush); otherwise it waits for a supervisor to bring it back (a new registry entry on the port), else relaunches it from a saved recipe or the registry's `launch` recipe, layering the operator's `~/.config/veld/server.env`, the live process's `VELD_*` environment and the recipe's variables ([status-core/src/restart.rs](status-core/src/restart.rs)). Saved recipes live in `<config>/veld/monitor/launch-recipes.json`. On this machine Veld Desktop supervises the server and respawns it 2 s after exit; its `server.env` pins `VELD_STORAGE_BACKEND`, which beats `config.toml`, so "Set next start" rewrites both. Companion crates: [status-core/](status-core/), [status-tui/](status-tui/), [status-widget/](status-widget/).
-- **Live replication** ([src/replication.rs](src/replication.rs), routes in [src/handlers/replication.rs](src/handlers/replication.rs)): a follower tails a leader's per-user intent logs over `` `GET /api/admin/replication/records` `` (admin key + API key) and applies each frame to its store, then journals it locally; one direction, memories only (todos, reminders, projects are not journaled). Follow at boot with `VELD_REPLICATE_FROM` + `VELD_REPLICATE_ADMIN_KEY`, or at runtime via `` `POST /api/admin/replication/follow` `` (the monitor's Data › Replication view). Cursor per source under `<data>/replication/`. Verified 2026-10-19 with two scratch servers: ids preserved, forgets propagate, lag one poll interval.
+- **Live replication** ([src/replication.rs](src/replication.rs), routes in [src/handlers/replication.rs](src/handlers/replication.rs)): a follower tails a leader's per-user intent logs over `` `GET /api/admin/replication/records` `` (admin key + API key) and applies each frame to its store, then journals it locally; one direction, memories only (todos, reminders, projects are not journaled). Follow at boot with `VELD_REPLICATE_FROM` + `VELD_REPLICATE_ADMIN_KEY`, or at runtime via `` `POST /api/admin/replication/follow` `` (the monitor's Data › Replication view). Cursor per source under `<data>/replication/`. A follower with another embedder keeps the leader's vectors beside its own, embeds its own space from the queue, and fits a map into the leader's space ([docs/src/architecture/replication.md](docs/src/architecture/replication.md#across-embedding-spaces)). Verified 2026-10-19 with two scratch servers: ids preserved, forgets propagate, lag one poll interval.
 - **Instance registry** ([src/instance_registry.rs](src/instance_registry.rs)): **server-authored** registry of live veld instances (replaces port-guessing). Consumed by the monitor, the statusline hook, and Claude session wiring. See [docs/src/architecture/instance-registry.md](docs/src/architecture/instance-registry.md).
 - **Epistemic hygiene / injection boundary**: source-trust is surfaced at recall, and `injection_suspected` is flagged for non-trusted-source content (W-006). See [docs/src/architecture/epistemic-hygiene.md](docs/src/architecture/epistemic-hygiene.md).
 - **Store↔log durability**: reconcile-on-startup, LSN ordering, and bulk-forget journaling keep the primary store and the intent log consistent; a per-user write-path serialization lock (W-005) generalizes the `CONSOLIDATION_LOCKS` pattern to all write paths.
@@ -166,7 +167,7 @@ Storage abstraction layer: [src/storage/mod.rs](src/storage/mod.rs) defines `Pri
 
 ### Alignment (recent work)
 
-Cross-embedder alignment, now on a **v2 engine**: whitened-Procrustes + CSLS (beyond the original Procrustes + Ridge fitters), with payload hardening, conditioning, and perf-flag config. Fit/eval bins, retrieval integration. Binaries: `alignment-collect`, `alignment-fit`, `alignment-eval` (see [src/bin/](src/bin/)). Evaluations at [evaluations/alignment/](evaluations/alignment/).
+Cross-embedder alignment, now on a **v2 engine**: whitened-Procrustes + CSLS (beyond the original Procrustes + Ridge fitters), with payload hardening, conditioning, and perf-flag config. Maps are keyed by **embedding space** (`<model>@<dimension>`, [src/embeddings/space.rs](src/embeddings/space.rs)), fitted from the corpus's own memories that hold vectors in both spaces (`` `POST /api/spaces/align` ``), kept in `<tenant>/alignments/`, and searched through by recall weighed by their held-out confidence. See [docs/src/architecture/embedding-spaces.md](docs/src/architecture/embedding-spaces.md) and [docs/src/architecture/alignment.md](docs/src/architecture/alignment.md). Binaries: `alignment-collect`, `alignment-fit`, `alignment-eval` (see [src/bin/](src/bin/)). Evaluations at [evaluations/alignment/](evaluations/alignment/).
 
 ---
 
@@ -212,9 +213,20 @@ Cross-embedder alignment, now on a **v2 engine**: whitened-Procrustes + CSLS (be
 
 ## Build & Test Discipline
 
-- **Don't** run `cargo build`, `trunk serve`, `cargo run`, or any binary-producing command. The user runs these.
-- **You may** run `cargo check`, `cargo check --all-features`, `cargo clippy`, `cargo clippy --all-features`, and `cargo test --no-run` (compile-only test build).
+- **Don't** run `cargo build`, `trunk serve`, `cargo run`, release builds, executed benches, or anything that binds :3030 or :3031. The user runs these, and the live servers on this machine serve every session.
+- **Tests run in tiers** (operator-approved 2026-10-22; pull request gate 2026-12-17):
+
+  | Tier | What | When |
+  |---|---|---|
+  | 0 | `cargo check`, `cargo clippy`, `cargo fmt --check`, `cargo test --no-run`, `cargo bench --no-run` | any time |
+  | 1 | `scripts/test-local.sh <selectors>`: the unit tests of the modules a change touches, plus `--test handler_tests`, as separate calls (a test-name filter applies to every target in the call) | before every commit |
+  | PR | `scripts/ci-quick.sh`: CI's version and ledger checks, then `scripts/test-local.sh --quick`: fmt, default-feature clippy, and the default-feature tests [scripts/quick-select.sh](scripts/quick-select.sh) maps the paths changed since origin/main to. It prints what it leaves to GitHub CI. A docs or workflow change runs no cargo | push gate for a pull request; one at a time per machine |
+  | 2 | `scripts/ci-local.sh`: the same checks, then `scripts/test-local.sh --full`: fmt, clippy (default, redb-only; GitHub CI adds zenoh and embedded-docs), and on default, redb-only and rocksdb-only `cargo nextest run --profile ci`, the doctests and a bench build. Routed by the paths changed since origin/main: rocksdb-only tests only build unless an engine path or a cfg/feature line changed, and the engine-parity and recall-harness tests run only when recall, storage or embedding code changed (`TEST_LOCAL_ROUTE=all` runs everything; GitHub CI always does) | push gate for `main` and tags; one at a time per machine |
+
+  Run tests through [scripts/test-local.sh](scripts/test-local.sh), not bare `cargo test`. It runs them niced with `RUST_TEST_THREADS=4` and a private target dir. It gives them a throwaway `HOME`, sharing only the model cache, and strips every inherited `VELD_*`/`SHODH_*` variable, so a test that forgets its own storage path cannot reach a live tenant. Tier 2 holds a machine-wide lock: full matrices run side by side pushed the load to 37 on 2026-10-21 and made tests flake. Tier 2 skips only the tests listed in [scripts/test-local.known-red](scripts/test-local.known-red), each with an owner and a task.
+- **Push gate**: a push to a branch with an open PR, and `gh pr create`, need a green `scripts/ci-quick.sh` for the pushed tree, and GitHub CI must be green before the merge to `main`. A direct push to `main` or of a `v*` tag needs a green tier 2. spine's `bin/ci-verdict.mjs --repo <worktree> --rev <sha>` runs the gate script on a clean checkout of that commit and records the verdict in `.claude/store/ci-verdicts.jsonl`; the `spine-push-gate.mjs` hook refuses the push without a green one. The override, `CI_LOCAL_SKIP='<reason>' git push …`, is recorded in `.claude/store/push-gate.jsonl` and is the visible exception, not a habit. GitHub CI stays the authority for what is on origin. After a rebase, a spine `ci-verdict.mjs` that knows [scripts/ci-rebase.sh](scripts/ci-rebase.sh) carries the patch's green full verdict, and runs only `test-local.sh --rebase` (fmt, clippy, every target built per leg, the handler suite). It does so when the commits main moved by touch no file in the patch and nothing in [scripts/ci-rebase.global](scripts/ci-rebase.global). Pass `--wait` so a busy machine queues the run instead of failing it.
 - **On macOS**, prefix Cargo calls with `./scripts/cargo-dev.sh` so libclang/RocksDB build path picks up the env shim.
+- **Local install builds** use `cargo build --profile local --bin veld` in a private `CARGO_TARGET_DIR` (no LTO, incremental codegen); `--release` (fat LTO, one unit) is for tagged releases. The Python cdylib is the `veld-py` crate, built only by maturin; `build.rs` reruns only when git HEAD moves, so a no-change rebuild is a no-op.
 - **Per-user locking**: any new write handler that mutates shared per-user state should follow the `CONSOLIDATION_LOCKS` pattern in [src/handlers/consolidation.rs](src/handlers/consolidation.rs):
 
   ```rust
@@ -224,7 +236,7 @@ Cross-embedder alignment, now on a **v2 engine**: whitened-Procrustes + CSLS (be
   ```
 
 - **Background work**: long-running handlers spawn a detached `tokio::task` and return 202 Accepted. This avoids the 60s HTTP timeout killing pipelines mid-flight.
-- **Storage migrations**: when adding a `Memory` field, deserialize with `#[serde(default)]`; existing on-disk records must round-trip.
+- **Storage migrations**: a change to the field layout of any type reachable from `Memory` needs a legacy decode arm for the old shape, and existing on-disk records must round-trip. `tests/persisted_layout.rs` fails at the commit that changes the layout.
 - **Public route safety**: only public-router probes (`/health/*`) may live without auth. The `public_router_has_no_per_user_handlers` test enforces no public handler reads `?user_id=`. Do not bypass it.
 
 ---
@@ -303,6 +315,8 @@ Tags are the cheap "what kind of thing" signal (scoring signal 15). Keep them sh
 
 A memory typically carries one domain + one kind tag (`["storage", "decision"]`); add more only if you'll search by them.
 
+Veld adds derived tags of its own (NER, YAKE, ingest hints, cold-start extraction). After redaction it drops any derived tag without a letter, under two characters, or carrying code punctuation, then keeps the rarest by graph mention count up to `DERIVED_TAG_BUDGET` ([src/entity_cap.rs](src/entity_cap.rs)). The default budget is 50, the record-wide limit, so it cuts nothing: on the recall gate a budget of 12 lost eleven gold documents and 24 lost three (PR #88). `VELD_DERIVED_TAG_BUDGET` lowers it for a store that wants to measure. Authored tags are never counted against it.
+
 ### Citation format
 
 Reference code locations as `[path/to/file.rs:42](src/path/to/file.rs#L42)`. Reference decisions as `[0001-redb-migration.md](docs/src/decisions/0001-redb-migration.md)`. Reference HTTP routes as `` `POST /api/remember` `` (backticks, full path). The wiki-render layer (LLM-Wiki Phase 3) consumes this format directly; sticking to it now means no migration cost later.
@@ -319,7 +333,7 @@ How veld behaves as data grows, and the migration paths between tiers / backends
 |---|---|
 | < 1 000 | Working/Session brute-force cosine (Layer 3.5) covers everything |
 | 1 000 – 50 000 | HNSW + BM25 (Tantivy) hybrid kicks in for the LongTerm tier |
-| 50 000 – 500 000 | Cross-encoder rerank budget (top-20, 18% blend) is the dominant cost; consider tuning [`CognitiveDials`](docs/src/architecture/dials.md) to reduce rerank K |
+| 50 000 – 500 000 | With reranking on (it is off by default), the cross-encoder budget (top 30 of a 50-candidate pool, 50% blend) is the dominant cost; consider tuning [`CognitiveDials`](docs/src/architecture/dials.md) to reduce rerank K |
 | 500 000+ | Vamana / SPANN large-collection indexes available in [src/vector_db/](src/vector_db/); SQLite slow store for gap topology queries |
 
 ### Tier promotion (drives what's hot vs cold)
@@ -342,7 +356,14 @@ See [decision 0001](docs/src/decisions/0001-redb-migration.md) (amended) and [de
 
 ### Record-schema migration
 
-When you add a field on `Memory`, make it backwards-compatible: `Option<T>` with `#[serde(default)]`. The legacy `bincode1` format support in [Cargo.toml](Cargo.toml) handles pre-2.0 memories. Forward-incompatible changes need an explicit migration in [src/storage/](src/storage/); these are rare and should land paired with a `## Schema Version & CHANGELOG` entry once that section exists (LLM-Wiki Phase 1).
+`Memory` is bincode-encoded by position, and so is every type reachable from it, `Experience` included. `#[serde(default)]` does nothing there: a field added, removed or reordered on any of those types makes every record written before it undecodable (4a54053 appended two fields to `AgentSession` and 24 live records stopped decoding). `tests/persisted_layout.rs` snapshots the traced layout and fails at the commit that changes it.
+
+In order of preference:
+
+1. **Keep the data off the record.** Write-time-only data travels as a parameter, as the graph build's `Option<&TagSources>` does. Data that must persist can live beside the record in the user's key-value keyspace, keyed by memory id, as `memory::tag_sources` does.
+2. **If it must be on the record**, add a legacy decode arm for the old shape (the `Legacy*` structs in [src/memory/storage.rs](src/memory/storage.rs)), then accept the new layout as the header of `tests/persisted_layout.rs` describes.
+
+The legacy `bincode1` format support in [Cargo.toml](Cargo.toml) handles pre-2.0 memories. These changes are rare and should land paired with a `## Schema Version & CHANGELOG` entry once that section exists (LLM-Wiki Phase 1).
 
 ### Distribution-binary scaling
 
@@ -357,7 +378,7 @@ The default release binary is ~30 MB. `--features embedded-docs` adds ~3-5 MB fo
 | Rust crate | `veld` on crates.io |
 | Node / MCP | `@veld/memory-mcp` on npm |
 | Python | `veld` on PyPI |
-| Docker | `varunveld/veld` |
+| Docker | `ghcr.io/portll/veld` |
 | MCP Registry | `veld` |
 | Cursor Directory | `veld-1` |
 
@@ -374,3 +395,12 @@ The default release binary is ~30 MB. `--features embedded-docs` adds ~3-5 MB fo
 - **Rectification / remediation**: [RECTIFICATION.md](RECTIFICATION.md), [REMEDIATION_PLAN.md](REMEDIATION_PLAN.md).
 
 The memory system you're using IS this codebase. Meta, but useful context.
+
+## Operating rules (token efficiency)
+
+- One task per session. When it lands, or context reaches about 150k tokens, write the handoff into
+  the spine task, run /session, and stop.
+- Never wait in a session for a verdict or CI. Hand the wait to the land job or the batch
+  coordinator, and end the session.
+- Batch status checks into one command; do not poll.
+- Anything a spine task record can carry (state, results, handoffs) goes there, not in SendMessage.

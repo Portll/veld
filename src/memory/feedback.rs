@@ -14,6 +14,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use crate::memory::types::{ExperienceType, MemoryId};
+use crate::similarity::bars::SimilarityBar;
 
 // =============================================================================
 // CONSTANTS
@@ -501,6 +502,10 @@ impl FeedbackMomentum {
             ExperienceType::Search => 0.35,
             ExperienceType::Command => 0.35,
             ExperienceType::Intention => 0.60,
+            // An episode is a record of what happened. It is not a belief, so
+            // it does not resist change the way a learning or a decision
+            // does; it is not chatter either.
+            ExperienceType::Episodic => 0.45,
         }
     }
 
@@ -1733,8 +1738,8 @@ impl FeedbackStore {
         ));
 
         // ACT-R inspired thresholds
-        let is_repetition = similarity > 0.8; // High similarity = re-asking
-        let is_topic_change = similarity < 0.3; // Low similarity = moved on
+        let is_repetition = SimilarityBar::QueryRepetition.record(similarity > 0.8); // High similarity = re-asking
+        let is_topic_change = SimilarityBar::QueryTopicChange.record(similarity < 0.3); // Low similarity = moved on
 
         Some((is_repetition, is_topic_change, similarity))
     }

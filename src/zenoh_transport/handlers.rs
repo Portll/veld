@@ -24,6 +24,7 @@ use crate::handlers::recall::recall_memory_view;
 use crate::handlers::remember::{
     build_rich_context, parse_experience_type, remember_journaled, WriteOrigin,
 };
+use crate::handlers::replica::READ_ONLY_REPLICA;
 use crate::handlers::state::MultiUserMemoryManager;
 use crate::handlers::types::{MemoryEvent, RecallFact, RecallMemory, RecallResponse, RecallTodo};
 use crate::memory::feedback::{self, PendingFeedback, SurfacedMemoryInfo, ToolAction};
@@ -96,6 +97,21 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
         diff |= (x ^ y) as u32;
     }
     diff == 0
+}
+
+/// Refuse a write on a follower as the HTTP routes do, with `READ_ONLY_REPLICA`. A
+/// sample has no reply channel, so the refusal is logged under that code.
+fn refused_on_replica(manager: &MultiUserMemoryManager, key: &str, operation: &str) -> bool {
+    if manager.replication.client_writes_allowed() {
+        return false;
+    }
+    warn!(
+        key = %key,
+        code = READ_ONLY_REPLICA,
+        operation,
+        "Zenoh write refused: this instance is a read-only replica; send writes to its leader"
+    );
+    true
 }
 
 // =============================================================================
@@ -308,6 +324,9 @@ fn default_recall_mode() -> String {
 /// 5. Fire-and-forget graph + lineage processing
 pub async fn handle_remember(sample: Sample, manager: Arc<MultiUserMemoryManager>) {
     let key = sample.key_expr().as_str().to_string();
+    if refused_on_replica(&manager, &key, "remember") {
+        return;
+    }
 
     let req: ZenohRememberRequest = match deserialize_json(sample.payload()) {
         Ok(r) => r,
@@ -339,8 +358,17 @@ pub async fn handle_remember(sample: Sample, manager: Arc<MultiUserMemoryManager
     // Parallel NER + YAKE extraction (same as HTTP handler)
     let ner = manager.get_neural_ner();
     let yake = manager.get_keyword_extractor();
-    let content_for_ner = req.content.clone();
-    let content_for_yake = req.content.clone();
+    // Redact BEFORE extraction: a credential must not reach the graph, the
+    // vector index or the plaintext store by another route.
+    let (redacted_content, redaction) = crate::redaction::redact_content_for_storage(&req.content);
+    if redaction.total() > 0 {
+        tracing::warn!(
+            total = redaction.total(),
+            "credentials redacted from zenoh memory content before storage"
+        );
+    }
+    let content_for_ner = redacted_content.clone();
+    let content_for_yake = redacted_content.clone();
 
     let (ner_result, yake_result) = tokio::join!(
         tokio::task::spawn_blocking(move || {
@@ -426,10 +454,11 @@ pub async fn handle_remember(sample: Sample, manager: Arc<MultiUserMemoryManager
         req.preceding_memory_id.clone(),
         req.writer.clone(),
         None,
+        None,
     );
 
     let experience = Experience {
-        content: req.content.clone(),
+        content: redacted_content,
         experience_type,
         entities: merged_entities.clone(),
         tags: merged_entities,
@@ -806,10 +835,11 @@ pub async fn handle_recall(query: Query, manager: Arc<MultiUserMemoryManager>) {
 
     // Convert to response format
     let total = memories.len();
+    let top_score = memories.first().and_then(|m| m.score);
     let recall_memories: Vec<RecallMemory> = memories
         .iter()
         .enumerate()
-        .map(|(rank, m)| recall_memory_view(m, rank, total))
+        .map(|(rank, m)| recall_memory_view(m, rank, total, top_score))
         .collect();
 
     // Search related todos
@@ -953,8 +983,9 @@ pub async fn handle_recall(query: Query, manager: Arc<MultiUserMemoryManager>) {
     }
 
     // Store PendingFeedback so subsequent remember() calls with action+reward
-    // can attribute outcomes to the memories we just surfaced.
-    if !memories.is_empty() {
+    // can attribute outcomes to the memories we just surfaced. A usage write, as on
+    // the HTTP path: not under read-only recall or on a follower.
+    if !memories.is_empty() && !manager.recall_readonly() {
         let memory_for_embed = user_mem.clone();
         let query_for_embed = query_text.clone();
         let user_id_for_fb = user_id.clone();
@@ -1020,6 +1051,9 @@ pub async fn handle_forget(sample: Sample, manager: Arc<MultiUserMemoryManager>)
     }
 
     let key = sample.key_expr().as_str().to_string();
+    if refused_on_replica(&manager, &key, "forget") {
+        return;
+    }
 
     let req: ForgetRequest = match deserialize_json(sample.payload()) {
         Ok(r) => r,
@@ -1154,8 +1188,8 @@ pub async fn handle_stream_message(
                 );
             }
         }
-        crate::streaming::ExtractionResult::Error { message, .. } => {
-            warn!(session_id = %session_id, "Stream extraction error: {}", message);
+        crate::streaming::ExtractionResult::Error { code, message, .. } => {
+            warn!(session_id = %session_id, code = %code, "Stream extraction error: {}", message);
         }
         _ => {} // ContextInjection, Closed — logged internally
     }
@@ -1210,6 +1244,9 @@ pub async fn handle_mission_start(sample: Sample, manager: Arc<MultiUserMemoryMa
     }
 
     let key = sample.key_expr().as_str().to_string();
+    if refused_on_replica(&manager, &key, "mission start") {
+        return;
+    }
 
     let req: MissionStartRequest = match deserialize_json(sample.payload()) {
         Ok(r) => r,
@@ -1249,6 +1286,13 @@ pub async fn handle_mission_start(sample: Sample, manager: Arc<MultiUserMemoryMa
         Some(desc) => format!("Mission started: {} — {}", req.mission_id, desc),
         None => format!("Mission started: {}", req.mission_id),
     };
+    let (content, redaction) = crate::redaction::redact_content_for_storage(&content);
+    if redaction.total() > 0 {
+        warn!(
+            total = redaction.total(),
+            "credentials redacted from mission-start content before storage"
+        );
+    }
 
     let user_mem = match manager.get_user_memory_async(&user_id).await {
         Ok(m) => m,
@@ -1324,6 +1368,9 @@ pub async fn handle_mission_end(sample: Sample, manager: Arc<MultiUserMemoryMana
     }
 
     let key = sample.key_expr().as_str().to_string();
+    if refused_on_replica(&manager, &key, "mission end") {
+        return;
+    }
 
     let req: MissionEndRequest = match deserialize_json(sample.payload()) {
         Ok(r) => r,
@@ -1356,6 +1403,14 @@ pub async fn handle_mission_end(sample: Sample, manager: Arc<MultiUserMemoryMana
         ),
     };
 
+    let (content, redaction) = crate::redaction::redact_content_for_storage(&content);
+    if redaction.total() > 0 {
+        warn!(
+            total = redaction.total(),
+            "credentials redacted from mission-end content before storage"
+        );
+    }
+
     let user_mem = match manager.get_user_memory_async(&user_id).await {
         Ok(m) => m,
         Err(e) => {
@@ -1370,6 +1425,7 @@ pub async fn handle_mission_end(sample: Sample, manager: Arc<MultiUserMemoryMana
     let reward = req.reward;
     let journal = Arc::clone(&manager);
     let journal_user_id = user_id.clone();
+
     let _ = tokio::task::spawn_blocking(move || {
         let experience = Experience {
             content,

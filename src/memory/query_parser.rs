@@ -298,7 +298,13 @@ const RELATIVE_PHRASES: &[&str] = &[
 /// - Day of week: "on Monday", "last Tuesday"
 /// - Month/year: "in May", "last year", "2023"
 pub fn extract_temporal_refs(text: &str) -> TemporalExtraction {
-    let now = Utc::now();
+    extract_temporal_refs_at(text, crate::memory::scoring_now())
+}
+
+/// [`extract_temporal_refs`] with relative phrases resolved against `now`. A write passes the
+/// memory's own timestamp: a backdated memory's "yesterday" is the day before it was written,
+/// not the day before it was imported.
+pub fn extract_temporal_refs_at(text: &str, now: DateTime<Utc>) -> TemporalExtraction {
     let mut refs = Vec::new();
     let mut earliest: Option<NaiveDate> = None;
     let mut latest: Option<NaiveDate> = None;
@@ -1592,6 +1598,30 @@ pub fn requires_temporal_filtering(query: &str) -> bool {
 /// the date from the retrieved content.
 pub fn asks_for_temporal_answer(query: &str) -> bool {
     matches!(detect_temporal_intent(query), TemporalIntent::WhenQuestion)
+}
+
+/// Whether the query asks for the newest state of something ("what is X using now?",
+/// "the latest release"), where a newer memory on the same topic supersedes an older one.
+/// "When did X happen?" is not recency intent: it asks for the memory where X happened.
+pub fn has_recency_intent(query: &str) -> bool {
+    const PHRASES: &[&str] = &["most recent", "these days", "the last time", "as of now"];
+    const WORDS: &[&str] = &[
+        "latest",
+        "lately",
+        "recent",
+        "recently",
+        "current",
+        "currently",
+        "now",
+        "nowadays",
+        "still",
+        "anymore",
+    ];
+    let lower = query.to_lowercase();
+    PHRASES.iter().any(|p| lower.contains(p))
+        || lower
+            .split(|c: char| !c.is_alphanumeric())
+            .any(|w| WORDS.contains(&w))
 }
 
 // ============================================================================
@@ -4914,7 +4944,15 @@ fn verb_stem_to_relation_types(stem: &str) -> Vec<RelationType> {
         }
 
         // Causal relationships
-        "caus" | "result" | "lead" => vec![RelationType::Causes, RelationType::ResultsIn],
+        // Triggers is the type the causal cue extractor gives "caused", "led to" and
+        // "because of"; outside this set the ontology penalty would dampen those edges.
+        "caus" | "result" | "lead" => {
+            vec![
+                RelationType::Causes,
+                RelationType::ResultsIn,
+                RelationType::Triggers,
+            ]
+        }
 
         // Ownership / structural
         "own" | "belong" | "possess" => vec![RelationType::OwnedBy, RelationType::PartOf],
@@ -5597,6 +5635,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn recency_intent_is_a_question_about_the_newest_state_not_any_when() {
+        for q in [
+            "What is Caroline's latest painting?",
+            "Is Melanie still running?",
+            "Which database are we using now?",
+            "What has Jon been doing lately?",
+            "When was the last time Gina went to Paris?",
+            "Does Nate play the guitar anymore?",
+        ] {
+            assert!(has_recency_intent(q), "{q}");
+        }
+        for q in [
+            "When did Caroline go to the LGBTQ support group?",
+            "When is Melanie planning on going camping?",
+            "What did Jon do in May 2023?",
+            "How long has Gina known her friends?",
+            "Who knows the stillwater trail?",
+            "What did John know about the recentering exercise?",
+        ] {
+            assert!(!has_recency_intent(q), "{q}");
+        }
+    }
+
+    #[test]
     fn test_noun_detection() {
         let query = "robot detected obstacle at coordinates";
         let analysis = analyze_query(query);
@@ -6173,6 +6235,16 @@ mod tests {
             !extraction.bounds().is_empty(),
             "Expected bounds for 'yesterday' after B1 pass added"
         );
+    }
+
+    #[test]
+    fn relative_phrases_resolve_against_the_given_anchor() {
+        let written = chrono::DateTime::parse_from_rfc3339("2023-05-08T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let extraction = extract_temporal_refs_at("I went to the support group yesterday", written);
+        let dates: Vec<NaiveDate> = extraction.refs.iter().map(|r| r.date).collect();
+        assert_eq!(dates, vec![NaiveDate::from_ymd_opt(2023, 5, 7).unwrap()]);
     }
 
     // -------------------------------------------------------------------------
@@ -6778,5 +6850,26 @@ mod tests {
                 pair[1].0
             );
         }
+    }
+
+    #[test]
+    fn a_causal_verb_asks_for_every_relation_the_cue_extractor_writes() {
+        for stem in ["caus", "lead", "result"] {
+            let wanted = verb_stem_to_relation_types(stem);
+            for causal in [
+                RelationType::Causes,
+                RelationType::ResultsIn,
+                RelationType::Triggers,
+            ] {
+                assert!(wanted.contains(&causal), "{stem} misses {causal:?}");
+            }
+        }
+        let (relation, _) = crate::graph_memory::extract_directed_predicate(
+            "The storm caused the outage.",
+            "storm",
+            "outage",
+        )
+        .expect("a causal cue");
+        assert!(verb_stem_to_relation_types("caus").contains(&relation));
     }
 }

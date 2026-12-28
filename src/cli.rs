@@ -11,6 +11,7 @@
 //!   veld hook session-start  - Output session start hook JSON
 //!   veld hook prompt <msg>   - Output prompt submit hook JSON
 //!   veld hook commit         - Sync the latest git commit into Veld memory
+//!   veld commits backfill    - Store a branch's git history, one memory per commit
 //!   veld claude [args...]    - Launch Claude Code with Veld memory
 //!   veld version             - Print version and build info
 //!   veld export / import / migrate - Verified backend migration (ADR 0006)
@@ -23,8 +24,8 @@ use clap::{Parser, Subcommand};
 use rmcp::{
     handler::server::{router::tool::ToolRouter, wrapper::Parameters},
     model::{
-        CallToolResult, Content, ErrorCode, Implementation, ProtocolVersion, ServerCapabilities,
-        ServerInfo,
+        CallToolResult, ContentBlock, ErrorCode, Implementation, ProtocolVersion,
+        ServerCapabilities, ServerInfo,
     },
     schemars, tool, tool_handler, tool_router, ErrorData as McpError, ServerHandler, ServiceExt,
 };
@@ -88,12 +89,35 @@ enum Commands {
         production: bool,
 
         /// Rate limit: max requests per second per client (0 = disabled)
-        #[arg(long, env = "VELD_RATE_LIMIT", default_value_t = 4000)]
+        #[arg(long, env = "VELD_RATE_LIMIT", default_value_t = veld::config::RATE_LIMIT_DEFAULT)]
         rate_limit: u64,
 
         /// Maximum concurrent requests before load shedding
         #[arg(long, env = "VELD_MAX_CONCURRENT", default_value_t = 200)]
         max_concurrent: usize,
+
+        // The --tls-* values are text, not u16 or paths: clap refuses a blank or padded
+        // VELD_TLS_* value as either and exits, and a supervisor then respawns it every
+        // few seconds. TlsSettings trims them, treats blank as unset and names a bad port.
+        /// PEM certificate chain for the HTTPS listener (with --tls-key and --tls-port)
+        #[arg(long, env = "VELD_TLS_CERT")]
+        tls_cert: Option<String>,
+
+        /// PEM private key for the HTTPS listener: PKCS#8, RSA or SEC1
+        #[arg(long, env = "VELD_TLS_KEY")]
+        tls_key: Option<String>,
+
+        /// Port of an HTTPS listener serving the same API beside the plain one
+        #[arg(long, env = "VELD_TLS_PORT")]
+        tls_port: Option<String>,
+
+        /// Bind address of the HTTPS listener [default: 0.0.0.0]
+        #[arg(long, env = "VELD_TLS_HOST")]
+        tls_host: Option<String>,
+
+        /// CA a client certificate must chain to on the HTTPS listener (mTLS)
+        #[arg(long, env = "VELD_TLS_CLIENT_CA")]
+        tls_client_ca: Option<String>,
     },
 
     /// Launch the TUI dashboard
@@ -163,6 +187,63 @@ enum Commands {
 
     /// Diagnose common issues (storage, ONNX, port, server health)
     Doctor,
+
+    /// Embedding spaces of one user's corpus, through the running server
+    Spaces {
+        #[command(subcommand)]
+        action: SpacesAction,
+
+        /// API URL for the Veld server
+        #[arg(long, env = "VELD_API_URL", default_value = "http://127.0.0.1:3030")]
+        api_url: String,
+
+        /// API key for authentication
+        #[arg(
+            long,
+            env = "VELD_API_KEY",
+            hide_env_values = true,
+            default_value = "sk-veld-dev-local-testing-key"
+        )]
+        api_key: String,
+
+        /// User whose corpus to act on
+        #[arg(long, env = "VELD_USER_ID", default_value = "claude-code")]
+        user_id: String,
+    },
+
+    /// Version-control history as memories, through the running server
+    Commits {
+        #[command(subcommand)]
+        action: CommitsAction,
+
+        /// API URL for the Veld server
+        #[arg(
+            long,
+            global = true,
+            env = "VELD_API_URL",
+            default_value = "http://127.0.0.1:3030"
+        )]
+        api_url: String,
+
+        /// API key for authentication
+        #[arg(
+            long,
+            global = true,
+            env = "VELD_API_KEY",
+            hide_env_values = true,
+            default_value = "sk-veld-dev-local-testing-key"
+        )]
+        api_key: String,
+
+        /// User whose memories receive the commits
+        #[arg(
+            long,
+            global = true,
+            env = "VELD_USER_ID",
+            default_value = "claude-code"
+        )]
+        user_id: String,
+    },
 
     /// Stop a running veld server by its port
     Stop {
@@ -387,6 +468,73 @@ enum KeysAction {
 }
 
 #[derive(Subcommand)]
+enum SpacesAction {
+    /// The spaces the corpus holds, the maps between them, and any migration
+    List,
+    /// Fit and install the map from one space into another
+    Align {
+        /// The space queries arrive in, `<model>@<dimension>`
+        from: String,
+        /// The space they are searched in
+        to: String,
+    },
+    /// Drop a space's kept vectors, index and maps; refused while any memory has only that space
+    Retire {
+        /// The space to retire, `<model>@<dimension>`
+        space: String,
+    },
+}
+
+const BACKFILL_LONG_ABOUT: &str = "\
+Store the git history of a revision as memories, one per commit, oldest first.
+
+Run it inside the repository. Each commit is written through POST /api/upsert
+keyed git:<owner/name>:<sha>, the same record `veld hook commit` writes, with
+the repository resolved from the origin remote as the Claude Code hook does.
+
+The whole history of the revision is walked unless --since or --max-count
+bound it. Merge commits are skipped; the commits a merge brought in are stored.
+
+Git does not record the branch a commit was made on, so every commit is filed
+under the branch whose history is being walked: the branch --ref names (the
+current branch by default), or the one --branch gives. A tag, a commit id or a
+detached HEAD names no branch, so its commits are filed under none unless
+--branch is given.
+
+Running it again changes nothing: a commit whose stored content is identical
+is skipped. Requests that hit a rate limit or a transient failure are retried
+with backoff; a commit that still fails is reported and the run continues.
+Progress goes to stderr every 100 commits, then a summary line. The exit
+status is non-zero when any commit failed.";
+
+#[derive(Subcommand)]
+enum CommitsAction {
+    /// Store the history of a revision, one memory per commit, oldest first
+    #[command(long_about = BACKFILL_LONG_ABOUT)]
+    Backfill {
+        /// Revision whose history is walked [default: HEAD, the current branch]
+        #[arg(long = "ref", value_name = "REV")]
+        reference: Option<String>,
+
+        /// Branch to file every commit under, instead of the branch --ref names
+        #[arg(long)]
+        branch: Option<String>,
+
+        /// Only commits newer than this date, in any form `git log --since` accepts
+        #[arg(long, value_name = "DATE")]
+        since: Option<String>,
+
+        /// At most this many commits: the newest N, still sent oldest first
+        #[arg(long, value_name = "N")]
+        max_count: Option<usize>,
+
+        /// Print each upsert request as one JSON line on stdout and send nothing
+        #[arg(long)]
+        dry_run: bool,
+    },
+}
+
+#[derive(Subcommand)]
 enum HookType {
     /// Session start hook - restore context
     SessionStart {
@@ -435,7 +583,7 @@ enum HookType {
         user_id: String,
     },
 
-    /// Git post-commit hook — sync the latest commit message into Veld memory
+    /// Git post-commit hook — store HEAD as a change record (one memory per commit)
     Commit {
         /// API URL for the Veld server
         #[arg(long, env = "VELD_API_URL", default_value = "http://127.0.0.1:3030")]
@@ -483,6 +631,11 @@ async fn main() -> Result<()> {
             production,
             rate_limit,
             max_concurrent,
+            tls_cert,
+            tls_key,
+            tls_port,
+            tls_host,
+            tls_client_ca,
         } => {
             // server::run() builds its own tokio runtime, so we need to exit
             // the current one first. Drop the async context and call synchronously.
@@ -497,6 +650,13 @@ async fn main() -> Result<()> {
                     production,
                     rate_limit,
                     max_concurrent,
+                    tls: veld::config::TlsSettings {
+                        cert: tls_cert.map(PathBuf::from),
+                        key: tls_key.map(PathBuf::from),
+                        port: tls_port,
+                        host: tls_host,
+                        client_ca: tls_client_ca.map(PathBuf::from),
+                    },
                 })
             })
             .await?;
@@ -546,6 +706,31 @@ async fn main() -> Result<()> {
         // =====================================================================
         Commands::Status { api_url, api_key } => {
             handle_status(&api_url, &api_key)?;
+        }
+
+        // The blocking client builds its own runtime, which must not be dropped inside this
+        // async context, so the request runs on its own thread (as the hooks do).
+        Commands::Spaces {
+            action,
+            api_url,
+            api_key,
+            user_id,
+        } => {
+            std::thread::spawn(move || handle_spaces(action, &api_url, &api_key, &user_id))
+                .join()
+                .map_err(|_| anyhow::anyhow!("the spaces request panicked"))??;
+        }
+
+        // The blocking client must not be dropped inside this async context (see Spaces).
+        Commands::Commits {
+            action,
+            api_url,
+            api_key,
+            user_id,
+        } => {
+            std::thread::spawn(move || handle_commits(action, &api_url, &api_key, &user_id))
+                .join()
+                .map_err(|_| anyhow::anyhow!("the commits command panicked"))??;
         }
 
         // =====================================================================
@@ -880,8 +1065,44 @@ fn handle_init() -> Result<()> {
     Ok(())
 }
 
+fn handle_spaces(action: SpacesAction, api_url: &str, api_key: &str, user_id: &str) -> Result<()> {
+    let client = veld::tls::blocking_http_client_builder()
+        .timeout(std::time::Duration::from_secs(600))
+        .build()?;
+    let response = match &action {
+        SpacesAction::List => client
+            .get(format!("{api_url}/api/spaces"))
+            .query(&[("user_id", user_id)])
+            .header("X-API-Key", api_key)
+            .send()?,
+        SpacesAction::Align { from, to } => client
+            .post(format!("{api_url}/api/spaces/align"))
+            .header("X-API-Key", api_key)
+            .json(&serde_json::json!({"user_id": user_id, "from": from, "to": to}))
+            .send()?,
+        SpacesAction::Retire { space } => client
+            .post(format!("{api_url}/api/spaces/retire"))
+            .header("X-API-Key", api_key)
+            .json(&serde_json::json!({"user_id": user_id, "space": space}))
+            .send()?,
+    };
+    let status = response.status();
+    let body: serde_json::Value = response.json().unwrap_or(serde_json::Value::Null);
+    if !status.is_success() {
+        anyhow::bail!(
+            "{status}: {}",
+            body.get("error")
+                .and_then(|e| e.get("message").or(Some(e)))
+                .map(|e| e.to_string())
+                .unwrap_or_else(|| body.to_string())
+        );
+    }
+    println!("{}", serde_json::to_string_pretty(&body)?);
+    Ok(())
+}
+
 fn handle_status(api_url: &str, api_key: &str) -> Result<()> {
-    let client = reqwest::blocking::Client::builder()
+    let client = veld::tls::blocking_http_client_builder()
         .timeout(std::time::Duration::from_secs(3))
         .build()?;
 
@@ -1236,8 +1457,13 @@ fn handle_doctor() -> Result<()> {
         }
     }
 
-    // 5. Server health (if running)
-    let client = reqwest::blocking::Client::builder()
+    // 5. Embedding spaces, from each tenant's registry: the store is not opened to ask.
+    if !doctor_embedding_spaces(&storage) {
+        all_ok = false;
+    }
+
+    // 6. Server health (if running)
+    let client = veld::tls::blocking_http_client_builder()
         .timeout(std::time::Duration::from_secs(2))
         .build()?;
 
@@ -1271,6 +1497,61 @@ fn handle_doctor() -> Result<()> {
     Ok(())
 }
 
+/// One line per tenant whose corpus holds a vector no index here can serve: stored in a space an
+/// index refused, or waiting in the backlog. False when any tenant's registry does not parse.
+fn doctor_embedding_spaces(storage: &std::path::Path) -> bool {
+    use veld::embeddings::space::SpaceRegistry;
+    let Ok(entries) = std::fs::read_dir(storage) else {
+        return true;
+    };
+    let mut tenants = 0usize;
+    let mut ok = true;
+    let mut dirs: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_dir())
+        .collect();
+    dirs.sort();
+    for dir in dirs {
+        let tenant = dir
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        match SpaceRegistry::read(&dir) {
+            Ok(Some(registry)) => {
+                tenants += 1;
+                let waiting: usize = registry.spaces.iter().map(|s| s.backlog).sum();
+                let stranded: Vec<String> = registry
+                    .spaces
+                    .iter()
+                    .filter(|s| s.stranded > 0)
+                    .map(|s| format!("{} in {}", s.stranded, s.id))
+                    .collect();
+                if waiting > 0 || !stranded.is_empty() {
+                    eprintln!(
+                        "  ⚠ {tenant}: index {} — {waiting} waiting for a vector{}",
+                        registry.index_space,
+                        if stranded.is_empty() {
+                            String::new()
+                        } else {
+                            format!("; stored in a refused space: {}", stranded.join(", "))
+                        }
+                    );
+                }
+            }
+            Ok(None) => {}
+            Err(e) => {
+                eprintln!("  ✗ {tenant}: {e}");
+                ok = false;
+            }
+        }
+    }
+    if tenants > 0 {
+        eprintln!("  ✓ Embedding space registries read for {tenants} tenant(s)");
+    }
+    ok
+}
+
 /// Tenant entries `veld doctor` sizes, in report order.
 const TENANT_DOCTOR_ENTRIES: [&str; 6] = [
     "projection_checkpoints.bin.sidedata",
@@ -1291,7 +1572,10 @@ fn tenant_size_warning(entry: &str, bytes: u64) -> Option<&'static str> {
         "slow_store.db-wal" if bytes > 128 * MIB => {
             Some("a passive checkpoint runs after the next slow-store mirror rebuild")
         }
-        "intent.log" if bytes > 1024 * MIB => Some("intent-log rotation is not implemented yet"),
+        "intent.log" if bytes > 1024 * MIB => Some(
+            "the head should seal into segments at VELD_INTENT_LOG_SEGMENT_MB (256 MiB unless set); \
+             check it is not 0, and restart so a build that rotates opens the log",
+        ),
         _ => None,
     }
 }
@@ -1360,6 +1644,20 @@ fn report_tenant_storage(storage: &std::path::Path) -> bool {
                     ok = false;
                 }
                 None => eprintln!("    ✓ {name}: {}", format_bytes(bytes)),
+            }
+        }
+        if let Ok(segments) = veld::intent_log::sealed_segments(&tenant.join("intent.log")) {
+            if !segments.is_empty() {
+                let bytes: u64 = segments
+                    .iter()
+                    .filter_map(|s| std::fs::metadata(&s.path).ok())
+                    .map(|m| m.len())
+                    .sum();
+                eprintln!(
+                    "    ✓ intent.log sealed segments: {} ({})",
+                    segments.len(),
+                    format_bytes(bytes)
+                );
             }
         }
     }
@@ -1438,7 +1736,7 @@ struct AsyncApiClient {
 impl AsyncApiClient {
     fn new(base_url: String, api_key: String, user_id: String) -> Self {
         Self {
-            client: reqwest::Client::new(),
+            client: veld::tls::http_client(),
             base_url,
             api_key,
             user_id,
@@ -1490,13 +1788,13 @@ impl BlockingApiClient {
         api_key: String,
         timeout: Option<std::time::Duration>,
     ) -> Self {
-        let mut builder = reqwest::blocking::Client::builder();
+        let mut builder = veld::tls::blocking_http_client_builder();
         if let Some(timeout) = timeout {
             builder = builder.timeout(timeout);
         }
         let client = builder
             .build()
-            .unwrap_or_else(|_| reqwest::blocking::Client::new());
+            .unwrap_or_else(|_| veld::tls::blocking_http_client());
         Self {
             client,
             base_url,
@@ -1794,114 +2092,418 @@ fn handle_prompt_submit(api_url: &str, api_key: &str, user_id: &str, message: &s
     }
 }
 
-/// Latest commit metadata gathered from `git`.
-struct CommitInfo {
-    short_hash: String,
-    author: String,
-    message: String,
-    branch: String,
-    repo: String,
-    files: String,
-}
-
-/// Read the HEAD commit via `git`. Returns `None` when the current directory is
-/// not a git repository or `git` is unavailable — the caller treats that as
-/// "nothing to sync" rather than an error.
-fn read_head_commit() -> Option<CommitInfo> {
-    fn git(args: &[&str]) -> Option<String> {
-        let output = std::process::Command::new("git").args(args).output().ok()?;
-        if !output.status.success() {
-            return None;
-        }
-        Some(String::from_utf8_lossy(&output.stdout).trim().to_string())
-    }
-
-    // Unit-separator (\x1f) delimited so the message body can contain newlines,
-    // quotes, or any other text without breaking the parse.
-    let raw = git(&["log", "-1", "--format=%h%x1f%an%x1f%B"])?;
-    let mut parts = raw.splitn(3, '\u{1f}');
-    let short_hash = parts.next()?.to_string();
-    let author = parts.next()?.to_string();
-    let message = parts.next()?.trim().to_string();
-    if short_hash.is_empty() {
-        return None;
-    }
-
-    let branch =
-        git(&["rev-parse", "--abbrev-ref", "HEAD"]).unwrap_or_else(|| "unknown".to_string());
-    let files =
-        git(&["diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD"]).unwrap_or_default();
-    let repo = git(&["rev-parse", "--show-toplevel"])
-        .and_then(|path| {
-            std::path::Path::new(&path)
-                .file_name()
-                .map(|name| name.to_string_lossy().to_string())
-        })
-        .unwrap_or_else(|| "unknown".to_string());
-
-    Some(CommitInfo {
-        short_hash,
-        author,
-        message,
-        branch,
-        repo,
-        files,
-    })
-}
-
-/// Git post-commit hook — sync the latest commit message into Veld memory.
+/// Git post-commit hook: store HEAD as a change record through `POST /api/upsert`.
 ///
-/// Reads HEAD via `git` and stores it as a memory through `/api/remember`.
-/// Never fails the surrounding commit: a missing server or absent repo is
-/// reported to stderr and swallowed. Uses a short request timeout so a slow or
-/// unreachable server cannot hang the developer's `git commit`.
+/// The commit is keyed `git:<owner/name>:<sha>`, so a hook that fires twice for one commit
+/// updates the same memory, and a commit whose stored content is already identical is not
+/// written again. A merge commit is skipped, as `veld commits backfill` skips it: the commits
+/// it merges are recorded on their own. Never fails the surrounding commit: outside a
+/// repository it does nothing and says nothing, and a missing server is reported to stderr
+/// and swallowed. Requests use a short timeout and are not retried, so a slow or unreachable
+/// server cannot hang the developer's `git commit`.
 fn handle_commit(api_url: &str, api_key: &str, user_id: &str) {
-    let Some(commit) = read_head_commit() else {
-        // Not a git repo, or git unavailable — nothing to sync.
+    use veld::change_record as cr;
+
+    let dir = std::path::Path::new(".");
+    let Ok(commit) = cr::read_commit(dir, "HEAD") else {
         return;
     };
-
-    let files_section = if commit.files.is_empty() {
-        String::new()
-    } else {
-        format!("\n\nFiles changed:\n{}", commit.files)
+    if commit.is_merge() {
+        eprintln!(
+            "[veld] Merge commit {} not stored; the commits it merges are stored on their own",
+            commit
+                .sha
+                .get(..cr::SHORT_ID_LEN)
+                .unwrap_or(commit.sha.as_str())
+        );
+        return;
+    }
+    let Some(repo) = cr::detect_repo(dir) else {
+        return;
     };
-    let content = format!(
-        "Git commit {} on branch {} of {} by {}\n\n{}{}",
-        commit.short_hash, commit.branch, commit.repo, commit.author, commit.message, files_section
-    );
+    let branch = cr::resolve_branch(dir, "HEAD");
+    let record = commit.to_change_record(&repo, branch.as_deref());
+    let request = cr::build_upsert_request(&record, user_id);
 
     let client = BlockingApiClient::with_timeout(
         api_url.to_string(),
         api_key.to_string(),
         Some(std::time::Duration::from_secs(10)),
     );
-
-    let result: Result<RememberResponse> = client.post(
-        "/api/remember",
-        &RememberRequest {
-            user_id: user_id.to_string(),
-            content,
-            memory_type: None,
-            tags: Some(vec![
-                "git".to_string(),
-                "commit".to_string(),
-                commit.repo.clone(),
-                commit.branch.clone(),
-            ]),
-        },
-    );
-
-    match result {
-        Ok(resp) => eprintln!(
-            "[veld] Synced commit {} to memory ({})",
-            commit.short_hash, resp.id
+    match sync_change(&client, &request, 1) {
+        Ok(outcome) => eprintln!(
+            "[veld] Commit {} {} ({})",
+            record.short_id(),
+            outcome.describe(),
+            request.external_id
         ),
         Err(err) => eprintln!(
-            "[veld] Commit {} not synced — is the Veld server running? ({err})",
-            commit.short_hash
+            "[veld] Commit {} not synced; is the Veld server running? ({err})",
+            record.short_id()
         ),
     }
+}
+
+// =============================================================================
+// CHANGE RECORD SYNC (hook commit, commits backfill)
+// =============================================================================
+
+/// How many attempts the backfill gives one request before counting it failed.
+const BACKFILL_ATTEMPTS: u32 = 5;
+/// Backfill progress is reported to stderr after every this many commits.
+const BACKFILL_PROGRESS_EVERY: usize = 100;
+/// Per-request timeout for the backfill. An upsert runs NER and keyword extraction before it
+/// answers, so it is longer than the hook's.
+const BACKFILL_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// One request attempt that did not succeed.
+enum AttemptError {
+    /// Worth trying again: no response arrived, or the server said it was busy or briefly
+    /// unavailable. `retry_after` is the server's `Retry-After`, when it sent one.
+    Retryable {
+        reason: String,
+        retry_after: Option<std::time::Duration>,
+    },
+    /// Trying again would fail the same way.
+    Fatal(String),
+}
+
+/// `POST /api/upsert` acknowledgement (`handlers::remember::UpsertResponse`).
+#[derive(Deserialize)]
+struct UpsertAck {
+    #[serde(default)]
+    was_update: bool,
+}
+
+/// `GET /api/memory/by-external-id` answer (`handlers::crud::ExternalIdRecord`).
+#[derive(Deserialize)]
+struct StoredExternalRecord {
+    #[serde(default)]
+    content_sha256: Option<String>,
+    #[serde(default)]
+    forgotten: bool,
+}
+
+/// What syncing one change record did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SyncOutcome {
+    Created,
+    Updated,
+    /// The stored memory already has these exact bytes, so nothing was sent.
+    Unchanged,
+    /// The stored memory was forgotten; it is left forgotten rather than written again.
+    Forgotten,
+}
+
+impl SyncOutcome {
+    fn describe(self) -> &'static str {
+        match self {
+            Self::Created => "stored",
+            Self::Updated => "updated",
+            Self::Unchanged => "already stored",
+            Self::Forgotten => "skipped: its memory was forgotten",
+        }
+    }
+}
+
+impl BlockingApiClient {
+    fn health(&self) -> std::result::Result<(), AttemptError> {
+        let resp = self
+            .client
+            .get(format!("{}/health", self.base_url))
+            .header("X-API-Key", &self.api_key)
+            .send()
+            .map_err(transport_failure)?;
+        if resp.status().is_success() {
+            Ok(())
+        } else {
+            Err(failure_from_response(resp))
+        }
+    }
+
+    fn lookup_external_id(
+        &self,
+        user_id: &str,
+        external_id: &str,
+    ) -> std::result::Result<Option<StoredExternalRecord>, AttemptError> {
+        let resp = self
+            .client
+            .get(format!("{}/api/memory/by-external-id", self.base_url))
+            .query(&[("user_id", user_id), ("external_id", external_id)])
+            .header("X-API-Key", &self.api_key)
+            .send()
+            .map_err(transport_failure)?;
+        decode_optional(resp)
+    }
+
+    fn upsert_change(
+        &self,
+        request: &veld::change_record::ChangeUpsertRequest,
+    ) -> std::result::Result<UpsertAck, AttemptError> {
+        let resp = self
+            .client
+            .post(format!("{}/api/upsert", self.base_url))
+            .header("X-API-Key", &self.api_key)
+            .json(request)
+            .send()
+            .map_err(transport_failure)?;
+        decode_optional(resp)?.ok_or_else(|| {
+            AttemptError::Fatal("404 Not Found: the server has no /api/upsert route".to_string())
+        })
+    }
+}
+
+/// A request that never got a response. Every such failure (refused connection, timeout,
+/// reset) may pass, except a request reqwest could not even build.
+fn transport_failure(err: reqwest::Error) -> AttemptError {
+    if err.is_builder() {
+        AttemptError::Fatal(err.to_string())
+    } else {
+        AttemptError::Retryable {
+            reason: err.to_string(),
+            retry_after: None,
+        }
+    }
+}
+
+/// Statuses that mean "not now" rather than "never": request timeout, rate limit, and a
+/// gateway or server that is briefly unavailable.
+fn is_retryable_status(status: u16) -> bool {
+    matches!(status, 408 | 429 | 502 | 503 | 504)
+}
+
+fn failure_from_response(resp: reqwest::blocking::Response) -> AttemptError {
+    let status = resp.status();
+    let retry_after = resp
+        .headers()
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .map(std::time::Duration::from_secs);
+    let text: String = resp
+        .text()
+        .unwrap_or_default()
+        .trim()
+        .chars()
+        .take(300)
+        .collect();
+    let reason = format!("{status}: {text}");
+    if is_retryable_status(status.as_u16()) {
+        AttemptError::Retryable {
+            reason,
+            retry_after,
+        }
+    } else {
+        AttemptError::Fatal(reason)
+    }
+}
+
+/// A success decoded as `R`, a 404 as `None`, anything else as a classified failure.
+fn decode_optional<R: for<'de> Deserialize<'de>>(
+    resp: reqwest::blocking::Response,
+) -> std::result::Result<Option<R>, AttemptError> {
+    let status = resp.status();
+    if status == reqwest::StatusCode::NOT_FOUND {
+        return Ok(None);
+    }
+    if !status.is_success() {
+        return Err(failure_from_response(resp));
+    }
+    resp.json::<R>()
+        .map(Some)
+        .map_err(|e| AttemptError::Fatal(format!("undecodable response: {e}")))
+}
+
+/// Wait before the next attempt, after `failed_attempts` attempts have failed: the server's
+/// `Retry-After` when it sent one (at most 30 s), else 0.5 s doubling per failure up to 8 s.
+fn retry_delay(
+    failed_attempts: u32,
+    retry_after: Option<std::time::Duration>,
+) -> std::time::Duration {
+    const BASE_MS: u64 = 500;
+    const MAX_BACKOFF: std::time::Duration = std::time::Duration::from_secs(8);
+    const MAX_RETRY_AFTER: std::time::Duration = std::time::Duration::from_secs(30);
+    if let Some(wait) = retry_after {
+        return wait.min(MAX_RETRY_AFTER);
+    }
+    let doublings = failed_attempts.saturating_sub(1).min(16);
+    std::time::Duration::from_millis(BASE_MS.saturating_mul(1u64 << doublings)).min(MAX_BACKOFF)
+}
+
+/// Run `attempt` up to `attempts` times, waiting [`retry_delay`] between retryable failures.
+fn with_retry<R>(
+    attempts: u32,
+    mut attempt: impl FnMut() -> std::result::Result<R, AttemptError>,
+) -> std::result::Result<R, String> {
+    let mut failed = 0;
+    loop {
+        match attempt() {
+            Ok(value) => return Ok(value),
+            Err(AttemptError::Fatal(reason)) => return Err(reason),
+            Err(AttemptError::Retryable {
+                reason,
+                retry_after,
+            }) => {
+                failed += 1;
+                if failed >= attempts.max(1) {
+                    return Err(if failed > 1 {
+                        format!("{reason} (gave up after {failed} attempts)")
+                    } else {
+                        reason
+                    });
+                }
+                std::thread::sleep(retry_delay(failed, retry_after));
+            }
+        }
+    }
+}
+
+/// Write one change record unless the server already holds it byte for byte.
+///
+/// The lookup compares the SHA-256 of the content with the stored content's, so a re-run sends
+/// nothing for a commit already stored and the memory gains no revision. The lookup is one
+/// attempt: when it fails the upsert is sent anyway, since an upsert of an existing record
+/// replaces it rather than duplicating it.
+fn sync_change(
+    client: &BlockingApiClient,
+    request: &veld::change_record::ChangeUpsertRequest,
+    attempts: u32,
+) -> std::result::Result<SyncOutcome, String> {
+    use sha2::{Digest, Sha256};
+
+    let expected = hex::encode(Sha256::digest(request.content.as_bytes()));
+    if let Ok(Some(stored)) = client.lookup_external_id(&request.user_id, &request.external_id) {
+        if stored.forgotten {
+            return Ok(SyncOutcome::Forgotten);
+        }
+        if stored.content_sha256.as_deref() == Some(expected.as_str()) {
+            return Ok(SyncOutcome::Unchanged);
+        }
+    }
+    let ack = with_retry(attempts, || client.upsert_change(request))?;
+    Ok(if ack.was_update {
+        SyncOutcome::Updated
+    } else {
+        SyncOutcome::Created
+    })
+}
+
+/// Bounds and mode of one `veld commits backfill` run.
+struct BackfillOptions {
+    reference: Option<String>,
+    branch: Option<String>,
+    since: Option<String>,
+    max_count: Option<usize>,
+    dry_run: bool,
+}
+
+fn handle_commits(
+    action: CommitsAction,
+    api_url: &str,
+    api_key: &str,
+    user_id: &str,
+) -> Result<()> {
+    match action {
+        CommitsAction::Backfill {
+            reference,
+            branch,
+            since,
+            max_count,
+            dry_run,
+        } => handle_commits_backfill(
+            BackfillOptions {
+                reference,
+                branch,
+                since,
+                max_count,
+                dry_run,
+            },
+            api_url,
+            api_key,
+            user_id,
+        ),
+    }
+}
+
+/// Store the history of a revision as one change record per commit, oldest first.
+fn handle_commits_backfill(
+    options: BackfillOptions,
+    api_url: &str,
+    api_key: &str,
+    user_id: &str,
+) -> Result<()> {
+    use veld::change_record as cr;
+
+    let dir = std::path::Path::new(".");
+    let rev = options.reference.as_deref().unwrap_or("HEAD");
+    let commits = cr::read_history(
+        dir,
+        rev,
+        &cr::HistoryBounds {
+            since: options.since.as_deref(),
+            max_count: options.max_count,
+        },
+    )?;
+    let repo = cr::detect_repo(dir)
+        .ok_or_else(|| anyhow::anyhow!("could not work out the repository's name"))?;
+    let branch = match options.branch {
+        Some(branch) => Some(branch),
+        None => cr::resolve_branch(dir, rev),
+    };
+    let total = commits.len();
+    eprintln!(
+        "[veld] {total} commits of {repo} from {rev}{}, oldest first, merges skipped",
+        branch
+            .as_deref()
+            .map(|b| format!(", filed under branch {b}"))
+            .unwrap_or_else(|| ", filed under no branch".to_string())
+    );
+
+    if options.dry_run {
+        for commit in &commits {
+            let record = commit.to_change_record(&repo, branch.as_deref());
+            let request = cr::build_upsert_request(&record, user_id);
+            println!("{}", serde_json::to_string(&request)?);
+        }
+        eprintln!("[veld] dry run: {total} upsert requests printed, nothing sent");
+        return Ok(());
+    }
+
+    let client = BlockingApiClient::with_timeout(
+        api_url.to_string(),
+        api_key.to_string(),
+        Some(BACKFILL_REQUEST_TIMEOUT),
+    );
+    with_retry(BACKFILL_ATTEMPTS, || client.health())
+        .map_err(|e| anyhow::anyhow!("the Veld server at {api_url} is not answering: {e}"))?;
+
+    let (mut created, mut updated, mut unchanged, mut forgotten, mut failed) = (0, 0, 0, 0, 0);
+    for (index, commit) in commits.iter().enumerate() {
+        let record = commit.to_change_record(&repo, branch.as_deref());
+        let request = cr::build_upsert_request(&record, user_id);
+        match sync_change(&client, &request, BACKFILL_ATTEMPTS) {
+            Ok(SyncOutcome::Created) => created += 1,
+            Ok(SyncOutcome::Updated) => updated += 1,
+            Ok(SyncOutcome::Unchanged) => unchanged += 1,
+            Ok(SyncOutcome::Forgotten) => forgotten += 1,
+            Err(err) => {
+                failed += 1;
+                eprintln!("[veld] commit {} failed: {err}", record.short_id());
+            }
+        }
+        let done = index + 1;
+        if done % BACKFILL_PROGRESS_EVERY == 0 && done < total {
+            eprintln!("[veld] {done}/{total} commits processed, {failed} failed so far");
+        }
+    }
+    eprintln!(
+        "[veld] backfill done: {total} commits, {created} created, {updated} updated, \
+         {unchanged} unchanged, {forgotten} skipped as forgotten, {failed} failed"
+    );
+    if failed > 0 {
+        anyhow::bail!("{failed} of {total} commits were not stored");
+    }
+    Ok(())
 }
 
 // =============================================================================
@@ -2102,7 +2704,7 @@ impl VeldMcpServer {
             .await;
 
         match result {
-            Ok(resp) => Ok(CallToolResult::success(vec![Content::text(format!(
+            Ok(resp) => Ok(CallToolResult::success(vec![ContentBlock::text(format!(
                 "Stored memory: {}",
                 resp.id
             ))])),
@@ -2146,7 +2748,7 @@ impl VeldMcpServer {
                         mem.experience.content
                     ));
                 }
-                Ok(CallToolResult::success(vec![Content::text(output)]))
+                Ok(CallToolResult::success(vec![ContentBlock::text(output)]))
             }
             Err(e) => Err(McpError {
                 code: ErrorCode::INTERNAL_ERROR,
@@ -2187,7 +2789,7 @@ impl VeldMcpServer {
                         mem.content.chars().take(200).collect::<String>()
                     ));
                 }
-                Ok(CallToolResult::success(vec![Content::text(output)]))
+                Ok(CallToolResult::success(vec![ContentBlock::text(output)]))
             }
             Err(e) => Err(McpError {
                 code: ErrorCode::INTERNAL_ERROR,
@@ -2252,7 +2854,7 @@ impl VeldMcpServer {
                     output.push_str(&format!("\n**Path:** {}\n", resp.path.join(" → ")));
                 }
 
-                Ok(CallToolResult::success(vec![Content::text(output)]))
+                Ok(CallToolResult::success(vec![ContentBlock::text(output)]))
             }
             Err(e) => Err(McpError {
                 code: ErrorCode::INTERNAL_ERROR,
@@ -2281,7 +2883,7 @@ impl VeldMcpServer {
             .await;
 
         match result {
-            Ok(resp) => Ok(CallToolResult::success(vec![Content::text(format!(
+            Ok(resp) => Ok(CallToolResult::success(vec![ContentBlock::text(format!(
                 "✓ Confirmed edge: {} - {}",
                 resp.edge_id, resp.message
             ))])),
@@ -2312,7 +2914,7 @@ impl VeldMcpServer {
             .await;
 
         match result {
-            Ok(resp) => Ok(CallToolResult::success(vec![Content::text(format!(
+            Ok(resp) => Ok(CallToolResult::success(vec![ContentBlock::text(format!(
                 "✗ Rejected edge: {}",
                 resp.message
             ))])),
@@ -2345,7 +2947,7 @@ impl VeldMcpServer {
             .await;
 
         match result {
-            Ok(resp) => Ok(CallToolResult::success(vec![Content::text(format!(
+            Ok(resp) => Ok(CallToolResult::success(vec![ContentBlock::text(format!(
                 "⚡ Created link: {} - {}",
                 resp.edge_id, resp.message
             ))])),
@@ -2399,7 +3001,7 @@ impl VeldMcpServer {
                     }
                 }
 
-                Ok(CallToolResult::success(vec![Content::text(output)]))
+                Ok(CallToolResult::success(vec![ContentBlock::text(output)]))
             }
             Err(e) => Err(McpError {
                 code: ErrorCode::INTERNAL_ERROR,
@@ -2440,7 +3042,7 @@ async fn handle_claude_launch(port: u16, args: Vec<String>) -> Result<()> {
     let server_url = format!("http://127.0.0.1:{port}");
 
     // Check if server is running
-    let client = reqwest::Client::builder()
+    let client = veld::tls::http_client_builder()
         .timeout(std::time::Duration::from_secs(2))
         .build()?;
 
@@ -2554,6 +3156,85 @@ mod tests {
     }
 
     #[test]
+    fn retry_delay_doubles_to_a_cap_and_honours_retry_after() {
+        use std::time::Duration;
+        assert_eq!(retry_delay(1, None), Duration::from_millis(500));
+        assert_eq!(retry_delay(2, None), Duration::from_secs(1));
+        assert_eq!(retry_delay(4, None), Duration::from_secs(4));
+        assert_eq!(retry_delay(5, None), Duration::from_secs(8));
+        assert_eq!(retry_delay(40, None), Duration::from_secs(8));
+        assert_eq!(
+            retry_delay(1, Some(Duration::from_secs(3))),
+            Duration::from_secs(3)
+        );
+        assert_eq!(
+            retry_delay(1, Some(Duration::from_secs(600))),
+            Duration::from_secs(30)
+        );
+    }
+
+    #[test]
+    fn only_transient_statuses_are_retried() {
+        for status in [408, 429, 502, 503, 504] {
+            assert!(is_retryable_status(status), "{status} is transient");
+        }
+        for status in [400, 401, 403, 404, 413, 422, 500] {
+            assert!(!is_retryable_status(status), "{status} is not transient");
+        }
+    }
+
+    #[test]
+    fn with_retry_stops_at_the_attempt_bound_and_on_a_fatal_error() {
+        let mut calls = 0;
+        let result: std::result::Result<(), String> = with_retry(3, || {
+            calls += 1;
+            Err(AttemptError::Retryable {
+                reason: "429 Too Many Requests".to_string(),
+                retry_after: Some(std::time::Duration::ZERO),
+            })
+        });
+        assert_eq!(calls, 3);
+        assert_eq!(
+            result.unwrap_err(),
+            "429 Too Many Requests (gave up after 3 attempts)"
+        );
+
+        let mut calls = 0;
+        let result: std::result::Result<(), String> = with_retry(3, || {
+            calls += 1;
+            Err(AttemptError::Fatal("400 Bad Request".to_string()))
+        });
+        assert_eq!(calls, 1);
+        assert_eq!(result.unwrap_err(), "400 Bad Request");
+
+        let mut calls = 0;
+        let result = with_retry(3, || {
+            calls += 1;
+            if calls < 2 {
+                Err(AttemptError::Retryable {
+                    reason: "reset".to_string(),
+                    retry_after: Some(std::time::Duration::ZERO),
+                })
+            } else {
+                Ok(calls)
+            }
+        });
+        assert_eq!(result, Ok(2));
+    }
+
+    /// The acknowledgement mirror reads the shape `handlers::remember::UpsertResponse` emits.
+    #[test]
+    fn upsert_ack_deserializes_server_shape() {
+        let body = r#"{"id":"m-1","success":true,"was_update":true,"version":3}"#;
+        let ack: UpsertAck = serde_json::from_str(body).expect("must deserialize");
+        assert!(ack.was_update);
+        let body = r#"{"id":"m","external_id":"git:o/n:x","version":1,"content_sha256":null,"forgotten":false}"#;
+        let stored: StoredExternalRecord = serde_json::from_str(body).expect("must deserialize");
+        assert_eq!(stored.content_sha256, None);
+        assert!(!stored.forgotten);
+    }
+
+    #[test]
     fn path_size_bytes_sums_trees_and_skips_missing() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("a"), [0u8; 10]).unwrap();
@@ -2645,7 +3326,26 @@ mod tests {
             started_at: None,
             last_heartbeat: chrono::Utc::now(),
             launch: None,
+            tls_url: None,
         }
+    }
+
+    #[test]
+    fn server_takes_blank_and_padded_tls_values_as_text() {
+        for given in ["", " 3443 "] {
+            let cli = Cli::try_parse_from(["veld", "server", "--tls-port", given])
+                .unwrap_or_else(|e| panic!("--tls-port {given:?}: {e}"));
+            assert!(
+                matches!(&cli.command, Commands::Server { tls_port: Some(p), .. } if p == given),
+                "{given:?}"
+            );
+        }
+        let cli = Cli::try_parse_from(["veld", "server", "--tls-cert", "", "--tls-key", " "])
+            .expect("a blank path is left to TlsSettings, which reads it as unset");
+        assert!(matches!(
+            &cli.command,
+            Commands::Server { tls_cert: Some(c), tls_key: Some(k), .. } if c.is_empty() && k == " "
+        ));
     }
 
     #[test]
@@ -3088,9 +3788,18 @@ fn reseal_journals(
         };
         match cryptor {
             Some(c) => {
-                let mut report = serde_json::to_value(
-                    veld::intent_log::reseal::reseal_plaintext_frames(&log, &c, dry_run)?,
-                )?;
+                // Every file of the journal: its sealed segments, then the head.
+                let mut files = Vec::new();
+                for file in veld::intent_log::log_files(&log)? {
+                    files.push(veld::intent_log::reseal::reseal_plaintext_frames(
+                        &file, &c, dry_run,
+                    )?);
+                }
+                let head = files.pop().expect("the head exists, checked above");
+                let mut report = serde_json::to_value(head)?;
+                if !files.is_empty() {
+                    report["segments"] = serde_json::to_value(&files)?;
+                }
                 if let Some(sc) = slow_cryptor {
                     let (rows, plaintext) = veld::memory::slow_store::reseal_plaintext_payloads(
                         &slow_store,

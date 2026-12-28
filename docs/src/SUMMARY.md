@@ -14,9 +14,11 @@
 - [Memory tiers](architecture/memory-tiers.md)
 - [Consolidation](architecture/consolidation.md)
 - [Ingest](architecture/ingest.md)
+- [Change records](architecture/change-records.md)
 - [Intent log](architecture/intent-log.md)
 - [Knowledge graph](architecture/knowledge-graph.md)
 - [Alignment](architecture/alignment.md)
+- [Embedding spaces](architecture/embedding-spaces.md)
 - [Wiki render](architecture/wiki-render.md)
 - [Epistemic hygiene](architecture/epistemic-hygiene.md)
 - [Cognitive dials](architecture/dials.md)
@@ -29,6 +31,7 @@
 # Reference
 
 - [HTTP API](reference/http-api.md)
+- [HTTP API schemas](reference/schemas.md)
 - [MCP tools](reference/mcp-tools.md)
 - [Configuration](reference/config.md)
 - [CLI](reference/cli.md)
@@ -43,6 +46,7 @@
 - [VS Code Copilot](guides/vscode-copilot.md)
 - [Cursor integration](guides/cursor-integration.md)
 - [Deploying](guides/deploying.md)
+- [Network access](guides/network-access.md)
 - [Relational backends](guides/relational-backends.md)
 - [Tuning retrieval](guides/tuning-retrieval.md)
 - [Multi-tenant](guides/multi-tenant.md)
@@ -72,7 +76,10 @@
 - [0005 — Facts purge and narratives](decisions/0005-facts-purge-and-narratives.md)
 - [0006 — Backend parity and on-demand migration](decisions/0006-backend-parity-and-on-demand-migration.md)
 - [0007 — RocksDB default engine](decisions/0007-rocksdb-default-engine.md)
+
 - [0008 — Local IPC transport](decisions/0008-local-ipc-transport.md)
+- [0009 — Index text derived, not stored](decisions/0009-index-text-derived-not-stored.md)
+- [redb live soak log](guides/redb-soak-log.md)
 
 ---
 

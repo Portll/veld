@@ -18,8 +18,10 @@
 pub mod ab_testing;
 pub mod auth;
 pub mod backup;
+pub mod change_record;
 pub mod config;
 pub mod constants;
+pub mod contention;
 pub mod datasets;
 pub mod decay;
 pub mod decay_scales;
@@ -61,6 +63,7 @@ pub mod similarity;
 pub mod storage;
 pub mod streaming;
 pub mod tag_cores;
+pub mod tls;
 pub mod tracing_setup;
 pub mod user_auth;
 pub mod user_memory;

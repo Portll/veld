@@ -33,7 +33,7 @@ docker run -d \
   --name veld \
   -p 3030:3030 \
   -v veld_data:/data \
-  varunveld/veld
+  ghcr.io/portll/veld
 ```
 
 Data persists in the named volume. Config via env vars (`VELD_*` —
@@ -143,14 +143,35 @@ input must fit in one micro-batch. With llama-server's defaults any input over 5
 refused. `packaging/macos/net.portll.veld-embedder.plist` runs it under launchd; then set
 `VELD_EMBEDDING_API_URL=http://127.0.0.1:8095`.
 
-**Switching embedders re-embeds the store.** The embedder id and dimension are recorded in
-`.veld_embedder` / `.veld_embedding_dim` beside each tenant's storage; when they differ from
-the active embedder, every memory is re-embedded at startup (crash-resumable; the marker
-advances only after a clean pass). Once a corpus marker names an HTTP endpoint, later boots
-use that endpoint or refuse, so an endpoint that happens to be down cannot silently swap
-the store back to a local model and trigger a second full re-embed. Budget the first boot
-after a switch accordingly: a 2.5 GB tenant is minutes to tens of minutes against a local
-server.
+### NV-Embed-v2 on its own server
+
+llama.cpp cannot serve NV-Embed-v2, so `scripts/nvembed-server.py` runs it under transformers,
+started by `scripts/nvembed-server.sh` and configured by `~/.config/veld/nvembed.env`; the keys are
+listed at the top of the script. Its FP8 weights hold about 9 GB of GPU memory whether or not
+anything is embedding. `NVEMBED_IDLE_UNLOAD_SECS=1800` frees them after 30 minutes without an
+embedding request, and the next request waits while they load again, 7 to 15 s for the FP8
+checkpoint. The server's own limits outlast that (`VELD_EMBEDDING_API_TIMEOUT_MS`, default 30 s;
+60 s for an API request), but the Claude Code hook's do not (4 s on tool events, 8 s on a prompt), so
+the first prompt after an unload usually gets no recalled context. It is off by default for that reason.
+
+**Switching embedders re-embeds the store, in the background.** The embedder id and
+dimension are recorded in `.veld_embedder` / `.veld_embedding_dim` beside each tenant's storage,
+and every stored vector records its own [embedding space](../architecture/embedding-spaces.md).
+When the markers differ from the active embedder, the tenant opens at once and the backlog drain
+re-embeds every memory whose vector is in another space, a batch per tick. The cursor is saved
+after every batch, so a restart resumes where it stopped. Progress is on `/health` under
+`space_migrations`, in `veld spaces list`, and on the monitor's Data › Backend view. Until a
+memory is re-embedded it is found by keyword and graph search, and through a map back into the
+old space once the drain has fitted one. Once a corpus marker names an HTTP endpoint, later
+boots use that endpoint or refuse, so an endpoint that happens to be down cannot silently swap
+the store back to a local model and trigger a second full re-embed. A 2.5 GB tenant takes
+minutes to tens of minutes against a local server; the server answers throughout.
+
+**A second space costs a fraction of the first.** Every space but the primary keeps its index
+as product-quantized codes, a 32nd of the vectors' size, and reranks each search's best
+candidates against the full vectors in the records. `VELD_SPACE_CODEC=f32` keeps full vectors in
+a graph instead; changing it rebuilds those indexes from the records at the next start. See
+[codecs](../architecture/embedding-spaces.md#codecs).
 
 ## Reverse proxy
 

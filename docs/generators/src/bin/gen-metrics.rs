@@ -2,20 +2,23 @@
 //! and emit a markdown reference table.
 //!
 //! Veld declares metrics using direct `prometheus` API calls inside
-//! `LazyLock<...>` initializers, not the `register_*!` macros. Two patterns:
+//! `LazyLock<...>` initializers, not the `register_*!` macros. Three patterns:
 //!
 //!   pub static NAME: LazyLock<TYPE> = LazyLock::new(|| {
 //!       TYPE::new(Opts::new("metric_name", "metric_help"), &["labels"]) ...
 //!   });
 //!
 //!   pub static NAME: LazyLock<TYPE> = LazyLock::new(|| {
-//!       TYPE::new(latency_histogram_opts("metric_name", "metric_help"), &["labels"]) ...
+//!       TYPE::new(<speed>_histogram_opts("metric_name", "metric_help"), &["labels"]) ...
+//!   });
+//!
+//!   pub static NAME: LazyLock<IntCounter> = LazyLock::new(|| {
+//!       IntCounter::new("metric_name", "metric_help") ...
 //!   });
 //!
 //! Strategy: find every static metric declaration, capture its rust identifier
-//! and metric type, then capture the FIRST `Opts::new(..)` or
-//! `latency_histogram_opts(..)` call following it (within the same closure)
-//! for name/help. This is the source-of-truth for what `/metrics` emits.
+//! and metric type, then capture the FIRST of those calls following it (within
+//! the same closure) for name/help. This is the source-of-truth for what `/metrics` emits.
 
 use anyhow::Result;
 use regex::Regex;
@@ -37,7 +40,7 @@ fn main() -> Result<()> {
     //   LazyLock<TYPE> = LazyLock::new(|| { ... ("name", "help") ... });
     // The closure body can span many lines; we cap the lookahead to 600 chars.
     let metric_re = Regex::new(
-        r#"(?s)static\s+([A-Z][A-Z0-9_]+):\s*LazyLock<([A-Za-z]+)>\s*=\s*LazyLock::new\(\s*\|\|\s*\{.{0,600}?(?:Opts::new|latency_histogram_opts)\(\s*"([^"]+)"\s*,\s*"([^"]+)""#,
+        r#"(?s)static\s+([A-Z][A-Z0-9_]+):\s*LazyLock<([A-Za-z]+)>\s*=\s*LazyLock::new\(\s*\|\|\s*\{.{0,600}?(?:Opts::new|[a-z]+_histogram_opts|Int(?:Counter|Gauge)::new)\(\s*"([^"]+)"\s*,\s*"([^"]+)""#,
     )
     .expect("regex");
 

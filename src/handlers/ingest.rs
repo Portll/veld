@@ -143,6 +143,16 @@ pub async fn ingest(
 
     let ner = state.get_neural_ner();
     let yake = state.get_keyword_extractor();
+    // Redact BEFORE extraction: a credential must not reach the graph, the
+    // vector index or the plaintext store by another route.
+    let (processed_content, redaction) =
+        crate::redaction::redact_content_for_storage(&processed_content);
+    if redaction.total() > 0 {
+        tracing::warn!(
+            total = redaction.total(),
+            "credentials redacted from ingest content before storage"
+        );
+    }
     let content_for_ner = processed_content.clone();
     let content_for_yake = processed_content.clone();
 

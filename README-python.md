@@ -228,6 +228,18 @@ from veld.integrations.llamaindex import VeldLlamaMemory
 memory = VeldLlamaMemory(storage_path="./llamaindex_data")
 ```
 
+### CrewAI
+
+```python
+from crewai import Crew
+from veld.integrations.crewai import VeldCrewMemory
+
+# Use as the memory of a crew (or of one agent: Agent(memory=memory)).
+# Needs pip install veld[crewai] and a veld server; the API key comes from VELD_API_KEY.
+memory = VeldCrewMemory(server_url="http://127.0.0.1:3030", user_id="my-crew")
+crew = Crew(agents=[researcher], tasks=[task], memory=memory)
+```
+
 ## Performance
 
 Measured on Intel i7-1355U (10 cores, 1.7GHz):
@@ -274,10 +286,10 @@ Working Memory ──overflow──> Session Memory ──importance──> Long
 
 ## License
 
-veld is published under the **Veld Evaluation Licence** (see [LICENSE](LICENSE)): install,
-run, read and assess it on your own hardware, nothing more. Internal business use is licensed
-under the **PolyForm Internal Use License 1.0.0** by written agreement. Portll intends to
-release veld 2.0 under **AGPL-3.0-or-later**; that is a stated intention, not a grant. See
+veld is open source, published under the **GNU Affero General Public License v3 or later**
+(see [LICENSE](LICENSE)): install, run, read, modify, redistribute and host it, including
+commercially. If your organisation cannot take the AGPL, internal business use is licensed
+under the **PolyForm Internal Use License 1.0.0** by written agreement. See
 [LICENSING.md](LICENSING.md).
 
 A derivative work of [shodh-memory](https://github.com/varun29ankuS/shodh-memory)

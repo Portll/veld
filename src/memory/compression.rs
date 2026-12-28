@@ -346,9 +346,18 @@ impl CompressionPipeline {
             let (experience, _): (Experience, _) =
                 bincode::serde::decode_from_slice(&decompressed, bincode::config::standard())?;
 
-            // Restore the memory
+            // Restore the memory. The vectors come from the stored record, not the blob: a
+            // migration since compression re-embedded the record and named its spaces, and the
+            // blob's copy predates both.
             let mut restored = memory.clone();
             restored.experience = experience;
+            restored.experience.embeddings = memory.experience.embeddings.clone();
+            restored.experience.embedding_space = memory.experience.embedding_space.clone();
+            restored.experience.embeddings_secondary =
+                memory.experience.embeddings_secondary.clone();
+            restored.experience.embedding_space_secondary =
+                memory.experience.embedding_space_secondary.clone();
+            restored.experience.other_vectors = memory.experience.other_vectors.clone();
             restored.compressed = false;
             restored.experience.metadata.remove("compressed_data");
             restored.experience.metadata.remove("compression_ratio");
@@ -381,9 +390,12 @@ impl KeywordExtractor {
         Self { stop_words }
     }
 
+    /// Up to ten keywords, most frequent first. Words of equal frequency keep the order they
+    /// first appear in: these become a fact's `related_entities`, which order its graph edges
+    /// and, past ten, decide which words are kept, so the result must not follow hash order.
     fn extract(&self, text: &str) -> Vec<String> {
-        // Simple TF-IDF style extraction
-        let mut word_freq: HashMap<String, usize> = HashMap::new();
+        let mut first_seen: HashMap<String, usize> = HashMap::new();
+        let mut keywords: Vec<(String, usize)> = Vec::new();
 
         for word in text.split_whitespace() {
             let clean_word = word
@@ -393,12 +405,16 @@ impl KeywordExtractor {
                 .collect::<String>();
 
             if clean_word.len() >= 2 && !self.stop_words.contains(&clean_word) {
-                *word_freq.entry(clean_word).or_insert(0) += 1;
+                match first_seen.get(&clean_word) {
+                    Some(&index) => keywords[index].1 += 1,
+                    None => {
+                        first_seen.insert(clean_word.clone(), keywords.len());
+                        keywords.push((clean_word, 1));
+                    }
+                }
             }
         }
 
-        // Sort by frequency and take top keywords
-        let mut keywords: Vec<(String, usize)> = word_freq.into_iter().collect();
         keywords.sort_by(|a, b| b.1.cmp(&a.1));
 
         keywords
@@ -1570,7 +1586,8 @@ impl SemanticConsolidator {
                 if *marker == "like" && SIMILE_PREFIXES.iter().any(|p| lower[..pos].ends_with(p)) {
                     continue;
                 }
-                let lookback_start = pos.saturating_sub(30);
+                // 30 bytes back can land inside a multi-byte char; slicing there panics.
+                let lookback_start = lower.floor_char_boundary(pos.saturating_sub(30));
                 let before_marker = &lower[lookback_start..pos];
                 if FIRST_PERSON.iter().any(|s| before_marker.contains(s)) {
                     if let Some(sentence) = Self::extract_sentence(content, pos) {
@@ -2279,6 +2296,23 @@ mod tests {
     }
 
     #[test]
+    fn keywords_of_equal_frequency_keep_their_order_in_the_text() {
+        let extractor = KeywordExtractor::new();
+        let text = "zebra yak xerus walrus vole urchin tapir seal rhea quail panda oryx \
+                    moose yak oryx";
+        let expected: Vec<String> = [
+            "yak", "oryx", "zebra", "xerus", "walrus", "vole", "urchin", "tapir", "seal", "rhea",
+        ]
+        .iter()
+        .map(|word| word.to_string())
+        .collect();
+
+        for _ in 0..16 {
+            assert_eq!(extractor.extract(text), expected);
+        }
+    }
+
+    #[test]
     fn test_stop_words_filtered() {
         let extractor = KeywordExtractor::new();
         let text = "the is at which on and a an as are was were";
@@ -2550,6 +2584,44 @@ mod tests {
         );
     }
 
+    /// Two stores holding one corpus under different memory ids extract the same fact with
+    /// the same related entities, in the order its statement names them.
+    #[test]
+    fn a_fact_names_its_related_entities_in_statement_order_on_every_run() {
+        let consolidator = SemanticConsolidator::with_thresholds(2, 0);
+        let related_entities_of_the_rust_fact = || {
+            let corpus = [
+                create_typed_memory(
+                    "Rust is a systems programming language with memory safety and performance guarantees",
+                    0.8,
+                    ExperienceType::Learning,
+                    vec!["Rust".to_string()],
+                ),
+                create_typed_memory(
+                    "Rust is a compiled language providing memory safety with great performance",
+                    0.7,
+                    ExperienceType::Learning,
+                    vec!["Rust".to_string()],
+                ),
+            ];
+            let result = consolidator.consolidate(&corpus);
+            let fact = result
+                .new_facts
+                .iter()
+                .find(|f| f.fact.to_lowercase().contains("rust"))
+                .expect("the two Rust memories cluster into a fact");
+            let statement_order = consolidator.keyword_extractor.extract(&fact.fact);
+            assert_eq!(fact.related_entities, statement_order);
+            fact.related_entities.clone()
+        };
+
+        let first = related_entities_of_the_rust_fact();
+        assert!(first.len() > 1, "{first:?}");
+        for _ in 0..8 {
+            assert_eq!(related_entities_of_the_rust_fact(), first);
+        }
+    }
+
     #[test]
     fn test_multi_extractor_produces_multiple_candidates() {
         let consolidator = SemanticConsolidator::new();
@@ -2655,6 +2727,42 @@ mod tests {
         assert!(consolidator
             .extract_procedure("Step 1: run cargo fmt before every commit to the repository.")
             .is_some());
+    }
+
+    #[test]
+    fn a_preference_after_multi_byte_text_is_read_without_slicing_inside_a_char() {
+        // Twenty 3-byte box-drawing chars put "prefer" at byte 64, so a 30-byte lookback
+        // starts at byte 34, inside the twelfth char: the input that panicked live workers.
+        let content = format!("{} we prefer dark mode in every editor.", "━".repeat(20));
+        let pos = content.find("prefer").unwrap();
+        assert!(!content.is_char_boundary(pos - 30));
+
+        let preference = SemanticConsolidator::new().extract_preference(&content);
+
+        assert!(preference.is_some_and(|p| p.contains("prefer dark mode")));
+    }
+
+    #[test]
+    fn every_extractor_survives_multi_byte_text_around_its_markers() {
+        let consolidator = SemanticConsolidator::new();
+        let filler = "━─│é漢🦀".repeat(12);
+        for marker in [
+            "prefer", "like", "want", "should", "always", "never", " is ", " means ", "step 1",
+            "first", "error", "panic", "timeout",
+        ] {
+            for content in [
+                format!("{filler}{marker}{filler}."),
+                format!("{filler} we {marker} {filler}"),
+                format!("{marker}{filler}"),
+                format!("{filler}{marker}"),
+            ] {
+                consolidator.extract_preference(&content);
+                consolidator.extract_definition(&content);
+                consolidator.extract_procedure(&content);
+                consolidator.extract_pattern(&content);
+                consolidator.extract_salient_statement(&content, &["漢".to_string()]);
+            }
+        }
     }
 
     #[test]

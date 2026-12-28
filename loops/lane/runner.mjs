@@ -1,4 +1,4 @@
-// Drains the PL/I job bank through one local Qwen host: build the prompt from the job and the
+// Drains the PL/I job bank through one lane host: build the prompt from the job and the
 // feat/pli head, get the draft, gate it in a throwaway worktree, and queue a repair when it fails.
 //
 //   node runner.mjs --host local|m4 [--once]
@@ -6,6 +6,7 @@
 // bank/<id>.json is the job; state/<id>.json its status; out/<id>/ the prompt, reply, files and
 // gate; ledger.jsonl one row per run; status.json the queue and its ready buffer in minutes.
 import * as PATHS from '../paths.mjs';
+import { laneModel } from '../model.mjs';
 import { readFileSync, writeFileSync, mkdirSync, mkdtempSync, existsSync, readdirSync, rmSync, appendFileSync, openSync, closeSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
@@ -34,13 +35,14 @@ const MAX_ROUNDS = 2;
 const LOW_BUFFER_MIN = 240;
 const args = process.argv.slice(2);
 const HOST = args.includes('--host') ? args[args.indexOf('--host') + 1] : 'local';
-// Two lanes per machine against one LM Studio slot: while one lane gates a draft or waits on veld,
-// the other's request is already queued, so the model never waits for the next one.
+// Two lanes per machine: while one lane gates a draft or waits on veld, the other's request is
+// already queued. `spine` names the host in spine's lane config, which holds its URL, ssh tunnel and
+// Keychain token; every call waits for one of that host's slots, shared with spine's own lanes.
 const HOSTS = {
-  local: { url: 'http://127.0.0.1:1234/v1', key: 'LMSTUDIO_LOCAL_API_KEY' },
-  'local-b': { url: 'http://127.0.0.1:1234/v1', key: 'LMSTUDIO_LOCAL_API_KEY' },
-  m4: { url: 'http://192.168.1.4:1234/v1', key: 'LMSTUDIO_M4PRO_API_KEY' },
-  'm4-b': { url: 'http://192.168.1.4:1234/v1', key: 'LMSTUDIO_M4PRO_API_KEY' },
+  local: { spine: 'local' },
+  'local-b': { spine: 'local' },
+  m4: { spine: 'm4' },
+  'm4-b': { spine: 'm4' },
   // Groq takes only jobs that name it; the LM Studio lanes leave those alone.
   groq: { provider: 'groq' },
 };
@@ -74,7 +76,12 @@ function httpFetch(url, { method = 'GET', headers = {}, body, signal } = {}) {
 
 const jobs = () => readdirSync(join(ROOT, 'bank')).filter((f) => f.endsWith('.json')).map((f) => readJson(join(ROOT, 'bank', f))).filter(Boolean);
 const stateOf = (id) => readJson(join(ROOT, 'state', `${id}.json`), { status: 'pending' });
-const setState = (id, patch) => writeFileSync(join(ROOT, 'state', `${id}.json`), JSON.stringify({ ...stateOf(id), ...patch, updatedAt: now() }, null, 1));
+// The spine queue (spine-queue.mjs), or null when the store will not open and the files are the queue.
+let SQ = null;
+const setState = (id, patch) => {
+  writeFileSync(join(ROOT, 'state', `${id}.json`), JSON.stringify({ ...stateOf(id), ...patch, updatedAt: now() }, null, 1));
+  if (SQ) try { SQ.mirror(id, stateOf(id)); } catch (e) { log(`spine mirror ${id}: ${e.message}`); }
+};
 const DONE = new Set(['landed', 'dropped']);
 
 // A knowledge-base job needs veld up and its sources ingested; health is asked at most once a minute.
@@ -125,6 +132,7 @@ function queue() {
   const blocked = pending.filter((x) => !ready.includes(x));
   const minutes = (xs) => xs.reduce((n, { j }) => n + estimateMin(j, rows), 0);
   const count = (st) => all.filter(({ s }) => s.status === st).length;
+  const runHours = +(rows.reduce((n, r) => n + (r.sec || 0), 0) / 3600).toFixed(2);
   return {
     ready, blocked,
     status: {
@@ -132,7 +140,8 @@ function queue() {
       readyJobs: ready.length, readyMin: minutes(ready), lanes: lanes(), readyWallMin: Math.round(minutes(ready) / lanes()), blockedJobs: blocked.length, blockedMin: minutes(blocked),
       running: all.filter(({ s }) => s.status === 'running').map(({ j, s }) => ({ id: j.id, host: s.host, since: s.startedAt })),
       passedAwaitingReview: count('passed'), failed: count('failed'), landed: count('landed'), dropped: count('dropped'),
-      runs: rows.length, qwenHours: +(rows.reduce((n, r) => n + (r.sec || 0), 0) / 3600).toFixed(2),
+      // `veld tui` reads the hours as qwenHours.
+      runs: rows.length, runHours, qwenHours: runHours,
       next: ready.slice(0, 8).map(({ j }) => j.id),
     },
   };
@@ -164,14 +173,15 @@ async function exportLaneLoop(status) {
   for (const f of Object.values(byFamily)) f.passRate = f.runs - f.errors ? +(f.passed / (f.runs - f.errors)).toFixed(3) : null;
   const landed = reviews.filter((r) => r.status === 'landed');
   const outcome = (r) => (r.status === 'passed' || r.status === 'kb-accepted' ? 'passed' : r.status === 'error' ? 'error' : 'failed');
+  // The id is the snapshot's file name in ~/.config/veld/loops, which the views already hold.
   writeLoop('qwen-lane', {
     kind: 'lane',
-    title: 'Qwen work lanes (local and m4)',
+    title: 'Model work lanes (local and m4)',
     lanes: status.lanes,
     counts: {
       runs: runs.length, passed: runs.filter((r) => outcome(r) === 'passed').length, failed: runs.filter((r) => outcome(r) === 'failed').length,
       errors: runs.filter((r) => outcome(r) === 'error').length, landed: landed.length, dropped: reviews.filter((r) => r.status === 'dropped').length,
-      readyJobs: status.readyJobs, readyWallMin: status.readyWallMin, qwenHours: status.qwenHours,
+      readyJobs: status.readyJobs, readyWallMin: status.readyWallMin, runHours: status.runHours, qwenHours: status.qwenHours,
     },
     rates: {
       gatePass: runs.length ? +(runs.filter((r) => outcome(r) === 'passed').length / Math.max(1, runs.filter((r) => outcome(r) !== 'error').length)).toFixed(3) : null,
@@ -189,6 +199,10 @@ async function exportLaneLoop(status) {
 function take(job) {
   const lock = join(ROOT, 'state', `${job.id}.lock`);
   try { closeSync(openSync(lock, 'wx')); } catch { return false; }
+  if (SQ && !SQ.claim(job.id, HOST)) {
+    rmSync(lock, { force: true });
+    return false;
+  }
   setState(job.id, { status: 'running', host: HOST, startedAt: now() });
   return true;
 }
@@ -506,7 +520,7 @@ function gate(job, files, outDir) {
 // Groq's free tier admits a request only when its prompt and max_tokens fit the minute's 8K tokens;
 // spine's runner clamps max_tokens and waits out 429s. gpt-oss reasons at low, qwen at none.
 function draftGroq(job) {
-  const model = job.model || 'qwen/qwen3.8-27b';
+  const model = job.model || laneModel();
   const env = {
     ...process.env, SPINE_LLM_LEDGER: '/Users/portll/.spine/llm-runs.jsonl', SPINE_LLM_MAX_TOKENS: String(job.maxTokens || 4000),
     SPINE_LLM_RATE_WAIT_MS: '240000', SPINE_PROMPTS_DIR: PATHS.SPINE_PROMPTS_DIR, SPINE_LLM_TEMPERATURE: '0.2',
@@ -515,19 +529,25 @@ function draftGroq(job) {
   return runPrompt({ tool: trackOf(job).template, context: context(job), provider: 'groq', model, reasoning: job.reasoning || (model.startsWith('openai/') ? 'low' : 'none'), env });
 }
 
+/** The host's URL (the M4's through its tunnel), token and timeouts, from spine's lane config. */
+async function spineRun(extraEnv = {}) {
+  const { loadConfig } = await import(join(PATHS.SPINE_REPO, 'lane', 'config.mjs'));
+  const { localRun } = await import(join(PATHS.SPINE_REPO, 'lane', 'hosts.mjs'));
+  const cfg = loadConfig();
+  const id = HOSTS[HOST].spine;
+  return { id, slots: Number(cfg.hosts[id]?.slots) || 1, run: await localRun(cfg, id, laneModel(), extraEnv) };
+}
+
 async function draft(job) {
-  const host = HOSTS[HOST];
-  if (host.provider === 'groq') return draftGroq(job);
-  const key = execFileSync('security', ['find-generic-password', '-s', host.key, '-w'], { encoding: 'utf8' }).trim();
-  const env = {
-    ...process.env,
-    SPINE_LLM_URL: host.url, SPINE_LLM_MODEL: 'qwen/qwen3.8-27b', SPINE_LLM_API_KEY: key,
+  if (HOSTS[HOST].provider === 'groq') return draftGroq(job);
+  const { run } = await spineRun({
+    SPINE_LLM_HOST: HOSTS[HOST].spine, SPINE_LLM_LABEL: `veld ${trackOf(job).name} ${job.id}`, SPINE_LLM_PRIORITY: String(job.priority || 0),
     SPINE_LLM_TIMEOUT_MS: String(75 * 60 * 1000), SPINE_LLM_MAX_TOKENS: String(job.maxTokens || (/^(p-|f\d)/.test(job.id) ? 6000 : 16000)),
     SPINE_PROMPTS_DIR: PATHS.SPINE_PROMPTS_DIR, SPINE_LLM_TEMPERATURE: '0.2',
     // Drafts are not copied into veld: each is 30-60 KB of prompt and reply, and veld chunks every one.
     VELD_API_URL: 'http://127.0.0.1:9',
-  };
-  return runPrompt({ tool: trackOf(job).template, context: context(job), env, fetchImpl: httpFetch, reasoning: 'none' });
+  });
+  return runPrompt({ tool: trackOf(job).template, context: context(job), reasoning: 'none', ...run });
 }
 
 function queueRepair(job, reason) {
@@ -559,12 +579,15 @@ function refillIfLow(status) {
 // with no repair round. veld going away leaves it pending for later.
 async function runKb(job) {
   const t0 = Date.now();
-  const host = HOSTS[HOST];
-  const key = execFileSync('security', ['find-generic-password', '-s', host.key, '-w'], { encoding: 'utf8' }).trim();
   const row = { id: job.id, type: 'kb', round: 0, host: HOST, startedAt: new Date(t0).toISOString() };
   try {
     const { runKbJob } = await import(join(KB, 'kbgen.mjs'));
-    const r = await runKbJob(job, { url: host.url, key });
+    const { withSlot } = await import(join(PATHS.SPINE_REPO, 'slots.mjs'));
+    const { open } = await import(join(PATHS.SPINE_REPO, 'db.mjs'));
+    const { id, slots, run } = await spineRun();
+    // kbgen calls the host itself, so the job holds one slot for all of its attempts.
+    const r = await withSlot(open(), { host: id, capacity: slots, priority: job.priority || 0, label: `veld kb ${job.id}` },
+      () => runKbJob(job, { url: run.env.SPINE_LLM_URL, key: run.env.SPINE_LLM_API_KEY }));
     const sec = Math.round((Date.now() - t0) / 1000);
     // A target the source no longer has (a section renamed or removed) closes the job; gen-kb.mjs
     // writes jobs for the targets that replaced it.
@@ -592,6 +615,12 @@ async function once() {
   const { ready, status } = queue();
   writeStatus();
   refillIfLow(status);
+  if (SQ) {
+    try {
+      const filed = SQ.sync(jobs(), stateOf);
+      if (filed) log(`filed ${filed} jobs in spine's queue`);
+    } catch (e) { log(`spine sync failed: ${e.message}`); }
+  }
   const pick = ready.find(({ j }) => mine(j) && take(j));
   if (!pick) return false;
   const job = pick.j;
@@ -646,10 +675,22 @@ async function once() {
   return true;
 }
 
+// A runner that dies mid-job leaves its claim active; a host with no spine lane has nothing else to return it.
+function sweepStranded() {
+  try { SQ.sweep(log); } catch (e) { log(`veld sweep failed: ${e.message}`); }
+}
+
 const STOP = join(ROOT, 'STOP');
 const RESTART = join(ROOT, 'RESTART');
+const VELD_SWEEP_MS = 10 * 60 * 1000;
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   log(`runner up on ${HOST}, pid ${process.pid}`);
+  const { spineQueue } = await import('./spine-queue.mjs');
+  SQ = await spineQueue().catch((e) => { log(`spine queue unavailable, the files are the queue: ${e.message}`); return null; });
+  if (SQ?.sweep) {
+    sweepStranded();
+    setInterval(sweepStranded, VELD_SWEEP_MS).unref();
+  } else if (SQ) log(`spine at ${PATHS.SPINE_REPO} has no veld sweep; a stranded job waits for a deploy`);
   for (;;) {
     if (existsSync(STOP) || existsSync(`${STOP}-${HOST}`)) { log('STOP file present; exiting'); break; }
     if (existsSync(`${RESTART}-${HOST}`)) { rmSync(`${RESTART}-${HOST}`, { force: true }); log('RESTART file present; exiting for the supervisor to restart'); break; }

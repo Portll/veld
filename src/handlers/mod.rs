@@ -5,6 +5,7 @@
 
 // Core modules
 pub mod lenient_json;
+pub mod replica;
 pub mod replication;
 pub mod router;
 pub mod state;
@@ -29,6 +30,7 @@ pub mod search;
 
 // Knowledge graph
 pub mod gap_analysis;
+mod gap_runs;
 pub mod graph;
 pub mod visualization;
 
@@ -60,6 +62,12 @@ pub mod files;
 
 // Background processing
 pub mod consolidation;
+
+// Embedding spaces and the maps between them
+pub mod spaces;
+
+// Moving the primary embedder at runtime
+pub mod embedder_swap;
 
 // Admin operational endpoints (rate-limit reset, etc.)
 pub mod admin;

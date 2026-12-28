@@ -180,6 +180,7 @@ pub fn generate_ontology_fixtures(items: usize) -> (Vec<CorpusItem>, Vec<SmokeCa
             memory_type: "fact".to_string(),
             tags: vec![],
             created_at: base + chrono::Duration::minutes(8 * i as i64),
+            episode: None,
         });
         for d in 0..DISTRACTORS_PER_ITEM {
             // Stride the org list so each item's distractors are distinct orgs.
@@ -190,6 +191,7 @@ pub fn generate_ontology_fixtures(items: usize) -> (Vec<CorpusItem>, Vec<SmokeCa
                 memory_type: "fact".to_string(),
                 tags: vec![],
                 created_at: base + chrono::Duration::minutes(8 * i as i64 + 1 + d as i64),
+                episode: None,
             });
         }
 
@@ -204,6 +206,8 @@ pub fn generate_ontology_fixtures(items: usize) -> (Vec<CorpusItem>, Vec<SmokeCa
                 corpus_item_id: person_id.clone(),
                 grade: 3,
             }],
+            scope: None,
+            objective: None,
         });
         // Control: name the person directly (BM25-solvable) → proves the corpus is
         // retrievable, so the type-qualified vs control gap isolates the rerank.
@@ -216,6 +220,8 @@ pub fn generate_ontology_fixtures(items: usize) -> (Vec<CorpusItem>, Vec<SmokeCa
                 corpus_item_id: person_id,
                 grade: 3,
             }],
+            scope: None,
+            objective: None,
         });
     }
     (corpus, cases)

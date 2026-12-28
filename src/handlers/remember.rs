@@ -30,44 +30,51 @@ use crate::validation;
 /// the stored record could not be read back, so the row is removed. Failure to write is
 /// logged, not raised: the memory is stored, and a missing row reads as undetermined, which is
 /// true. A failure to READ the existing row removes the row rather than guessing.
+///
+/// Returns the row written, which the graph build reads to tell the writer's names from derived
+/// ones, or `None` when no row describes the stored record.
 async fn record_tag_sources(
     memory: &SharedUserMemory,
     memory_id: &crate::memory::MemoryId,
     incoming: TagSources,
     stored: Option<Vec<String>>,
     merge_existing: bool,
-) {
+) -> Option<TagSources> {
     let memory = memory.clone();
     let id = memory_id.clone();
     let joined = tokio::task::spawn_blocking(move || {
         let guard = memory.read();
         let store = guard.tag_source_store();
         let Some(stored) = stored else {
-            return store.delete(&id);
+            return store.delete(&id).map(|()| None);
         };
         let existing = if merge_existing {
             match store.get(&id) {
                 Ok(existing) => existing,
                 Err(e) => {
                     tracing::warn!(memory_id = %id.0, error = %e, "tag sources: existing row unreadable; removing");
-                    return store.delete(&id);
+                    return store.delete(&id).map(|()| None);
                 }
             }
         } else {
             None
         };
         match TagSources::reconcile(incoming, existing, &stored) {
-            Some(row) => store.put(&id, &row),
-            None => store.delete(&id),
+            Some(row) => store.put(&id, &row).map(|()| Some(row)),
+            None => store.delete(&id).map(|()| None),
         }
     })
     .await;
     match joined {
-        Ok(Ok(())) => {}
+        Ok(Ok(row)) => row,
         Ok(Err(e)) => {
-            tracing::warn!(memory_id = %memory_id.0, error = %e, "tag sources: write failed")
+            tracing::warn!(memory_id = %memory_id.0, error = %e, "tag sources: write failed");
+            None
         }
-        Err(e) => tracing::warn!(memory_id = %memory_id.0, error = %e, "tag sources: task failed"),
+        Err(e) => {
+            tracing::warn!(memory_id = %memory_id.0, error = %e, "tag sources: task failed");
+            None
+        }
     }
 }
 
@@ -138,6 +145,23 @@ pub(crate) fn snapshot_payload(
     })
 }
 
+/// Frames per writer-lock acquisition and fsync when journaling many.
+const JOURNAL_CHUNK: usize = 256;
+
+fn log_apply_errors(user_id: &str, outcomes: &[crate::intent_log::WriteOutcome]) {
+    for outcome in outcomes {
+        for err in &outcome.apply_errors {
+            tracing::warn!(
+                user_id = %user_id,
+                projection = %err.projection,
+                lsn = outcome.lsn.0,
+                error = %err.source,
+                "projection apply failed during journaled batch (log durable; replay will retry)",
+            );
+        }
+    }
+}
+
 /// Journal many frames for one tenant: one writer-lock acquisition and one
 /// fsync per chunk instead of per frame. Failure handling as
 /// [`journal_memory_snapshot`]: the store already holds the writes, so a
@@ -148,7 +172,6 @@ pub(crate) fn journal_batch(
     user_id: &str,
     payloads: &[crate::intent_log::IntentPayload],
 ) {
-    const CHUNK: usize = 256;
     if payloads.is_empty() {
         return;
     }
@@ -164,22 +187,10 @@ pub(crate) fn journal_batch(
             return;
         }
     };
-    for chunk in payloads.chunks(CHUNK) {
+    for chunk in payloads.chunks(JOURNAL_CHUNK) {
         let outcomes = writer.lock().record_and_apply_batch(chunk);
         match outcomes {
-            Ok(outcomes) => {
-                for outcome in &outcomes {
-                    for err in &outcome.apply_errors {
-                        tracing::warn!(
-                            user_id = %user_id,
-                            projection = %err.projection,
-                            lsn = outcome.lsn.0,
-                            error = %err.source,
-                            "projection apply failed during journaled batch (log durable; replay will retry)",
-                        );
-                    }
-                }
-            }
+            Ok(outcomes) => log_apply_errors(user_id, &outcomes),
             Err(e) => tracing::warn!(
                 user_id = %user_id,
                 frames = chunk.len(),
@@ -199,22 +210,51 @@ pub(crate) fn journal_stored(
     ids: &[crate::memory::MemoryId],
     kind: SnapshotKind,
 ) {
-    let payloads: Vec<_> = {
-        let guard = memory.read();
-        ids.iter()
-            .filter_map(|id| match guard.get_memory(id) {
-                Ok(stored) => snapshot_payload(user_id, &stored, kind),
-                Err(e) => {
-                    tracing::warn!(
-                        memory_id = %id.0,
-                        "snapshot not journaled, memory unreadable: {e}"
-                    );
-                    None
-                }
-            })
-            .collect()
+    if ids.is_empty() {
+        return;
+    }
+    let writer = match state.get_user_journaled_writer(user_id) {
+        Ok(writer) => writer,
+        Err(e) => {
+            tracing::warn!(
+                user_id = %user_id,
+                frames = ids.len(),
+                error = %e,
+                "intent-log journal unavailable; snapshots not journaled (store writes already durable)",
+            );
+            return;
+        }
     };
-    journal_batch(state, user_id, &payloads);
+    let store = memory.read().primary_store();
+    // Read under the journal's lock: a forget deletes from the store before it journals its
+    // Forget under this lock, so a snapshot read here either lands before that Forget or
+    // finds the memory gone. Read outside it, a snapshot of a memory forgotten meanwhile
+    // landed after its Forget, and replay and every follower brought the memory back.
+    let mut writer = writer.lock();
+    let payloads: Vec<_> = ids
+        .iter()
+        .filter_map(|id| match store.get(id) {
+            Ok(stored) => snapshot_payload(user_id, &stored, kind),
+            Err(e) => {
+                tracing::debug!(
+                    memory_id = %id.0,
+                    "snapshot not journaled, memory no longer stored: {e}"
+                );
+                None
+            }
+        })
+        .collect();
+    for chunk in payloads.chunks(JOURNAL_CHUNK) {
+        match writer.record_and_apply_batch(chunk) {
+            Ok(outcomes) => log_apply_errors(user_id, &outcomes),
+            Err(e) => tracing::warn!(
+                user_id = %user_id,
+                frames = chunk.len(),
+                error = %e,
+                "intent-log batch could not be journaled (store writes already durable)",
+            ),
+        }
+    }
 }
 
 /// Complete a journaled write's deferred embedding and journal a snapshot of
@@ -294,8 +334,8 @@ pub(crate) fn remember_journaled(
 }
 
 /// [`crate::memory::MemorySystem::upsert`], journaled: a `Remember` frame for a
-/// create, an `Update` for an update. The upsert embeds before it stores, so the
-/// frame carries the vectors. Blocking.
+/// create, an `Update` for an update, then the memory joins the embed queue, whose
+/// drain journals the record again once its vectors land. Blocking.
 pub(crate) fn upsert_journaled(
     state: &super::state::MultiUserMemoryManager,
     memory: &SharedUserMemory,
@@ -319,23 +359,52 @@ pub(crate) fn upsert_journaled(
         SnapshotKind::Remember
     };
     journal_stored(state, memory, user_id, std::slice::from_ref(&id), kind);
+    memory.read().enqueue_embedding(&id);
     Ok((id, was_update))
 }
 
-/// [`embed_journaled`] on the task tracker.
-fn spawn_journaled_embed(
+/// Queue a journaled write's memory for its vectors and drain the queue in the background.
+/// Call it only once the memory's frame is journaled: when the write gate absorbs the memory
+/// into an existing one, both records change and their snapshots are journaled by the drain,
+/// and an absorbed snapshot with the lower LSN would let replay bring back the unflagged
+/// memory.
+fn queue_journaled_embed(
     state: &AppState,
     memory: &SharedUserMemory,
     user_id: &str,
     memory_id: &crate::memory::MemoryId,
 ) {
-    let state_bg = state.clone();
-    let memory_bg = memory.clone();
+    memory.read().enqueue_embedding(memory_id);
+    spawn_embed_queue_drain(state, memory, user_id);
+}
+
+/// Drain the tenant's embed queue in the background, one embedder call per batch, journaling
+/// the records the write gate changed. Concurrent writes coalesce: one drain runs per tenant, and
+/// it looks at the queue again after giving up its claim, so a write that found it running is
+/// never left behind.
+fn spawn_embed_queue_drain(state: &AppState, memory: &SharedUserMemory, user_id: &str) {
+    let state = state.clone();
+    let memory = memory.clone();
     let user_id = user_id.to_string();
-    let mid = memory_id.clone();
-    state
-        .task_tracker
-        .spawn_blocking(move || embed_journaled(&state_bg, &memory_bg, &user_id, &mid));
+    state.clone().task_tracker.spawn_blocking(move || {
+        while memory.read().embed_queue_len() > 0 {
+            let claim = memory.read().claim_embed_drain();
+            let Some(_claim) = claim else { return };
+            loop {
+                let drained = memory.read().drain_embed_queue_journaled(64);
+                journal_stored(
+                    &state,
+                    &memory,
+                    &user_id,
+                    &drained.rewritten,
+                    SnapshotKind::Update,
+                );
+                if drained.taken == 0 {
+                    break;
+                }
+            }
+        }
+    });
 }
 
 // =============================================================================
@@ -408,6 +477,11 @@ pub struct RememberRequest {
     /// scoped to it.
     #[serde(default)]
     pub repo: Option<String>,
+    /// Branch of `repo` this memory was written on, e.g. `"main"`. Recorded on the same
+    /// [`crate::memory::facets::Place::Repo`] and preferred by recall's `scope` when it names
+    /// the same branch. Only meaningful with `repo`: a branch without one is refused (400).
+    #[serde(default)]
+    pub branch: Option<String>,
 }
 
 /// Remember response
@@ -415,6 +489,13 @@ pub struct RememberRequest {
 pub struct RememberResponse {
     pub id: String,
     pub success: bool,
+    /// What was redacted from the stored content, when anything was.
+    ///
+    /// The client needs this: a secret that comes back as `redacted:secret` is
+    /// otherwise a silent data loss, and a caller who does not know the content
+    /// was rewritten will assume the server lost it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub redacted: Option<crate::redaction::RedactionSummary>,
 }
 
 /// Batch remember request
@@ -481,6 +562,10 @@ pub struct BatchMemoryItem {
     /// Per-item repository — see [`RememberRequest::repo`]. An invalid one fails its item.
     #[serde(default)]
     pub repo: Option<String>,
+    /// Per-item branch — see [`RememberRequest::branch`]. An invalid one, or one without
+    /// `repo`, fails its item.
+    #[serde(default)]
+    pub branch: Option<String>,
 }
 
 /// Error detail for batch item
@@ -529,9 +614,15 @@ pub struct UpsertRequest {
     /// See [`RememberRequest::entities`]. On an update the graph episode is rebuilt from these.
     #[serde(default)]
     pub entities: Vec<DeclaredEntityInput>,
-    /// See [`RememberRequest::repo`]. On update a provided repo replaces the stored one.
+    /// See [`RememberRequest::repo`]. On update a provided repo replaces the stored
+    /// repository and branch together, so a repo sent without `branch` clears the stored
+    /// branch; an update that sends neither keeps both.
     #[serde(default)]
     pub repo: Option<String>,
+    /// See [`RememberRequest::branch`]. Only meaningful with `repo`: a branch without one is
+    /// refused (400), so a stored branch cannot be changed apart from its repository.
+    #[serde(default)]
+    pub branch: Option<String>,
 }
 
 fn default_change_type() -> String {
@@ -557,7 +648,11 @@ pub fn parse_experience_type(s: Option<&String>) -> Result<ExperienceType, AppEr
     let Some(s) = s else {
         return Ok(ExperienceType::Observation);
     };
-    match s.to_lowercase().as_str() {
+    // Trimmed and lowercased once, and the hyphen is folded away, so
+    // "Code-Edit", "code_edit" and "CodeEdit" are one type. A client that
+    // sends the hyphenated form of a documented type used to get a 400.
+    let normalized = s.trim().to_lowercase().replace('-', "_");
+    match normalized.as_str() {
         "observation" => Ok(ExperienceType::Observation),
         "decision" => Ok(ExperienceType::Decision),
         "learning" => Ok(ExperienceType::Learning),
@@ -572,12 +667,13 @@ pub fn parse_experience_type(s: Option<&String>) -> Result<ExperienceType, AppEr
         "command" => Ok(ExperienceType::Command),
         "conversation" => Ok(ExperienceType::Conversation),
         "intention" => Ok(ExperienceType::Intention),
+        "episodic" | "episode" => Ok(ExperienceType::Episodic),
         _ => Err(AppError::InvalidInput {
             field: "type".to_string(),
             reason: format!(
                 "Unknown memory type '{s}'. Valid types: Observation, Decision, Learning, \
                  Error, Discovery, Pattern, Context, Task, CodeEdit, FileAccess, Search, Command, \
-                 Conversation, Intention"
+                 Conversation, Intention, Episodic"
             ),
         }),
     }
@@ -675,6 +771,7 @@ pub fn build_rich_context(
     preceding_memory_id: Option<String>,
     declared_writer: Option<crate::memory::facets::DeclaredWriter>,
     repo: Option<String>,
+    branch: Option<String>,
 ) -> Option<RichContext> {
     let has_explicit_context = emotional_valence.is_some()
         || emotional_arousal.is_some()
@@ -699,8 +796,10 @@ pub fn build_rich_context(
     if let Some(declared) = declared_writer {
         ctx.session.declared = declared;
     }
+    // A branch is recorded only on its repository's place; without a repository it has
+    // nowhere to live, and the write routes refuse that combination before reaching here.
     if let Some(repo) = repo {
-        ctx.set_repo(repo);
+        ctx.set_repo_on_branch(repo, branch);
     }
     // The server's own half. `received_at` is the one writer fact that needs no
     // trust at all — this process observed it. It is deliberately not the
@@ -816,6 +915,17 @@ pub struct FileAnswerRequest {
     pub memory_type: Option<String>,
 }
 
+/// Reply of `POST /api/file_answer`.
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+pub struct FileAnswerResponse {
+    pub success: bool,
+    /// The memory written.
+    pub id: String,
+    /// Always true: an answer is a derived memory.
+    pub is_derived: bool,
+    pub cited_sources: Vec<String>,
+}
+
 /// POST /api/file_answer — file a synthesised answer as a DERIVED memory (A5).
 ///
 /// The answer is tagged [`DERIVED_TAG`] and its provenance recorded as
@@ -829,7 +939,7 @@ pub struct FileAnswerRequest {
 pub async fn file_answer(
     State(state): State<AppState>,
     Json(req): Json<FileAnswerRequest>,
-) -> Result<Json<serde_json::Value>, AppError> {
+) -> Result<Json<FileAnswerResponse>, AppError> {
     validation::validate_user_id(&req.user_id).map_validation_err("user_id")?;
     validation::validate_content(&req.content, false).map_validation_err("content")?;
 
@@ -882,12 +992,12 @@ pub async fn file_answer(
         crate::handlers::lenient_json::LenientJson(remember_req),
     )
     .await?;
-    Ok(Json(serde_json::json!({
-        "success": true,
-        "id": resp.0.id,
-        "is_derived": true,
-        "cited_sources": req.cited_sources,
-    })))
+    Ok(Json(FileAnswerResponse {
+        success: true,
+        id: resp.0.id,
+        is_derived: true,
+        cited_sources: req.cited_sources,
+    }))
 }
 
 /// Remember a single memory
@@ -1053,15 +1163,25 @@ pub(crate) fn assemble_tags(
         );
     }
 
-    if merged_entities.len() > validation::MAX_ENTITIES_PER_MEMORY {
-        // Ordered by SELECTIVITY before the cut, not by arrival. Measured 2026-08-27: the tail this
-        // used to discard was 19x more selective than the head it kept, because arrival order is
-        // uncorrelated with worth. See crate::entity_cap.
+    // The writer's tags stay; the derived tail is judged on shape, then capped at
+    // DERIVED_TAG_BUDGET by SELECTIVITY rather than arrival. Measured 2026-08-27: the tail the old
+    // arrival cut discarded was 19x more selective than the head it kept. See crate::entity_cap.
+    let (well_formed, malformed) = crate::entity_cap::well_formed_derived(
+        std::mem::take(&mut merged_entities),
+        authored_entity_count,
+    );
+    merged_entities = well_formed;
+    let derived_cap = crate::entity_cap::derived_cap(
+        authored_entity_count,
+        state.server_config.derived_tag_budget,
+        validation::MAX_ENTITIES_PER_MEMORY,
+    );
+    if merged_entities.len() > derived_cap {
         let mentions = mention_counts_for(state, user_id, &merged_entities);
         let (kept, report) = crate::entity_cap::cap_by_selectivity(
             std::mem::take(&mut merged_entities),
             authored_entity_count,
-            validation::MAX_ENTITIES_PER_MEMORY,
+            derived_cap,
             &mentions,
         );
         merged_entities = kept;
@@ -1069,10 +1189,11 @@ pub(crate) fn assemble_tags(
             considered = report.considered,
             authored = report.authored,
             dropped = report.dropped,
+            malformed,
             // A persistent zero here means the ordering is inert and should be questioned rather
             // than trusted — which is why it is logged rather than assumed.
             rescued_by_ordering = report.rescued_by_ordering,
-            "Capped entities by selectivity"
+            "Capped derived tags by selectivity"
         );
     }
     let labelled = TagSources::label(
@@ -1108,6 +1229,8 @@ pub async fn remember(
         .map(validation::validate_repo)
         .transpose()
         .map_validation_err("repo")?;
+    let branch = validation::validate_write_branch(repo.as_deref(), req.branch.as_deref())
+        .map_validation_err("branch")?;
 
     // ── Ingest pipeline: extract clean text from structured formats ──────
     let (processed_content, ingest_tags) = if req.filename.is_some() || {
@@ -1134,6 +1257,25 @@ pub async fn remember(
     } else {
         (req.content.clone(), vec![])
     };
+
+    // Redact BEFORE anything reads the content: NER, YAKE, the embedder and
+    // the store all see the redacted text, so a credential cannot reach the
+    // graph, the vector index or the plaintext store by another route.
+    let (processed_content, redaction) =
+        crate::redaction::redact_content_for_storage(&processed_content);
+    if redaction.total() > 0 {
+        {
+            tracing::warn!(
+                total = redaction.total(),
+                key = redaction.key,
+                private_key = redaction.private_key,
+                token = redaction.token,
+                login = redaction.login,
+                secret = redaction.secret,
+                "credentials redacted from memory content before storage"
+            );
+        }
+    }
 
     let experience_type = parse_experience_type(req.memory_type.as_ref())?;
     let mut declared = crate::declared_entities::validate(&req.entities)?;
@@ -1245,6 +1387,7 @@ pub async fn remember(
         req.preceding_memory_id.clone(),
         req.writer.clone(),
         repo,
+        branch,
     );
 
     let experience = Experience {
@@ -1302,7 +1445,7 @@ pub async fn remember(
     let rebuild_graph = outcome.needs_graph_rebuild();
     let experience = outcome.merged_experience.unwrap_or(experience);
     let tag_sources_start = std::time::Instant::now();
-    record_tag_sources(
+    let stored_tag_sources = record_tag_sources(
         &memory,
         &memory_id,
         labelled_tags,
@@ -1371,7 +1514,13 @@ pub async fn remember(
                 schema_version: Some(crate::intent_log::payload::CURRENT_PAYLOAD_SCHEMA_VERSION),
             };
             if let Err(e) = state.journal_and_apply(&user_id, &payload) {
-                tracing::warn!(
+                // The primary write is durable and the journal frame is not, so
+                // the projection will not catch up by replay. The request still
+                // succeeds — the memory IS stored, and failing it here would
+                // make a client retry a write that already landed — but the
+                // divergence is counted and reported rather than swallowed.
+                crate::metrics::record_write_divergence("intent_log");
+                tracing::error!(
                     user_id = %user_id,
                     memory_id = %mid.0,
                     error = %e,
@@ -1391,7 +1540,7 @@ pub async fn remember(
     // Background: complete embedding + vector indexing; vector search follows
     // in ~150ms. Spawned after the journal so a write-gate Forget follows the
     // Remember in LSN order.
-    spawn_journaled_embed(&state, &memory, &req.user_id, &memory_id);
+    queue_journaled_embed(&state, &memory, &req.user_id, &memory_id);
 
     // Record metrics + session + broadcast BEFORE returning response (fast, <1ms)
     let duration = op_start.elapsed().as_secs_f64();
@@ -1461,6 +1610,7 @@ pub async fn remember(
                             &experience,
                             &mid,
                             &declared,
+                            stored_tag_sources.as_ref(),
                         )
                     } else {
                         state.process_experience_into_graph_declared(
@@ -1468,6 +1618,7 @@ pub async fn remember(
                             &experience,
                             &mid,
                             &declared,
+                            stored_tag_sources.as_ref(),
                         )
                     }
                 })
@@ -1640,6 +1791,7 @@ pub async fn remember(
     }
 
     Ok(Json(RememberResponse {
+        redacted: crate::redaction::RedactionSummary::from_report(&redaction),
         id: response_id,
         success: true,
     }))
@@ -1862,6 +2014,16 @@ pub async fn batch_remember(
                 continue;
             }
         }
+        match validation::validate_write_branch(item.repo.as_deref(), item.branch.as_deref()) {
+            Ok(branch) => item.branch = branch,
+            Err(e) => {
+                validation_errors.push(BatchErrorItem {
+                    index,
+                    error: e.to_string(),
+                });
+                continue;
+            }
+        }
         // Deduplicate within the batch: skip items with identical content
         let content_hash = {
             use std::hash::{Hash, Hasher};
@@ -1939,9 +2101,21 @@ pub async fn batch_remember(
                     parent_ids.insert(index, pid.clone());
                 }
 
+                // Redact BEFORE extraction: NER, YAKE and the store all see the
+                // redacted text, so a credential cannot reach the graph, the
+                // vector index or the plaintext store by another route.
+                let (item_content, item_redaction) =
+                    crate::redaction::redact_content_for_storage(&item.content);
+                if item_redaction.total() > 0 {
+                    tracing::warn!(
+                        total = item_redaction.total(),
+                        "credentials redacted from batch memory content before storage"
+                    );
+                }
+
                 let (merged_entities, ner_records, labelled_tags) = if extract_entities {
                     // NER for named entities (Person, Org, Location, Misc)
-                    let ner_records: Vec<NerEntityRecord> = match neural_ner.extract(&item.content)
+                    let ner_records: Vec<NerEntityRecord> = match neural_ner.extract(&item_content)
                     {
                         Ok(entities) => entities
                             .into_iter()
@@ -1963,11 +2137,11 @@ pub async fn batch_remember(
                         }
                     };
                     let ner_records =
-                        drop_person_location_in_code(ner_records, None, &item.content);
+                        drop_person_location_in_code(ner_records, None, &item_content);
 
                     // YAKE for common nouns, verbs, concepts
                     let extracted_keywords: Vec<String> =
-                        keyword_extractor.extract_texts(&item.content);
+                        keyword_extractor.extract_texts(&item_content);
 
                     let (mut merged, mut sources) = authored_tags(&declared, &item.tags);
                     // Derived from here on — see crate::entity_cap.
@@ -1990,26 +2164,32 @@ pub async fn batch_remember(
                     let redaction = crate::redaction::redact_entities(&mut merged);
                     crate::declared_entities::retain_unredacted(&mut declared);
                     let redacted = merged.clone();
-                    if merged.len() > validation::MAX_ENTITIES_PER_MEMORY {
-                        tracing::debug!(
-                            batch_index = index,
-                            count = merged.len(),
-                            max = validation::MAX_ENTITIES_PER_MEMORY,
-                            "Capping entities to maximum allowed in batch item"
-                        );
+                    let (well_formed, malformed) = crate::entity_cap::well_formed_derived(
+                        std::mem::take(&mut merged),
+                        authored_batch_count,
+                    );
+                    merged = well_formed;
+                    let derived_cap = crate::entity_cap::derived_cap(
+                        authored_batch_count,
+                        state.server_config.derived_tag_budget,
+                        validation::MAX_ENTITIES_PER_MEMORY,
+                    );
+                    if merged.len() > derived_cap {
                         let mentions = mention_counts_for(&state, &user_id, &merged);
                         let (kept, report) = crate::entity_cap::cap_by_selectivity(
                             std::mem::take(&mut merged),
                             authored_batch_count,
-                            validation::MAX_ENTITIES_PER_MEMORY,
+                            derived_cap,
                             &mentions,
                         );
                         merged = kept;
                         tracing::debug!(
+                            batch_index = index,
                             considered = report.considered,
                             dropped = report.dropped,
+                            malformed,
                             rescued_by_ordering = report.rescued_by_ordering,
-                            "Capped batch entities by selectivity"
+                            "Capped derived batch tags by selectivity"
                         );
                     }
                     let labelled =
@@ -2040,10 +2220,11 @@ pub async fn batch_remember(
                     item.preceding_memory_id.clone(),
                     item.writer.clone(),
                     item.repo.clone(),
+                    item.branch.clone(),
                 );
 
                 let experience = Experience {
-                    content: item.content,
+                    content: item_content,
                     experience_type,
                     entities: merged_entities.clone(),
                     tags: merged_entities,
@@ -2080,7 +2261,11 @@ pub async fn batch_remember(
             let mut errors: Vec<BatchErrorItem> = Vec::new();
 
             for (index, experience, created_at) in experiences {
-                match memory_guard.remember_detailed_journaled(experience.clone(), created_at) {
+                match memory_guard.remember_deferred_detailed_journaled(
+                    experience.clone(),
+                    created_at,
+                    None,
+                ) {
                     Ok(outcome) => {
                         let rebuild = outcome.needs_graph_rebuild();
                         let effective = outcome.merged_experience.unwrap_or(experience);
@@ -2136,6 +2321,10 @@ pub async fn batch_remember(
                     .collect()
             };
             journal_batch(&state, &user_id, &payloads);
+            let guard = memory_for_journal.read();
+            for id in &ids {
+                guard.enqueue_embedding(id);
+            }
         });
         if let Err(e) = journal_join.await {
             tracing::warn!(
@@ -2147,20 +2336,25 @@ pub async fn batch_remember(
     }
 
     let tag_sources_start = std::time::Instant::now();
+    let mut stored_tag_sources_by_index: std::collections::HashMap<usize, TagSources> =
+        std::collections::HashMap::new();
     for (index, id, effective, _) in &memory_results {
         let (Some(labelled), Ok(uuid)) =
             (labelled_by_index.remove(index), uuid::Uuid::parse_str(id))
         else {
             continue;
         };
-        record_tag_sources(
+        if let Some(row) = record_tag_sources(
             &memory,
             &crate::memory::MemoryId(uuid),
             labelled,
             Some(effective.tags.clone()),
             true,
         )
-        .await;
+        .await
+        {
+            stored_tag_sources_by_index.insert(*index, row);
+        }
     }
     stage_timer.record("tag_sources", tag_sources_start);
 
@@ -2198,13 +2392,25 @@ pub async fn batch_remember(
                     let mid = memory_id.clone();
                     let rebuild = *rebuild;
                     let declared = declared_by_index.remove(index).unwrap_or_default();
+                    let tag_sources = stored_tag_sources_by_index.remove(index);
                     let graph_start = std::time::Instant::now();
                     let graph_result = tokio::task::spawn_blocking(move || {
                         if rebuild {
-                            state.rebuild_experience_graph_declared(&uid, &exp, &mid, &declared)
+                            state.rebuild_experience_graph_declared(
+                                &uid,
+                                &exp,
+                                &mid,
+                                &declared,
+                                tag_sources.as_ref(),
+                            )
                         } else {
-                            state
-                                .process_experience_into_graph_declared(&uid, &exp, &mid, &declared)
+                            state.process_experience_into_graph_declared(
+                                &uid,
+                                &exp,
+                                &mid,
+                                &declared,
+                                tag_sources.as_ref(),
+                            )
                         }
                     })
                     .await
@@ -2481,6 +2687,7 @@ pub async fn batch_remember(
             .inc();
     }
 
+    spawn_embed_queue_drain(&state, &memory, &req.user_id);
     Ok(Json(BatchRememberResponse {
         created,
         failed,
@@ -2513,6 +2720,8 @@ pub async fn upsert_memory(
         .map(validation::validate_repo)
         .transpose()
         .map_validation_err("repo")?;
+    let branch = validation::validate_write_branch(repo.as_deref(), req.branch.as_deref())
+        .map_validation_err("branch")?;
 
     let experience_type = parse_experience_type(req.memory_type.as_ref())?;
 
@@ -2530,8 +2739,16 @@ pub async fn upsert_memory(
     let extract_start = std::time::Instant::now();
     let ner = state.get_neural_ner();
     let yake = state.get_keyword_extractor();
-    let content_for_ner = req.content.clone();
-    let content_for_yake = req.content.clone();
+    let (upsert_content, upsert_redaction) =
+        crate::redaction::redact_content_for_storage(&req.content);
+    if upsert_redaction.total() > 0 {
+        tracing::warn!(
+            total = upsert_redaction.total(),
+            "credentials redacted from upsert content before storage"
+        );
+    }
+    let content_for_ner = upsert_content.clone();
+    let content_for_yake = upsert_content.clone();
     let (ner_result, yake_result) = tokio::join!(
         tokio::task::spawn_blocking(move || match ner.extract(&content_for_ner) {
             Ok(entities) => entities
@@ -2555,7 +2772,7 @@ pub async fn upsert_memory(
         tracing::error!("NER extraction task failed in upsert: {e}");
         Vec::new()
     });
-    let ner_entities = drop_person_location_in_code(ner_entities, None, &req.content);
+    let ner_entities = drop_person_location_in_code(ner_entities, None, &upsert_content);
     let extracted_keywords: Vec<String> = yake_result.unwrap_or_else(|e| {
         tracing::error!("YAKE extraction task failed in upsert: {e}");
         Vec::new()
@@ -2581,21 +2798,32 @@ pub async fn upsert_memory(
     let redaction = crate::redaction::redact_entities(&mut merged_entities);
     crate::declared_entities::retain_unredacted(&mut declared);
     let redacted_tags = merged_entities.clone();
-    if merged_entities.len() > validation::MAX_ENTITIES_PER_MEMORY {
-        // Selectivity-ordered, same as the store path. See crate::entity_cap.
+    // Same shape filter and derived budget as the store path. See crate::entity_cap.
+    let (well_formed, malformed) = crate::entity_cap::well_formed_derived(
+        std::mem::take(&mut merged_entities),
+        authored_entity_count,
+    );
+    merged_entities = well_formed;
+    let derived_cap = crate::entity_cap::derived_cap(
+        authored_entity_count,
+        state.server_config.derived_tag_budget,
+        validation::MAX_ENTITIES_PER_MEMORY,
+    );
+    if merged_entities.len() > derived_cap {
         let mentions = mention_counts_for_async(&state, &req.user_id, &merged_entities).await;
         let (kept, report) = crate::entity_cap::cap_by_selectivity(
             std::mem::take(&mut merged_entities),
             authored_entity_count,
-            validation::MAX_ENTITIES_PER_MEMORY,
+            derived_cap,
             &mentions,
         );
         merged_entities = kept;
         tracing::debug!(
             considered = report.considered,
             dropped = report.dropped,
+            malformed,
             rescued_by_ordering = report.rescued_by_ordering,
-            "Capped entities by selectivity in upsert"
+            "Capped derived tags by selectivity in upsert"
         );
     }
     let labelled_tags = TagSources::label(
@@ -2609,7 +2837,7 @@ pub async fn upsert_memory(
 
     // Built the way `remember` builds it, so an upsert-created record carries the same
     // AgentSession facet, declared writer, received_at stamp and episode context. Only the
-    // episode id, writer and repo are fields upsert accepts; the other hints stay unset.
+    // episode id, writer, repo and branch are fields upsert accepts; the other hints stay unset.
     let context = build_rich_context(
         None,
         None,
@@ -2621,10 +2849,11 @@ pub async fn upsert_memory(
         None,
         req.writer.clone(),
         repo.clone(),
+        branch.clone(),
     );
 
     let experience = Experience {
-        content: req.content.clone(),
+        content: upsert_content,
         experience_type,
         entities: merged_entities.clone(),
         tags: merged_entities,
@@ -2647,6 +2876,7 @@ pub async fn upsert_memory(
         episode_id: req.episode_id.clone(),
         writer: req.writer.clone(),
         repo,
+        branch,
     };
 
     let store_start = std::time::Instant::now();
@@ -2686,7 +2916,7 @@ pub async fn upsert_memory(
     // The stored list, not the request's: an upsert's tags are the record's new tags, and the
     // ledger has to describe the record.
     let tag_sources_start = std::time::Instant::now();
-    record_tag_sources(
+    let stored_tag_sources = record_tag_sources(
         &memory_system,
         &memory_id,
         labelled_tags,
@@ -2775,6 +3005,7 @@ pub async fn upsert_memory(
         }
         stage_timer.record("journal", journal_start);
     }
+    queue_journaled_embed(&state, &memory_system, &req.user_id, &memory_id);
 
     // Build episodic graph for multi-hop retrieval. An update rebuilds the episode, so the
     // graph does not keep the old entity set.
@@ -2785,9 +3016,21 @@ pub async fn upsert_memory(
         let mid = memory_id.clone();
         tokio::task::spawn_blocking(move || {
             if was_update {
-                state.rebuild_experience_graph_declared(&user_id, &experience, &mid, &declared)
+                state.rebuild_experience_graph_declared(
+                    &user_id,
+                    &experience,
+                    &mid,
+                    &declared,
+                    stored_tag_sources.as_ref(),
+                )
             } else {
-                state.process_experience_into_graph_declared(&user_id, &experience, &mid, &declared)
+                state.process_experience_into_graph_declared(
+                    &user_id,
+                    &experience,
+                    &mid,
+                    &declared,
+                    stored_tag_sources.as_ref(),
+                )
             }
         })
         .await
@@ -2837,6 +3080,69 @@ pub async fn upsert_memory(
         was_update,
         version,
     }))
+}
+
+#[cfg(test)]
+mod experience_type_tests {
+    use super::parse_experience_type;
+    use crate::memory::types::ExperienceType;
+
+    fn parse(s: &str) -> Result<ExperienceType, crate::errors::AppError> {
+        parse_experience_type(Some(&s.to_string()))
+    }
+
+    /// The type that was missing: an episodic record was rejected by the API
+    /// because no such type existed, and the error message listed fourteen
+    /// types, none of them episodic.
+    #[test]
+    fn episodic_is_an_accepted_memory_type() {
+        assert_eq!(
+            parse("episodic").expect("episodic is a valid type"),
+            ExperienceType::Episodic
+        );
+        assert_eq!(
+            parse("Episodic").expect("casing is not a rejection"),
+            ExperienceType::Episodic
+        );
+        assert_eq!(
+            parse("episode").expect("the singular is accepted"),
+            ExperienceType::Episodic
+        );
+    }
+
+    /// A client that sends the hyphenated form of a documented type used to
+    /// get a 400.
+    #[test]
+    fn a_hyphenated_type_is_accepted() {
+        assert_eq!(
+            parse("code-edit").expect("hyphenated form is accepted"),
+            ExperienceType::CodeEdit
+        );
+        assert_eq!(
+            parse("file-access").expect("hyphenated form is accepted"),
+            ExperienceType::FileAccess
+        );
+    }
+
+    #[test]
+    fn a_type_is_trimmed_before_it_is_matched() {
+        assert_eq!(
+            parse("  decision  ").expect("whitespace is not a rejection"),
+            ExperienceType::Decision
+        );
+    }
+
+    /// The error message must name the type the caller wanted, or the caller
+    /// cannot tell "unsupported" from "unrecognised".
+    #[test]
+    fn the_rejection_message_lists_episodic() {
+        let err = parse("nonsense").expect_err("an unknown type is rejected");
+        let message = err.message();
+        assert!(
+            message.contains("Episodic"),
+            "the valid-type list must include Episodic: {message}"
+        );
+    }
 }
 
 #[cfg(test)]

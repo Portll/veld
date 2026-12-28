@@ -22,6 +22,11 @@ use std::collections::HashSet;
 
 use crate::memory::hybrid_search::RefinerMode;
 
+/// A fraction dial clamped to `0..=1`; a non-finite value is dropped so the default applies.
+fn unit_interval(x: f32) -> Option<f32> {
+    x.is_finite().then(|| x.clamp(0.0, 1.0))
+}
+
 /// Default labile-window length — mirrors [`crate::constants::RECONSOLIDATION_LABILE_WINDOW_SECS`].
 fn default_window_secs() -> i64 {
     crate::constants::RECONSOLIDATION_LABILE_WINDOW_SECS
@@ -52,6 +57,39 @@ fn default_working_memory_threshold() -> u32 {
 /// KV key under which a user's `CognitiveDials` are persisted. The store is per-user
 /// (each `MemorySystem` opens that user's own database), so a bare key is sufficient.
 pub const COGNITIVE_DIALS_KEY: &[u8] = b"cognitive_dials";
+
+/// How recall Layer 4 joins its candidate lists into one fused score.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FusionMode {
+    /// Calibrated max (shodh-memory's FLAT fusion, #320). Each list enters at its weight
+    /// times the candidate's score over the list's best score; the vector and BM25 lists
+    /// join as the larger of the two plus [`crate::constants::FLAT_CONSENSUS`] of the
+    /// smaller. Not the default: on veld's LoCoMo hold-out it cost p@1 (see
+    /// [`crate::constants::FLAT_CONSENSUS`]).
+    Flat,
+    /// Reciprocal rank, the default: each list adds `weight / (k + rank)`, with k from
+    /// `rrf_k_outer`.
+    Rrf,
+}
+
+impl FusionMode {
+    /// Parses `flat` or `rrf`, in any case.
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "flat" => Some(Self::Flat),
+            "rrf" => Some(Self::Rrf),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Flat => "flat",
+            Self::Rrf => "rrf",
+        }
+    }
+}
 
 /// Runtime-tunable cognitive parameters for a single user's [`crate::memory::MemorySystem`].
 ///
@@ -109,7 +147,8 @@ pub struct CognitiveDials {
     #[serde(default)]
     pub refiner_mode: Option<RefinerMode>,
 
-    /// Override whether the cross-encoder rerank runs. `None` keeps the engine default.
+    /// Override whether the cross-encoder rerank runs. `None` keeps the engine default
+    /// ([`crate::constants::RERANK_ENABLED_DEFAULT`], off).
     #[serde(default)]
     pub use_reranking: Option<bool>,
 
@@ -125,6 +164,67 @@ pub struct CognitiveDials {
     /// Override the rerank top-k. `None` keeps the engine default.
     #[serde(default)]
     pub rerank_count: Option<usize>,
+
+    /// Override ingest-time contextualisation of linked memories (conversation turns and
+    /// episode-threaded memories): the embedding and BM25 document carry the memory's date
+    /// and the memory that preceded it (see `memory::index_text`). `None` keeps the engine
+    /// default, which is on; `Some(false)` indexes the bare content.
+    #[serde(default)]
+    pub turn_context: Option<bool>,
+
+    /// Whether a contextualised turn's embedding also carries its date and the prior
+    /// turn, on top of the BM25 document. `None` keeps the engine default, which is
+    /// off: on the LoCoMo gate the prior turn's text pulled short turns' embeddings
+    /// toward the turn they answered and cost more gold than it found.
+    #[serde(default)]
+    pub turn_context_embedding: Option<bool>,
+
+    /// Whether `remember` writes into a linked memory the episode links its writer left
+    /// out: the conversation key as `episode_id`, the prior turn resolved from that key as
+    /// `preceding_memory_id`, and the next `sequence_number` (see
+    /// `memory::index_text::thread_links`). The successor index and neighbour expansion
+    /// read those links from the record. `None` keeps the engine default, which is on;
+    /// `Some(false)` stores the record as the writer sent it.
+    #[serde(default)]
+    pub turn_derivation: Option<bool>,
+
+    /// Whether recall runs neighbour expansion: for each of the top
+    /// `neighbour_expansion_top` fused candidates that is a linked memory (a conversation
+    /// turn or an episode-threaded memory), the memory recorded as following it (`memory::turn_successors`) joins the pre-rerank pool at
+    /// the parent's fused score times a decay, so the cross-encoder judges it on its own
+    /// text. `None` keeps the engine default, which is on.
+    #[serde(default)]
+    pub neighbour_expansion: Option<bool>,
+
+    /// How many of the top fused candidates neighbour expansion reads. `None` keeps the
+    /// engine default, [`crate::constants::NEIGHBOUR_EXPANSION_TOP_DEFAULT`]; sanitised
+    /// to `1..=NEIGHBOUR_EXPANSION_TOP_MAX`.
+    #[serde(default)]
+    pub neighbour_expansion_top: Option<usize>,
+
+    /// Whether neighbour expansion also brings in the turn each ranked turn follows (its
+    /// `preceding_memory_id`). `None` keeps the engine default, which is on: a question
+    /// asked in the words of a reply reaches the turn that caused it.
+    #[serde(default)]
+    pub neighbour_expansion_predecessor: Option<bool>,
+
+    /// The fraction of its parent's fused score a successor joins the pool at. `None`
+    /// keeps [`crate::constants::NEIGHBOUR_EXPANSION_SCORE_DECAY`]; sanitised to `0..=1`.
+    #[serde(default)]
+    pub neighbour_expansion_decay: Option<f32>,
+
+    /// The fraction of its parent's fused score a predecessor joins the pool at. `None`
+    /// keeps [`crate::constants::NEIGHBOUR_EXPANSION_SCORE_DECAY`] when the cross-encoder
+    /// runs and [`crate::constants::NEIGHBOUR_EXPANSION_PREDECESSOR_DECAY_UNRERANKED`]
+    /// when it does not: with nothing to re-sort the pool, a predecessor at 0.95 of the
+    /// rank-1 hit takes rank 2 on no signal of its own. Sanitised to `0..=1`.
+    #[serde(default)]
+    pub neighbour_expansion_predecessor_decay: Option<f32>,
+
+    /// Whether a predecessor is only lifted, never added: it is returned only when it is
+    /// already in the fused pool. `None` keeps the engine default, which is off.
+    #[serde(default)]
+    pub neighbour_expansion_predecessor_lift_only: Option<bool>,
 
     /// Fused candidates kept for the cross-encoder layer (recall Layer 4's truncation).
     /// `None` keeps 30, or 50 for a decomposed query; the pool never drops below
@@ -154,11 +254,26 @@ pub struct CognitiveDials {
     #[serde(default)]
     pub date_window_leg: Option<bool>,
 
+    /// How recall Layer 4 fuses its candidate lists. `None` is [`FusionMode::Rrf`] unless
+    /// `SHODH_FUSION_FLAT` asks for FLAT ([`crate::memory::ablation`]); a set dial wins over
+    /// that variable.
+    #[serde(default)]
+    pub fusion: Option<FusionMode>,
+
+    /// Whether the graph leg only admits candidates to recall Layer 4. A graph hit joins the
+    /// pool, but its fused score comes from the vector and BM25 lists alone: a hit neither list
+    /// returned is scored as the vector list would have scored it, its cosine over the list's
+    /// best, and the graph's activation and hop weight add nothing anywhere. `None` and
+    /// `Some(false)` score the graph leg.
+    #[serde(default)]
+    pub graph_candidates_only: Option<bool>,
+
     // ---- Recall ranking sliders (None = compile-time constant default) ---------------
     // Overlay the historical `const`s in recall.rs / hybrid_search.rs / constants.rs.
     // Rendered as sliders in the monitor "Dials" tab; see [`RECALL_SLIDER_SPECS`] for
     // each one's default / recommended / absolute range.
-    /// RRF k for the outer graph+hybrid fusion (recall.rs Layer 4). Default 20.
+    /// RRF k for the outer graph+hybrid fusion (recall.rs Layer 4), read only under
+    /// [`FusionMode::Rrf`]. Default 20.
     #[serde(default)]
     pub rrf_k_outer: Option<f32>,
     /// RRF k for the decomposed sub-query merge. Default 20.
@@ -170,16 +285,29 @@ pub struct CognitiveDials {
     /// Weight ratio of the secondary (768d) vector index signal. Default 0.5.
     #[serde(default)]
     pub secondary_rrf_ratio: Option<f32>,
+    /// Per-space multiplier on a non-primary space's RRF contribution, keyed by space id
+    /// (`<model>@<dimension>`); a space with no entry weighs 1.0. The primary space's vector
+    /// weight is `rrf_weights`' second term.
+    #[serde(default)]
+    pub space_weights: std::collections::BTreeMap<String, f32>,
+    /// Per-space candidate budget of a recall leg beyond the primary index, in multiples of
+    /// the results asked for, keyed by space id. A space with no entry asks for what its own
+    /// record of returned depth supports, 8 until it has one. The primary space's entry
+    /// governs the leg through the secondary-to-primary map, not the primary search.
+    #[serde(default)]
+    pub space_candidates: std::collections::BTreeMap<String, f32>,
     /// BM25 minimum-score floor for lexical candidates. Default 0.1.
     #[serde(default)]
     pub bm25_min_score: Option<f32>,
-    /// Ontological rerank boost per entity-label match. Default 0.15.
+    /// Ontological rerank boost per entity-label match, as a share of the memory's fused
+    /// score. Default 0.15.
     #[serde(default)]
     pub onto_rerank_boost: Option<f32>,
-    /// Ontological rerank boost cap. Default 0.40.
+    /// Ontological rerank boost cap, as a share of the fused score. Default 0.40.
     #[serde(default)]
     pub onto_rerank_max: Option<f32>,
-    /// Ontological rerank mismatch penalty (negative). Default -0.08.
+    /// Ontological rerank mismatch penalty (negative), as a share of the fused score: -1
+    /// zeroes it. Default -0.08.
     #[serde(default)]
     pub onto_rerank_penalty: Option<f32>,
     /// Cross-encoder share of the Layer 5.3 blend for every query shape at once, except that
@@ -187,7 +315,7 @@ pub struct CognitiveDials {
     /// and `constants::CE_BLEND_*` decide. See `ce_share`.
     #[serde(default)]
     pub ce_blend: Option<f32>,
-    /// Temporal-fact source-memory boost. Default 0.20.
+    /// Temporal-fact source-memory boost, as a share of the memory's fused score. Default 0.20.
     #[serde(default)]
     pub temporal_recall_boost: Option<f32>,
     /// Cross-encoder share for one query shape; each overrides its `constants::CE_BLEND_*`
@@ -210,6 +338,11 @@ pub struct CognitiveDials {
     pub ce_blend_relational: Option<f32>,
     #[serde(default)]
     pub ce_blend_abstract: Option<f32>,
+    /// Layer 5.97: a leading result within this fraction of rank 1's score joins the top
+    /// `constants::CE_TOP_ORDER_COUNT` the cross-encoder orders; `0` leaves rank 1 alone.
+    /// Default `constants::CE_TOP_MARGIN`. The `ce_top_order` signal switches the layer off.
+    #[serde(default)]
+    pub ce_top_margin: Option<f32>,
     /// Layer 5.36 query-term coverage weight; `0` disables. Default
     /// `constants::QUERY_COVERAGE_WEIGHT`.
     #[serde(default)]
@@ -218,6 +351,15 @@ pub struct CognitiveDials {
     /// `constants::PEOPLE_BOOST_MAX`.
     #[serde(default)]
     pub people_boost_max: Option<f32>,
+    /// Layer 5.375 scope preference weight for memories from the repository and branch a
+    /// question is asked from; `0` disables. Default `constants::SCOPE_BOOST`.
+    #[serde(default)]
+    pub scope_boost: Option<f32>,
+    /// Objective lensing weight for the graph walk: an edge between entities the query's
+    /// objective names conducts up to `1 + objective_kappa` times its weight; `0` disables.
+    /// Default `constants::OBJECTIVE_KAPPA`.
+    #[serde(default)]
+    pub objective_kappa: Option<f32>,
     /// Pseudo-relevance feedback leg. Default `constants::PRF_ENABLED_DEFAULT`.
     #[serde(default)]
     pub use_prf: Option<bool>,
@@ -259,9 +401,21 @@ pub struct CognitiveDials {
     /// `bm25_specificity_discount`, `episode_tcm`, `confidence_gate`,
     /// `content_fallback`, `mmr`, `ordinal_cliff`, `arousal`,
     /// `valence_credibility`, `session_continuity`, `hebbian`, `query_coverage`,
-    /// `people_density`, `prf`.
+    /// `people_density`, `prf`, `entity_overlap`,
+    /// `temporal_topic_dedup`, `temporal_fact_boost`, `temporal_fact_untimed_fallback`,
+    /// `turn_context`, `neighbour_expansion`, `ce_top_order`.
     #[serde(default)]
     pub disabled_signals: HashSet<String>,
+
+    /// Set of opt-in signal IDs switched on: ranking changes that did not earn a default
+    /// but stay measurable on one build. Empty (the default) runs none of them. Populated
+    /// from `VELD_DIALS_ENABLE_SIGNALS` (comma-separated IDs) or `PUT /api/dials`.
+    ///
+    /// Opt-in signal IDs (measured on locomo-holdout, 2026-10-21, see
+    /// `docs/src/architecture/dials.md`): `topic_dedup_topical`, `competition_demote`,
+    /// `rerank_context`.
+    #[serde(default)]
+    pub enabled_signals: HashSet<String>,
 }
 
 /// UI/range metadata for a recall slider (consumed by `GET /api/dials/schema`).
@@ -480,6 +634,17 @@ pub const RECALL_SLIDER_SPECS: &[RecallSliderSpec] = &[
         step: 0.05,
     },
     RecallSliderSpec {
+        id: "ce_top_margin",
+        group: "Rerank",
+        label: "CE orders the top three",
+        default: 0.0,
+        rec_lo: 0.2,
+        rec_hi: 1.0,
+        abs_lo: 0.0,
+        abs_hi: 1.0,
+        step: 0.05,
+    },
+    RecallSliderSpec {
         id: "query_coverage_weight",
         group: "Weights",
         label: "Query-term coverage",
@@ -499,6 +664,28 @@ pub const RECALL_SLIDER_SPECS: &[RecallSliderSpec] = &[
         rec_hi: 0.3,
         abs_lo: 0.0,
         abs_hi: 1.0,
+        step: 0.05,
+    },
+    RecallSliderSpec {
+        id: "scope_boost",
+        group: "Weights",
+        label: "Scope preference",
+        default: 0.0,
+        rec_lo: 0.05,
+        rec_hi: 0.3,
+        abs_lo: 0.0,
+        abs_hi: 1.0,
+        step: 0.05,
+    },
+    RecallSliderSpec {
+        id: "objective_kappa",
+        group: "Weights",
+        label: "Objective lensing",
+        default: 0.0,
+        rec_lo: 0.25,
+        rec_hi: 1.0,
+        abs_lo: 0.0,
+        abs_hi: 2.0,
         step: 0.05,
     },
     RecallSliderSpec {
@@ -623,14 +810,27 @@ impl Default for CognitiveDials {
             use_mmr: None,
             candidate_count: None,
             rerank_count: None,
+            turn_context: None,
+            turn_context_embedding: None,
+            turn_derivation: None,
+            neighbour_expansion: None,
+            neighbour_expansion_top: None,
+            neighbour_expansion_predecessor: None,
+            neighbour_expansion_decay: None,
+            neighbour_expansion_predecessor_decay: None,
+            neighbour_expansion_predecessor_lift_only: None,
             rerank_pool: None,
             rerank_model: None,
             rrf_weights: None,
             date_window_leg: None,
+            fusion: None,
+            graph_candidates_only: None,
             rrf_k_outer: None,
             rrf_k_decomp: None,
             rrf_k_inner: None,
             secondary_rrf_ratio: None,
+            space_weights: Default::default(),
+            space_candidates: Default::default(),
             bm25_min_score: None,
             onto_rerank_boost: None,
             onto_rerank_max: None,
@@ -645,8 +845,11 @@ impl Default for CognitiveDials {
             ce_blend_attribute: None,
             ce_blend_relational: None,
             ce_blend_abstract: None,
+            ce_top_margin: None,
             query_coverage_weight: None,
             people_boost_max: None,
+            scope_boost: None,
+            objective_kappa: None,
             use_prf: None,
             prf_docs: None,
             prf_terms: None,
@@ -658,6 +861,7 @@ impl Default for CognitiveDials {
             density_linguistic_w: None,
             updated_at: None,
             disabled_signals: HashSet::new(),
+            enabled_signals: HashSet::new(),
         }
     }
 }
@@ -677,6 +881,14 @@ impl CognitiveDials {
         if let Some(r) = self.rerank_count {
             self.rerank_count = Some(r.clamp(1, 200));
         }
+        if let Some(n) = self.neighbour_expansion_top {
+            self.neighbour_expansion_top =
+                Some(n.clamp(1, crate::constants::NEIGHBOUR_EXPANSION_TOP_MAX));
+        }
+        self.neighbour_expansion_decay = self.neighbour_expansion_decay.and_then(unit_interval);
+        self.neighbour_expansion_predecessor_decay = self
+            .neighbour_expansion_predecessor_decay
+            .and_then(unit_interval);
         if let Some(p) = self.rerank_pool {
             self.rerank_pool = Some(p.clamp(10, 500));
         }
@@ -706,6 +918,17 @@ impl CognitiveDials {
         cl(&mut self.rrf_k_decomp, 5.0, 100.0);
         cl(&mut self.rrf_k_inner, 5.0, 100.0);
         cl(&mut self.secondary_rrf_ratio, 0.0, 2.0);
+        self.space_weights
+            .retain(|space, _| crate::embeddings::space::SpaceId::parse(space).is_some());
+        for weight in self.space_weights.values_mut() {
+            *weight = weight.clamp(0.0, 2.0);
+        }
+        self.space_candidates.retain(|space, factor| {
+            crate::embeddings::space::SpaceId::parse(space).is_some() && factor.is_finite()
+        });
+        for factor in self.space_candidates.values_mut() {
+            *factor = factor.clamp(1.0, crate::memory::space_legs::MAX_CANDIDATE_FACTOR);
+        }
         cl(&mut self.bm25_min_score, 0.0, 1.0);
         cl(&mut self.onto_rerank_boost, 0.0, 1.0);
         cl(&mut self.onto_rerank_max, 0.0, 1.0);
@@ -720,8 +943,11 @@ impl CognitiveDials {
         cl(&mut self.ce_blend_attribute, 0.0, 1.0);
         cl(&mut self.ce_blend_relational, 0.0, 1.0);
         cl(&mut self.ce_blend_abstract, 0.0, 1.0);
+        cl(&mut self.ce_top_margin, 0.0, 1.0);
         cl(&mut self.query_coverage_weight, 0.0, 0.9);
         cl(&mut self.people_boost_max, 0.0, 1.0);
+        cl(&mut self.scope_boost, 0.0, 1.0);
+        cl(&mut self.objective_kappa, 0.0, 2.0);
         cl(&mut self.prf_weight, 0.0, 2.0);
         self.prf_docs = self.prf_docs.map(|v| v.clamp(1, 20));
         self.prf_terms = self.prf_terms.map(|v| v.clamp(1, 30));
@@ -748,6 +974,93 @@ impl CognitiveDials {
     #[inline]
     pub fn signal_enabled(&self, id: &str) -> bool {
         !self.disabled_signals.contains(id)
+    }
+
+    /// Returns `true` when the named opt-in signal is switched on (in `enabled_signals`).
+    #[inline]
+    pub fn signal_opted_in(&self, id: &str) -> bool {
+        self.enabled_signals.contains(id)
+    }
+
+    /// Whether linked memories are contextualised at ingest (`turn_context`;
+    /// the engine default is on). The `turn_context` signal switches it off too, so an
+    /// ablation arm can run it both ways from one build.
+    #[inline]
+    pub fn turn_context_enabled(&self) -> bool {
+        self.turn_context.unwrap_or(true) && self.signal_enabled("turn_context")
+    }
+
+    /// Whether a contextualised turn's embedding carries the context too
+    /// (`turn_context_embedding`; the engine default is off).
+    #[inline]
+    pub fn turn_context_embedding_enabled(&self) -> bool {
+        self.turn_context_enabled() && self.turn_context_embedding.unwrap_or(false)
+    }
+
+    /// Whether `remember` writes derived episode links into linked memories
+    /// (`turn_derivation`; the engine default is on). The `turn_derivation` signal
+    /// switches it off too.
+    #[inline]
+    pub fn turn_derivation_enabled(&self) -> bool {
+        self.turn_derivation.unwrap_or(true) && self.signal_enabled("turn_derivation")
+    }
+
+    /// Whether recall runs neighbour expansion (`neighbour_expansion`; the engine
+    /// default is on). The `neighbour_expansion` signal switches it off too.
+    #[inline]
+    pub fn neighbour_expansion_enabled(&self) -> bool {
+        self.neighbour_expansion.unwrap_or(true) && self.signal_enabled("neighbour_expansion")
+    }
+
+    /// How many top fused candidates neighbour expansion reads (`neighbour_expansion_top`).
+    #[inline]
+    pub fn neighbour_expansion_top_n(&self) -> usize {
+        self.neighbour_expansion_top
+            .unwrap_or(crate::constants::NEIGHBOUR_EXPANSION_TOP_DEFAULT)
+            .clamp(1, crate::constants::NEIGHBOUR_EXPANSION_TOP_MAX)
+    }
+
+    /// Whether neighbour expansion also brings in each ranked turn's predecessor
+    /// (`neighbour_expansion_predecessor`; the engine default is on).
+    #[inline]
+    pub fn neighbour_expansion_predecessor_enabled(&self) -> bool {
+        self.neighbour_expansion_enabled() && self.neighbour_expansion_predecessor.unwrap_or(true)
+    }
+
+    /// Whether the cross-encoder dial is on (`use_reranking`, else
+    /// [`crate::constants::RERANK_ENABLED_DEFAULT`]).
+    #[inline]
+    pub fn rerank_enabled(&self) -> bool {
+        self.use_reranking
+            .unwrap_or(crate::constants::RERANK_ENABLED_DEFAULT)
+    }
+
+    /// The fraction of its parent's score a successor enters the pool at.
+    #[inline]
+    pub fn neighbour_expansion_successor_decay(&self) -> f32 {
+        self.neighbour_expansion_decay
+            .and_then(unit_interval)
+            .unwrap_or(crate::constants::NEIGHBOUR_EXPANSION_SCORE_DECAY)
+    }
+
+    /// The fraction of its parent's score a predecessor enters the pool at: the dial, else
+    /// the reranked or unreranked default.
+    #[inline]
+    pub fn neighbour_expansion_predecessor_decay_value(&self) -> f32 {
+        self.neighbour_expansion_predecessor_decay
+            .and_then(unit_interval)
+            .unwrap_or(if self.rerank_enabled() {
+                crate::constants::NEIGHBOUR_EXPANSION_SCORE_DECAY
+            } else {
+                crate::constants::NEIGHBOUR_EXPANSION_PREDECESSOR_DECAY_UNRERANKED
+            })
+    }
+
+    /// Whether a predecessor may only lift a candidate already in the pool.
+    #[inline]
+    pub fn neighbour_expansion_predecessor_lift_only_enabled(&self) -> bool {
+        self.neighbour_expansion_predecessor_lift_only
+            .unwrap_or(false)
     }
 
     /// Cross-encoder share of the Layer 5.3 blend for a query shape: `ce_blend` when set,
@@ -785,7 +1098,9 @@ impl CognitiveDials {
     /// `VELD_RECONSOLIDATION_{ENABLED,WINDOW_SECS,GRAPH_STRENGTHEN,GRAPH_BOOST_SCALE,
     /// ENTITY_ENRICH,EMBEDDING_NUDGE,EMBEDDING_BLEND,MAX_ACTIVE_SHADOWS,
     /// WORKING_MEMORY_THRESHOLD}`,
-    /// `VELD_DIALS_{USE_RERANKING,CANDIDATE_COUNT,RERANK_COUNT,RERANK_MODEL,DATE_WINDOW_LEG}`.
+    /// `VELD_DIALS_{USE_RERANKING,CANDIDATE_COUNT,RERANK_COUNT,RERANK_POOL,RERANK_MODEL,
+    /// DATE_WINDOW_LEG,FUSION,GRAPH_CANDIDATES_ONLY,TURN_CONTEXT,TURN_CONTEXT_EMBEDDING,
+    /// NEIGHBOUR_EXPANSION,NEIGHBOUR_EXPANSION_TOP,NEIGHBOUR_EXPANSION_PREDECESSOR}`.
     pub fn from_env() -> Self {
         fn env_bool(key: &str) -> Option<bool> {
             std::env::var(key).ok().map(|v| {
@@ -837,6 +1152,33 @@ impl CognitiveDials {
         if let Some(v) = env_parse::<usize>("VELD_DIALS_RERANK_COUNT") {
             d.rerank_count = Some(v);
         }
+        if let Some(v) = env_bool("VELD_DIALS_TURN_CONTEXT") {
+            d.turn_context = Some(v);
+        }
+        if let Some(v) = env_bool("VELD_DIALS_TURN_CONTEXT_EMBEDDING") {
+            d.turn_context_embedding = Some(v);
+        }
+        if let Some(v) = env_bool("VELD_DIALS_TURN_DERIVATION") {
+            d.turn_derivation = Some(v);
+        }
+        if let Some(v) = env_bool("VELD_DIALS_NEIGHBOUR_EXPANSION") {
+            d.neighbour_expansion = Some(v);
+        }
+        if let Some(v) = env_parse::<usize>("VELD_DIALS_NEIGHBOUR_EXPANSION_TOP") {
+            d.neighbour_expansion_top = Some(v);
+        }
+        if let Some(v) = env_bool("VELD_DIALS_NEIGHBOUR_EXPANSION_PREDECESSOR") {
+            d.neighbour_expansion_predecessor = Some(v);
+        }
+        if let Some(v) = env_parse::<f32>("VELD_DIALS_NEIGHBOUR_EXPANSION_DECAY") {
+            d.neighbour_expansion_decay = Some(v);
+        }
+        if let Some(v) = env_parse::<f32>("VELD_DIALS_NEIGHBOUR_EXPANSION_PREDECESSOR_DECAY") {
+            d.neighbour_expansion_predecessor_decay = Some(v);
+        }
+        if let Some(v) = env_bool("VELD_DIALS_NEIGHBOUR_EXPANSION_PREDECESSOR_LIFT_ONLY") {
+            d.neighbour_expansion_predecessor_lift_only = Some(v);
+        }
         if let Some(v) = env_parse::<usize>("VELD_DIALS_RERANK_POOL") {
             d.rerank_pool = Some(v);
         }
@@ -845,6 +1187,22 @@ impl CognitiveDials {
         }
         if let Some(v) = env_bool("VELD_DIALS_DATE_WINDOW_LEG") {
             d.date_window_leg = Some(v);
+        }
+        // Empty is unset in both, as the recall gate passes an unused workflow input.
+        if let Some(v) = std::env::var("VELD_DIALS_GRAPH_CANDIDATES_ONLY")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+        {
+            let v = v.trim();
+            d.graph_candidates_only = Some(v.eq_ignore_ascii_case("true") || v == "1");
+        }
+        if let Ok(raw) = std::env::var("VELD_DIALS_FUSION") {
+            if !raw.trim().is_empty() {
+                d.fusion = FusionMode::parse(&raw);
+                if d.fusion.is_none() {
+                    tracing::warn!("VELD_DIALS_FUSION={raw:?} is neither flat nor rrf (ignored)");
+                }
+            }
         }
         // Recall sliders — VELD_TUNE_* (unset keeps the const default).
         d.rrf_k_outer = env_parse::<f32>("VELD_TUNE_RRF_K_OUTER").or(d.rrf_k_outer);
@@ -874,9 +1232,12 @@ impl CognitiveDials {
             env_parse::<f32>("VELD_TUNE_CE_BLEND_RELATIONAL").or(d.ce_blend_relational);
         d.ce_blend_abstract =
             env_parse::<f32>("VELD_TUNE_CE_BLEND_ABSTRACT").or(d.ce_blend_abstract);
+        d.ce_top_margin = env_parse::<f32>("VELD_TUNE_CE_TOP_MARGIN").or(d.ce_top_margin);
         d.query_coverage_weight =
             env_parse::<f32>("VELD_TUNE_QUERY_COVERAGE_WEIGHT").or(d.query_coverage_weight);
         d.people_boost_max = env_parse::<f32>("VELD_TUNE_PEOPLE_BOOST_MAX").or(d.people_boost_max);
+        d.scope_boost = env_parse::<f32>("VELD_TUNE_SCOPE_BOOST").or(d.scope_boost);
+        d.objective_kappa = env_parse::<f32>("VELD_TUNE_OBJECTIVE_KAPPA").or(d.objective_kappa);
         if let Some(v) = env_bool("VELD_DIALS_USE_PRF") {
             d.use_prf = Some(v);
         }
@@ -903,7 +1264,52 @@ impl CognitiveDials {
                 .map(String::from)
                 .collect();
         }
+        if let Ok(raw) = std::env::var("VELD_DIALS_ENABLE_SIGNALS") {
+            d.enabled_signals = raw
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .collect();
+        }
         d.sanitized()
+    }
+}
+
+#[cfg(test)]
+mod space_weight_tests {
+    use super::*;
+
+    #[test]
+    fn space_weights_keep_valid_spaces_and_clamp() {
+        let mut dials = CognitiveDials::default();
+        dials
+            .space_weights
+            .insert("minilm-l6-v2@384".to_string(), 7.0);
+        dials.space_weights.insert("not a space".to_string(), 1.0);
+        let dials = dials.sanitized();
+        assert_eq!(dials.space_weights.len(), 1);
+        assert_eq!(dials.space_weights["minilm-l6-v2@384"], 2.0);
+    }
+
+    #[test]
+    fn space_candidates_keep_valid_spaces_and_clamp() {
+        let mut dials = CognitiveDials::default();
+        for (space, factor) in [
+            ("minilm-l6-v2@384", 0.2),
+            ("nomic-embed-text-v1.5@768", 100.0),
+            ("unrecorded@512", f32::NAN),
+            ("not a space", 4.0),
+        ] {
+            dials.space_candidates.insert(space.to_string(), factor);
+        }
+        let dials = dials.sanitized();
+        assert_eq!(dials.space_candidates.len(), 2);
+        assert_eq!(dials.space_candidates["minilm-l6-v2@384"], 1.0);
+        assert_eq!(
+            dials.space_candidates["nomic-embed-text-v1.5@768"],
+            crate::memory::space_legs::MAX_CANDIDATE_FACTOR
+        );
     }
 }
 
@@ -918,6 +1324,24 @@ mod tests {
         assert!(!d.any_re_encode_layer());
         assert!(d.refiner_mode.is_none());
         assert!(d.use_reranking.is_none());
+        assert!(d.turn_context.is_none());
+        assert!(d.turn_context_enabled());
+        assert!(d.turn_context_embedding.is_none());
+        assert!(!d.turn_context_embedding_enabled());
+        assert!(d.neighbour_expansion.is_none());
+        assert!(d.neighbour_expansion_enabled());
+        assert_eq!(
+            d.neighbour_expansion_top_n(),
+            crate::constants::NEIGHBOUR_EXPANSION_TOP_DEFAULT
+        );
+        assert!(d.neighbour_expansion_predecessor.is_none());
+        assert!(d.neighbour_expansion_predecessor_enabled());
+        assert!(d.neighbour_expansion_decay.is_none());
+        assert!(d.neighbour_expansion_predecessor_decay.is_none());
+        assert!(d.neighbour_expansion_predecessor_lift_only.is_none());
+        assert!(!d.neighbour_expansion_predecessor_lift_only_enabled());
+        assert!(d.turn_derivation.is_none());
+        assert!(d.turn_derivation_enabled());
         assert!(d.use_mmr.is_none());
         assert!(d.candidate_count.is_none());
         assert!(d.rerank_count.is_none());
@@ -925,6 +1349,8 @@ mod tests {
         assert!(d.rerank_model.is_none());
         assert!(d.rrf_weights.is_none());
         assert!(d.date_window_leg.is_none());
+        assert!(d.fusion.is_none());
+        assert!(d.graph_candidates_only.is_none());
         assert_eq!(
             d.reconsolidation_window_secs,
             crate::constants::RECONSOLIDATION_LABILE_WINDOW_SECS
@@ -983,7 +1409,19 @@ mod tests {
             "hebbian",
             "query_coverage",
             "people_density",
+            "scope",
+            "competition_place",
+            "objective",
             "prf",
+            "duplicate_derank",
+            "entity_overlap",
+            "temporal_topic_dedup",
+            "temporal_fact_boost",
+            "temporal_fact_untimed_fallback",
+            "turn_context",
+            "turn_derivation",
+            "neighbour_expansion",
+            "ce_top_order",
         ];
         for id in &all_ids {
             assert!(
@@ -1039,6 +1477,25 @@ mod tests {
         }
     }
 
+    /// Opt-in signals stay off unless `enabled_signals` names them.
+    #[test]
+    fn opt_in_signals_are_off_by_default() {
+        let d = CognitiveDials::default();
+        for id in [
+            "topic_dedup_topical",
+            "competition_demote",
+            "rerank_context",
+        ] {
+            assert!(!d.signal_opted_in(id), "{id}");
+        }
+        let d = CognitiveDials {
+            enabled_signals: HashSet::from(["rerank_context".to_string()]),
+            ..Default::default()
+        };
+        assert!(d.signal_opted_in("rerank_context"));
+        assert!(!d.signal_opted_in("competition_demote"));
+    }
+
     /// SD-3: VELD_DIALS_DISABLE_SIGNALS env var is parsed and produces the correct
     /// disabled set; all other env-reading behaviour is unchanged.
     #[test]
@@ -1085,6 +1542,80 @@ mod tests {
         assert_eq!(d.candidate_count, Some(1000));
         assert_eq!(d.rerank_count, Some(1));
         assert_eq!(d.rrf_weights, Some((1.0, 0.0, 0.5)));
+
+        let none = CognitiveDials {
+            neighbour_expansion_top: Some(0),
+            ..Default::default()
+        }
+        .sanitized();
+        assert_eq!(none.neighbour_expansion_top, Some(1));
+        let wide = CognitiveDials {
+            neighbour_expansion_top: Some(10_000),
+            ..Default::default()
+        }
+        .sanitized();
+        assert_eq!(
+            wide.neighbour_expansion_top,
+            Some(crate::constants::NEIGHBOUR_EXPANSION_TOP_MAX)
+        );
+    }
+
+    #[test]
+    fn the_predecessor_leg_needs_neighbour_expansion_on() {
+        let d = CognitiveDials {
+            neighbour_expansion: Some(false),
+            neighbour_expansion_predecessor: Some(true),
+            ..Default::default()
+        };
+        assert!(!d.neighbour_expansion_enabled());
+        assert!(!d.neighbour_expansion_predecessor_enabled());
+        let on = CognitiveDials {
+            neighbour_expansion_predecessor: Some(true),
+            ..Default::default()
+        };
+        assert!(on.neighbour_expansion_predecessor_enabled());
+    }
+
+    #[test]
+    fn the_predecessor_decay_follows_the_rerank_dial_until_set() {
+        use crate::constants::{
+            NEIGHBOUR_EXPANSION_PREDECESSOR_DECAY_UNRERANKED as UNRERANKED,
+            NEIGHBOUR_EXPANSION_SCORE_DECAY as RERANKED,
+        };
+        let off = CognitiveDials {
+            use_reranking: Some(false),
+            ..Default::default()
+        };
+        assert_eq!(
+            off.neighbour_expansion_predecessor_decay_value(),
+            UNRERANKED
+        );
+        assert_eq!(off.neighbour_expansion_successor_decay(), RERANKED);
+        let on = CognitiveDials {
+            use_reranking: Some(true),
+            ..Default::default()
+        };
+        assert_eq!(on.neighbour_expansion_predecessor_decay_value(), RERANKED);
+        let set = CognitiveDials {
+            use_reranking: Some(false),
+            neighbour_expansion_predecessor_decay: Some(0.3),
+            neighbour_expansion_decay: Some(0.8),
+            ..Default::default()
+        };
+        assert_eq!(set.neighbour_expansion_predecessor_decay_value(), 0.3);
+        assert_eq!(set.neighbour_expansion_successor_decay(), 0.8);
+    }
+
+    #[test]
+    fn a_neighbour_decay_is_clamped_to_the_unit_interval() {
+        let d = CognitiveDials {
+            neighbour_expansion_decay: Some(1.5),
+            neighbour_expansion_predecessor_decay: Some(f32::NAN),
+            ..Default::default()
+        }
+        .sanitized();
+        assert_eq!(d.neighbour_expansion_decay, Some(1.0));
+        assert_eq!(d.neighbour_expansion_predecessor_decay, None);
     }
 
     /// The reranker dials round-trip through the JSON the `/api/dials` routes carry, and
@@ -1115,6 +1646,19 @@ mod tests {
         }
         .sanitized();
         assert_eq!(empty.rerank_model, None);
+    }
+
+    #[test]
+    fn fusion_dial_parses_and_round_trips() {
+        assert_eq!(FusionMode::parse(" RRF "), Some(FusionMode::Rrf));
+        assert_eq!(FusionMode::parse("flat"), Some(FusionMode::Flat));
+        assert_eq!(FusionMode::parse("sum"), None);
+        let d: CognitiveDials = serde_json::from_str(r#"{"fusion": "rrf"}"#).unwrap();
+        assert_eq!(d.fusion, Some(FusionMode::Rrf));
+        let json = serde_json::to_string(&d).unwrap();
+        assert!(json.contains(r#""fusion":"rrf""#), "{json}");
+        let older: CognitiveDials = serde_json::from_str("{}").unwrap();
+        assert_eq!(older.fusion, None);
     }
 
     #[test]

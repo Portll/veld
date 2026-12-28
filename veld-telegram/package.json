@@ -7,14 +7,14 @@
     "dev": "bun --watch run src/index.ts"
   },
   "dependencies": {
-    "node-telegram-bot-api": "^0.66.0",
+    "node-telegram-bot-api": "^2.1.0",
     "screenshot-desktop": "^1.15.0",
     "systeminformation": "^5.23.5",
-    "open": "^10.1.0"
+    "open": "^11.0.4"
   },
   "devDependencies": {
     "@types/node-telegram-bot-api": "^0.64.7",
     "@types/bun": "latest",
-    "typescript": "^5.0.0"
+    "typescript": "^7.0.2"
   }
 }
