@@ -16,6 +16,7 @@
 //!   macOS ARM64, min(available cores, 8) elsewhere); see [`OrtThreading`]
 
 use anyhow::{Context, Result};
+use ort::environment::Environment;
 use ort::session::builder::SessionBuilder;
 use ort::session::Session;
 use ort::value::Value;
@@ -95,18 +96,38 @@ impl OrtThreading {
         }
     }
 
-    /// Apply to a session builder before the model is committed.
-    pub(crate) fn apply(self, builder: SessionBuilder) -> Result<SessionBuilder> {
-        builder
+    /// A session builder with this threading, ready for a model to be committed.
+    pub(crate) fn session_builder(self) -> Result<SessionBuilder> {
+        Session::builder(&environment()?)
+            .context("Failed to create session builder")?
             .with_intra_threads(self.intra)
+            .map_err(ort::Error::<()>::from)
             .context("Failed to set intra thread count")?
             .with_inter_threads(self.inter)
+            .map_err(ort::Error::<()>::from)
             .context("Failed to set inter thread count")?
             .with_intra_op_spinning(self.spinning)
+            .map_err(ort::Error::<()>::from)
             .context("Failed to set intra-op spinning")?
             .with_inter_op_spinning(self.spinning)
+            .map_err(ort::Error::<()>::from)
             .context("Failed to set inter-op spinning")
     }
+}
+
+/// The process's ONNX Runtime environment. `ort` allows one per process and keeps only a weak
+/// reference to it, so this holds the strong one.
+fn environment() -> Result<Environment> {
+    static ENVIRONMENT: Mutex<Option<Environment>> = Mutex::new(None);
+    let mut held = ENVIRONMENT.lock();
+    if let Some(environment) = held.as_ref() {
+        return Ok(environment.clone());
+    }
+    let environment = ort::init()
+        .build()
+        .context("Failed to create the ONNX Runtime environment")?;
+    *held = Some(environment.clone());
+    Ok(environment)
 }
 
 /// Default number of sessions in a model's [`SessionPool`].
@@ -327,7 +348,7 @@ impl LazyModel {
 
         let sessions = SessionPool::build(pool_size, |slot| {
             threading
-                .apply(Session::builder().context("Failed to create session builder")?)?
+                .session_builder()?
                 .commit_from_file(&config.model_path)
                 .with_context(|| format!("Failed to load ONNX model (session #{slot})"))
         })?;
