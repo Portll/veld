@@ -250,6 +250,9 @@
 </ul>
 <h3 id="fix"><a class="header" href="#fix">fix</a></h3>
 <ul>
+<li>fix(embed): hold bulk embedding back for a whole query, and stop idle sessions spinning (86b45570)</li>
+<li>fix(recall): measure both engines on one runner, so the equality check compares storage and not CPUs (16083530)</li>
+<li>fix(docs): smoke-test the search index mdBook writes, and check it holds this book (c02c6141)</li>
 <li>fix(docs): leave veld-py out of rustdoc, its library shares veld's name (8a2e82d6)</li>
 <li>fix(facts): stored fact vectors name their embedding space, so dedup never compares across an embedder swap (b161c86d)</li>
 <li>fix(docs): resolve mirrored links and let the docs job deploy to Pages (f0ecb06b)</li>
@@ -272,6 +275,9 @@
 </ul>
 <h3 id="misc"><a class="header" href="#misc">misc</a></h3>
 <ul>
+<li>Merge fix/ci-latency-20261228 (5658bb04)</li>
+<li>Merge fix/ci-recall-20261228 (c259d494)</li>
+<li>Merge fix/ci-docs-20261228 (bb1cecdc)</li>
 <li>Merge land/n15-lane-async (c1030395)</li>
 <li>Merge land/n15-quick-gate (22f535c3)</li>
 <li>Merge land/n15-embed-drain (d29ef180)</li>

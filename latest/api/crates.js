@@ -1,2 +1,2 @@
-window.ALL_CRATES = ["alignment_collect","alignment_eval","alignment_fit","chunk_audit","graph_sweep","llm_eval","model_fetch","recall_eval","veld","veld_keyctl"];
-//{"start":21,"fragment_lengths":[19,17,16,14,14,11,14,14,7,14]}
+window.ALL_CRATES = [{"c":"alignment_collect"},{"c":"alignment_eval"},{"c":"alignment_fit"},{"c":"chunk_audit"},{"c":"graph_sweep"},{"c":"llm_eval"},{"c":"model_fetch"},{"c":"recall_eval"},{"c":"veld"},{"c":"veld_keyctl"}];
+//{"start":21,"fragment_lengths":[25,23,22,20,20,17,20,20,13,20]}
