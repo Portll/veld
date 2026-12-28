@@ -1233,6 +1233,8 @@ mod tests {
         let mut writer = JournaledWriter::new(IntentLog::open(&path).unwrap());
         let mirror = Arc::new(Mutex::new(MirrorState::default()));
         let mut deferred = MirrorProjection::new(mirror.clone());
+        let gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        deferred.gate = Some(gate.clone());
         deferred.delay = Duration::from_millis(100);
         writer.add_deferred_projection_with(
             Box::new(deferred),
@@ -1241,6 +1243,17 @@ mod tests {
                 enqueue_wait: Duration::from_millis(5),
             },
         );
+
+        // The worker stays blocked until the queue has overflowed, however slow the log writes are.
+        let lane = writer.deferred[0].shared.clone();
+        let opener = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while lane.inline_fallbacks.load(Ordering::Relaxed) == 0 && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            *gate.0.lock().unwrap() = true;
+            gate.1.notify_all();
+        });
 
         let mut fallbacks_seen = 0;
         for i in 0..6u64 {
@@ -1253,6 +1266,7 @@ mod tests {
                 assert!(mirror.lock().unwrap().applied.contains(&Lsn(i)));
             }
         }
+        opener.join().unwrap();
         assert!(fallbacks_seen >= 1, "a capacity-1 queue must overflow");
         assert_eq!(writer.deferred_inline_fallbacks(), fallbacks_seen);
 
