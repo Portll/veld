@@ -195,6 +195,7 @@
 </ul>
 <h3 id="chore"><a class="header" href="#chore">chore</a></h3>
 <ul>
+<li>chore(deps): bump the cargo-minor-patch group across 2 directories with 20 updates (12ad28c8)</li>
 <li>chore: raise the Node floor to 26 in the MCP server and integrations (8fccde40)</li>
 <li>chore(deps): bump cookie from 0.18.2 to 0.18.4 in /monitor/src-tauri (c3b96fd9)</li>
 <li>chore(deps-dev): bump vite in /integrations/vercel-ai (de508b2c)</li>
@@ -205,6 +206,7 @@
 <li>chore(deps): bump @doist/todoist-api-typescript in /veld-todoist (60b1e75e)</li>
 <li>chore(deps): bump node-telegram-bot-api in /veld-telegram (7496eaae)</li>
 <li>chore(deps): update langchain-core requirement from &gt;=0.2.0 to &gt;=1.7.0 (f05dac94)</li>
+<li>chore(deps): bump toml from 0.8.23 to 1.1.8+spec-1.1.0 (6c9f318f)</li>
 <li>chore(deps): update llama-index-core requirement (2cf99c63)</li>
 <li>chore(deps): update openai requirement from &gt;=1.0.0 to &gt;=3.37.0 (7ff6eeb9)</li>
 <li>chore(deps): update huggingface-hub requirement from &gt;=2.2.0 to &gt;=2.3.0 (f6348e95)</li>
@@ -251,7 +253,10 @@
 </ul>
 <h3 id="fix"><a class="header" href="#fix">fix</a></h3>
 <ul>
+<li>fix(docs): sort the config generator's file walk, so its page no longer depends on disk order (519a505d)</li>
 <li>fix(embed): hold bulk embedding back for a whole query, and stop idle sessions spinning (86b45570)</li>
+<li>fix(deps): enable toml 1.x's std and serde features, which 0.8 had without asking (99217ba8)</li>
+<li>fix(embeddings): build ONNX sessions on one held environment, as ort 2.0.0-rc.15 requires (9d084d4e)</li>
 <li>fix(recall): measure both engines on one runner, so the equality check compares storage and not CPUs (16083530)</li>
 <li>fix(docs): smoke-test the search index mdBook writes, and check it holds this book (c02c6141)</li>
 <li>fix(docs): leave veld-py out of rustdoc, its library shares veld's name (8a2e82d6)</li>
@@ -276,9 +281,14 @@
 </ul>
 <h3 id="misc"><a class="header" href="#misc">misc</a></h3>
 <ul>
+<li>Merge 1277c4f8 into the dependency train (8f01c656)</li>
+<li>Merge 1f1b9ad0 into the dependency train (72e0d04d)</li>
+<li>Merge remote-tracking branch 'origin/main' into dependabot/cargo/cargo-minor-patch-4f80379263 (1277c4f8)</li>
+<li>Merge remote-tracking branch 'origin/main' into dependabot/cargo/toml-1.1.6spec-1.1.0 (1f1b9ad0)</li>
 <li>Merge fix/ci-latency-20261228 (5658bb04)</li>
 <li>Merge fix/ci-recall-20261228 (c259d494)</li>
 <li>Merge fix/ci-docs-20261228 (bb1cecdc)</li>
+<li>Merge remote-tracking branch 'origin/main' into dependabot/cargo/toml-1.1.6spec-1.1.0 (b22e57b4)</li>
 <li>Merge land/n15-lane-async (c1030395)</li>
 <li>Merge land/n15-quick-gate (22f535c3)</li>
 <li>Merge land/n15-embed-drain (d29ef180)</li>

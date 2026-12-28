@@ -14,7 +14,7 @@ to opt into LLM augmentation — <code>consolidate</code> itself stays offline.<
     &amp;self,
     memories: &amp;[<a class="struct" href="../types/struct.Memory.html" title="struct veld::memory::types::Memory">Memory</a>],
     result: &amp;mut <a class="struct" href="struct.ConsolidationResult.html" title="struct veld::memory::compression::ConsolidationResult">ConsolidationResult</a>,
-) -&gt; <a class="type" href="https://docs.rs/anyhow/1.0.104/anyhow/type.Result.html" title="type anyhow::Result">Result</a>&lt;<a class="primitive" href="https://doc.rust-lang.org/1.101.0/std/primitive.usize.html">usize</a>&gt;</h4></section></summary><div class="docblock"><p>Augment a pattern-based consolidation result with facts extracted by
+) -&gt; <a class="type" href="https://docs.rs/anyhow/1.0.105/anyhow/type.Result.html" title="type anyhow::Result">Result</a>&lt;<a class="primitive" href="https://doc.rust-lang.org/1.101.0/std/primitive.usize.html">usize</a>&gt;</h4></section></summary><div class="docblock"><p>Augment a pattern-based consolidation result with facts extracted by
 the attached LLM hook. No-op when no LLM is attached or when the
 memory list is empty.</p>
 <p>Strategy: send the raw content of the last N memories to the LLM

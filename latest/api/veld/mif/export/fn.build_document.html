@@ -5,7 +5,7 @@
     projects: &amp;[<a class="struct" href="../../memory/types/struct.Project.html" title="struct veld::memory::types::Project">Project</a>],
     reminders: &amp;[<a class="struct" href="../../memory/types/struct.ProspectiveTask.html" title="struct veld::memory::types::ProspectiveTask">ProspectiveTask</a>],
     options: &amp;<a class="struct" href="struct.ExportOptions.html" title="struct veld::mif::export::ExportOptions">ExportOptions</a>,
-) -&gt; <a class="type" href="https://docs.rs/anyhow/1.0.104/anyhow/type.Result.html" title="type anyhow::Result">Result</a>&lt;<a class="struct" href="../schema/struct.MifDocument.html" title="struct veld::mif::schema::MifDocument">MifDocument</a>&gt;</code></pre><details class="toggle top-doc" open><summary class="hideme"><span>Expand description</span></summary><div class="docblock"><p>Build a complete MIF v2 document from veld internals.</p>
+) -&gt; <a class="type" href="https://docs.rs/anyhow/1.0.105/anyhow/type.Result.html" title="type anyhow::Result">Result</a>&lt;<a class="struct" href="../schema/struct.MifDocument.html" title="struct veld::mif::schema::MifDocument">MifDocument</a>&gt;</code></pre><details class="toggle top-doc" open><summary class="hideme"><span>Expand description</span></summary><div class="docblock"><p>Build a complete MIF v2 document from veld internals.</p>
 <p>This function takes pre-fetched data (memories, graph, todos, etc.) so the
 caller can control locking and streaming. Entity types are resolved from the
 graph when available; otherwise fall back to “unknown”.</p>

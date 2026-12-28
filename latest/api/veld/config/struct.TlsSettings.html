@@ -14,7 +14,7 @@
     &amp;self,
     plain_host: &amp;<a class="primitive" href="https://doc.rust-lang.org/1.101.0/std/primitive.str.html">str</a>,
     plain_port: <a class="primitive" href="https://doc.rust-lang.org/1.101.0/std/primitive.u16.html">u16</a>,
-) -&gt; <a class="type" href="https://docs.rs/anyhow/1.0.104/anyhow/type.Result.html" title="type anyhow::Result">Result</a>&lt;<a class="enum" href="https://doc.rust-lang.org/1.101.0/core/option/enum.Option.html" title="enum core::option::Option">Option</a>&lt;<a class="struct" href="struct.TlsListenerConfig.html" title="struct veld::config::TlsListenerConfig">TlsListenerConfig</a>&gt;&gt;</h4></section></summary><div class="docblock"><p><code>Ok(None)</code> when no <code>VELD_TLS_*</code> variable is set. Setting any of them asks for the
+) -&gt; <a class="type" href="https://docs.rs/anyhow/1.0.105/anyhow/type.Result.html" title="type anyhow::Result">Result</a>&lt;<a class="enum" href="https://doc.rust-lang.org/1.101.0/core/option/enum.Option.html" title="enum core::option::Option">Option</a>&lt;<a class="struct" href="struct.TlsListenerConfig.html" title="struct veld::config::TlsListenerConfig">TlsListenerConfig</a>&gt;&gt;</h4></section></summary><div class="docblock"><p><code>Ok(None)</code> when no <code>VELD_TLS_*</code> variable is set. Setting any of them asks for the
 listener, which then needs all of cert, key and port; the error names the missing
 ones. The port may not be the plain listener’s on an overlapping host. Values are
 trimmed and a blank one is unset, wherever they came from.</p>

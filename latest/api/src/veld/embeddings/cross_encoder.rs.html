@@ -111,7 +111,7 @@
 <a href=#111 id=111 data-nosnippet>111</a>
 <a href=#112 id=112 data-nosnippet>112</a><span class="kw">fn </span>build_session(model_path: <span class="kw-2">&amp;</span>std::path::Path, threading: OrtThreading) -&gt; <span class="prelude-ty">Result</span>&lt;Session&gt; {
 <a href=#113 id=113 data-nosnippet>113</a>    threading
-<a href=#114 id=114 data-nosnippet>114</a>        .apply(Session::builder().context(<span class="string">"Failed to create session builder"</span>)<span class="question-mark">?</span>)<span class="question-mark">?
+<a href=#114 id=114 data-nosnippet>114</a>        .session_builder()<span class="question-mark">?
 <a href=#115 id=115 data-nosnippet>115</a>        </span>.commit_from_file(model_path)
 <a href=#116 id=116 data-nosnippet>116</a>        .context(<span class="string">"Failed to load ONNX model"</span>)
 <a href=#117 id=117 data-nosnippet>117</a>}

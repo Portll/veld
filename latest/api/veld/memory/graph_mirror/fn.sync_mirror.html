@@ -2,7 +2,7 @@
     graph: &amp;RwLock&lt;<a class="struct" href="../../graph_memory/struct.GraphMemory.html" title="struct veld::graph_memory::GraphMemory">GraphMemory</a>&gt;,
     store: &amp;<a class="struct" href="../slow_store/struct.SlowStore.html" title="struct veld::memory::slow_store::SlowStore">SlowStore</a>,
     options: &amp;<a class="struct" href="struct.MirrorSyncOptions.html" title="struct veld::memory::graph_mirror::MirrorSyncOptions">MirrorSyncOptions</a>,
-) -&gt; <a class="type" href="https://docs.rs/anyhow/1.0.104/anyhow/type.Result.html" title="type anyhow::Result">Result</a>&lt;<a class="struct" href="../slow_store/struct.SyncStats.html" title="struct veld::memory::slow_store::SyncStats">SyncStats</a>&gt;</code></pre><details class="toggle top-doc" open><summary class="hideme"><span>Expand description</span></summary><div class="docblock"><p>Bring <code>store</code>’s mirror up to <code>graph</code>: the rows changed since the mirror’s
+) -&gt; <a class="type" href="https://docs.rs/anyhow/1.0.105/anyhow/type.Result.html" title="type anyhow::Result">Result</a>&lt;<a class="struct" href="../slow_store/struct.SyncStats.html" title="struct veld::memory::slow_store::SyncStats">SyncStats</a>&gt;</code></pre><details class="toggle top-doc" open><summary class="hideme"><span>Expand description</span></summary><div class="docblock"><p>Bring <code>store</code>’s mirror up to <code>graph</code>: the rows changed since the mirror’s
 cursor, or a full chunked copy when it has no usable cursor or too much
 changed. One sync per store at a time.</p>
 </div></details></section></div></main></body></html>
