@@ -6,7 +6,7 @@
 
 # Module index
 
-Top-level Rust modules in veld. **53** modules (plus **4** feature-gated).
+Top-level Rust modules in veld. **55** modules (plus **4** feature-gated).
 
 Each entry's summary is the first paragraph of that module's `//!` doc comment. Click into the crate docs (built by `cargo doc`) for full API.
 
@@ -20,6 +20,7 @@ Each entry's summary is the first paragraph of that module's `//!` doc comment. 
 | `change_record` | Change records: one unit of version-control history stored as one memory. |
 | `config` | Configuration management for Veld |
 | `constants` | Documented constants for the memory system |
+| `contention` | Keeping queries fast while ingestion embeds: the lane an embed travels in and the permit pools that bound how much bulk work runs at once. |
 | `datasets` | Datasets — structured tabular storage with row-level graph links. |
 | `decay` | Hybrid Decay Model (SHO-103) |
 | `decay_scales` | Fourier-Learned Decay Scales (SHO-FFT) |
@@ -44,6 +45,7 @@ Each entry's summary is the first paragraph of that module's `//!` doc comment. 
 | `metrics` | Production-grade metrics with Prometheus |
 | `middleware` | P1.3: HTTP request tracking middleware for observability |
 | `mif` | Memory Interchange Format (MIF) v2 |
+| `oauth` | OAuth2 connector substrate for Veld's external-content ingest path. |
 | `oblivious` | Oblivious-access seam (encryption-v2 P6). |
 | `path_guard` | Path guards for identifiers and directories that come from callers. |
 | `pir` | Private Information Retrieval (encryption-v2 P7). |

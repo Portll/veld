@@ -104,7 +104,8 @@ jobs:
         # push wouldn't trip on a stale snapshot.
         if: github.event_name == 'pull_request'
         run: |
-          if ! git diff --exit-code docs/src/; then
+          # changelog.md lists commit hashes up to HEAD, so a commit can never contain its own entry.
+          if ! git diff --exit-code -- docs/src/ ':!docs/src/changelog.md'; then
             echo
             echo "ERROR: Generated docs are out of sync with source."
             echo "Run 'bash docs/regenerate.sh' locally and commit the result."

@@ -32,6 +32,15 @@ fn process_sync_writes() -> bool {
     crate::config::StorageTuning::process().rocksdb_sync_writes()
 }
 
+/// Descriptor for the [`crate::oauth::CF_OAUTH_TOKENS`] family, to declare when the shared DB
+/// is opened.
+pub fn oauth_tokens_family() -> rocksdb::ColumnFamilyDescriptor {
+    let mut opts = rocksdb::Options::default();
+    opts.create_if_missing(true);
+    opts.set_compression_type(rocksdb::DBCompressionType::Lz4);
+    rocksdb::ColumnFamilyDescriptor::new(crate::oauth::CF_OAUTH_TOKENS, opts)
+}
+
 /// DB-scoped atomic batch writer — see [`super::WriteBatch`] for why it hangs
 /// off the database rather than off a single store.
 pub struct RocksDbBatchWriter {

@@ -64,7 +64,7 @@ fn align_seq_len(n: usize, max_length: usize) -> usize {
 /// Build a single ORT session with the supplied threading.
 fn build_session(model_path: &Path, threading: OrtThreading) -> Result<Session> {
     threading
-        .apply(Session::builder().context("Failed to create session builder")?)?
+        .session_builder()?
         .commit_from_file(model_path)
         .context("Failed to load Nomic ONNX model")
 }

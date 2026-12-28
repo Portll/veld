@@ -151,7 +151,7 @@ impl LazyArcticModel {
         );
 
         let session = threading
-            .apply(Session::builder().context("Failed to create session builder")?)?
+            .session_builder()?
             .commit_from_file(&config.model_path)
             .context("Failed to load arctic-embed-xs ONNX model")?;
 

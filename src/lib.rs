@@ -47,6 +47,7 @@ pub mod memory;
 pub mod metrics;
 pub mod middleware;
 pub mod mif;
+pub mod oauth;
 pub mod oblivious;
 pub mod path_guard;
 pub mod pir;
