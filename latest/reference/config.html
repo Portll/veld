@@ -231,7 +231,7 @@
 <tr><td><code>VELD_BACKUP_INTERVAL</code></td><td>—</td><td><code>src/config.rs</code></td></tr>
 <tr><td><code>VELD_BACKUP_MAX_COUNT</code></td><td>—</td><td><code>src/config.rs</code></td></tr>
 <tr><td><code>VELD_CA_CERT</code></td><td>—</td><td><code>src/replication.rs</code></td></tr>
-<tr><td><code>VELD_COLLECTIVE_STORE_DIR</code></td><td>—</td><td><code>src/auth.rs</code></td></tr>
+<tr><td><code>VELD_COLLECTIVE_STORE_DIR</code></td><td>—</td><td><code>src/config.rs</code></td></tr>
 <tr><td><code>VELD_CORS_CREDENTIALS</code></td><td>—</td><td><code>src/config.rs</code></td></tr>
 <tr><td><code>VELD_CORS_HEADERS</code></td><td>—</td><td><code>src/config.rs</code></td></tr>
 <tr><td><code>VELD_CORS_MAX_AGE</code></td><td>—</td><td><code>src/config.rs</code></td></tr>
@@ -268,8 +268,8 @@
 <tr><td><code>VELD_ENCLAVE_HELPER</code></td><td>—</td><td><code>src/keyring/enclave.rs</code></td></tr>
 <tr><td><code>VELD_ENCRYPTION_KEY</code></td><td>—</td><td><code>src/legacy_field_encryption.rs</code></td></tr>
 <tr><td><code>VELD_ENFORCE_HTTPS</code></td><td>—</td><td><code>src/integrations/mod.rs</code></td></tr>
-<tr><td><code>VELD_ENV</code></td><td>—</td><td><code>src/auth.rs</code></td></tr>
-<tr><td><code>VELD_EVAL_NOW</code></td><td>—</td><td><code>src/memory/ablation.rs</code></td></tr>
+<tr><td><code>VELD_ENV</code></td><td>—</td><td><code>src/config.rs</code></td></tr>
+<tr><td><code>VELD_EVAL_NOW</code></td><td>—</td><td><code>src/graph_memory.rs</code></td></tr>
 <tr><td><code>VELD_GAP_TIMEOUT</code></td><td>—</td><td><code>src/config.rs</code></td></tr>
 <tr><td><code>VELD_GAP_WORKER_CHUNK_ROWS</code></td><td>—</td><td><code>src/config.rs</code></td></tr>
 <tr><td><code>VELD_GAP_WORKER_CPU_PCT</code></td><td>—</td><td><code>src/config.rs</code></td></tr>
@@ -281,7 +281,7 @@
 <tr><td><code>VELD_INTENT_LOG_SEGMENT_MB</code></td><td>—</td><td><code>src/config.rs</code></td></tr>
 <tr><td><code>VELD_JOURNAL_FORGET_PURGE_DAYS</code></td><td>—</td><td><code>src/config.rs</code></td></tr>
 <tr><td><code>VELD_KEYRING_PATH</code></td><td>—</td><td><code>src/keyring.rs</code></td></tr>
-<tr><td><code>VELD_KEYSTORE_PATH</code></td><td>—</td><td><code>src/keystore.rs</code></td></tr>
+<tr><td><code>VELD_KEYSTORE_PATH</code></td><td>—</td><td><code>src/handlers/health.rs</code></td></tr>
 <tr><td><code>VELD_KEY_USER_BINDINGS_PATH</code></td><td>—</td><td><code>src/auth.rs</code></td></tr>
 <tr><td><code>VELD_KMS_WRAP_KEY</code></td><td>—</td><td><code>src/keystore.rs</code></td></tr>
 <tr><td><code>VELD_LAZY_CROSS_ENCODER</code></td><td>—</td><td><code>src/embeddings/cross_encoder.rs</code></td></tr>
@@ -291,10 +291,10 @@
 <tr><td><code>VELD_LLM_API_KEY</code></td><td>—</td><td><code>src/memory/llm.rs</code></td></tr>
 <tr><td><code>VELD_LLM_ENDPOINT</code></td><td>—</td><td><code>src/memory/llm.rs</code></td></tr>
 <tr><td><code>VELD_LLM_HOST</code></td><td><code>_| decl.default.clone(</code></td><td><code>src/query_parsing/llm_parser.rs</code></td></tr>
-<tr><td><code>VELD_LLM_MODEL</code></td><td><code>_|</code></td><td><code>src/memory/llm.rs</code></td></tr>
+<tr><td><code>VELD_LLM_MODEL</code></td><td><code>_|</code></td><td><code>src/query_parsing/llm_parser.rs</code></td></tr>
 <tr><td><code>VELD_LLM_REFINER_API_KEY</code></td><td>—</td><td><code>src/memory/llm_refiner.rs</code></td></tr>
-<tr><td><code>VELD_LLM_REFINER_ENDPOINT</code></td><td>—</td><td><code>src/memory/llm_refiner.rs</code></td></tr>
-<tr><td><code>VELD_LLM_REFINER_MODEL</code></td><td>—</td><td><code>src/memory/llm_refiner.rs</code></td></tr>
+<tr><td><code>VELD_LLM_REFINER_ENDPOINT</code></td><td>—</td><td><code>src/bin/llm_eval.rs</code></td></tr>
+<tr><td><code>VELD_LLM_REFINER_MODEL</code></td><td>—</td><td><code>src/bin/llm_eval.rs</code></td></tr>
 <tr><td><code>VELD_LLM_URL</code></td><td><code>_| {</code></td><td><code>src/query_parsing/llm_parser.rs</code></td></tr>
 <tr><td><code>VELD_LOG_PERIODIC_SCALES</code></td><td>—</td><td><code>src/config.rs</code></td></tr>
 <tr><td><code>VELD_MAINTENANCE_INTERVAL</code></td><td>—</td><td><code>src/config.rs</code></td></tr>
@@ -310,7 +310,7 @@
 <tr><td><code>VELD_MODEL_TAPE_RECORD</code></td><td>—</td><td><code>src/embeddings/model_tape.rs</code></td></tr>
 <tr><td><code>VELD_MODEL_TAPE_REPLAY</code></td><td>—</td><td><code>src/embeddings/model_tape.rs</code></td></tr>
 <tr><td><code>VELD_MSSQL_ADO_STRING</code></td><td>—</td><td><code>src/config.rs</code></td></tr>
-<tr><td><code>VELD_MULTI_TENANT</code></td><td>—</td><td><code>src/auth.rs</code></td></tr>
+<tr><td><code>VELD_MULTI_TENANT</code></td><td>—</td><td><code>src/config.rs</code></td></tr>
 <tr><td><code>VELD_NER_CONFIDENCE</code></td><td>—</td><td><code>src/embeddings/ner.rs</code></td></tr>
 <tr><td><code>VELD_NER_MODEL_PATH</code></td><td>—</td><td><code>src/embeddings/ner.rs</code></td></tr>
 <tr><td><code>VELD_NEW_MASTER_PASSPHRASE</code></td><td>—</td><td><code>src/cli.rs</code></td></tr>
@@ -324,7 +324,7 @@
 <tr><td><code>VELD_ONNX_THREADS</code></td><td>—</td><td><code>src/embeddings/minilm.rs</code></td></tr>
 <tr><td><code>VELD_ORPHAN_REPAIR</code></td><td><code>On by default.</code></td><td><code>src/memory/orphan_repair.rs</code></td></tr>
 <tr><td><code>VELD_PACKAGE_DIR</code></td><td>—</td><td><code>src/embeddings/nomic.rs</code></td></tr>
-<tr><td><code>VELD_PORT</code></td><td>—</td><td><code>src/config.rs</code></td></tr>
+<tr><td><code>VELD_PORT</code></td><td>—</td><td><code>src/cli.rs</code></td></tr>
 <tr><td><code>VELD_POSTGRES_URL</code></td><td>—</td><td><code>src/config.rs</code></td></tr>
 <tr><td><code>VELD_PROBE_IDS</code></td><td>—</td><td><code>src/memory/storage.rs</code></td></tr>
 <tr><td><code>VELD_PROBE_STORE</code></td><td>—</td><td><code>src/memory/storage.rs</code></td></tr>
@@ -332,7 +332,7 @@
 <tr><td><code>VELD_QUERY_NER</code></td><td>—</td><td><code>src/handlers/state.rs</code></td></tr>
 <tr><td><code>VELD_RATE_BURST</code></td><td>—</td><td><code>src/config.rs</code></td></tr>
 <tr><td><code>VELD_RATE_LIMIT</code></td><td>—</td><td><code>src/config.rs</code></td></tr>
-<tr><td><code>VELD_RECALL_READONLY</code></td><td>—</td><td><code>src/graph_memory.rs</code></td></tr>
+<tr><td><code>VELD_RECALL_READONLY</code></td><td>—</td><td><code>src/recall_harness/runner.rs</code></td></tr>
 <tr><td><code>VELD_REDACT_SECRETS</code></td><td>—</td><td><code>src/redaction.rs</code></td></tr>
 <tr><td><code>VELD_RELATIONAL_BACKEND</code></td><td>—</td><td><code>src/config.rs</code></td></tr>
 <tr><td><code>VELD_RELATIONAL_SQLITE_PATH</code></td><td>—</td><td><code>src/config.rs</code></td></tr>
@@ -357,7 +357,7 @@
 <tr><td><code>VELD_SUPABASE_DB_PASSWORD</code></td><td>—</td><td><code>src/config.rs</code></td></tr>
 <tr><td><code>VELD_SUPABASE_PROJECT_REF</code></td><td>—</td><td><code>src/config.rs</code></td></tr>
 <tr><td><code>VELD_TEST_INTEGRATION_URL</code></td><td>—</td><td><code>src/integrations/mod.rs</code></td></tr>
-<tr><td><code>VELD_TLS_ACK</code></td><td>—</td><td><code>src/server.rs</code></td></tr>
+<tr><td><code>VELD_TLS_ACK</code></td><td>—</td><td><code>src/handlers/keys.rs</code></td></tr>
 <tr><td><code>VELD_TLS_PORT</code></td><td>—</td><td><code>src/config.rs</code></td></tr>
 <tr><td><code>VELD_UI_PLUMBING_EXTRA</code></td><td>—</td><td><code>src/handlers/ui.rs</code></td></tr>
 <tr><td><code>VELD_UI_USER_ID</code></td><td>—</td><td><code>src/handlers/ui.rs</code></td></tr>
@@ -371,9 +371,9 @@
 <tr><td><code>VELD_WRITE_LATCH_MAX_ATTEMPTS</code></td><td>—</td><td><code>src/storage/write_latch.rs</code></td></tr>
 <tr><td><code>VELD_WRITE_LATCH_MIN_FREE_BYTES</code></td><td>—</td><td><code>src/storage/write_latch.rs</code></td></tr>
 <tr><td><code>VELD_WRITE_LATCH_RESTART</code></td><td>—</td><td><code>src/storage/write_latch.rs</code></td></tr>
-<tr><td><code>VELD_ZENOH_API_KEY</code></td><td>—</td><td><code>src/zenoh_transport/config.rs</code></td></tr>
+<tr><td><code>VELD_ZENOH_API_KEY</code></td><td>—</td><td><code>src/embeddings/zenoh_embedder.rs</code></td></tr>
 <tr><td><code>VELD_ZENOH_AUTO_TOPICS</code></td><td>—</td><td><code>src/zenoh_transport/config.rs</code></td></tr>
-<tr><td><code>VELD_ZENOH_CONNECT</code></td><td>—</td><td><code>src/zenoh_transport/config.rs</code></td></tr>
+<tr><td><code>VELD_ZENOH_CONNECT</code></td><td>—</td><td><code>src/embeddings/zenoh_embedder.rs</code></td></tr>
 <tr><td><code>VELD_ZENOH_EMBED_DIMENSION</code></td><td>—</td><td><code>src/embeddings/zenoh_embedder.rs</code></td></tr>
 <tr><td><code>VELD_ZENOH_EMBED_ENABLED</code></td><td>—</td><td><code>src/memory/mod.rs</code></td></tr>
 <tr><td><code>VELD_ZENOH_EMBED_MODEL</code></td><td>—</td><td><code>src/embeddings/zenoh_embedder.rs</code></td></tr>
