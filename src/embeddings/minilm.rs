@@ -111,7 +111,12 @@ impl OrtThreading {
             .context("Failed to set intra-op spinning")?
             .with_inter_op_spinning(self.spinning)
             .map_err(ort::Error::<()>::from)
-            .context("Failed to set inter-op spinning")
+            .context("Failed to set inter-op spinning")?
+            // A session's idle threads would otherwise spin on after a run and take the cores
+            // from the next session's.
+            .with_config_entry("session.force_spinning_stop", "1")
+            .map_err(ort::Error::<()>::from)
+            .context("Failed to stop spinning between runs")
     }
 }
 
@@ -147,7 +152,8 @@ pub(crate) fn default_session_pool_size() -> usize {
 }
 
 /// How long one background inference holds off for queries in flight before it runs anyway.
-const GIVE_WAY: Duration = Duration::from_millis(250);
+/// Longer than one query takes on a slow machine, or bulk work starts under every query.
+const GIVE_WAY: Duration = Duration::from_secs(1);
 
 /// Sessions bulk work may hold at once in a pool of `sessions` while a query is in flight: all
 /// but one, and at least one.
